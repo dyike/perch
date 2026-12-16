@@ -58,3 +58,45 @@ func TestQwenCheckpoint(t *testing.T) {
 		t.Logf("%s[%d] max absolute error %.8g", v.name, v.size, largest)
 	}
 }
+
+func TestAttentionHIP(t *testing.T) {
+	dir := os.Getenv("PERCH_QWEN_DIR")
+	if dir == "" {
+		t.Skip("set PERCH_QWEN_DIR to Qwen2.5-0.5B-Instruct")
+	}
+	ids := []int{0, 1, 2}
+	ref, err := Attention(cpu.Backend{}, dir, ids, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gpu, err := hip.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := gpu.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	got, err := Attention(gpu, dir, ids, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Hidden) != 896 || len(got.Scores) != len(ids) || got.KVHead != 1 {
+		t.Fatal("incorrect shape or group")
+	}
+	for i, want := range ref.Scores {
+		if !(math.Abs(got.Scores[i]-want) < 1e-5) {
+			t.Fatalf("attention weight %d: %v vs %v", i, want, got.Scores[i])
+		}
+	}
+	var largest float64
+	for i, want := range ref.Hidden {
+		diff := math.Abs(float64(got.Hidden[i]) - float64(want))
+		if !(diff < 1e-5) {
+			t.Fatalf("hidden[%d] CPU %g HIP %g", i, want, got.Hidden[i])
+		}
+		largest = max(largest, diff)
+	}
+	t.Logf("hidden[%d] max absolute error %.8g", len(got.Hidden), largest)
+}

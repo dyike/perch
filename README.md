@@ -4,11 +4,13 @@ Perch 是用 Go 学习文本推理引擎构建的项目，目前在 AMD Strix Ha
 
 学习 AMD GPU 推理时，参考同级目录 `../gufo` 中的 Gufo 源码，用 Perch 的 Go 实现核对计算过程。
 
+第一次接触 Q、K、V 或 RoPE，可以先读[用一次真实输出看懂推理术语](docs/learn_13.md)。
+
 ## 推理引擎目标
 
-首个小模型目标选用 [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/blob/main/config.json)。当前能运行两个教学模型，也能读取 Qwen 的真实 BF16 权重并计算第 0 层的 Q、K、V。完整文本生成还需要分词器、注意力、前馈网络和多层解码。
+首个小模型目标选用 [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/blob/main/config.json)。当前能运行两个教学模型，也能读取 Qwen 的真实 BF16 权重并计算第 0 层末位置的注意力输出与残差。完整文本生成还需要分词器、前馈网络、多层解码和词表投影。
 
-模型只依赖 [compute.Backend](internal/compute/backend.go) 的计算接口。[device.Open](internal/device/open.go) 选择设备，调用方通过 `Prepare` 和 `Close` 管理只读权重和设备资源。当前可选 CPU 和 AMD HIP。计划为 Mac 和 NVIDIA 分别接入 Metal 和 CUDA，复用同一组[结果对照测试](internal/device/open_test.go)。
+模型通过 [compute.Backend 和 compute.Device](internal/compute/backend.go) 使用计算与权重准备接口。[device.Open](internal/device/open.go) 选择设备，调用方通过 `Prepare` 和 `Close` 管理只读权重和设备资源。当前可选 CPU 和 AMD HIP。计划为 Mac 和 NVIDIA 分别接入 Metal 和 CUDA，复用同一组[结果对照测试](internal/device/open_test.go)。
 
 ## 运行
 
@@ -32,7 +34,16 @@ go run ./cmd/perch qkv -model "$PERCH_QWEN_DIR" -token 0
 ./scripts/hip-go run ./cmd/perch qkv -model "$PERCH_QWEN_DIR" -token 0 -backend hip
 ```
 
-## 代码入口
+## 观察第 0 层分组查询注意力
+
+沿用上面的模型目录。以下命令观察相邻的两个查询头如何读取不同的 KV 头。程序会计算所有头，`-head` 只选择打印哪一组注意力权重。与 Gufo 的源码对照见[第 12 篇](docs/learn_12.md)。
+
+```sh
+go run ./cmd/perch attention -model "$PERCH_QWEN_DIR" -ids 0,1,2 -head 6
+./scripts/hip-go run ./cmd/perch attention -model "$PERCH_QWEN_DIR" -ids 0,1,2 -head 7 -backend hip
+```
+
+## 教学模型的代码入口
 
 从 `cmd/perch` 开始读。它通过 `internal/weights` 加载权重，选好模型和后端，再调用 `engine.NewSession` 创建会话。`internal/engine` 借助 `internal/tokenizer` 将提示词转换成字符 ID，每步调用 `internal/model` 得到 logits，再选择得分最高的字符。`internal/compute/cpu` 实现模型用到的矩阵向量乘法。
 
@@ -77,3 +88,5 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 9. [用 go list 区分编译进程序的后端和实际运行的后端](docs/learn_9.md)
 10. [让权重常驻显存，用 Qwen 小模型的投影尺寸测量开销](docs/learn_10.md)
 11. [按需读取 BF16 权重，核对 Qwen 第 0 层的 Q、K、V](docs/learn_11.md)
+12. [对照 Gufo，拆解 Qwen 的 RoPE 和分组查询注意力](docs/learn_12.md)
+13. [用两个相同的 token 读懂注意力、RoPE 和常用推理术语](docs/learn_13.md)
