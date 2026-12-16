@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Fetch only the two files used by the layer-0 projection experiment.
+set -euo pipefail
+dir=${PERCH_QWEN_DIR:-$HOME/.cache/perch/Qwen2.5-0.5B-Instruct}
+revision=7ae557604adf67be50417f59c2c2f167def9a775
+base=https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/resolve/$revision
+mkdir -p "$dir"
+cd "$dir"
+if command -v sha256sum >/dev/null; then
+    digest=(sha256sum)
+else
+    digest=(shasum -a 256)
+fi
+fetch_file() {
+    local file=$1 hash=$2
+    if [[ -e $file ]]; then
+        printf '%s  %s\n' "$hash" "$file" | "${digest[@]}" -c -
+        return
+    fi
+    tmp=$(mktemp "./$file.XXXXXX")
+    trap 'rm -f "$tmp"' EXIT
+    curl --fail --location --retry 2 "$base/$file" -o "$tmp"
+    printf '%s  %s\n' "$hash" "$tmp" | "${digest[@]}" -c -
+    mv "$tmp" "$file"
+    trap - EXIT
+}
+fetch_file config.json 18e18afcaccafade98daf13a54092927904649e1dd4eba8299ab717d5d94ff45
+fetch_file model.safetensors fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe

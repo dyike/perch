@@ -6,7 +6,7 @@ Perch 是用 Go 学习文本推理引擎构建的项目，目前在 AMD Strix Ha
 
 ## 推理引擎目标
 
-首个小模型目标选用 [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/blob/main/config.json)。当前能运行仓库里的两个教学模型，已用该 Qwen 模型的投影尺寸测量 FP32 计算开销。完整推理还需接入真实权重、分词器和多层解码器。
+首个小模型目标选用 [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/blob/main/config.json)。当前能运行两个教学模型，也能读取 Qwen 的真实 BF16 权重并计算第 0 层的 Q、K、V。完整文本生成还需要分词器、注意力、前馈网络和多层解码。
 
 模型只依赖 [compute.Backend](internal/compute/backend.go) 的计算接口。[device.Open](internal/device/open.go) 选择设备，调用方通过 `Prepare` 和 `Close` 管理只读权重和设备资源。当前可选 CPU 和 AMD HIP。计划为 Mac 和 NVIDIA 分别接入 Metal 和 CUDA，复用同一组[结果对照测试](internal/device/open_test.go)。
 
@@ -20,6 +20,17 @@ go test ./...
 ```
 
 命令输出新增的五个字符 `bcabc`。示例权重的每一列对应一个输入字符，每一行对应一个候选输出字符。修改一列中的最大值位置，再运行命令，就能看到该字符后面的预测发生变化。
+
+## 读取真实 Qwen 权重
+
+首次下载约 988 MB 到用户缓存。命令接收 token ID，打印第 0 层旋转位置编码之前 Q、K、V 的长度和前五个值。详见[第 11 篇](docs/learn_11.md)。
+
+```sh
+export PERCH_QWEN_DIR="$HOME/.cache/perch/Qwen2.5-0.5B-Instruct"
+./scripts/fetch-qwen
+go run ./cmd/perch qkv -model "$PERCH_QWEN_DIR" -token 0
+./scripts/hip-go run ./cmd/perch qkv -model "$PERCH_QWEN_DIR" -token 0 -backend hip
+```
 
 ## 代码入口
 
@@ -65,3 +76,4 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 8. [用 purego 直接调用 HIP 和 rocBLAS](docs/learn_8.md)
 9. [用 go list 区分编译进程序的后端和实际运行的后端](docs/learn_9.md)
 10. [让权重常驻显存，用 Qwen 小模型的投影尺寸测量开销](docs/learn_10.md)
+11. [按需读取 BF16 权重，核对 Qwen 第 0 层的 Q、K、V](docs/learn_11.md)

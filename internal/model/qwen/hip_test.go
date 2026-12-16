@@ -1,0 +1,60 @@
+//go:build hip && linux && amd64
+
+package qwen
+
+import (
+	"math"
+	"os"
+	"testing"
+
+	"github.com/dyike/perch/internal/compute/cpu"
+	"github.com/dyike/perch/internal/compute/hip"
+)
+
+func TestQwenCheckpoint(t *testing.T) {
+	dir := os.Getenv("PERCH_QWEN_DIR")
+	if dir == "" {
+		t.Skip("set PERCH_QWEN_DIR to Qwen2.5-0.5B-Instruct")
+	}
+	ref, err := Project(cpu.Backend{}, dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gpu, err := hip.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := gpu.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	got, err := Project(gpu, dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// First components computed independently using Python float64 and math.fsum.
+	for _, v := range []struct {
+		name     string
+		cpu, hip []float32
+		size     int
+		first    float64
+	}{
+		{"Q", ref.Q, got.Q, 896, 0.05879726230222837},
+		{"K", ref.K, got.K, 128, -8.833142520022086},
+		{"V", ref.V, got.V, 128, -0.004304343542716334},
+	} {
+		if len(v.cpu) != v.size || len(v.hip) != v.size || math.Abs(float64(v.cpu[0])-v.first) > 2e-6 {
+			t.Fatalf("unexpected %s projection", v.name)
+		}
+		var largest float64
+		for i, w := range v.cpu {
+			diff := math.Abs(float64(v.hip[i]) - float64(w))
+			if !(diff <= 2e-5+1e-5*math.Abs(float64(w))) {
+				t.Fatalf("%s[%d] CPU %g HIP %g", v.name, i, w, v.hip[i])
+			}
+			largest = max(largest, diff)
+		}
+		t.Logf("%s[%d] max absolute error %.8g", v.name, v.size, largest)
+	}
+}
