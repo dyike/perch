@@ -1,4 +1,4 @@
-// Package qwen implements the first decoder block of a Qwen2 decoder.
+// Package qwen implements a dense Qwen2 decoder.
 package qwen
 
 import (
@@ -13,6 +13,11 @@ import (
 )
 
 type config struct {
+	Layers  int  `json:"num_hidden_layers"`
+	Tied    bool `json:"tie_word_embeddings"`
+	EOS     int  `json:"eos_token_id"`
+	Sliding bool `json:"use_sliding_window"`
+
 	Intermediate int             `json:"intermediate_size"`
 	Activation   string          `json:"hidden_act"`
 	Theta        float64         `json:"rope_theta"`
@@ -44,30 +49,39 @@ func (l linear) apply(d compute.Backend, x []float32) ([]float32, error) {
 }
 
 type projections struct {
+	prefix  string
 	c       config
 	file    *safetensors.File
 	scale   []float32
 	q, k, v linear
 }
 
-func loadProjections(d compute.Device, dir string) (*projections, error) {
+func openCheckpoint(dir string) (config, *safetensors.File, error) {
 	data, err := os.ReadFile(filepath.Join(dir, "config.json"))
 	if err != nil {
-		return nil, err
+		return config{}, nil, err
 	}
 	var c config
 	if err := json.Unmarshal(data, &c); err != nil {
-		return nil, err
+		return config{}, nil, err
 	}
 	if c.Model != "qwen2" || c.Width <= 0 || c.Heads <= 0 || c.KVHeads <= 0 || c.Width%c.Heads != 0 || c.Heads%c.KVHeads != 0 || c.Vocab <= 0 || c.Epsilon <= 0 {
-		return nil, fmt.Errorf("invalid or unsupported Qwen2 configuration")
+		return config{}, nil, fmt.Errorf("invalid or unsupported Qwen2 configuration")
 	}
 	f, err := safetensors.Open(filepath.Join(dir, "model.safetensors"))
 	if err != nil {
-		return nil, err
+		return config{}, nil, err
 	}
 
-	p := &projections{c: c, file: f}
+	return c, f, nil
+}
+
+func loadProjections(d compute.Device, dir string) (*projections, error) {
+	c, f, err := openCheckpoint(dir)
+	if err != nil {
+		return nil, err
+	}
+	p := &projections{c: c, file: f, prefix: "model.layers.0."}
 	if err := p.load(d); err != nil {
 		f.Close()
 		return nil, err
@@ -77,7 +91,7 @@ func loadProjections(d compute.Device, dir string) (*projections, error) {
 
 func (p *projections) load(d compute.Device) error {
 	c := p.c
-	scale, err := p.file.Read("model.layers.0.input_layernorm.weight", c.Width)
+	scale, err := p.file.Read(p.prefix+"input_layernorm.weight", c.Width)
 	if err != nil {
 		return err
 	}
@@ -90,7 +104,7 @@ func (p *projections) load(d compute.Device) error {
 	}{
 		{"q", c.Width, &p.q}, {"k", kvWidth, &p.k}, {"v", kvWidth, &p.v},
 	} {
-		prefix := "model.layers.0.self_attn." + item.name + "_proj"
+		prefix := p.prefix + "self_attn." + item.name + "_proj"
 		w, err := p.file.Read(prefix+".weight", item.rows, c.Width)
 		if err != nil {
 			return err

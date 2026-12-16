@@ -41,4 +41,4 @@ CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o /dev/null ./cmd/perch
 CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -o /dev/null ./cmd/perch
 ```
 
-两种 Mac 架构均交叉编译通过。目前还没有 Metal 和 CUDA 实现。接入真实 Qwen 权重时，还需处理数据类型、动态维度和多层结构。若要把中间结果也留在 GPU，当前只传 Go 切片的接口还需要扩展。
+两种 Mac 架构均交叉编译通过。目前还没有 Metal 和 CUDA 实现。[第 11 篇](learn_11.md)和[第 15 篇](learn_15.md)分别接入真实 BF16 权重和多层结构。若要把中间结果也留在 GPU，当前只传 Go 切片的接口还需要扩展。

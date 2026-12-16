@@ -17,7 +17,10 @@ func runLayer(out io.Writer, command string, args []string) (err error) {
 	dir := flags.String("model", "", "Qwen2 model directory")
 	ids := flags.String("ids", "", "comma-separated token IDs")
 	backend := flags.String("backend", "cpu", "matrix-vector backend: cpu or hip")
-	var head int
+	var head, count int
+	if command == "predict" {
+		flags.IntVar(&count, "tokens", 1, "number of tokens to predict")
+	}
 	if command == "attention" {
 		flags.IntVar(&head, "head", 0, "query head to trace")
 	}
@@ -40,6 +43,34 @@ func runLayer(out io.Writer, command string, args []string) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, d.Close()) }()
+	if command == "predict" {
+		if count <= 0 {
+			return fmt.Errorf("-tokens must be positive")
+		}
+		m, err := qwen.Load(d, *dir)
+		if err != nil {
+			return err
+		}
+		session := m.NewSession()
+		for i := range count {
+			scores, err := session.Advance(tokens)
+			if err != nil {
+				return err
+			}
+			best, err := qwen.Greedy(scores)
+			if err != nil {
+				return err
+			}
+			if _, err := fmt.Fprintf(out, "step=%d token=%d logit=%.8g\n", i+1, best, scores[best]); err != nil {
+				return err
+			}
+			if best == m.EndToken() {
+				break
+			}
+			tokens = []int{best}
+		}
+		return nil
+	}
 	if command == "block" {
 		rows, err := qwen.Block(d, *dir, tokens)
 		if err != nil {

@@ -142,3 +142,19 @@ func TestBlockHIP(t *testing.T) {
 	}
 	t.Logf("3 x 896 max absolute error %.8g", largest)
 }
+
+func TestDecoderHIP(t *testing.T) {
+	if os.Getenv("PERCH_QWEN_DIR") == "" {
+		t.Skip("set PERCH_QWEN_DIR to Qwen2.5-0.5B-Instruct")
+	}
+	d, err := hip.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := d.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	checkDecoder(t, d)
+}

@@ -8,7 +8,7 @@ Perch 是用 Go 学习文本推理引擎构建的项目，目前在 AMD Strix Ha
 
 ## 推理引擎目标
 
-首个小模型目标选用 [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/blob/main/config.json)。当前能运行两个教学模型，也能读取 Qwen 的真实 BF16 权重并计算完整第 0 层中每个位置的隐藏状态。完整文本生成还需要多层解码、最终归一化、词表投影和分词器。
+首个小模型目标选用 [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/blob/main/config.json)。Perch 已能读取真实 BF16 权重，运行全部 24 层并连续预测 token ID。Qwen 的文本分词和 ID 转文字尚未接入。
 
 模型通过 [compute.Backend 和 compute.Device](internal/compute/backend.go) 使用计算与权重准备接口。[device.Open](internal/device/open.go) 选择设备，调用方通过 `Prepare` 和 `Close` 管理只读权重和设备资源。当前可选 CPU 和 AMD HIP。计划为 Mac 和 NVIDIA 分别接入 Metal 和 CUDA，复用同一组[结果对照测试](internal/device/open_test.go)。
 
@@ -32,6 +32,15 @@ export PERCH_QWEN_DIR="$HOME/.cache/perch/Qwen2.5-0.5B-Instruct"
 ./scripts/fetch-qwen
 go run ./cmd/perch qkv -model "$PERCH_QWEN_DIR" -token 0
 ./scripts/hip-go run ./cmd/perch qkv -model "$PERCH_QWEN_DIR" -token 0 -backend hip
+```
+
+## 用 24 层 Qwen 连续预测两个 token
+
+沿用上面的模型目录。下面两条命令都应依次选中 ID 16 和 15。每个进程加载一次整套权重，后续生成复用各层的 KV 缓存。完整计算过程和内存开销见[第 15 篇](docs/learn_15.md)。
+
+```sh
+go run ./cmd/perch predict -model "$PERCH_QWEN_DIR" -ids 0,1,2 -tokens 2
+./scripts/hip-go run ./cmd/perch predict -model "$PERCH_QWEN_DIR" -ids 0,1,2 -tokens 2 -backend hip
 ```
 
 ## 观察第 0 层分组查询注意力
@@ -100,3 +109,4 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 12. [对照 Gufo，拆解 Qwen 的 RoPE 和分组查询注意力](docs/learn_12.md)
 13. [用两个相同的 token 读懂注意力、RoPE 和常用推理术语](docs/learn_13.md)
 14. [用手算理解 SwiGLU，跑通 Qwen 的第一个完整 Transformer 层](docs/learn_14.md)
+15. [从 24 层隐藏状态到下一个 token，核对缓存续算与完整重算](docs/learn_15.md)

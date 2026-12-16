@@ -20,7 +20,7 @@ func (p *projections) loadFFN(d compute.Device) (feedForward, error) {
 	if c.Intermediate <= 0 || c.Activation != "silu" {
 		return feedForward{}, fmt.Errorf("expected positive intermediate_size and hidden_act=silu")
 	}
-	const prefix = "model.layers.0."
+	prefix := p.prefix
 	scale, err := p.file.Read(prefix+"post_attention_layernorm.weight", c.Width)
 	if err != nil {
 		return feedForward{}, err
@@ -75,6 +75,33 @@ func (f feedForward) apply(d compute.Backend, hidden []float32) ([]float32, erro
 	return y, nil
 }
 
+type layer struct {
+	p      *projections
+	output linear
+	ffn    feedForward
+}
+
+func (p *projections) block(d compute.Device) (layer, error) {
+	o, err := p.output(d)
+	if err != nil {
+		return layer{}, err
+	}
+	f, err := p.loadFFN(d)
+	if err != nil {
+		return layer{}, err
+	}
+	return layer{p, o, f}, nil
+}
+
+func (l layer) forward(d compute.Backend, x []float32, history *[]kv) ([]float32, error) {
+	// -1 表示无需复制某个头的注意力权重用于展示。
+	attn, err := l.p.step(d, l.output, x, history, true, -1)
+	if err != nil {
+		return nil, err
+	}
+	return l.ffn.apply(d, attn.Hidden)
+}
+
 // Block 返回第 0 层所有输入位置的隐藏状态，每一行对应一个 token。
 func Block(d compute.Device, dir string, tokens []int) ([][]float32, error) {
 	if len(tokens) == 0 {
@@ -85,17 +112,21 @@ func Block(d compute.Device, dir string, tokens []int) ([][]float32, error) {
 		return nil, err
 	}
 	defer p.file.Close()
-	// 从第一个位置开始计算。-1 表示不复制任何头的注意力权重用于展示。
-	hidden, _, err := p.attend(d, tokens, 0, -1)
+	if len(tokens) > p.c.MaxPositions {
+		return nil, fmt.Errorf("sequence length exceeds context size %d", p.c.MaxPositions)
+	}
+	l, err := p.block(d)
 	if err != nil {
 		return nil, err
 	}
-	f, err := p.loadFFN(d)
-	if err != nil {
-		return nil, err
-	}
-	for pos, h := range hidden {
-		hidden[pos], err = f.apply(d, h)
+	var history []kv
+	hidden := make([][]float32, len(tokens))
+	for pos, id := range tokens {
+		x, err := p.file.Row("model.embed_tokens.weight", id, p.c.Vocab, p.c.Width)
+		if err != nil {
+			return nil, err
+		}
+		hidden[pos], err = l.forward(d, x, &history)
 		if err != nil {
 			return nil, err
 		}
