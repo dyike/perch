@@ -51,25 +51,10 @@ func runLayer(out io.Writer, command string, args []string) (err error) {
 		if err != nil {
 			return err
 		}
-		session := m.NewSession()
-		for i := range count {
-			scores, err := session.Advance(tokens)
-			if err != nil {
-				return err
-			}
-			best, err := qwen.Greedy(scores)
-			if err != nil {
-				return err
-			}
-			if _, err := fmt.Fprintf(out, "step=%d token=%d logit=%.8g\n", i+1, best, scores[best]); err != nil {
-				return err
-			}
-			if best == m.EndToken() {
-				break
-			}
-			tokens = []int{best}
-		}
-		return nil
+		return generateIDs(m, tokens, count, func(step, id int, score float32) error {
+			_, err := fmt.Fprintf(out, "step=%d token=%d logit=%.8g\n", step, id, score)
+			return err
+		})
 	}
 	if command == "block" {
 		rows, err := qwen.Block(d, *dir, tokens)

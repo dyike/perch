@@ -14,6 +14,13 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && (os.Args[1] == "chat" || os.Args[1] == "tokenize") {
+		if err := runText(os.Stdout, os.Args[1], os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) > 1 && (os.Args[1] == "attention" || os.Args[1] == "block" || os.Args[1] == "predict") {
 		if err := runLayer(os.Stdout, os.Args[1], os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -29,7 +36,7 @@ func main() {
 		return
 	}
 	if len(os.Args) < 2 || os.Args[1] != "run" {
-		fmt.Fprintln(os.Stderr, "usage: perch run -model FILE -prompt TEXT [-tokens N]\n       perch qkv -model DIR [-token ID] [-backend cpu|hip]\n       perch attention -model DIR -ids 0,1,2 [-head N] [-backend cpu|hip]\n       perch block -model DIR -ids 0,1,2 [-backend cpu|hip]\n       perch predict -model DIR -ids 0,1,2 [-tokens N] [-backend cpu|hip]")
+		fmt.Fprintln(os.Stderr, "usage: perch run -model FILE -prompt TEXT [-tokens N]\n       perch qkv -model DIR [-token ID] [-backend cpu|hip]\n       perch attention -model DIR -ids 0,1,2 [-head N] [-backend cpu|hip]\n       perch block -model DIR -ids 0,1,2 [-backend cpu|hip]\n       perch predict -model DIR -ids 0,1,2 [-tokens N] [-backend cpu|hip]\n       perch tokenize -model DIR -prompt TEXT\n       perch chat -model DIR -prompt TEXT [-tokens N] [-backend cpu|hip]")
 		os.Exit(2)
 	}
 	flags := flag.NewFlagSet("run", flag.ExitOnError)

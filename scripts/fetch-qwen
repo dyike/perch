@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fetch only the two files used by the layer-0 projection experiment.
+# Fetch the pinned Qwen2.5-0.5B-Instruct checkpoint and tokenizer.
 set -euo pipefail
 dir=${PERCH_QWEN_DIR:-$HOME/.cache/perch/Qwen2.5-0.5B-Instruct}
 revision=7ae557604adf67be50417f59c2c2f167def9a775
@@ -26,3 +26,5 @@ fetch_file() {
 }
 fetch_file config.json 18e18afcaccafade98daf13a54092927904649e1dd4eba8299ab717d5d94ff45
 fetch_file model.safetensors fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe
+fetch_file tokenizer.json c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539
+fetch_file tokenizer_config.json 5b5d4f65d0acd3b2d56a35b56d374a36cbc1c8fa5cf3b3febbbfabf22f359583

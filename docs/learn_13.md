@@ -4,7 +4,7 @@
 
 ## 先读懂一行输出
 
-用[第 11 篇](learn_11.md)的模型在 CPU 上运行。首次下载约 988 MB，已有文件只做校验。
+用[第 11 篇](learn_11.md)的模型在 CPU 上运行。首次下载约 995 MB（含分词器），已有文件只做校验。
 
 ```sh
 export PERCH_QWEN_DIR="$HOME/.cache/perch/Qwen2.5-0.5B-Instruct"

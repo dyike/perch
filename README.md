@@ -8,11 +8,28 @@ Perch 是用 Go 学习文本推理引擎构建的项目，目前在 AMD Strix Ha
 
 ## 推理引擎目标
 
-首个小模型目标选用 [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/blob/main/config.json)。Perch 已能读取真实 BF16 权重，运行全部 24 层并连续预测 token ID。Qwen 的文本分词和 ID 转文字尚未接入。
+首个小模型目标选用 [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/blob/main/config.json)。Perch 已能读取真实 BF16 权重，运行全部 24 层并连续预测 token ID。已接入纯 Go 分词器，支持中文单轮问答。
 
 模型通过 [compute.Backend 和 compute.Device](internal/compute/backend.go) 使用计算与权重准备接口。[device.Open](internal/device/open.go) 选择设备，调用方通过 `Prepare` 和 `Close` 管理只读权重和设备资源。当前可选 CPU 和 AMD HIP。计划为 Mac 和 NVIDIA 分别接入 Metal 和 CUDA，复用同一组[结果对照测试](internal/device/open_test.go)。
 
-## 运行
+## 用 Qwen 进行中文单轮问答
+
+在仓库根目录执行。首次下载约 995 MB，后续只校验已有文件。每次运行 `chat` 都会新建会话。分词器和对话模板见[第 16 篇](docs/learn_16.md)。
+
+```sh
+export PERCH_QWEN_DIR="$HOME/.cache/perch/Qwen2.5-0.5B-Instruct"
+./scripts/fetch-qwen
+go run ./cmd/perch tokenize -model "$PERCH_QWEN_DIR" -prompt '你好，世界！'
+go run ./cmd/perch chat -model "$PERCH_QWEN_DIR" -prompt '中国的首都是哪里？只回答城市名。' -tokens 16
+```
+
+在已配置 HIP 和 rocBLAS 的 AMD 机器上也可以运行以下命令。两种方式在本机都输出 `北京`。
+
+```sh
+./scripts/hip-go run ./cmd/perch chat -model "$PERCH_QWEN_DIR" -backend hip -prompt '中国的首都是哪里？只回答城市名。' -tokens 16
+```
+
+## 运行教学模型
 
 在仓库根目录执行：
 
@@ -25,7 +42,7 @@ go test ./...
 
 ## 读取真实 Qwen 权重
 
-首次下载约 988 MB 到用户缓存。命令接收 token ID，打印第 0 层旋转位置编码之前 Q、K、V 的长度和前五个值。详见[第 11 篇](docs/learn_11.md)。
+模型和分词器保存在用户缓存中。命令接收 token ID，打印第 0 层旋转位置编码之前 Q、K、V 的长度和前五个值。详见[第 11 篇](docs/learn_11.md)。
 
 ```sh
 export PERCH_QWEN_DIR="$HOME/.cache/perch/Qwen2.5-0.5B-Instruct"
@@ -110,3 +127,4 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 13. [用两个相同的 token 读懂注意力、RoPE 和常用推理术语](docs/learn_13.md)
 14. [用手算理解 SwiGLU，跑通 Qwen 的第一个完整 Transformer 层](docs/learn_14.md)
 15. [从 24 层隐藏状态到下一个 token，核对缓存续算与完整重算](docs/learn_15.md)
+16. [从中文字节到模型回答，手算 BPE 并读懂对话模板](docs/learn_16.md)
