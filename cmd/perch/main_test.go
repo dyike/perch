@@ -8,13 +8,13 @@ import (
 func TestTinyGeneration(t *testing.T) {
 	var out bytes.Buffer
 	path := "../../examples/tiny/model.json"
-	if err := generate(&out, nil, path, "ca", 5, true); err != nil {
+	if err := generate(&out, nil, path, "ca", 5, true, "cpu"); err != nil {
 		t.Fatal(err)
 	}
 	if got := out.String(); got != "bcabc\n" {
 		t.Fatalf("generated %q", got)
 	}
-	if err := generate(&out, nil, path, "z", 1, true); err == nil {
+	if err := generate(&out, nil, path, "z", 1, true, "cpu"); err == nil {
 		t.Fatal("accepted unknown token")
 	}
 }
@@ -26,7 +26,7 @@ func TestAttentionUsesPrefix(t *testing.T) {
 		{"c", "a\n", "abc [0 0 0] -> a\n"},
 	} {
 		var out, trace bytes.Buffer
-		err := generate(&out, &trace, "../../examples/attention/model.json", tc.prompt, 1, true)
+		err := generate(&out, &trace, "../../examples/attention/model.json", tc.prompt, 1, true, "cpu")
 		if err != nil {
 			t.Fatal(err)
 		}

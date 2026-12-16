@@ -1,12 +1,13 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 
-	"github.com/dyike/perch/internal/compute/cpu"
+	"github.com/dyike/perch/internal/device"
 	"github.com/dyike/perch/internal/engine"
 	"github.com/dyike/perch/internal/model"
 	"github.com/dyike/perch/internal/weights"
@@ -23,6 +24,7 @@ func main() {
 	count := flags.Int("tokens", 8, "number of new tokens")
 	scores := flags.Bool("scores", false, "print next-token scores in vocabulary order to stderr")
 	cache := flags.Bool("kv-cache", true, "reuse transformer keys and values across tokens")
+	backend := flags.String("backend", "cpu", "matrix-vector backend: cpu or hip")
 	flags.Parse(os.Args[2:])
 	if *path == "" || *count < 0 || flags.NArg() != 0 {
 		flags.Usage()
@@ -32,27 +34,42 @@ func main() {
 	if *scores {
 		trace = os.Stderr
 	}
-	if err := generate(os.Stdout, trace, *path, *prompt, *count, *cache); err != nil {
+	if err := generate(os.Stdout, trace, *path, *prompt, *count, *cache, *backend); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func generate(out, trace io.Writer, path, prompt string, count int, useKVCache bool) error {
+func generate(out, trace io.Writer, path, prompt string, count int, useKVCache bool, name string) (err error) {
+	backend, err := device.Open(name)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, backend.Close()) }()
 	f, err := weights.Load(path)
 	if err != nil {
 		return err
 	}
-	var predictor model.Predictor = model.Bigram{Weights: f, Backend: cpu.Backend{}}
-	if f.Transformer != nil {
-		predictor = model.Transformer{Weights: f.Transformer, Backend: cpu.Backend{}}
+	var predictor model.Predictor
+	if t := f.Transformer; t != nil {
+		err = backend.Prepare(t.Query, t.Key, t.Value, t.Up, t.Down, t.Output)
+		predictor = model.Transformer{Weights: t, Backend: backend}
+	} else {
+		err = backend.Prepare(f.Matrix)
+		predictor = model.Bigram{Weights: f, Backend: backend}
+	}
+	if err != nil {
+		return err
 	}
 	s, err := engine.NewSession(predictor, f.Vocabulary, prompt, useKVCache)
 	if err != nil {
 		return err
 	}
 	for range count {
-		token, scores := s.Next()
+		token, scores, err := s.Next()
+		if err != nil {
+			return err
+		}
 		if trace != nil {
 			if _, err := fmt.Fprintf(trace, "%s %v -> %c\n", f.Vocabulary, scores, token); err != nil {
 				return err

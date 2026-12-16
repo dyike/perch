@@ -36,12 +36,16 @@ func NewSession(m model.Predictor, vocab tokenizer.Vocabulary, prompt string, us
 	return s, nil
 }
 
-func (s *Session) Next() (byte, []float32) {
+func (s *Session) Next() (byte, []float32, error) {
 	if s.cached != nil {
-		s.cached.ForwardCached(&s.cache, s.prefix, s.logits)
+		if err := s.cached.ForwardCached(&s.cache, s.prefix, s.logits); err != nil {
+			return 0, nil, err
+		}
 		s.prefix = s.prefix[:0]
 	} else {
-		s.model.Forward(s.prefix, s.logits)
+		if err := s.model.Forward(s.prefix, s.logits); err != nil {
+			return 0, nil, err
+		}
 	}
 	best := 0
 	for i, score := range s.logits {
@@ -50,5 +54,5 @@ func (s *Session) Next() (byte, []float32) {
 		}
 	}
 	s.prefix = append(s.prefix, best)
-	return s.vocab[best], s.logits
+	return s.vocab[best], s.logits, nil
 }

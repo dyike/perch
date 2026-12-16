@@ -16,9 +16,9 @@ type Transformer struct {
 
 // Forward computes only the final position. In a single layer its keys and
 // values depend directly on token embeddings, so earlier outputs aren't needed.
-func (m Transformer) Forward(prefix []int, logits []float32) {
+func (m Transformer) Forward(prefix []int, logits []float32) error {
 	var scratch KVCache
-	m.ForwardCached(&scratch, prefix, logits)
+	return m.ForwardCached(&scratch, prefix, logits)
 }
 
 // KVCache stores projected keys and values in sequence order for one session.
@@ -27,22 +27,30 @@ type kvPair struct{ key, value [weights.Width]float32 }
 
 // ForwardCached appends a nonempty suffix and computes logits for its final token.
 // The first call takes the prompt; subsequent calls take only newly added tokens.
-func (m Transformer) ForwardCached(cache *KVCache, suffix []int, logits []float32) {
+func (m Transformer) ForwardCached(cache *KVCache, suffix []int, logits []float32) error {
+	// Commit appended entries only after all projections succeed.
+	pending := *cache
 	const d = weights.Width
 	w := m.Weights
 	var last []float32
 	for _, id := range suffix {
 		last = w.Embedding[id*d : (id+1)*d]
 		var pair kvPair
-		m.Backend.MatVec(pair.key[:], w.Key, last)
-		m.Backend.MatVec(pair.value[:], w.Value, last)
-		cache.entries = append(cache.entries, pair)
+		if err := m.Backend.MatVec(pair.key[:], w.Key, last); err != nil {
+			return err
+		}
+		if err := m.Backend.MatVec(pair.value[:], w.Value, last); err != nil {
+			return err
+		}
+		pending.entries = append(pending.entries, pair)
 	}
 	var query, hidden, up, down [d]float32
-	m.Backend.MatVec(query[:], w.Query, last)
-	scores := make([]float64, len(cache.entries))
+	if err := m.Backend.MatVec(query[:], w.Query, last); err != nil {
+		return err
+	}
+	scores := make([]float64, len(pending.entries))
 	peak := math.Inf(-1)
-	for pos, pair := range cache.entries {
+	for pos, pair := range pending.entries {
 		var dot float64
 		for j := range query {
 			dot += float64(query[j]) * float64(pair.key[j])
@@ -56,19 +64,27 @@ func (m Transformer) ForwardCached(cache *KVCache, suffix []int, logits []float3
 		total += scores[i]
 	}
 	copy(hidden[:], last)
-	for pos, pair := range cache.entries {
+	for pos, pair := range pending.entries {
 		for j := range hidden {
 			hidden[j] += float32(scores[pos]/total) * pair.value[j]
 		}
 	}
 
-	m.Backend.MatVec(up[:], w.Up, hidden[:])
+	if err := m.Backend.MatVec(up[:], w.Up, hidden[:]); err != nil {
+		return err
+	}
 	for j := range up {
 		up[j] = max(0, up[j])
 	}
-	m.Backend.MatVec(down[:], w.Down, up[:])
+	if err := m.Backend.MatVec(down[:], w.Down, up[:]); err != nil {
+		return err
+	}
 	for j := range hidden {
 		hidden[j] += down[j]
 	}
-	m.Backend.MatVec(logits, w.Output, hidden[:])
+	if err := m.Backend.MatVec(logits, w.Output, hidden[:]); err != nil {
+		return err
+	}
+	*cache = pending
+	return nil
 }

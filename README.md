@@ -1,6 +1,14 @@
 # Perch · 栖木
 
-Perch 是用 Go 学习文本推理引擎构建的项目，目标硬件是 AMD Strix Halo（gfx1151）。CPU 后端支持两个三字符示例：bigram 只看最后一个字符，单层 Transformer 可以读取前文。
+Perch 是用 Go 学习文本推理引擎构建的项目，目前在 AMD Strix Halo（gfx1151）上开发和验证。CPU 和 HIP 后端都支持两个三字符示例：bigram 只看最后一个字符，单层 Transformer 可以读取前文。
+
+学习 AMD GPU 推理时，参考同级目录 `../gufo` 中的 Gufo 源码，用 Perch 的 Go 实现核对计算过程。
+
+## 推理引擎目标
+
+首个小模型目标选用 [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/blob/main/config.json)。当前能运行仓库里的两个教学模型，已用该 Qwen 模型的投影尺寸测量 FP32 计算开销。完整推理还需接入真实权重、分词器和多层解码器。
+
+模型只依赖 [compute.Backend](internal/compute/backend.go) 的计算接口。[device.Open](internal/device/open.go) 选择设备，调用方通过 `Prepare` 和 `Close` 管理只读权重和设备资源。当前可选 CPU 和 AMD HIP。计划为 Mac 和 NVIDIA 分别接入 Metal 和 CUDA，复用同一组[结果对照测试](internal/device/open_test.go)。
 
 ## 运行
 
@@ -15,9 +23,22 @@ go test ./...
 
 ## 代码入口
 
-从 `cmd/perch` 开始读。它通过 `internal/weights` 加载权重并创建会话。`internal/engine` 借助 `internal/tokenizer` 将提示词转换成字符 ID，每步调用 `internal/model` 得到 logits，再选择得分最高的字符。`internal/compute/cpu` 实现模型用到的矩阵向量乘法。
+从 `cmd/perch` 开始读。它通过 `internal/weights` 加载权重，选好模型和后端，再调用 `engine.NewSession` 创建会话。`internal/engine` 借助 `internal/tokenizer` 将提示词转换成字符 ID，每步调用 `internal/model` 得到 logits，再选择得分最高的字符。`internal/compute/cpu` 实现模型用到的矩阵向量乘法。
 
-Transformer 默认使用每个会话独立的 KV cache，可用 `-kv-cache=false` 对照完整重算。`internal/compute/hip` 目前仅预留包位置。
+Transformer 默认使用每个会话独立的 KV cache，可用 `-kv-cache=false` 对照完整重算。
+
+## 用 AMD GPU 计算矩阵向量乘法
+
+默认使用 CPU。GPU 路径在 Linux amd64 的 gfx1151 上验证过，需要 HIP 和 rocBLAS 运行库。环境配置见[第 8 篇](docs/learn_8.md)。
+
+```sh
+./scripts/hip-go run ./cmd/perch run -backend hip -model examples/attention/model.json -prompt ac -tokens 3 -scores
+./scripts/hip-go test -count=1 ./...
+```
+
+`internal/compute/hip` 在 GPU 上计算各层的 MatVec。注意力打分、softmax、KV cache 和字符选择仍由 CPU 处理。
+
+脚本设置 `CGO_ENABLED=0` 和 `-tags hip`。Go 通过 purego 直接调用 AMD 提供的 HIP 和 rocBLAS，项目无需编译 C/C++。
 
 ## 用同一个末尾字符观察注意力
 
@@ -38,3 +59,9 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 2. [读懂九个权重，改一个数改变预测](docs/learn_2.md)
 3. [比较 ac 和 bc，找到前文影响预测的那一步](docs/learn_3.md)
 4. [用 KV cache 复用前缀，逐步核对分数和投影次数](docs/learn_4.md)
+5. [从 Perch 的 MatVec 读到 Gufo 的 GPU 内核](docs/learn_5.md)
+6. [在 Radeon 8060S 上逐步对照 CPU 和 GPU 分数](docs/learn_6.md)
+7. [关闭 cgo 后，Go 怎样找到 AMD 的库函数？](docs/learn_7.md)
+8. [用 purego 直接调用 HIP 和 rocBLAS](docs/learn_8.md)
+9. [用 go list 区分编译进程序的后端和实际运行的后端](docs/learn_9.md)
+10. [让权重常驻显存，用 Qwen 小模型的投影尺寸测量开销](docs/learn_10.md)

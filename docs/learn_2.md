@@ -15,6 +15,7 @@ experiment=$(mktemp)
 sed 's/0, 1, 0/2, 1, 0/' examples/tiny/model.json > "$experiment"
 go run ./cmd/perch run -model examples/tiny/model.json -prompt a -tokens 1 -scores
 go run ./cmd/perch run -model "$experiment" -prompt a -tokens 1 -scores
+rm -f "$experiment"
 ```
 
 原版显示 `[0 1 0] -> b`，修改后显示 `[0 1 2] -> c`。这些数字是用来比较大小的分数，可以超过 1。

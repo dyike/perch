@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -eu
+root=${ROCM_PATH:-/opt/rocm}
+if [[ $root == /opt/rocm && ! -f $root/lib/librocblas.so ]]; then
+    root=$HOME/.cache/perch/hip/opt/rocm
+fi
+export LD_LIBRARY_PATH="$root/lib:$root/lib/llvm/lib:/opt/rocm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export CGO_ENABLED=0
+command=$1
+shift
+exec go "$command" -tags hip "$@"

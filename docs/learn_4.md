@@ -24,4 +24,4 @@ go test ./internal/engine -run '^TestKVCache$' -count=1 -v
 
 前两条分别走默认缓存路径和完整重算路径，输出都是 `aaa`。三步里 a 的分数依次为 1、3.6044483、3.7176874，两条路径逐步相同。第三条命令统计 CPU 后端实际执行的 K、V 投影次数，并交替运行 ac 和 bc 两个会话，检查每一步的全部候选分数和选中字符。
 
-先读 [Session.Next](../internal/engine/session.go)：首次调用传入整段提示词，以后只传上一步生成的新字符。再读 [Transformer.ForwardCached](../internal/model/transformer.go)：追加 K、V 的循环遍历本轮新增位置，计算注意力的循环遍历全部缓存位置。完整重算模式在每步创建空缓存，再交给同一套数学运算处理整个前缀。[计数测试](../internal/engine/cache_test.go) 测的是投影次数；端到端耗时还需要单独测量。
+先读 [Session.Next](../internal/engine/session.go)：走 Transformer 的缓存分支时，首次调用传入整段提示词，以后只传上一步生成的新字符。再读 [Transformer.ForwardCached](../internal/model/transformer.go)：追加 K、V 的循环遍历本轮新增位置，计算注意力的循环遍历全部缓存位置。完整重算模式在每步创建空缓存，再交给同一套数学运算处理整个前缀。[计数测试](../internal/engine/cache_test.go) 测的是投影次数；端到端耗时还需要单独测量。

@@ -15,14 +15,14 @@ type countingCPU struct {
 	keys, values int
 }
 
-func (b *countingCPU) MatVec(dst, matrix, vector []float32) {
+func (b *countingCPU) MatVec(dst, matrix, vector []float32) error {
 	switch &matrix[0] {
 	case &b.weights.Key[0]:
 		b.keys++
 	case &b.weights.Value[0]:
 		b.values++
 	}
-	b.Backend.MatVec(dst, matrix, vector)
+	return b.Backend.MatVec(dst, matrix, vector)
 }
 
 func TestKVCache(t *testing.T) {
@@ -50,7 +50,10 @@ func TestKVCache(t *testing.T) {
 	for step := range 3 {
 		for i, s := range cached {
 			backend.keys, backend.values = 0, 0
-			token, scores := s.Next()
+			token, scores, err := s.Next()
+			if err != nil {
+				t.Fatal(err)
+			}
 			want := 1
 			if step == 0 {
 				want = 2
@@ -59,7 +62,10 @@ func TestKVCache(t *testing.T) {
 				t.Fatalf("step %d cached K/V counts %d/%d, want %d each", step, backend.keys, backend.values, want)
 			}
 			backend.keys, backend.values = 0, 0
-			other, expected := reference[i].Next()
+			other, expected, err := reference[i].Next()
+			if err != nil {
+				t.Fatal(err)
+			}
 			if backend.keys != 2+step || backend.values != 2+step {
 				t.Fatal("unexpected full-prefix projection count")
 			}

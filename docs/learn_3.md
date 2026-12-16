@@ -15,4 +15,12 @@ ac 得到 [1, 0, 0]，选 a；bc 得到 [0, 1, 0]，选 b。这三个数是对�
 
 把首字符换成 b，它的向量是 [0, 1]。第二步得到的值随之变成 [0, 0.5]，最终 b 得分最高。这些具体数值来自[手工设置的权重](../examples/attention/model.json)。
 
-读 [Transformer.Forward](../internal/model/transformer.go) 时，先找到加权累加 value 的循环。每生成一个新字符，程序都会再次遍历前缀计算 key 和 value。这就是后续学习 KV cache 时要观察的重复工作。对应的回归用例在 [TestAttentionUsesPrefix](../cmd/perch/main_test.go)。
+在 [Transformer.ForwardCached](../internal/model/transformer.go) 中，先找写入 `scores` 的循环，再找用 `pair.value` 更新 `hidden` 的循环。可以用 [TestAttentionUsesPrefix](../cmd/perch/main_test.go) 核对上面的分数。
+
+这两条命令都只生成一个字符，模型只处理一次提示词。要观察重复计算，试着关掉默认启用的 KV cache，连续生成三个字符。
+
+```sh
+go run ./cmd/perch run -model examples/attention/model.json -prompt ac -tokens 3 -scores -kv-cache=false
+```
+
+输出为 `aaa`。这条路径每步都由 `Forward` 创建空缓存，再把完整前缀交给 `ForwardCached`。因此 a 和 c 的 key、value 会被算三遍。[第 4 篇](learn_4.md)用计数测试验证打开缓存后省下了哪些计算。

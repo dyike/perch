@@ -1,3 +1,2 @@
-// Package hip reserves the device backend for AMD Strix Halo (gfx1151).
-// The CPU backend currently provides the executable reference.
+// Package hip provides the optional AMD gfx1151 backend.
 package hip

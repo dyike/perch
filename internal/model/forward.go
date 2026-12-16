@@ -8,7 +8,7 @@ import (
 )
 
 type Predictor interface {
-	Forward(prefix []int, logits []float32)
+	Forward(prefix []int, logits []float32) error
 }
 
 type Bigram struct {
@@ -16,9 +16,9 @@ type Bigram struct {
 	Backend compute.Backend
 }
 
-func (m Bigram) Forward(prefix []int, logits []float32) {
+func (m Bigram) Forward(prefix []int, logits []float32) error {
 	input := make([]float32, len(logits))
 	id := prefix[len(prefix)-1]
 	input[id] = 1
-	m.Backend.MatVec(logits, m.Weights.Matrix, input)
+	return m.Backend.MatVec(logits, m.Weights.Matrix, input)
 }
