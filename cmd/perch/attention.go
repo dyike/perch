@@ -12,17 +12,20 @@ import (
 	"github.com/dyike/perch/internal/model/qwen"
 )
 
-func attention(out io.Writer, args []string) (err error) {
-	flags := flag.NewFlagSet("attention", flag.ContinueOnError)
+func runLayer(out io.Writer, command string, args []string) (err error) {
+	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	dir := flags.String("model", "", "Qwen2 model directory")
 	ids := flags.String("ids", "", "comma-separated token IDs")
 	backend := flags.String("backend", "cpu", "matrix-vector backend: cpu or hip")
-	head := flags.Int("head", 0, "query head to trace")
+	var head int
+	if command == "attention" {
+		flags.IntVar(&head, "head", 0, "query head to trace")
+	}
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if *dir == "" || *ids == "" || flags.NArg() != 0 {
-		return fmt.Errorf("usage: perch attention -model DIR -ids 0,1,2 [-head N] [-backend cpu|hip]")
+		return fmt.Errorf("usage: perch %s -model DIR -ids 0,1,2 [-backend cpu|hip]", command)
 	}
 	var tokens []int
 	for part := range strings.SplitSeq(*ids, ",") {
@@ -37,10 +40,22 @@ func attention(out io.Writer, args []string) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, d.Close()) }()
-	v, err := qwen.Attention(d, *dir, tokens, *head)
+	if command == "block" {
+		rows, err := qwen.Block(d, *dir, tokens)
+		if err != nil {
+			return err
+		}
+		for i, x := range rows {
+			if _, err := fmt.Fprintf(out, "position=%d token=%d hidden[%d] %.7g\n", i, tokens[i], len(x), x[:min(len(x), 5)]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	v, err := qwen.Attention(d, *dir, tokens, head)
 	if err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(out, "position=%d query_head=%d kv_head=%d weights=%.7g\nhidden[%d] %.7g\n", len(tokens)-1, *head, v.KVHead, v.Scores, len(v.Hidden), v.Hidden[:min(5, len(v.Hidden))])
+	_, err = fmt.Fprintf(out, "position=%d query_head=%d kv_head=%d weights=%.7g\nhidden[%d] %.7g\n", len(tokens)-1, head, v.KVHead, v.Scores, len(v.Hidden), v.Hidden[:min(5, len(v.Hidden))])
 	return err
 }

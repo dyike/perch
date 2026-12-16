@@ -1,4 +1,4 @@
-// Package qwen implements the first attention stage of a Qwen2 decoder.
+// Package qwen implements the first decoder block of a Qwen2 decoder.
 package qwen
 
 import (
@@ -13,6 +13,8 @@ import (
 )
 
 type config struct {
+	Intermediate int             `json:"intermediate_size"`
+	Activation   string          `json:"hidden_act"`
 	Theta        float64         `json:"rope_theta"`
 	MaxPositions int             `json:"max_position_embeddings"`
 	RopeScaling  json.RawMessage `json:"rope_scaling"`

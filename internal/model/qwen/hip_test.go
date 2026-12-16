@@ -100,3 +100,45 @@ func TestAttentionHIP(t *testing.T) {
 	}
 	t.Logf("hidden[%d] max absolute error %.8g", len(got.Hidden), largest)
 }
+
+func TestBlockHIP(t *testing.T) {
+	dir := os.Getenv("PERCH_QWEN_DIR")
+	if dir == "" {
+		t.Skip("set PERCH_QWEN_DIR to Qwen2.5-0.5B-Instruct")
+	}
+	ids := []int{0, 1, 2}
+	ref, err := Block(cpu.Backend{}, dir, ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gpu, err := hip.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := gpu.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	got, err := Block(gpu, dir, ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(ids) {
+		t.Fatalf("got %d positions", len(got))
+	}
+	var largest float64
+	for pos, row := range got {
+		if len(row) != 896 {
+			t.Fatalf("width %d", len(row))
+		}
+		for i, v := range row {
+			diff := math.Abs(float64(v) - float64(ref[pos][i]))
+			if !(diff < 1e-5) {
+				t.Fatalf("position %d hidden[%d] CPU %g HIP %g", pos, i, ref[pos][i], v)
+			}
+			largest = max(largest, diff)
+		}
+	}
+	t.Logf("3 x 896 max absolute error %.8g", largest)
+}

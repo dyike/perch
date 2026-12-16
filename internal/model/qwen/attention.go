@@ -91,53 +91,69 @@ func Attention(d compute.Device, dir string, tokens []int, head int) (AttentionR
 		return AttentionResult{}, err
 	}
 	defer p.file.Close()
+	if head < 0 || head >= p.c.Heads {
+		return AttentionResult{}, fmt.Errorf("query head %d outside [0,%d)", head, p.c.Heads)
+	}
+	hidden, scores, err := p.attend(d, tokens, len(tokens)-1, head)
+	if err != nil {
+		return AttentionResult{}, err
+	}
+	return AttentionResult{KVHead: head / (p.c.Heads / p.c.KVHeads), Scores: scores, Hidden: hidden[0]}, nil
+}
+
+// 从 firstQuery 开始计算输出。观察末位置时可以跳过前文的 Q，
+// 完整层则从位置 0 开始，为下一层保留每个位置的结果。
+func (p *projections) attend(d compute.Device, tokens []int, firstQuery, head int) ([][]float32, []float64, error) {
 	c := p.c
 	dim := c.Width / c.Heads
 	if dim%2 != 0 || c.Theta <= 0 || len(c.RopeScaling) > 0 && string(c.RopeScaling) != "null" {
-		return AttentionResult{}, fmt.Errorf("expected an even head width and unscaled RoPE with positive theta")
-	}
-	if head < 0 || head >= c.Heads {
-		return AttentionResult{}, fmt.Errorf("query head %d outside [0,%d)", head, c.Heads)
+		return nil, nil, fmt.Errorf("expected an even head width and unscaled RoPE with positive theta")
 	}
 	if len(tokens) > c.MaxPositions {
-		return AttentionResult{}, fmt.Errorf("sequence length exceeds context size %d", c.MaxPositions)
+		return nil, nil, fmt.Errorf("sequence length exceeds context size %d", c.MaxPositions)
 	}
 	w, err := p.file.Read("model.layers.0.self_attn.o_proj.weight", c.Width, c.Width)
 	if err != nil {
-		return AttentionResult{}, err
+		return nil, nil, err
 	}
 	if err := d.Prepare(w); err != nil {
-		return AttentionResult{}, err
+		return nil, nil, err
 	}
 	history := make([]kv, 0, len(tokens))
-	var residual, q []float32
+
+	hidden := make([][]float32, 0, len(tokens)-firstQuery)
+	var scores []float64
 	for pos, id := range tokens {
 		x, err := p.file.Row("model.embed_tokens.weight", id, c.Vocab, c.Width)
 		if err != nil {
-			return AttentionResult{}, err
+			return nil, nil, err
 		}
-		last := pos == len(tokens)-1
-		if last {
+		query := pos >= firstQuery
+		var residual []float32
+		if query {
 			residual = slices.Clone(x)
 		}
-		projected, err := p.project(d, x, last)
+		projected, err := p.project(d, x, query)
 		if err != nil {
-			return AttentionResult{}, err
+			return nil, nil, err
 		}
 		rotate(projected.K, dim, pos, c.Theta)
+		// 先加入当前位置，再计算注意力。历史里还没有未来位置，避免提前读到后文。
 		history = append(history, kv{projected.K, projected.V})
-		if last {
-			q = projected.Q
-			rotate(q, dim, pos, c.Theta)
+		if !query {
+			continue
 		}
+		rotate(projected.Q, dim, pos, c.Theta)
+		context, trace := groupedAttention(projected.Q, history, c, head)
+		scores = trace
+		y, err := (linear{weight: w}).apply(d, context)
+		if err != nil {
+			return nil, nil, err
+		}
+		for i := range y {
+			y[i] += residual[i]
+		} // 第一次残差相加，保留输入嵌入。
+		hidden = append(hidden, y)
 	}
-	context, scores := groupedAttention(q, history, c, head)
-	y, err := (linear{weight: w}).apply(d, context)
-	if err != nil {
-		return AttentionResult{}, err
-	}
-	for i := range y {
-		y[i] += residual[i] // 残差连接，把注意力算出的变化量加回原始嵌入。
-	}
-	return AttentionResult{KVHead: head / (c.Heads / c.KVHeads), Scores: scores, Hidden: y}, nil
+	return hidden, scores, nil
 }

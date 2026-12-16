@@ -14,8 +14,8 @@ import (
 )
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "attention" {
-		if err := attention(os.Stdout, os.Args[2:]); err != nil {
+	if len(os.Args) > 1 && (os.Args[1] == "attention" || os.Args[1] == "block") {
+		if err := runLayer(os.Stdout, os.Args[1], os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -29,7 +29,7 @@ func main() {
 		return
 	}
 	if len(os.Args) < 2 || os.Args[1] != "run" {
-		fmt.Fprintln(os.Stderr, "usage: perch run -model FILE -prompt TEXT [-tokens N]\n       perch qkv -model DIR [-token ID] [-backend cpu|hip]\n       perch attention -model DIR -ids 0,1,2 [-head N] [-backend cpu|hip]")
+		fmt.Fprintln(os.Stderr, "usage: perch run -model FILE -prompt TEXT [-tokens N]\n       perch qkv -model DIR [-token ID] [-backend cpu|hip]\n       perch attention -model DIR -ids 0,1,2 [-head N] [-backend cpu|hip]\n       perch block -model DIR -ids 0,1,2 [-backend cpu|hip]")
 		os.Exit(2)
 	}
 	flags := flag.NewFlagSet("run", flag.ExitOnError)
