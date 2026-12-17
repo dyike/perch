@@ -6,8 +6,10 @@ import (
 	"encoding/binary"
 	"math"
 	"os"
+	"runtime"
 	"slices"
 	"testing"
+	"unsafe"
 
 	"github.com/dyike/perch/internal/compute"
 )
@@ -202,8 +204,8 @@ func TestPackedQ8Tiles(t *testing.T) {
 	defer p.Close()
 	p.WMMA = true
 	var matrices []compute.PackedMatrix
-	for _, rows := range []int{260, 1025} {
-		const cols = 256
+	for _, shape := range [][2]int{{260, 256}, {1025, 256}, {8192, 2048}} {
+		rows, cols := shape[0], shape[1]
 		data := make([]byte, rows*cols/32*34)
 		for i := 0; i < len(data); i += 34 {
 			binary.LittleEndian.PutUint16(data[i:], 0x2000+uint16(i%1024))
@@ -216,7 +218,7 @@ func TestPackedQ8Tiles(t *testing.T) {
 		}
 		matrices = append(matrices, compute.PackedMatrix{Kind: 8, Rows: rows, Cols: cols, Data: data})
 	}
-	if size, err := p.PrepareTiles(matrices); err != nil || size != (272+1040)*8*34 {
+	if size, err := p.PrepareTiles(matrices); err != nil || size != ((272+1040)*8+8192*64)*34 {
 		t.Fatalf("tiles size=%d err=%v", size, err)
 	}
 	tiles := p.tiles.weights
@@ -225,7 +227,7 @@ func TestPackedQ8Tiles(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, m := range matrices {
-			for _, n := range []int{9, 16, 17, 31, 32, 33, 47, 64, 97, 128} {
+			for _, n := range []int{9, 16, 17, 31, 32, 33, 47, 64, 97, 128, 129, 255, 256} {
 				pitch := m.Cols + 4
 				x := make([]float32, n*pitch)
 				for i := range x {
@@ -267,7 +269,7 @@ func TestRouteTop8(t *testing.T) {
 		if err := p.SetMapped(mapped); err != nil {
 			t.Fatal(err)
 		}
-		for _, n := range []int{1, 9, 128} {
+		for _, n := range []int{1, 9, 128, 256} {
 			x, y := make([]float32, n*256), make([]float32, n*16)
 			for i := range x {
 				row, j := i/256, i%256
@@ -382,6 +384,62 @@ func TestDotGroupParity(t *testing.T) {
 			if got[i] != want[i] {
 				t.Fatalf("shape=%+v slot=%d row=%d got %g want %g", shape, i/shape.rows, i%shape.rows, got[i], want[i])
 			}
+		}
+	}
+}
+
+// 激活和量化合并后，逐字比较 int8、缩放系数和分组整数和，包含全零分组。
+func TestPackSwiGLU(t *testing.T) {
+	if os.Getenv("PERCH_QWEN4_DIR") == "" {
+		t.Skip("enable HIP integration tests")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	const n = 4096
+	input := make([]float32, 2*n)
+	for i := 16; i < len(input); i++ {
+		input[i] = float32((i*37)%557-278) / 16
+	}
+	run := func(fused bool) []float32 {
+		if err := p.writeInput(p.x, input); err != nil {
+			t.Fatal(err)
+		}
+		launch := func(fn uintptr, ptrs ...uintptr) {
+			args := make([]unsafe.Pointer, len(ptrs))
+			for i := range ptrs {
+				args[i] = unsafe.Pointer(&ptrs[i])
+			}
+			status := p.launch(fn, n/32, 1, 1, 32, 1, 1, 0, 0, &args[0], 0)
+			runtime.KeepAlive(args)
+			if err := p.check("pack test", status); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// 两种实现写到不同地址，避免未写入的字沿用上轮结果。
+		dst := p.y
+		if fused {
+			dst += 2 * n
+		}
+		up, stats := p.x+4*n, dst+n
+		if fused {
+			launch(p.packSwiGLU, p.x, up, dst, stats)
+		} else {
+			launch(p.swiglu, p.x, up)
+			launch(p.packX8, p.x, dst, stats)
+		}
+		out := make([]float32, n/4+n/16*2)
+		if err := p.readOutput(dst, out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	want, got := run(false), run(true)
+	for i := range want {
+		if math.Float32bits(want[i]) != math.Float32bits(got[i]) {
+			t.Fatalf("packed data differ at word %d", i)
 		}
 	}
 }

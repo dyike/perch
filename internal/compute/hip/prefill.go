@@ -68,10 +68,13 @@ func (p *Packed) dense(m compute.PackedMatrix, x, y uintptr, n, pitch, rows int)
 		fn = p.wmmaQ8
 		gx, gy = (rows+15)/16, (n+15)/16
 		if panel := p.tiles.weights[tileKey{addr, rows, m.Cols}]; panel != 0 {
-			// 大矩阵让一份权重服务两组位置。窄输出保留更多独立波前。
+			// 大矩阵每份权重复用 2 或 4 组位置。窄输出保留更多独立波前。
 			tiles := 1
 			if n >= 32 && rows >= 1024 {
 				tiles = 2
+				if (n >= 128 && rows >= 8192 && m.Cols >= 2048) || (n == 256 && m.Cols == 4096 && rows >= 2048) {
+					tiles = 4
+				}
 			}
 			gy = (gy + tiles - 1) / tiles
 			// 与专家输入量化共用临时区，两类投影在同一流里依次执行。
@@ -82,7 +85,7 @@ func (p *Packed) dense(m compute.PackedMatrix, x, y uintptr, n, pitch, rows int)
 			if err := p.check("pack WMMA input", result); err != nil {
 				return err
 			}
-			addr, x, fn = panel, tmp, p.tileMM[tiles-1]
+			addr, x, fn = panel, tmp, p.tileMM[tiles/2]
 		}
 	}
 	status := p.launch(fn, uint32(gx), uint32(gy), 1, 32, 1, 1, 0, p.stream, &args[0], 0)
@@ -100,7 +103,7 @@ func routeTiles(ids []int, ptrs, table []uintptr, dot bool) (int, int) {
 		heads[e] = uint16(slot + 1)
 	}
 	// 通用描述符占两个字，整数点积使用四个字，最后一字用于对齐。
-	// 最多 256 个专家、1024 个槽，整数点积至多 (1024+7*256)/8=352 组。
+	// 最多 256 个专家、2048 个槽，整数点积至多 (2048+7*256)/8=480 组。
 	stride := 2
 	if dot {
 		stride = 4
@@ -129,10 +132,14 @@ func routeTiles(ids []int, ptrs, table []uintptr, dot bool) (int, int) {
 	return words / stride, words
 }
 
+func dotDownShape(m compute.PackedMatrix) bool {
+	return m.Rows == 2048 && m.Cols == 512 && (m.Kind == 13 || m.Kind == 14)
+}
+
 func (p *Packed) groupedProject(m compute.PackedMatrix, ids []int, ptrs []uintptr, x, y uintptr, stride int, shared bool, reuse *bool) error {
 	// 与 dot.ll 的固定列数和输入索引一一对应。其他形状沿用通用路径。
 	gateUp := shared && m.Rows == 512 && m.Cols == 2048 && (m.Kind == 12 || m.Kind == 13)
-	down := !shared && m.Rows == 2048 && m.Cols == 512 && (m.Kind == 13 || m.Kind == 14)
+	down := !shared && dotDownShape(m)
 	useDot := p.DotExperts && (gateUp || down)
 	var tiles [maxTokens * 8 * 2]uintptr
 	count, words := routeTiles(ids, ptrs, tiles[:], useDot)

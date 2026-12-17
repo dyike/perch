@@ -16,7 +16,8 @@ PERCH_QWEN4_DIR=$(realpath "${PERCH_QWEN4_DIR:-$HOME/gufo/models/qwen4-35b-a3b/U
 export PERCH_QWEN4_DIR
 printf 'baseline=%s\nworking_tree=%s\n' "$commit" "$(git rev-parse HEAD)" >"$out/revisions"
 git status --short >>"$out/revisions"
-(cd "$old" && PROFILE_MOE=false ./scripts/bench-prefill) | tee "$out/baseline.log"
+source scripts/prefill-prompts
+(cd "$old" && BATCH=${BASE_BATCH:-0} PROFILE_MOE=false ./scripts/bench-prefill "${prompts[@]}") | tee "$out/baseline.log"
 PROFILE_MOE=${PROFILE_MOE:-true} ./scripts/bench-prefill | tee "$out/current.log"
 base="$old/$(awk '/^Results:/ {print $2;exit}' "$out/baseline.log")"
 current=$(awk '/^Results:/ {print $2;exit}' "$out/current.log")

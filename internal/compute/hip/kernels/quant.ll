@@ -393,6 +393,13 @@ define internal i32 @feature() alwaysinline {
 
 define amdgpu_kernel void @swiglu(ptr addrspace(1) %gate, ptr addrspace(1) %up) #0 {
   %i = call i32 @feature()
+  %value = call float @swiglu_value(ptr addrspace(1) %gate, ptr addrspace(1) %up, i32 %i)
+  %gp = getelementptr float, ptr addrspace(1) %gate, i32 %i
+  store float %value, ptr addrspace(1) %gp
+  ret void
+}
+
+define internal float @swiglu_value(ptr addrspace(1) %gate, ptr addrspace(1) %up, i32 %i) alwaysinline {
   %gp = getelementptr float, ptr addrspace(1) %gate, i32 %i
   %uptr = getelementptr float, ptr addrspace(1) %up, i32 %i
   %g = load float, ptr addrspace(1) %gp
@@ -400,8 +407,7 @@ define amdgpu_kernel void @swiglu(ptr addrspace(1) %gate, ptr addrspace(1) %up) 
   %sig = call float @sigmoid(float %g)
   %act = fmul float %g, %sig
   %value = fmul float %act, %u
-  store float %value, ptr addrspace(1) %gp
-  ret void
+  ret float %value
 }
 
 ; Sum eight routed experts in router order, then add the gated shared expert.

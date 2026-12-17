@@ -14,12 +14,23 @@ define internal float @max_peer(float %s, i32 %lane, i32 %mask) alwaysinline {
 }
 
 define amdgpu_kernel void @pack_x8(ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %stats) #0 {
-  %g = call i32 @llvm.amdgcn.workgroup.id.x()
-  %lane = call i32 @llvm.amdgcn.workitem.id.x()
-  %base = shl i32 %g, 5
-  %i = add i32 %base, %lane
+  %i = call i32 @feature()
   %xp = getelementptr float, ptr addrspace(1) %x, i32 %i
   %v = load float, ptr addrspace(1) %xp
+  call void @pack_value(float %v, i32 %i, ptr addrspace(1) %out, ptr addrspace(1) %stats)
+  ret void
+}
+
+; Down consumes only quantized activations. Keep the float product in registers.
+define amdgpu_kernel void @pack_swiglu(ptr addrspace(1) %gate, ptr addrspace(1) %up, ptr addrspace(1) %out, ptr addrspace(1) %stats) #0 {
+  %i = call i32 @feature()
+  %v = call float @swiglu_value(ptr addrspace(1) %gate, ptr addrspace(1) %up, i32 %i)
+  call void @pack_value(float %v, i32 %i, ptr addrspace(1) %out, ptr addrspace(1) %stats)
+  ret void
+}
+
+define internal void @pack_value(float %v, i32 %i, ptr addrspace(1) %out, ptr addrspace(1) %stats) alwaysinline {
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
   %mag = call float @llvm.fabs.f32(float %v)
   %a = call float @max_peer(float %mag, i32 %lane, i32 8)
   %b = call float @max_peer(float %a, i32 %lane, i32 4)

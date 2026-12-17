@@ -240,16 +240,22 @@ func (s *session) recurrent(layer int, p string, b *state, x, ab vector, next *c
 	}
 	tokens := len(ab) / 64
 	a, dt := s.tensors[p+"ssm_a"].values(), s.tensors[p+"ssm_dt.bias"].values()
-	for t := range tokens {
-		ab := ab[t*64 : (t+1)*64]
-		for h := range 32 {
-			alpha := float64(ab[32+h] + dt[h])
-			ab[32+h] = sigmoid(ab[h])
-			ab[h] = float32(math.Exp(float64(a[h]) * (max(alpha, 0) + math.Log1p(math.Exp(-math.Abs(alpha))))))
+	deviceGates := next != nil && next.DeviceGates
+	if !deviceGates {
+		for t := range tokens {
+			ab := ab[t*64 : (t+1)*64]
+			for h := range 32 {
+				alpha := float64(ab[32+h] + dt[h])
+				ab[32+h] = sigmoid(ab[h])
+				ab[h] = float32(math.Exp(float64(a[h]) * (max(alpha, 0) + math.Log1p(math.Exp(-math.Abs(alpha))))))
+			}
 		}
 	}
 	if !s.SplitDelta {
 		weights := compute.RecurrentWeights{Next: next, QKV: s.matrix(p + "attn_qkv_gate"), Out: s.matrix(p + "ssm_out"), Conv: s.tensors[p+"ssm_conv1d.weight"].data, Norm: s.tensors[p+"ssm_norm.weight"].data}
+		if deviceGates {
+			weights.A, weights.DT = a, dt
+		}
 		out := batchBuffer(&s.deltaBuf, tokens*width)
 		if s.err == nil {
 			s.err = s.gpu.Recurrent(layer, s.pos == 0, weights, x, ab, out)
@@ -511,7 +517,7 @@ func (s *session) trunk(ids ...int) vector {
 				state = &compute.ResidualBatch{Initial: res, Delta: make(vector, len(ids)*width), Scale: make(vector, len(ids)*streams)}
 			}
 		}
-		// 循环层只需在主机上变换每个位置的 64 个门控参数。
+		// 循环层可在设备上直接消费每个位置的 64 个门控参数。
 		var params compute.PackedMatrix
 		if i%4 != 3 && state != nil && !s.HostMix && !s.SplitDelta {
 			params = s.matrix(p + "ssm_beta_alpha")

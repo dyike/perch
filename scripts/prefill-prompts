@@ -1,0 +1,4 @@
+# 固定 32、64、128 和 256 个位置，供新旧版本共用。
+river='When the sun came up over the hills we could see the river from our house and the old bridge that led to the town on the other side of the water'
+bridge="$river. We had made plans to cross the bridge before the first train came in but a man with a red hat was standing in the middle of the road and he"
+prompts=("$river" "$bridge" "$bridge $bridge" "$bridge $bridge $bridge $bridge")

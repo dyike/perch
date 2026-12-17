@@ -337,6 +337,7 @@ func TestMultiTokenPrefill(t *testing.T) {
 	}
 
 	// 直接比较全部 2048 个分量，避免只看选词掩盖状态偏差。
+	m.PrefillBatch = 128 // 覆盖 129 个位置拆成两批的情况。
 	ids := slices.Repeat(prefix, 17)
 	for _, n := range []int{3, 8, 9, 17, 65, 129} {
 		if err := p.SetMapped(n != 3); err != nil {
@@ -532,6 +533,34 @@ func TestWidePrefillScores(t *testing.T) {
 			t.Errorf("low logit similarity %.6f", cos)
 		}
 	}
+	// 比较相同混合精度下的两种分批方式，同时检查下一位置所用的历史。
+	ids, err := m.Encode(bridge + " " + bridge + " " + bridge + " " + bridge)
+	if err != nil || len(ids) != 256 {
+		t.Fatalf("long prompt length=%d err=%v", len(ids), err)
+	}
+	run := func(batch int) vector {
+		m.PrefillBatch = batch
+		s := m.newSession()
+		last := s.prefill(ids)
+		if s.err != nil {
+			t.Fatal(s.err)
+		}
+		next := s.hidden(ids[0])
+		if s.err != nil {
+			t.Fatal(s.err)
+		}
+		if s.pos != 257 {
+			t.Fatalf("position=%d", s.pos)
+		}
+		return slices.Concat(last, next)
+	}
+	want, got := run(128), run(0)
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("256 positions, component=%d split=%g single=%g", i, want[i], got[i])
+		}
+	}
+
 }
 
 // 用恰好落在 int8 网格上的输入隔离位拆解错误，再单独测普通输入的量化误差。

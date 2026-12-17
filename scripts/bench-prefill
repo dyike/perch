@@ -13,11 +13,9 @@ if [[ $root == /opt/rocm && ! -f $root/lib/librocblas.so ]]; then
     root=$HOME/.cache/perch/hip/opt/rocm
 fi
 export LD_LIBRARY_PATH="$root/lib:$root/lib/llvm/lib:/opt/rocm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-river='When the sun came up over the hills we could see the river from our house and the old bridge that led to the town on the other side of the water'
-bridge="$river. We had made plans to cross the bridge before the first train came in but a man with a red hat was standing in the middle of the road and he"
 modes=mixed
 if [[ ${GUFO:-false} == true ]]; then modes="batch8 wide mixed"; fi
-prompts=("$river" "$bridge" "$bridge $bridge")
+source scripts/prefill-prompts
 if (($#)); then prompts=("$@"); fi
 {
     date -Iseconds
@@ -25,7 +23,7 @@ if (($#)); then prompts=("$@"); fi
     for i in "${!prompts[@]}"; do
         gufo=${GUFO:-false}
         for mode in ${MODES:-$modes}; do
-            batch=${BATCH:-128} mixed=false hostmix=false hostple=false tiles=${Q8_TILES:-true}
+            batch=${BATCH:-0} mixed=false hostmix=false hostple=false tiles=${Q8_TILES:-true}
             case "$mode" in
               batch8) batch=8 ;;
               wide) ;;
@@ -62,7 +60,7 @@ if (( $# == 0 )) && [[ ${TOKENS:-1} == 1 && ${GUFO:-false} == false ]]; then
       $4=="median" && baseline[$1,$5]>0 {
         printf "%s,%s,%.3f,%.3f,%.3f\n",$2,$5,$7,baseline[$1,$5],$7/baseline[$1,$5]
       }
-    ' docs/learn_28.csv "$out/medians.csv" | tee "$out/vs-gufo-history.csv"
+    ' <(cat docs/learn_28.csv docs/learn_36_gufo.csv) "$out/medians.csv" | tee "$out/vs-gufo-history.csv"
 fi
 profile=
 if [[ ${PROFILE_DOT:-false} == true ]]; then profile=dot; fi

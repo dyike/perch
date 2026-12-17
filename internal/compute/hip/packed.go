@@ -43,7 +43,8 @@ type Packed struct {
 	Projections              *ProjectionTiming
 	WMMA                     bool // 仅预填充，使用半精度操作数和单精度累加。
 	DotExperts               bool // 将路由专家输入按 16 个数一组量化，用整数点积。
-	packX8                   uintptr
+	deltaGates               uintptr
+	packX8, packSwiGLU       uintptr
 	dotDown, routeTop8       uintptr
 	pleGate, pleConv         uintptr
 	mixedTokens, mixedRows   int  // 上一次 MixStreams 留在输入区的批大小和附加投影行数。
@@ -51,7 +52,7 @@ type Packed struct {
 	dotRoute                 [15]uintptr
 	rotateHeads              uintptr
 	packHalf, packQ8         uintptr
-	tileMM                   [2]uintptr
+	tileMM                   [3]uintptr
 	tiles                    q8Tiles
 	wmmaQ8, causalHeads      uintptr
 	mmQ8, mmF32, mmBF16      uintptr
@@ -120,11 +121,15 @@ func OpenPacked(path string) (*Packed, error) {
 	if err := p.check("hipModuleLoad", loadModule(&p.mod, path)); err != nil {
 		return nil, err
 	}
+	// 精简版 ROCm 可能不带双精度数学库，保留原有的主机计算路径。
+	if getFunction(&p.deltaGates, p.mod, "delta_gates") != 0 {
+		p.deltaGates = 0
+	}
 	for name, fn := range map[string]*uintptr{
 		"ple_gate": &p.pleGate, "ple_conv": &p.pleConv,
-		"route_top8": &p.routeTop8, "pack_x8": &p.packX8, "dot_13_down": &p.dotDown, "dot_12": &p.dotRoute[12], "dot_13": &p.dotRoute[13], "dot_14": &p.dotRoute[14],
+		"route_top8": &p.routeTop8, "pack_x8": &p.packX8, "pack_swiglu": &p.packSwiGLU, "dot_13_down": &p.dotDown, "dot_12": &p.dotRoute[12], "dot_13": &p.dotRoute[13], "dot_14": &p.dotRoute[14],
 		"route_12": &p.routed[12], "route_13": &p.routed[13], "route_14": &p.routed[14],
-		"rotate_heads": &p.rotateHeads, "causal_heads": &p.causalHeads, "wmma_tile1": &p.tileMM[0], "wmma_tile2": &p.tileMM[1],
+		"rotate_heads": &p.rotateHeads, "causal_heads": &p.causalHeads, "wmma_tile1": &p.tileMM[0], "wmma_tile2": &p.tileMM[1], "wmma_tile4": &p.tileMM[2],
 		"pack_q8": &p.packQ8, "pack_half": &p.packHalf, "wmma_q8": &p.wmmaQ8, "mm_q8": &p.mmQ8, "mm_f32": &p.mmF32, "mm_bf16": &p.mmBF16,
 		"argmax":      &p.argmax,
 		"causal_conv": &p.conv, "normalize_head": &p.normalize,
@@ -469,11 +474,7 @@ func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []flo
 			if len(ids) == 0 {
 				return p.dense(m, x, y, tokens, nx/tokens, ny/tokens)
 			}
-			// Gate 和 Up 的输入相同，Down 要重新量化激活结果。
-			if x == p.x {
-				return p.projectInput(m, ids, x, y, nx, ny, &packed)
-			}
-			return p.project(m, ids, x, y, nx, ny)
+			return p.projectInput(m, ids, x, y, nx, ny, &packed)
 		}
 		hidden := f.Gate.Rows
 		if hidden <= 0 || hidden > 8192 || hidden%32 != 0 || f.Gate.Cols != width || f.Up.Cols != width || f.Down.Cols != hidden || f.Down.Rows != width {
@@ -523,8 +524,16 @@ func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []flo
 			}
 			start = time.Now()
 		}
-		args := [2]unsafe.Pointer{unsafe.Pointer(&gate), unsafe.Pointer(&up)}
-		status := p.launch(p.swiglu, uint32(n/32), 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+		// Gate、Up 共享输入。切换到 Down 时仅在激活已直接量化后复用。
+		packed = p.DotExperts && !p.Generic && len(ids) >= 8*9 && dotDownShape(f.Down)
+		fn := p.swiglu
+		if packed {
+			fn = p.packSwiGLU
+		}
+		values := p.history + 30*historyBytes
+		stats := values + workspace
+		args := [4]unsafe.Pointer{unsafe.Pointer(&gate), unsafe.Pointer(&up), unsafe.Pointer(&values), unsafe.Pointer(&stats)}
+		status := p.launch(fn, uint32(n/32), 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
 		runtime.KeepAlive(args)
 		if err := p.check("swiglu", status); err != nil {
 			return err
@@ -658,8 +667,15 @@ func (p *Packed) MixStreams(down, up, router compute.PackedMatrix, x, out []floa
 			return err
 		}
 	}
+	if state != nil {
+		state.DeviceGates = keep && router.Rows == 64 && p.deltaGates != 0 && p.WMMA
+	}
 	if keep {
-		if err := p.readOutput(p.y+uintptr(4*tokens*width), out[tokens*width:]); err != nil {
+		end := len(out)
+		if state.DeviceGates {
+			end -= tokens * projected
+		}
+		if err := p.readOutput(p.y+uintptr(4*tokens*width), out[tokens*width:end]); err != nil {
 			return err
 		}
 		p.mixedTokens, p.mixedRows = tokens, router.Rows
@@ -691,7 +707,28 @@ func (p *Packed) Recurrent(layer int, reset bool, w compute.RecurrentWeights, x,
 	if err := p.mixInput(x, tokens, 64); err != nil {
 		return err
 	}
-	if err := p.writeInput(params, ab); err != nil {
+	if w.Next != nil && w.Next.DeviceGates {
+		if x != nil || p.deltaGates == 0 || len(w.A) != 32 || len(w.DT) != 32 {
+			return errors.New("invalid device gate weights")
+		}
+		// MixStreams 的输出按主向量、四个系数、原始门控投影排列。
+		raw := p.y + uintptr(tokens*(2048+4)*4)
+		a := params + uintptr(tokens*64*4)
+		dt := a + 32*4
+		if err := p.writeInput(a, w.A); err != nil {
+			return err
+		}
+		if err := p.writeInput(dt, w.DT); err != nil {
+			return err
+		}
+		args := [4]unsafe.Pointer{unsafe.Pointer(&raw), unsafe.Pointer(&a), unsafe.Pointer(&dt), unsafe.Pointer(&params)}
+		status := p.launch(p.deltaGates, uint32(tokens), 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+		runtime.KeepAlive(args)
+		if err := p.check("delta_gates", status); err != nil {
+			return err
+		}
+		w.Next.DeviceGates = false
+	} else if err := p.writeInput(params, ab); err != nil {
 		return err
 	}
 	if len(w.QKV.Data) == 0 || len(w.Out.Data) == 0 {

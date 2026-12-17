@@ -1,7 +1,7 @@
 package compute
 
 // MaxPrefillBatch 是当前 Qwen4 投影和专家工作区能容纳的最大连续位置数。
-const MaxPrefillBatch = 128
+const MaxPrefillBatch = 256
 
 // PackedMatrix 描述 GGUF 中按行存储的矩阵，Kind 是 GGUF 量化类型编号。
 type PackedMatrix struct {
@@ -22,7 +22,9 @@ type ExpertWeights struct {
 type RecurrentWeights struct {
 	QKV, Out   PackedMatrix
 	Conv, Norm []byte
-	Next       *ResidualBatch
+	// DeviceGates 为真时，由后端用这两组参数计算衰减和写入比例。
+	A, DT []float32
+	Next  *ResidualBatch
 }
 
 // ResidualBatch 由首层传入初值，后续子层只传增量和四路系数。
@@ -34,6 +36,8 @@ type ResidualBatch struct {
 	// KeepInput 让 MixStreams 把主向量留给紧接着的 Experts 或 Recurrent。
 	// 调用方传 nil 输入，仅取回写回系数和小矩阵的投影结果。
 	KeepInput bool
+	// MixStreams 将 64 项原始门控投影留在设备，紧接的 Recurrent 消费。
+	DeviceGates bool
 }
 
 // AttentionBatch 的 K、V 包含历史前缀，并给这批新位置预留了尾部。
@@ -57,8 +61,8 @@ type PLEBatch struct {
 	KeyNorm, QueryNorm, ConvNorm, Conv []float32
 }
 
-// MixProjectionSize 返回每个位置需要读回的投影长度。设备保留主向量时，
-// 256 路专家分数只回传前八名的 ID 和对应分数。循环层仍取回全部门控参数。
+// MixProjectionSize 返回每个位置预留的投影长度。设备保留主向量时，
+// 256 路专家分数只回传前八名的 ID 和对应分数。循环层预留 64 项，DeviceGates 为真时跳过这部分读回。
 func MixProjectionSize(rows int, keep bool) int {
 	if keep && rows == 256 {
 		return 16

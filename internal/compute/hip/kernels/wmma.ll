@@ -95,7 +95,7 @@ define internal <16 x half> @unpack_q8(<16 x i8> %codes) alwaysinline {
   ret <16 x half> %v
 }
 ; Each K32 block contains sixteen FP16 scales followed by sixteen
-; rows of 32 biased bytes. Each wave reads one or two activation tiles.
+; rows of 32 biased bytes. Each wave reads one, two or four activation tiles.
 define internal void @wmma_packed(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 %tiles) alwaysinline {
 entry:
   %m = call i32 @llvm.amdgcn.workgroup.id.x()
@@ -113,18 +113,25 @@ entry:
   %tb = shl i32 %bid, 4
   %t_0 = add i32 %tb, %lane
   %t_1 = add i32 %t_0, 16
+  %t_2 = add i32 %t_1, 16
+  %t_3 = add i32 %t_2, 16
   %panel = mul i32 %bid, %cols
   %xi = add i32 %panel, %lane
   %xp_0 = getelementptr <16 x half>, ptr addrspace(1) %x, i32 %xi
-  %pair = icmp eq i32 %tiles, 2
+  %pair = icmp uge i32 %tiles, 2
+  %quad = icmp eq i32 %tiles, 4
   %skip = select i1 %pair, i32 %cols, i32 0
   %xp_1 = getelementptr <16 x half>, ptr addrspace(1) %xp_0, i32 %skip
+  %xp_2 = getelementptr <16 x half>, ptr addrspace(1) %xp_1, i32 %skip
+  %xp_3 = getelementptr <16 x half>, ptr addrspace(1) %xp_2, i32 %skip
   %groups = lshr i32 %cols, 5
   br label %loop
 loop:
   %i = phi i32 [0,%entry],[%next,%loop]
   %sum_0 = phi <8 x float> [zeroinitializer,%entry],[%acc_0,%loop]
   %sum_1 = phi <8 x float> [zeroinitializer,%entry],[%acc_1,%loop]
+  %sum_2 = phi <8 x float> [zeroinitializer,%entry],[%acc_2,%loop]
+  %sum_3 = phi <8 x float> [zeroinitializer,%entry],[%acc_3,%loop]
   %offset = mul i32 %i, 544
   %block = getelementptr i8, ptr addrspace(1) %wp, i32 %offset
   %sp = getelementptr i8, ptr addrspace(1) %block, i32 %sd
@@ -152,6 +159,18 @@ loop:
   %b1_1 = load <16 x half>, ptr addrspace(1) %x1_1, align 16
   %partial_1 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a0, <16 x half> %b0_1, <8 x float> %sum_1)
   %acc_1 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a1, <16 x half> %b1_1, <8 x float> %partial_1)
+  %x0_2 = getelementptr <16 x half>, ptr addrspace(1) %xp_2, i32 %k
+  %x1_2 = getelementptr <16 x half>, ptr addrspace(1) %x0_2, i32 16
+  %b0_2 = load <16 x half>, ptr addrspace(1) %x0_2, align 16
+  %b1_2 = load <16 x half>, ptr addrspace(1) %x1_2, align 16
+  %partial_2 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a0, <16 x half> %b0_2, <8 x float> %sum_2)
+  %acc_2 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a1, <16 x half> %b1_2, <8 x float> %partial_2)
+  %x0_3 = getelementptr <16 x half>, ptr addrspace(1) %xp_3, i32 %k
+  %x1_3 = getelementptr <16 x half>, ptr addrspace(1) %x0_3, i32 16
+  %b0_3 = load <16 x half>, ptr addrspace(1) %x0_3, align 16
+  %b1_3 = load <16 x half>, ptr addrspace(1) %x1_3, align 16
+  %partial_3 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a0, <16 x half> %b0_3, <8 x float> %sum_3)
+  %acc_3 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a1, <16 x half> %b1_3, <8 x float> %partial_3)
   %next = add i32 %i, 1
   %more = icmp ult i32 %next, %groups
   br i1 %more, label %loop, label %output, !llvm.loop !4
@@ -160,6 +179,10 @@ output:
   br i1 %pair, label %second, label %done
 second:
   call void @save_tile(ptr addrspace(1) %y, i32 %mb, i32 %parity, i32 %rows, i32 %n, i32 %t_1, <8 x float> %acc_1)
+  br i1 %quad, label %extra, label %done
+extra:
+  call void @save_tile(ptr addrspace(1) %y, i32 %mb, i32 %parity, i32 %rows, i32 %n, i32 %t_2, <8 x float> %acc_2)
+  call void @save_tile(ptr addrspace(1) %y, i32 %mb, i32 %parity, i32 %rows, i32 %n, i32 %t_3, <8 x float> %acc_3)
   br label %done
 done:
   ret void
@@ -267,6 +290,11 @@ done:
 
 define amdgpu_kernel void @wmma_tile1(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
   call void @wmma_packed(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 1)
+  ret void
+}
+
+define amdgpu_kernel void @wmma_tile4(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @wmma_packed(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 4)
   ret void
 }
 

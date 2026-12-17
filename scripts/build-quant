@@ -9,5 +9,19 @@ export LD_LIBRARY_PATH="$root/lib:$root/lib/llvm/lib${LD_LIBRARY_PATH:+:$LD_LIBR
 mkdir -p build
 llvm="$root/lib/llvm/bin"
 cat internal/compute/hip/kernels/{quant,residual,wmma,attention,dot,ple,router}.ll >build/packed.ll
-"$llvm/clang" -target amdgcn-amd-amdhsa -mcpu=gfx1151 -Wno-override-module -nogpulib -x ir -O3 -c build/packed.ll -o build/quant.o
+# OCML 提供设备端双精度数学函数。只有编译器时保留原来的 Go 门控计算。
+bc="$root/amdgcn/bitcode"
+if [[ ! -f $bc/ocml.bc ]]; then bc=/opt/rocm/amdgcn/bitcode; fi
+input=build/packed.ll
+libs=("$bc"/{ocml,oclc_isa_version_1151,oclc_finite_only_off,oclc_unsafe_math_off}.bc)
+gates=${PERCH_DEVICE_GATES:-true}
+for file in "${libs[@]}"; do
+    if [[ ! -f $file ]]; then gates=false; fi
+done
+if [[ $gates == true && -x $llvm/llvm-link ]]; then
+    cat internal/compute/hip/kernels/gates.ll >>"$input"
+    "$llvm/llvm-link" --only-needed "$input" "${libs[@]}" -o build/packed.bc
+    input=build/packed.bc
+fi
+"$llvm/clang" -target amdgcn-amd-amdhsa -mcpu=gfx1151 -Wno-override-module -nogpulib -x ir -O3 -c "$input" -o build/quant.o
 "$llvm/ld.lld" -shared build/quant.o -o build/quant.hsaco

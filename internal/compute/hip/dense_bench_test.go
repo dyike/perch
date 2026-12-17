@@ -67,7 +67,7 @@ func TestDenseProfile(t *testing.T) {
 			if shape.name == "up" || shape.name == "router" {
 				pitch += 4
 			}
-			for _, n := range []int{32, 64, 128} {
+			for _, n := range []int{32, 64, 128, 256} {
 				x := make([]float32, n*pitch)
 				for i := range x {
 					x[i] = float32(i%17-8) / 8
