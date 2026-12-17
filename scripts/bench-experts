@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# 每个预算单独启动进程。第一组与 Gufo 对照，后两组采用相同的 6144 MiB 上限。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"}
+prompt=${1:-"When the sun came up over the hills we could see the river from our house and the old bridge that led to the town on the other side of the water"}
+mkdir -p build/bench
+out=$(mktemp -d "build/bench/experts-$(date +%Y%m%d-%H%M%S)-XXXXXX")
+printf 'Results: %s\n' "$out"
+./scripts/build-quant
+run_case() {
+    local name=$1
+    shift
+    ./scripts/hip-go run ./cmd/qwen4bench -dir "$PERCH_QWEN4_DIR" -prompt "$prompt" -wmma=false -prefill-batch 8 -runs 5 -csv "$out/$name.csv" "$@"
+}
+{
+    run_case hybrid -cache-mib 4096 -register-mib 2048 -compare-router -gufo="${GUFO:-true}"
+    run_case device -cache-mib 6144 -gufo=false
+    run_case registered -cache-mib 0 -register-mib 6144 -gufo=false
+} 2>&1 | tee "$out/run.log"
+{
+    printf 'case,'
+    head -1 "$out/hybrid.csv"
+    for name in hybrid device registered; do
+        grep ',median,' "$out/$name.csv" | sed "s/^/$name,/"
+    done
+} > "$out/medians.csv"
+# qwen4bench 已检查进程内各轮结果，这里再核对三次启动的输出。
+sed -n 's/.* ids=\(\[[^]]*\]\) expert_hits=.*/\1/p' "$out/run.log" | sort -u > "$out/ids.txt"
+if [[ $(wc -l < "$out/ids.txt") != 1 ]]; then
+    echo "Perch output differs between cache configurations or IDs are missing" >&2
+    exit 1
+fi

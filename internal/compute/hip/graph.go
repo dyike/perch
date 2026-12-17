@@ -9,6 +9,8 @@ import (
 
 // 图只保存内核及参数地址。输入值按 token 重写，绑定权重的地址在模型生命周期内固定。
 type graphKey struct {
+	mixed                     bool
+	router                    uintptr
 	serial                    bool
 	first, second, conv, norm uintptr
 	layer                     int
@@ -31,6 +33,7 @@ func (p *Packed) replay(key graphKey, body func() error) error {
 	if !p.Graphs || !p.mapped.active || p.Generic {
 		return body()
 	}
+	key.mixed = p.WMMA
 	g := &p.graph
 	if g.stream == 0 {
 		if err := p.check("create graph stream", g.create(&g.stream)); err != nil {

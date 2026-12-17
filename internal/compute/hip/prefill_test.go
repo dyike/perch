@@ -22,7 +22,7 @@ func TestDenseTiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Close()
-	const cols, rows = 256, 7
+	const cols, rows = 256, 260
 	x := make([]float32, cols*maxTokens)
 	for i := range x {
 		x[i] = float32(i%23-11) / 16
@@ -53,17 +53,132 @@ func TestDenseTiles(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		for n := 1; n <= maxTokens; n++ {
-			got := make([]float32, n*rows)
-			if err := p.Dense(m, x[:n*cols], got); err != nil {
-				t.Fatal(err)
+		// FP32 路径逐项相等。WMMA 的分块累加会舍入，即使输入都能用半精度表示。
+		for _, mixed := range []bool{false, true} {
+			if mixed && kind != 8 {
+				continue
 			}
-			if !slices.Equal(got, want[:len(got)]) {
-				t.Fatalf("format %d, batch %d differs from single-position projection", kind, n)
+			p.WMMA = mixed
+			for n := 1; n <= maxTokens; n++ {
+				got := make([]float32, n*rows)
+				if err := p.Dense(m, x[:n*cols], got); err != nil {
+					t.Fatal(err)
+				}
+				for i, v := range got {
+					tol := 0.0
+					if mixed && n > 8 {
+						tol = 1e-6
+					}
+					if !(math.Abs(float64(v-want[i])) <= tol) {
+						t.Fatalf("kind=%d mixed=%v n=%d index=%d got=%g want=%g", kind, mixed, n, i, v, want[i])
+					}
+				}
 			}
 		}
 		if err := p.Dense(m, make([]float32, (maxTokens+1)*cols), make([]float32, (maxTokens+1)*rows)); err == nil {
 			t.Fatal("accepted oversized batch")
 		}
+	}
+}
+
+func TestRouteTiles(t *testing.T) {
+	var ids []int
+	var ptrs []uintptr
+	for i := range maxTokens * 8 {
+		e := (i*i + 17*i) % 251
+		ids = append(ids, e)
+		ptrs = append(ptrs, uintptr(e+1))
+	}
+	table := make([]uintptr, 2*len(ids))
+	count := routeTiles(ids, ptrs, table)
+	seen := make([]bool, len(ids))
+	for i := range count {
+		last := len(ids)
+		for j := range 4 {
+			slot := int(uint16(table[i*2+1] >> (16 * j)))
+			if slot == 65535 {
+				break
+			}
+			if slot >= last || seen[slot] || ptrs[slot] != table[2*i] {
+				t.Fatalf("bad tile=%d slot=%d", i, slot)
+			}
+			seen[slot] = true
+			last = slot
+		}
+	}
+	if slices.Contains(seen, false) {
+		t.Fatal("missing route")
+	}
+}
+
+// 查询为零时，注意力是可见值的均值；门控为零再乘 1/2。
+// 选取两组不同的 V，检查旧缓存偏移、因果上界、头映射及 16+1 尾块。
+func TestCausalPrefill(t *testing.T) {
+	if os.Getenv("PERCH_QWEN4_DIR") == "" {
+		t.Skip("build quant.hsaco and enable HIP integration tests")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	p.WMMA = true
+	const n, past = 17, 3
+	const stride = 4096 / 32 * 34
+	m := compute.PackedMatrix{Kind: 8, Rows: 2048, Cols: 4096, Data: make([]byte, stride*2048)}
+	for i := range m.Rows {
+		offset := i*stride + (i%2)*64*34
+		binary.LittleEndian.PutUint16(m.Data[offset:], 0x3c00)
+		m.Data[offset+2] = 1
+	}
+	if err := p.PreparePacked(m.Data); err != nil {
+		t.Fatal(err)
+	}
+	q := make([]float32, n*8192)
+	k := make([]float32, (past+n)*512)
+	v := make([]float32, len(k))
+	for i := range n + past {
+		v[i*512] = float32(i)
+		v[i*512+256] = float32(i + 100)
+	}
+	y := make([]float32, n*2048)
+	for _, mapped := range []bool{false, true} {
+		if err := p.SetMapped(mapped); err != nil {
+			t.Fatal(err)
+		}
+		ok, err := p.PrefillAttention(m, q, k, v, y)
+		if err != nil || !ok {
+			t.Fatalf("attention used=%v err=%v", ok, err)
+		}
+		for i, a := range y {
+			want := float32(past+i/2048)/4 + float32(i%2)*50
+			if a != want {
+				t.Fatalf("output %d: got %g want %g", i, a, want)
+			}
+		}
+	}
+}
+
+// 模拟设备在第一次扩容后只剩下预留空间。已经分配的槽位仍应可用。
+func TestExpertBlockReserve(t *testing.T) {
+	p := &Packed{capacity: 4096}
+	p.resident.active = make(map[uintptr]expertBlock)
+	free := uintptr(4 << 30)
+	p.resident.info = func(dst, total *uintptr) int32 { *dst = free; *total = 8 << 30; return 0 }
+	p.api = &api{}
+	p.resident.active[4] = expertBlock{1024, 2048}
+	p.resident.blocks = []uintptr{1024}
+	p.resident.allocated = 1024
+	for _, tc := range []struct{ size, want uintptr }{{4, 1024}, {8, 0}, {4, 1028}} {
+		got, err := p.expertSlot(tc.size)
+		if err != nil || got != tc.want {
+			t.Fatalf("size %d: got %d want %d err %v", tc.size, got, tc.want, err)
+		}
+		if got != 0 {
+			p.used += tc.size
+		}
+	}
+	if len(p.resident.blocks) != 1 || p.capacity != p.resident.allocated {
+		t.Fatal("unexpected growth below reserve")
 	}
 }

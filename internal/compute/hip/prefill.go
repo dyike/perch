@@ -15,11 +15,11 @@ const maxTokens = compute.MaxPrefillBatch
 
 // Dense 以 token 为行计算 X Wᵀ。单个 token 继续使用解码时的矩阵向量内核。
 func (p *Packed) Dense(m compute.PackedMatrix, x, y []float32) error {
-	if p.mod == 0 || m.Cols < 1 || m.Rows < 1 || len(x) == 0 || len(x) > maxFloats || len(y) > maxFloats || len(x)%m.Cols != 0 {
+	if p.mod == 0 || m.Cols < 1 || m.Rows < 1 || len(x) == 0 || len(x) > workspace || len(y) > workspace || len(x)%m.Cols != 0 {
 		return errors.New("invalid dense buffers")
 	}
 	n := len(x) / m.Cols
-	if n > maxTokens || m.Rows > maxFloats || len(y) != n*m.Rows {
+	if n > maxTokens || m.Rows > workspace || len(y) != n*m.Rows {
 		return errors.New("invalid dense batch")
 	}
 	if err := p.writeInput(p.x, x); err != nil {
@@ -33,7 +33,7 @@ func (p *Packed) Dense(m compute.PackedMatrix, x, y []float32) error {
 
 // pitch 是输入相邻两行的间距。残差降维的 260 项中，升维只读前 256 项。
 func (p *Packed) dense(m compute.PackedMatrix, x, y uintptr, n, pitch, rows int) error {
-	if n < 1 || n > maxTokens || m.Rows != rows || rows <= 0 || rows > maxFloats/n || m.Cols <= 0 || m.Cols > 8192 || m.Cols%32 != 0 || pitch < m.Cols || pitch > 8192 {
+	if n < 1 || n > maxTokens || m.Rows != rows || rows <= 0 || rows > workspace/n || m.Cols <= 0 || m.Cols > 8192 || m.Cols%32 != 0 || pitch < m.Cols || pitch > 8192 {
 		return errors.New("invalid dense projection")
 	}
 	if n == 1 {
@@ -63,7 +63,232 @@ func (p *Packed) dense(m compute.PackedMatrix, x, y uintptr, n, pitch, rows int)
 	for i := range dims {
 		args[i+3] = unsafe.Pointer(&dims[i])
 	}
-	status := p.launch(fn, uint32(rows), uint32((n+3)/4), 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+	gx, gy := rows, (n+3)/4
+	if p.WMMA && m.Kind == 8 && n > 8 && rows >= 256 && pitch%4 == 0 && x%16 == 0 {
+		fn = p.wmmaQ8
+		gx, gy = (rows+15)/16, (n+15)/16
+
+	}
+	status := p.launch(fn, uint32(gx), uint32(gy), 1, 32, 1, 1, 0, p.stream, &args[0], 0)
 	runtime.KeepAlive(args)
 	return p.check("packed GEMM", status)
+}
+
+// 按专家把路由槽串成逆序链表，单个描述符最多共用 4 次权重读取。
+// 每个结果写回原槽，最后的加权求和仍按选中专家的顺序执行。
+func routeTiles(ids []int, ptrs, table []uintptr) int {
+	var heads [256]uint16
+	var prev [8 * maxTokens]uint16
+	for slot, e := range ids {
+		prev[slot] = heads[e]
+		heads[e] = uint16(slot + 1)
+	}
+	n := 0
+	for _, head := range heads {
+		for head != 0 {
+			table[2*n] = ptrs[head-1]
+			slots := ^uintptr(0)
+			for i := 0; i < 4 && head != 0; i++ {
+				slot := head - 1
+				slots = (slots &^ (uintptr(0xffff) << (16 * i))) | uintptr(slot)<<(16*i)
+				head = prev[slot]
+			}
+			table[2*n+1] = slots
+			n++
+		}
+	}
+	return n
+}
+
+func (p *Packed) groupedProject(m compute.PackedMatrix, ids []int, ptrs []uintptr, x, y uintptr, stride int, shared bool, reuse *bool) error {
+	var tiles [maxTokens * 8 * 2]uintptr
+	count := routeTiles(ids, ptrs, tiles[:])
+	addr, err := p.expertTable(tiles[:count*2])
+	if err != nil {
+		return err
+	}
+	dims := [5]uint32{uint32(m.Cols), uint32(stride), uint32(m.Rows), 0, uint32(len(ids))}
+	if shared {
+		dims[3] = 3
+	}
+	fn := p.routed[m.Kind]
+	var stats uintptr
+	if p.DotExperts && m.Cols%512 == 0 {
+		// 两个连续的独立区域分别存 int8 向量、每 16 个数的缩放系数与整数和。
+		packed := p.history + 30*historyBytes
+		stats = packed + workspace
+		size := len(ids) * m.Cols
+		if shared {
+			size /= 8
+		}
+		if reuse == nil || !*reuse {
+			packArgs := [3]unsafe.Pointer{unsafe.Pointer(&x), unsafe.Pointer(&packed), unsafe.Pointer(&stats)}
+			status := p.launch(p.packX8, uint32(size/32), 1, 1, 32, 1, 1, 0, p.stream, &packArgs[0], 0)
+			runtime.KeepAlive(packArgs)
+			if err := p.check("quantize expert input", status); err != nil {
+				return err
+			}
+			if reuse != nil {
+				*reuse = true
+			}
+		}
+		x = packed
+		fn = p.dotRoute[m.Kind]
+	}
+	args := [9]unsafe.Pointer{unsafe.Pointer(&addr), unsafe.Pointer(&x), unsafe.Pointer(&y), 8: unsafe.Pointer(&stats)}
+	for i := range dims {
+		args[i+3] = unsafe.Pointer(&dims[i])
+	}
+	status := p.launch(fn, uint32(m.Rows), uint32(count), 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+	runtime.KeepAlive(args)
+	return p.check("grouped expert projection", status)
+}
+
+// 输入区后半段保留四条残差流；前半段按顺序存归一化输出、增量、系数和权重。
+// 其他层只使用前半段，中间结果在各次 MixStreams 之间保持有效。
+func (p *Packed) residual(b *compute.ResidualBatch, n int) error {
+	if len(b.Delta) != n*2048 || len(b.Scale) != n*4 || len(b.Norm) != 8192 ||
+		(len(b.Initial) != 0 && len(b.Initial) != n*8192) || (len(b.Last) != 0 && len(b.Last) != 8192) {
+		return errors.New("invalid residual batch")
+	}
+	res := p.x + 2*workspace
+	delta := p.x + uintptr(4*8192*n)
+	coeff := delta + uintptr(4*len(b.Delta))
+	weight := coeff + uintptr(4*len(b.Scale))
+	// 同一默认流里，前一项只读输入区开头，系数和归一化权重位于其后。
+	if b.Source == compute.HostDelta || !p.mapped.pending || len(b.Initial) > 0 {
+		if err := p.beginInput(); err != nil {
+			return err
+		}
+	}
+	if len(b.Initial) != 0 {
+		if err := p.writeInput(res, b.Initial); err != nil {
+			return err
+		}
+	}
+	switch b.Source {
+	case compute.ExpertDelta:
+		delta = p.y + uintptr(4*len(b.Delta)*8)
+	case compute.RecurrentDelta:
+		delta = p.y
+	case compute.HostDelta:
+		if err := p.writeInput(delta, b.Delta); err != nil {
+			return err
+		}
+	default:
+		return errors.New("invalid residual source")
+	}
+	b.Source = compute.HostDelta
+	if err := p.writeInput(coeff, b.Scale); err != nil {
+		return err
+	}
+	if err := p.writeInput(weight, b.Norm); err != nil {
+		return err
+	}
+	args := [5]unsafe.Pointer{unsafe.Pointer(&res), unsafe.Pointer(&delta), unsafe.Pointer(&coeff), unsafe.Pointer(&weight), unsafe.Pointer(&p.x)}
+	status := p.launch(p.residualNorm, uint32(n*4), 1, 1, 32, 1, 1, 0, 0, &args[0], 0)
+	runtime.KeepAlive(args)
+	return p.check("residual normalization", status)
+}
+
+// PrefillAttention 复用当前批的查询和全部可见 K/V。后半个输入区的残差不可覆盖。
+// 返回 false 时由模型继续用原有顺序计算，便于比较数值。
+func (p *Packed) PrefillAttention(proj compute.PackedMatrix, qg, k, v, out []float32) (bool, error) {
+	n := len(qg) / 8192
+	if !p.WMMA || n <= 8 {
+		return false, nil
+	}
+	history := len(k) / 512
+	if p.mod == 0 || n > maxTokens || len(qg) != n*8192 || history < n || history > 2048 || len(k) != history*512 || len(v) != len(k) || len(out) != n*2048 || proj.Cols != 4096 {
+		return false, errors.New("invalid causal prefill")
+	}
+	keys := p.y
+	values := keys + uintptr(4*len(k))
+	heads := p.x + uintptr(4*len(qg))
+	if err := p.writeInput(p.x, qg); err != nil {
+		return false, err
+	}
+	if err := p.writeInput(keys, k); err != nil {
+		return false, err
+	}
+	if err := p.writeInput(values, v); err != nil {
+		return false, err
+	}
+	return p.causalProject(proj, p.x, keys, values, heads, n, history, out)
+}
+
+func (p *Packed) causalProject(proj compute.PackedMatrix, q, keys, values, heads uintptr, n, history int, out []float32) (bool, error) {
+	past := uint32(history - n)
+	args := [5]unsafe.Pointer{unsafe.Pointer(&q), unsafe.Pointer(&keys), unsafe.Pointer(&values), unsafe.Pointer(&heads), unsafe.Pointer(&past)}
+	status := p.launch(p.causalHeads, uint32(n*16), 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+	runtime.KeepAlive(args)
+	if err := p.check("causal attention", status); err != nil {
+		return false, err
+	}
+	if err := p.dense(proj, heads, p.y, n, 4096, 2048); err != nil {
+		return false, err
+	}
+	return true, p.readOutput(p.y, out)
+}
+
+// Attention 将 Q/K/V 投影、归一化和旋转留在设备，只回传新 K/V 供后续解码。
+func (p *Packed) Attention(b compute.AttentionBatch, x, out []float32) (bool, error) {
+	n := len(x) / 2048
+	if !p.WMMA || n <= 8 {
+		return false, nil
+	}
+	history := len(b.K) / 512
+	if n > maxTokens || len(x) != n*2048 || len(out) != len(x) || len(b.K) != history*512 || len(b.V) != len(b.K) || history < n || history > 2048 || len(b.QNorm) != 256 || len(b.KNorm) != 256 || len(b.Angles) != 64*n || b.Output.Cols != 4096 || b.Query.Cols != 2048 || b.Key.Cols != 2048 || b.Value.Cols != 2048 {
+		return false, errors.New("invalid attention batch")
+	}
+	// x 的后半段保存跨层残差。y 开头的查询在输出投影时即可覆盖。
+	w := p.x + uintptr(len(x)*4)
+	angles := w + 512*4
+	heads := angles + uintptr(len(b.Angles)*4)
+	keys := p.y + uintptr(n*8192*4)
+	values := keys + uintptr(len(b.K)*4)
+	past := (history - n) * 512
+	kp, vp := keys+uintptr(past*4), values+uintptr(past*4)
+	for _, in := range []struct {
+		addr uintptr
+		data []float32
+	}{
+		{p.x, x}, {w, b.QNorm}, {w + 256*4, b.KNorm}, {angles, b.Angles}, {keys, b.K[:past]}, {values, b.V[:past]},
+	} {
+		if len(in.data) > 0 {
+			if err := p.writeInput(in.addr, in.data); err != nil {
+				return false, err
+			}
+		}
+	}
+	if err := p.dense(b.Query, p.x, p.y, n, 2048, 8192); err != nil {
+		return false, err
+	}
+	if err := p.dense(b.Key, p.x, kp, n, 2048, 512); err != nil {
+		return false, err
+	}
+	if err := p.dense(b.Value, p.x, vp, n, 2048, 512); err != nil {
+		return false, err
+	}
+	args := [4]unsafe.Pointer{unsafe.Pointer(&p.y), unsafe.Pointer(&kp), unsafe.Pointer(&w), unsafe.Pointer(&angles)}
+	status := p.launch(p.rotateHeads, 18, uint32(n), 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+	runtime.KeepAlive(args)
+	if err := p.check("rotate attention heads", status); err != nil {
+		return false, err
+	}
+	if _, err := p.causalProject(b.Output, p.y, keys, values, heads, n, history, out); err != nil {
+		return false, err
+	}
+	if err := p.readOutput(kp, b.K[past:]); err != nil {
+		return false, err
+	}
+	return true, p.readOutput(vp, b.V[past:])
+}
+
+// 设备增量由下一次残差内核直接消费。分项计时仍在边界同步，以免把等待算入后一项。
+func (p *Packed) deferDelta() error {
+	if p.Graphs || p.Timing != nil || p.stream != 0 {
+		return p.finishMapped()
+	}
+	return nil
 }

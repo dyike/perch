@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dyike/perch/internal/compute"
 	"github.com/dyike/perch/internal/compute/hip"
 	"github.com/dyike/perch/internal/model/qwen4"
 )
@@ -117,6 +119,8 @@ func (report report) measure(name string, runs int, p *hip.Packed, run func() (q
 			ref = r
 			fmt.Printf("%s warmup text=%q", name, r.Text)
 			if p != nil {
+				fmt.Printf(" device_experts_mib=%.1f allocated_mib=%.1f", float64(p.DeviceExpertBytes())/(1<<20), float64(p.DeviceExpertAllocated())/(1<<20))
+				fmt.Printf(" first_run_ms=%.3f registered_mib=%.1f", float64(r.First+r.Decode)/1e6, float64(p.RegisteredBytes())/(1<<20))
 				fmt.Printf(" ids=%v expert_hits=%d/%d upload=%.1f MiB/position", r.IDs, p.Hits-hits, p.Requests-requests, float64(p.Uploaded-uploaded)/(1<<20)/float64(report.input+n-1))
 			}
 			fmt.Println()
@@ -146,15 +150,21 @@ func (report report) measure(name string, runs int, p *hip.Packed, run func() (q
 	return ref, nil
 }
 
-func bench() error {
+func bench() (resultErr error) {
 	dir := flag.String("dir", filepath.Join(os.Getenv("HOME"), "gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"), "directory with both GGUF shards")
 	kernel := flag.String("kernel", "build/quant.hsaco", "HIP code object")
 	prompt := flag.String("prompt", "Hello", "plain text prompt")
 	csvPath := flag.String("csv", "", "new CSV file for stage metrics")
 	n := flag.Int("tokens", 16, "generated tokens")
 	runs := flag.Int("runs", 3, "measurements after one warmup")
-	cache := flag.Int("cache-mib", 4096, "expert weight cache in MiB, 0 skips cached run")
+	registered := flag.Int("register-mib", 0, "also benchmark lazy registration of read-only GGUF experts beyond the device cache (MiB)")
+	cache := flag.Int("cache-mib", -1, "expert device cache MiB (-1 targets all routed weights, 0 disables)")
 	diagnose := flag.Bool("probe-prefix", false, "only compare scores after the fixed eight-token Hello prefix")
+	only := flag.Bool("resident-only", false, "measure only the final requested expert cache configuration")
+	dot := flag.Bool("dot-experts", true, "use int8 activation dot products for wide mixed prefill")
+	wmma := flag.Bool("wmma", true, "use mixed precision for wide Q8 prefill (may change token IDs)")
+	batch := flag.Int("prefill-batch", 0, "prefill positions per pass, 0 uses maximum")
+	router := flag.Bool("compare-router", false, "also measure a separate expert routing projection")
 	state := flag.Bool("compare-state", false, "compare per-position and batched GPU recurrence with identical projections")
 	prefill := flag.Bool("compare-prefill", false, "compare serial and batched GPU prefill")
 	graphs := flag.Bool("compare-graphs", false, "compare GPU graph replay")
@@ -164,7 +174,11 @@ func bench() error {
 	split := flag.Bool("compare-split", false, "also benchmark GPU projections with host-side mixing")
 	compare := flag.Bool("gufo", true, "compare with local Gufo on port 8732")
 	flag.Parse()
-	if *n < 1 || *n > qwen4.MaxContext || *runs < 1 || *cache < 0 || *cache > 32768 {
+	// 历史对照中有逐位置路径，统一用 FP32 避免把精度变化当成执行错误。
+	if *prefill || *kernels || *split || *transfers || *diagnose {
+		*wmma = false
+	}
+	if *batch < 0 || *batch > compute.MaxPrefillBatch || *n < 1 || *n > qwen4.MaxContext || *runs < 1 || *cache < -1 || *cache > 32768 || *registered < 0 || *registered > 32768 {
 		return fmt.Errorf("invalid token count, runs or cache size")
 	}
 	m, err := qwen4.Open(*dir)
@@ -172,6 +186,7 @@ func bench() error {
 		return err
 	}
 	defer m.Close()
+	m.PrefillBatch = *batch
 	var ids []int
 	report := report{n: *n}
 	var reference qwen4.Result
@@ -191,7 +206,7 @@ func bench() error {
 			}
 			defer file.Close()
 		}
-		fmt.Printf("prompt=%q input=%d tokens=%d cache=%d MiB runs=%d gufo=%t compare_split=%t compare_kernels=%t compare_transfers=%t compare_argmax=%t compare_graphs=%t compare_prefill=%t compare_state=%t\n", *prompt, len(ids), *n, *cache, *runs, *compare, *split, *kernels, *transfers, *argmax, *graphs, *prefill, *state)
+		fmt.Printf("prompt=%q input=%d tokens=%d cache=%d MiB runs=%d gufo=%t compare_split=%t compare_kernels=%t compare_transfers=%t compare_argmax=%t compare_graphs=%t compare_prefill=%t compare_state=%t compare_router=%t register_mib=%d prefill_batch=%d wmma=%t\n", *prompt, len(ids), *n, *cache, *runs, *compare, *split, *kernels, *transfers, *argmax, *graphs, *prefill, *state, *router, *registered, *batch, *wmma)
 		if *compare {
 			reference, err = report.measure("Gufo", *runs, nil, func() (qwen4.Result, error) { return gufo(*prompt, len(ids), *n) })
 			if err != nil {
@@ -203,7 +218,10 @@ func bench() error {
 	if err != nil {
 		return err
 	}
-	defer p.Close()
+	defer func() { resultErr = errors.Join(resultErr, p.Close()) }()
+	p.WMMA = *wmma
+	p.DotExperts = *dot && *wmma
+	fmt.Printf("dot_experts=%t\n", p.DotExperts)
 	if err := m.Prepare(p); err != nil {
 		return err
 	}
@@ -215,6 +233,7 @@ func bench() error {
 	}
 	run := func() (qwen4.Result, error) { return m.RunIDs(ids, *n) }
 	type variant struct {
+		splitRouter                                     bool
 		serialState                                     bool
 		serial                                          bool
 		graph                                           bool
@@ -244,21 +263,47 @@ func bench() error {
 	if *state {
 		paths = append(paths, variant{suffix: "-step", mapped: true, greedy: true, serialState: true})
 	}
+	if *router {
+		paths = append(paths, variant{suffix: "-split-router", mapped: true, greedy: true, splitRouter: true})
+	}
 	paths = append(paths, variant{mapped: true, greedy: true})
 	if *graphs {
 		paths = append(paths, variant{suffix: "-graph", mapped: true, greedy: true, graph: true})
 	}
 	var base qwen4.Result
-	for _, cached := range []bool{false, true} {
+	for _, mode := range []string{"base", "cache", "registered"} {
 		name := "Perch"
-		if cached {
+		if mode == "cache" {
 			if *cache == 0 {
-				break
+				continue
 			}
-			if err := p.CacheExperts(uintptr(*cache) << 20); err != nil {
+			if *cache == -1 {
+				start := time.Now()
+				budget, eager, err := p.PrepareExperts(m.RoutedMatrices(), qwen4.RoutedExpertCount)
+				if err != nil {
+					return err
+				}
+				fmt.Printf("expert_target_mib=%d eager=%t prepare_ms=%.3f\n", budget>>20, eager, float64(time.Since(start))/1e6)
+			} else if err := p.CacheExperts(uintptr(*cache) << 20); err != nil {
 				return err
 			}
 			name += "-cache"
+		}
+		if mode == "registered" {
+			if *registered == 0 {
+				continue
+			}
+			if err := p.RegisterExperts(uintptr(*registered) << 20); err != nil {
+				return err
+			}
+			if *cache != 0 {
+				name += "-cache"
+			}
+			name += "-registered"
+			fmt.Printf("registration budget=%d MiB\n", *registered)
+		}
+		if *only && ((mode == "base" && (*cache != 0 || *registered != 0)) || (mode == "cache" && *registered != 0)) {
+			continue
 		}
 		for _, path := range paths {
 			label := name + path.suffix
@@ -267,6 +312,7 @@ func bench() error {
 			}
 			p.SerialState = path.serialState
 			p.Graphs = path.graph
+			m.SplitRouter = path.splitRouter
 			m.SerialPrefill = path.serial
 			m.ReadLogits = !path.greedy
 			m.SplitDelta = path.splitDelta

@@ -1,0 +1,4 @@
+case,mode,engine,run,input_tokens,output_tokens,prefill_ms,prefill_tok_s,ttft_ms,decode_ms,decode_tok_s,tpot_ms,total_ms,output_tok_s,server_predicted_ms,draft,accepted
+0,mixed,Perch-registered,median,32,1,152.577,209.730,152.578,0.000,,,152.578,6.554,,,
+1,mixed,Perch-registered,median,64,1,257.886,248.172,257.887,0.000,,,257.887,3.878,,,
+2,mixed,Perch-registered,median,128,1,537.461,238.157,537.463,0.000,,,537.463,1.861,,,

@@ -22,13 +22,21 @@ PERCH_PROFILE=1 ./scripts/test-qwen4 -tokens 7
 ./scripts/test-qwen4 -probe-prefix
 ./scripts/bench-stages
 ./scripts/profile-stages
+./scripts/bench-experts
+./scripts/bench-prefill
 ```
 
 已支持中英文多 token 纯文本输入。矩阵投影和循环状态更新在 AMD GPU 上运行，仍有部分算子在主机上执行。模型和术语见[第 17 篇](docs/learn_17.md)，专家优化见[第 18 篇](docs/learn_18.md)。加上 `PERCH_PROFILE=1` 会记录分项耗时，并对比通用内核、专用内核和 GPU 残差混合，见[第 19 篇](docs/learn_19.md)。默认基准对照共享内存映射和 GPU 循环层优化，见[第 20 篇](docs/learn_20.md)。第 21 步将选词放到 GPU 上，增加了 HIP 图重放和[固定前缀分数对照](docs/learn_21.md)。
 
-使用 `./scripts/bench-stages` 比较 5 种输入长度下的预填充、首个 token 延迟、解码和总耗时。逐轮 CSV 与 `medians.csv` 保存在 `build/bench/stages-*/`。默认同时测逐位置和最多 8 个 token 一批的预填充，传入 `-compare-prefill=false` 可跳过逐位置对照。查看[计时口径](docs/learn_22.md)、[批处理实测](docs/learn_23.md)和[中位数数据](docs/learn_23.csv)。
+使用 `./scripts/bench-stages` 比较 5 种输入长度下的预填充、首个 token 延迟、解码和总耗时。逐轮 CSV 与 `medians.csv` 保存在 `build/bench/stages-*/`。默认同时测逐位置和最多 128 个 token 一批的预填充，传入 `-compare-prefill=false` 可跳过逐位置对照。查看[计时口径](docs/learn_22.md)、[批处理实测](docs/learn_23.md)和[中位数数据](docs/learn_23.csv)。
 
 使用 `./scripts/profile-stages` 查看[专家搬运与同步等待](docs/learn_24.md)等分项耗时。使用 `./scripts/bench-stages -compare-prefill=false -compare-state` 单独对照[循环层批处理](docs/learn_25.md)。
+
+使用 `./scripts/bench-experts` 对照 4 GiB 设备缓存、6 GiB 设备缓存、按需注册 GGUF 文件和混合方案。默认推理合并路由打分与残差混合的读回，额外注册文件页须显式指定 `-register-mib`。见[第 26 步](docs/learn_26.md)。
+
+使用 `./scripts/bench-prefill` 单独比较 32、64、128 个输入 token 的首个预测。默认只测 Perch 混合精度路径，不访问 Gufo。加 `REQUIRE_EAGER=true` 可检查是否完成了[全部专家预载](docs/learn_29.md)。使用 `GUFO=true ./scripts/bench-prefill` 可重测 Gufo 和三种 Perch 路径。默认每批最多 128 个位置，使用整数点积计算路由专家。混合精度可能改变选词。指定 `DOT_EXPERTS=false` 可单独关闭整数点积，`PROFILE_DOT=true` 会额外测量两条路径的分项耗时。见[第 30 步](docs/learn_30.md)。
+
+Qwen4 基准默认按全部主干路由专家的大小设置设备缓存目标（20400 MiB）。可用内存充足时预载，否则按需分块增长，保留 4 GiB 余量。查看日志中的 `eager`、`device_experts_mib` 和 `allocated_mib`，区分预载、有效权重和实际分配。用 `GUFO=true CACHE_MIB=4096 REGISTER_MIB=2048 ./scripts/bench-prefill` 复现旧预算。见[第 28 步](docs/learn_28.md)。
 
 ## 用 Qwen 进行中文单轮问答
 
@@ -155,3 +163,8 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 23. [跟 Gufo 学批量预填充，核对每个分量并测量加速](docs/learn_23.md)
 24. [拆分预填充和解码的算子耗时，实测专家权重搬运](docs/learn_24.md)
 25. [把 DeltaNet 的时间循环移到 GPU，减少状态读写](docs/learn_25.md)
+26. [按需注册专家权重，合并路由读回并对照相同内存预算](docs/learn_26.md)
+27. [把预填充扩到 64 个位置，复用同一专家的权重](docs/learn_27.md)
+28. [对齐 Gufo 的专家容量，区分预载、按需分配和热跑](docs/learn_28.md)
+29. [单独运行 Perch，验证全部 40 层专家预载](docs/learn_29.md)
+30. [用整数点积计算专家投影，测量剩下的差距](docs/learn_30.md)

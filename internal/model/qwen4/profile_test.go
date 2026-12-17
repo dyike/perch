@@ -42,9 +42,9 @@ func (g *profileGPU) Mul(w []byte, kind, cols, rows int, ids []int, x, y []float
 	return g.Accelerator.Mul(w, kind, cols, rows, ids, x, y)
 }
 
-func (g *profileGPU) MixStreams(down, up compute.PackedMatrix, x, out []float32) error {
+func (g *profileGPU) MixStreams(down, up, router compute.PackedMatrix, x, out []float32, state *compute.ResidualBatch) error {
 	defer g.add("residual mix", time.Now())
-	return g.Accelerator.MixStreams(down, up, x, out)
+	return g.Accelerator.MixStreams(down, up, router, x, out, state)
 }
 
 func (g *profileGPU) Experts(w compute.ExpertWeights, ids []int, weights, x, y []float32) error {
@@ -138,4 +138,13 @@ func profileRun(t *testing.T, m *Model, p *hip.Packed, ref Result, id int) {
 		t.Logf("%7.3f ms/token %3d calls/token %s", float64(g.costs[label])/1e6/float64(n), g.calls[label]/n, label)
 	}
 	t.Logf("%7.3f ms/token outside accelerator", float64(rest)/1e6/float64(n))
+}
+
+func (g *profileGPU) Attention(b compute.AttentionBatch, x, out []float32) (bool, error) {
+	start := time.Now()
+	ok, err := g.Accelerator.Attention(b, x, out)
+	if ok {
+		g.add("attention", start)
+	}
+	return ok, err
 }

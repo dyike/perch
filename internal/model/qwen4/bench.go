@@ -124,6 +124,9 @@ func (m *Model) Scores(prefix []int) ([]float32, error) {
 
 func (s *session) prefill(ids []int) vector {
 	batch := compute.MaxPrefillBatch
+	if s.PrefillBatch > 0 {
+		batch = min(batch, s.PrefillBatch)
+	}
 	if s.SerialPrefill || s.SplitMix || s.SplitDelta || s.SplitMoE {
 		batch = 1
 	}

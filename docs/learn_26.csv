@@ -1,0 +1,12 @@
+case,engine,run,input_tokens,output_tokens,prefill_ms,prefill_tok_s,ttft_ms,decode_ms,decode_tok_s,tpot_ms,total_ms,output_tok_s,server_predicted_ms,draft,accepted
+hybrid,Gufo,median,32,16,72.353,442.275,79.972,317.724,47.211,21.182,396.542,40.349,314.571,10.000,2.000
+hybrid,Perch-split-router,median,32,16,589.005,54.329,589.007,679.423,22.078,45.295,1267.945,12.619,,,
+hybrid,Perch,median,32,16,599.617,53.367,599.619,687.507,21.818,45.834,1290.406,12.399,,,
+hybrid,Perch-cache-split-router,median,32,16,393.014,81.422,393.015,542.422,27.654,36.161,931.093,17.184,,,
+hybrid,Perch-cache,median,32,16,375.111,85.308,375.112,521.695,28.752,34.780,896.738,17.842,,,
+hybrid,Perch-cache-registered-split-router,median,32,16,361.843,88.436,361.844,444.652,33.734,29.643,803.824,19.905,,,
+hybrid,Perch-cache-registered,median,32,16,361.524,88.514,361.526,438.445,34.212,29.230,800.630,19.984,,,
+device,Perch,median,32,16,620.093,51.605,620.095,704.377,21.295,46.958,1324.472,12.080,,,
+device,Perch-cache,median,32,16,426.162,75.089,426.163,489.130,30.667,32.609,923.571,17.324,,,
+registered,Perch,median,32,16,663.029,48.263,663.030,744.231,20.155,49.615,1403.878,11.397,,,
+registered,Perch-registered,median,32,16,369.262,86.659,369.264,444.272,33.763,29.618,814.117,19.653,,,

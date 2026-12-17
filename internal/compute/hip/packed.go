@@ -23,7 +23,15 @@ type TransferTiming struct {
 // Packed 直接使用量化权重。单线程同步调用，模型的稠密矩阵常驻，专家按需上传。
 type Packed struct {
 	*api
+	registered               registeredExperts
+	ParallelCopies           bool            // 在映射区并行搬运未命中专家。
 	Timing                   *TransferTiming // 仅在分项测量时设置。
+	WMMA                     bool            // 仅预填充，使用半精度操作数和单精度累加。
+	DotExperts               bool            // 将路由专家输入按 16 个数一组量化，用整数点积。
+	packX8                   uintptr
+	dotRoute                 [15]uintptr
+	rotateHeads              uintptr
+	wmmaQ8, causalHeads      uintptr
 	mmQ8, mmF32, mmBF16      uintptr
 	SerialState              bool // 对照模式，每个位置单独提交循环状态更新。
 	Graphs                   bool // 实验选项，只在映射缓冲区上捕获残差混合和循环层。
@@ -31,12 +39,15 @@ type Packed struct {
 	stream                   uintptr
 	mapped                   mappedBuffers
 	special                  [15]uintptr
+	routed                   [15]uintptr
 	argmax                   uintptr
 	Generic                  bool // 仅用于对照通用投影内核。
 	conv, normalize, history uintptr
+	residualNorm             uintptr
 	activateHC, mixHC        uintptr
 	swiglu, mix              uintptr
 	delta, state, table      uintptr
+	resident                 residency
 	pool, used, capacity     uintptr
 	experts                  map[*byte]uintptr
 	Hits, Requests, Uploaded uint64
@@ -47,7 +58,9 @@ type Packed struct {
 	unload                   func(uintptr) int32
 }
 
-const scratchSize = maxTokens * 8 * 1024 * 1024
+// 同一次投影最多 256 个不同专家，重复路由共享存储。
+const scratchSize = 256 << 20
+const workspace = maxTokens * 32768 // FP32，每个位置容纳 8 个专家及中间量。
 const maxFloats = 248320
 
 func OpenPacked(path string) (*Packed, error) {
@@ -69,9 +82,10 @@ func OpenPacked(path string) (*Packed, error) {
 		"hipStreamBeginCapture": &p.graph.begin, "hipStreamEndCapture": &p.graph.end,
 		"hipGraphInstantiate": &p.graph.instantiate, "hipGraphDestroy": &p.graph.release,
 		"hipGraphExecDestroy": &p.graph.free, "hipGraphLaunch": &p.graph.launch,
+		"hipHostRegister": &p.registered.register, "hipHostUnregister": &p.registered.unregister,
 		"hipHostMalloc": &p.mapped.allocate, "hipHostGetDevicePointer": &p.mapped.address,
 		"hipHostFree": &p.mapped.release, "hipStreamSynchronize": &p.mapped.sync,
-		"hipInit": &initHIP, "hipModuleLoad": &loadModule, "hipModuleGetFunction": &getFunction, "hipModuleUnload": &p.unload,
+		"hipMemGetInfo": &p.resident.info, "hipInit": &initHIP, "hipModuleLoad": &loadModule, "hipModuleGetFunction": &getFunction, "hipModuleUnload": &p.unload,
 		"hipModuleLaunchKernel": &p.launch, "hipMemcpy": &p.uploadBytes,
 	} {
 		if err := bind(lib, name, fn); err != nil {
@@ -85,10 +99,12 @@ func OpenPacked(path string) (*Packed, error) {
 		return nil, err
 	}
 	for name, fn := range map[string]*uintptr{
-		"mm_q8": &p.mmQ8, "mm_f32": &p.mmF32, "mm_bf16": &p.mmBF16,
+		"pack_x8": &p.packX8, "dot_12": &p.dotRoute[12], "dot_13": &p.dotRoute[13], "dot_14": &p.dotRoute[14],
+		"route_12": &p.routed[12], "route_13": &p.routed[13], "route_14": &p.routed[14],
+		"rotate_heads": &p.rotateHeads, "causal_heads": &p.causalHeads, "wmma_q8": &p.wmmaQ8, "mm_q8": &p.mmQ8, "mm_f32": &p.mmF32, "mm_bf16": &p.mmBF16,
 		"argmax":      &p.argmax,
 		"causal_conv": &p.conv, "normalize_head": &p.normalize,
-		"hc_activate": &p.activateHC, "hc_mix": &p.mixHC,
+		"residual_norm": &p.residualNorm, "hc_activate": &p.activateHC, "hc_mix": &p.mixHC,
 		"mv_f32": &p.special[0],
 		"mv_q8":  &p.special[8], "mv_q4k": &p.special[12],
 		"mv_q5k": &p.special[13], "mv_q6k": &p.special[14],
@@ -100,20 +116,20 @@ func OpenPacked(path string) (*Packed, error) {
 			return nil, err
 		}
 	}
-	if err := p.check("hipMalloc", p.malloc(&p.scratch, scratchSize+8*maxFloats+tableBytes+30*(stateBytes+historyBytes))); err != nil {
+	if err := p.check("hipMalloc", p.malloc(&p.scratch, scratchSize+10*workspace+tableBytes+30*(stateBytes+historyBytes))); err != nil {
 		p.Close()
 		return nil, err
 	}
 	p.x = p.scratch + scratchSize
-	p.y = p.x + 4*maxFloats
-	p.table = p.y + 4*maxFloats
+	p.y = p.x + 4*workspace
+	p.table = p.y + 4*workspace
 	p.state = p.table + tableBytes
 	p.history = p.state + 30*stateBytes
 	return p, nil
 }
 
 func (p *Packed) Close() error {
-	err := p.closeGraphs()
+	err := errors.Join(p.closeGraphs(), p.releaseExperts())
 	if p.mapped.host != nil {
 		err = errors.Join(err, p.check("sync mapped", p.mapped.sync(0)), p.check("free mapped", p.mapped.release(p.mapped.host)))
 		p.mapped.host = nil
@@ -130,6 +146,10 @@ func (p *Packed) Close() error {
 		err = errors.Join(err, p.check("free experts", p.free(p.pool)))
 		p.pool = 0
 	}
+	for _, addr := range p.resident.blocks {
+		err = errors.Join(err, p.check("free expert block", p.free(addr)))
+	}
+	p.resident = residency{}
 	p.experts = nil
 	if p.scratch != 0 {
 		err = errors.Join(err, p.check("free scratch", p.free(p.scratch)))
@@ -163,7 +183,7 @@ func (p *Packed) PreparePacked(w []byte) error {
 
 // Mul 的输入可由全部专家共享，或为每个专家提供一个向量。
 func (p *Packed) Mul(w []byte, kind, cols, rows int, experts []int, x, y []float32) error {
-	if p.mod == 0 || len(x) == 0 || len(x) > maxFloats || len(y) == 0 || len(y) > maxFloats {
+	if p.mod == 0 || len(x) == 0 || len(x) > workspace || len(y) == 0 || len(y) > workspace {
 		return errors.New("invalid packed buffers")
 	}
 	if err := p.writeInput(p.x, x); err != nil {
@@ -178,9 +198,13 @@ func (p *Packed) Mul(w []byte, kind, cols, rows int, experts []int, x, y []float
 
 // project 只提交 GPU 计算，输入和输出地址均属于当前设备工作区。
 func (p *Packed) project(m compute.PackedMatrix, experts []int, x, y uintptr, nx, ny int) error {
+	return p.projectInput(m, experts, x, y, nx, ny, nil)
+}
+
+func (p *Packed) projectInput(m compute.PackedMatrix, experts []int, x, y uintptr, nx, ny int, reuse *bool) error {
 	w, kind, cols, rows := m.Data, m.Kind, m.Cols, m.Rows
 	batch := max(1, len(experts))
-	if p.mod == 0 || batch > 8*maxTokens || rows <= 0 || cols <= 0 || cols > 8192 || rows > maxFloats || cols%32 != 0 || ny > maxFloats || ny != rows*batch || nx > maxFloats || (nx != cols && nx != cols*batch && !(batch%8 == 0 && nx == cols*(batch/8))) {
+	if p.mod == 0 || batch > 8*maxTokens || rows <= 0 || cols <= 0 || cols > 8192 || rows > workspace || cols%32 != 0 || ny > workspace || ny != rows*batch || nx > workspace || (nx != cols && nx != cols*batch && !(batch%8 == 0 && nx == cols*(batch/8))) {
 		return errors.New("invalid packed matrix dimensions")
 	}
 	var stride int
@@ -210,11 +234,13 @@ func (p *Packed) project(m compute.PackedMatrix, experts []int, x, y uintptr, nx
 			return errors.New("matrix not resident")
 		}
 	} else {
-		if batch*size > scratchSize {
+		if min(batch, 256)*size > scratchSize {
 			return errors.New("expert batch exceeds scratch")
 		}
 		var ptrs [8 * maxTokens]uintptr
 		var staged [256]uintptr
+		var pending [8 * maxTokens]int
+		var jobs, temporary int
 		for i, e := range experts {
 			if e < 0 || e >= len(staged) || e >= len(w)/size {
 				return errors.New("expert index out of bounds")
@@ -231,33 +257,47 @@ func (p *Packed) project(m compute.PackedMatrix, experts []int, x, y uintptr, nx
 				ptrs[i] = staged[e]
 				continue
 			}
-			dst := p.scratch + uintptr(i*size)
-			keep := uintptr(size) <= p.capacity-p.used
+			dst := p.scratch + uintptr(temporary*size)
+			slot, err := p.expertSlot(uintptr(size))
+			if err != nil {
+				return err
+			}
+			keep := slot != 0
+			if !keep && uintptr(size) <= p.registered.limit-p.registered.used {
+				a, err := p.registerExpert(key, uintptr(size))
+				if err != nil {
+					return err
+				}
+				ptrs[i] = a
+				continue
+			}
+			if !keep {
+				temporary++
+			}
 			if keep {
-				dst = p.pool + p.used
+				dst = slot
 			}
-			var start time.Time
-			if p.Timing != nil {
-				start = time.Now()
-			}
-			var status int32
 			if !keep && p.mapped.stageExperts {
 				m := &p.mapped
 				if m.tables >= tableCount {
 					return errors.New("expert staging areas exhausted")
 				}
-				offset := uintptr(m.tables*scratchSize + i*size)
-				copy(unsafe.Slice((*byte)(unsafe.Add(m.expertHost, offset)), size), w[e*size:(e+1)*size])
-				dst = m.expertDevice + offset
+				dst = m.expertDevice + uintptr(m.tables*scratchSize+jobs*size)
+				pending[jobs] = e
+				jobs++
 			} else {
-				status = p.uploadBytes(dst, key, uintptr(size), hostToDevice)
-			}
-			if p.Timing != nil {
-				p.Timing.ExpertCopy += time.Since(start)
-				p.Timing.Copies++
-			}
-			if err := p.check("upload expert", status); err != nil {
-				return err
+				var start time.Time
+				if p.Timing != nil {
+					start = time.Now()
+				}
+				status := p.uploadBytes(dst, key, uintptr(size), hostToDevice)
+				if p.Timing != nil {
+					p.Timing.ExpertCopy += time.Since(start)
+					p.Timing.Copies++
+				}
+				if err := p.check("upload expert", status); err != nil {
+					return err
+				}
 			}
 			if keep {
 				p.experts[key] = dst
@@ -267,7 +307,13 @@ func (p *Packed) project(m compute.PackedMatrix, experts []int, x, y uintptr, nx
 			ptrs[i] = dst
 			staged[e] = dst
 		}
+		if jobs > 0 {
+			p.stageMisses(w, size, pending[:jobs])
+		}
 		var err error
+		if batch >= 8*9 && kind >= 12 && kind <= 14 && !p.Generic && (nx == cols*batch || nx == cols*(batch/8)) {
+			return p.groupedProject(m, experts, ptrs[:batch], x, y, stride, nx != cols*batch, reuse)
+		}
 		addr, err = p.expertTable(ptrs[:batch])
 		if err != nil {
 			return err
@@ -301,7 +347,7 @@ func (p *Packed) project(m compute.PackedMatrix, experts []int, x, y uintptr, nx
 
 // CacheExperts 保留最先访问的专家矩阵。空间耗尽后新矩阵走临时区，不驱逐已有项。
 func (p *Packed) CacheExperts(bytes uintptr) error {
-	if bytes == 0 || p.pool != 0 || p.mod == 0 {
+	if bytes == 0 || p.experts != nil || p.mod == 0 || p.registered.limit != 0 {
 		return errors.New("invalid expert pool")
 	}
 	if err := p.check("allocate experts", p.malloc(&p.pool, bytes)); err != nil {
@@ -365,9 +411,14 @@ func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []flo
 	}
 	ffn := func(f compute.ExpertFFN, ids []int, out uintptr) error {
 		batch := max(tokens, len(ids))
+		packed := false
 		proj := func(m compute.PackedMatrix, x, y uintptr, nx, ny int) error {
 			if len(ids) == 0 {
 				return p.dense(m, x, y, tokens, nx/tokens, ny/tokens)
+			}
+			// Gate 和 Up 的输入相同，Down 要重新量化激活结果。
+			if x == p.x {
+				return p.projectInput(m, ids, x, y, nx, ny, &packed)
 			}
 			return p.project(m, ids, x, y, nx, ny)
 		}
@@ -377,7 +428,7 @@ func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []flo
 		}
 		n := hidden * batch
 		up := gate + uintptr(4*n)
-		if up+uintptr(4*n) > p.y+4*maxFloats {
+		if up+uintptr(4*n) > p.y+4*workspace {
 			return errors.New("expert workspace too small")
 		}
 		if err := proj(f.Gate, p.x, gate, len(x), n); err != nil {
@@ -409,26 +460,44 @@ func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []flo
 	if err := p.check("mix_experts", status); err != nil {
 		return err
 	}
+	if w.Next != nil {
+		w.Next.Source = compute.ExpertDelta
+		return p.deferDelta()
+	}
 	return p.readOutput(shared, y)
 }
 
 // MixStreams 把四路归一化后的残差合成一条。输出层不需要额外的四个写回系数。
-func (p *Packed) MixStreams(down, up compute.PackedMatrix, x, out []float32) error {
+func (p *Packed) MixStreams(down, up, router compute.PackedMatrix, x, out []float32, state *compute.ResidualBatch) error {
 	const width = 2048
 	const bottleneck = 256
 	tokens := len(x) / (4 * width)
-	if p.mod == 0 || tokens < 1 || tokens > maxTokens || len(x) != 4*width*tokens || down.Cols != 4*width || up.Cols != bottleneck || (tokens > 1 && down.Rows != 260) || (down.Rows != bottleneck && down.Rows != bottleneck+4) || len(out) != (width+down.Rows-bottleneck)*tokens {
+	if p.mod == 0 || tokens < 1 || tokens > maxTokens || len(x) != 4*width*tokens || down.Cols != 4*width || up.Cols != bottleneck || (tokens > 1 && down.Rows != 260) || (down.Rows != bottleneck && down.Rows != bottleneck+4) || len(out) != (width+down.Rows-bottleneck+router.Rows)*tokens {
 		return errors.New("invalid residual mix dimensions")
 	}
-	if err := p.writeInput(p.x, x); err != nil {
+	var routeAddr uintptr
+	if router.Rows != 0 {
+		if down.Rows != 260 || router.Rows != 256 || router.Cols != width || len(router.Data) == 0 {
+			return errors.New("invalid residual router")
+		}
+		routeAddr = p.cache[&router.Data[0]]
+		if routeAddr == 0 {
+			return errors.New("router not resident")
+		}
+	}
+	if state != nil {
+		if err := p.residual(state, tokens); err != nil {
+			return err
+		}
+	} else if err := p.writeInput(p.x, x); err != nil {
 		return err
 	}
 	if len(down.Data) == 0 || len(up.Data) == 0 {
 		return errors.New("empty mix weight")
 	}
-	if err := p.replay(graphKey{tokens: tokens, first: p.cache[&down.Data[0]], second: p.cache[&up.Data[0]]}, func() error {
+	if err := p.replay(graphKey{router: routeAddr, tokens: tokens, first: p.cache[&down.Data[0]], second: p.cache[&up.Data[0]]}, func() error {
 		// 工作区按批次分成输出、降维和门控三个互不重叠的区域。
-		z := p.y + uintptr(4*len(out))
+		z := p.y + uintptr(4*(len(out)-tokens*router.Rows))
 		gate := z + uintptr(4*tokens*down.Rows)
 		if err := p.dense(down, p.x, z, tokens, 4*width, down.Rows); err != nil {
 			return err
@@ -449,9 +518,18 @@ func (p *Packed) MixStreams(down, up compute.PackedMatrix, x, out []float32) err
 		if err := p.check("hc_mix", status); err != nil {
 			return err
 		}
+		// 降维结果已用完。每个位置的 2048 个特征后还有 4 个系数，路由时跨过它们。
+		if routeAddr != 0 {
+			return p.dense(router, p.y, z, tokens, width+4, 256)
+		}
 		return nil
 	}); err != nil {
 		return err
+	}
+	if state != nil && len(state.Last) > 0 {
+		if err := p.readOutput(p.x+2*workspace+uintptr((tokens-1)*8192*4), state.Last); err != nil {
+			return err
+		}
 	}
 	return p.readOutput(p.y, out)
 }
@@ -527,6 +605,10 @@ func (p *Packed) Recurrent(layer int, reset bool, w compute.RecurrentWeights, x,
 		return nil
 	}); err != nil {
 		return err
+	}
+	if w.Next != nil {
+		w.Next.Source = compute.RecurrentDelta
+		return p.deferDelta()
 	}
 	return p.readOutput(p.y, out)
 }

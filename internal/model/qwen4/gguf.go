@@ -34,10 +34,11 @@ type tensor struct {
 
 // Accelerator accepts GGUF byte blocks without converting entire matrices.
 type Accelerator interface {
+	Attention(b compute.AttentionBatch, x, out []float32) (bool, error)
 	Dense(compute.PackedMatrix, []float32, []float32) error
 	Greedy(compute.PackedMatrix, []float32) (int, error)
 	Recurrent(layer int, reset bool, w compute.RecurrentWeights, x, ab, out []float32) error
-	MixStreams(down, up compute.PackedMatrix, x, out []float32) error
+	MixStreams(down, up, router compute.PackedMatrix, x, out []float32, state *compute.ResidualBatch) error
 	Experts(compute.ExpertWeights, []int, []float32, []float32, []float32) error
 	Delta(layer int, reset bool, input, output []float32) error
 	PreparePacked([]byte) error
@@ -47,6 +48,8 @@ type Accelerator interface {
 type Model struct {
 	tokenizer     *qwen.Qwen4Text
 	merges        []string
+	SplitRouter   bool // 单独提交路由投影，作为同步次数和数值的对照。
+	PrefillBatch  int  // 0 使用后端支持的最大批次。
 	SerialPrefill bool // 逐位置执行，作为批处理的数值和性能基准。
 	ReadLogits    bool // 第 20 步的对照路径，读回全部词表分数。
 	SplitDelta    bool // 保留主机卷积和归一化作为对照。
@@ -244,4 +247,14 @@ func (m *Model) Prepare(gpu Accelerator) error {
 	}
 	m.gpu = gpu
 	return nil
+}
+
+// RoutedMatrices 只返回主干的路由专家。共享专家已由 Prepare 加载。
+func (m *Model) RoutedMatrices() []compute.PackedMatrix {
+	out := make([]compute.PackedMatrix, 0, layers*3)
+	for i := range layers {
+		w := m.expertWeights(fmt.Sprintf("blk.%d.", i)).Routed
+		out = append(out, w.Gate, w.Up, w.Down)
+	}
+	return out
 }

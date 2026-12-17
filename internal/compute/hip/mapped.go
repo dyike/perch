@@ -4,6 +4,7 @@ package hip
 
 import (
 	"errors"
+	"sync"
 	"time"
 	"unsafe"
 )
@@ -25,7 +26,7 @@ type mappedBuffers struct {
 	sync         func(uintptr) int32
 }
 
-const tableBytes = maxTokens * 8 * 8
+const tableBytes = maxTokens * 8 * 16 // 每条路由最多占一个 16 字节描述符
 const tableCount = 3
 
 // SetMapped 只能在同步操作之间切换。保留传统拷贝路径，方便同一次运行内对照。
@@ -39,7 +40,7 @@ func (p *Packed) SetMapped(enable bool) error {
 	m := &p.mapped
 	if enable && m.host == nil {
 		var err error
-		m.host, m.device, err = p.allocateMapped(8*maxFloats + tableCount*tableBytes)
+		m.host, m.device, err = p.allocateMapped(8*workspace + tableCount*tableBytes)
 		if err != nil {
 			return err
 		}
@@ -52,8 +53,19 @@ func (p *Packed) SetMapped(enable bool) error {
 	if enable {
 		p.x = m.device
 	}
-	p.y = p.x + 4*maxFloats
-	p.table = p.y + 4*maxFloats
+	p.y = p.x + 4*workspace
+	p.table = p.y + 4*workspace
+	return nil
+}
+
+// 上一批中途报错时，仍需等待已提交的内核，不可提前覆盖输入。
+func (p *Packed) beginInput() error {
+	if p.mapped.active {
+		if err := p.finishMapped(); err != nil {
+			return err
+		}
+		p.mapped.pending = true
+	}
 	return nil
 }
 
@@ -61,12 +73,10 @@ func (p *Packed) writeInput(addr uintptr, v []float32) error {
 	if !p.mapped.active {
 		return p.check("upload input", p.upload(addr, &v[0], uintptr(len(v))*4, hostToDevice))
 	}
-	// 上一批中途报错时，仍需等待已提交的内核，不可提前覆盖输入。
 	if addr == p.x {
-		if err := p.finishMapped(); err != nil {
+		if err := p.beginInput(); err != nil {
 			return err
 		}
-		p.mapped.pending = true
 	}
 	dst := unsafe.Add(p.mapped.host, addr-p.x)
 	copy(unsafe.Slice((*float32)(dst), len(v)), v)
@@ -156,4 +166,34 @@ func (p *Packed) SetMappedExperts(enable bool) error {
 	}
 	m.stageExperts = enable
 	return nil
+}
+
+// stageMisses 只搬运量化字节，线程写入互不重叠的槽位。指针表在全部写完后才提交。
+func (p *Packed) stageMisses(w []byte, size int, ids []int) {
+	var start time.Time
+	if p.Timing != nil {
+		start = time.Now()
+	}
+	m := &p.mapped
+	dst := unsafe.Slice((*byte)(unsafe.Add(m.expertHost, m.tables*scratchSize)), len(ids)*size)
+	workers := 1
+	if p.ParallelCopies {
+		workers = min(8, len(ids))
+	}
+	write := func(worker int) {
+		for i := worker; i < len(ids); i += workers {
+			from := ids[i] * size
+			copy(dst[i*size:(i+1)*size], w[from:from+size])
+		}
+	}
+	var group sync.WaitGroup
+	for i := 1; i < workers; i++ {
+		group.Go(func() { write(i) })
+	}
+	write(0)
+	group.Wait()
+	if p.Timing != nil {
+		p.Timing.ExpertCopy += time.Since(start)
+		p.Timing.Copies += len(ids)
+	}
 }

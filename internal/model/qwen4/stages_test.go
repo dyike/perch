@@ -45,7 +45,7 @@ func (g *profileGPU) row(path, phase string, run, n int, total time.Duration, tr
 	for k, v := range g.costs {
 		other -= v
 		switch {
-		case strings.HasPrefix(k, "matvec "), strings.HasPrefix(k, "GEMM "):
+		case k == "attention", strings.HasPrefix(k, "matvec "), strings.HasPrefix(k, "GEMM "):
 			k = "projection"
 		}
 		d[k] += v
@@ -71,23 +71,57 @@ func TestProfileStages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer p.Close()
+	defer func() {
+		if err := p.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	if err = p.SetMapped(true); err != nil {
 		t.Fatal(err)
 	}
 	if err = m.Prepare(p); err != nil {
 		t.Fatal(err)
 	}
-	const n = 16
+	p.WMMA = os.Getenv("PERCH_WMMA") == "1"
+	n := 16
 	var ref []int
 	fmt.Println("STAGE,path,phase,run,positions,total_ms,experts_ms,recurrent_ms,mix_ms,projection_ms,output_ms,other_ms,copy_ms,copies,wait_ms,syncs,uploaded_mib,hits,requests")
-	for _, path := range []string{"uncached", "uncached-mapped", "cached", "cached-mapped", "cached-step"} {
+	paths := []string{"uncached", "uncached-mapped", "cached", "cached-mapped", "cached-step"}
+	mode := os.Getenv("PERCH_PROFILE_EXPERTS")
+	switch mode {
+	case "dot":
+		paths = []string{"float", "dot"}
+		n = 1
+		p.WMMA = true
+		if _, _, err := p.PrepareExperts(m.RoutedMatrices(), RoutedExpertCount); err != nil {
+			t.Fatal(err)
+		}
+	case "parallel":
+		paths = []string{"uncached", "uncached-parallel", "cached", "cached-parallel"}
+	case "router":
+		paths = []string{"cached", "cached-split-router", "registered", "registered-split-router"}
+	case "":
+	default:
+		t.Fatal("PERCH_PROFILE_EXPERTS must be dot, parallel or router")
+	}
+	for _, path := range paths {
+		if mode == "dot" {
+			p.DotExperts = path == "dot"
+			ref = nil
+		}
+		if path == "registered" {
+			if err = p.RegisterExperts(2048 << 20); err != nil {
+				t.Fatal(err)
+			}
+		}
+		m.SplitRouter = strings.HasSuffix(path, "-split-router") || mode == "parallel"
 		if path == "cached" {
 			if err = p.CacheExperts(4096 << 20); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if err = p.SetMappedExperts(strings.HasSuffix(path, "-mapped")); err != nil {
+		p.ParallelCopies = strings.HasSuffix(path, "-parallel")
+		if err = p.SetMappedExperts(p.ParallelCopies || strings.HasSuffix(path, "-mapped")); err != nil {
 			t.Fatal(err)
 		}
 		p.SerialState = path == "cached-step"
@@ -115,7 +149,9 @@ func TestProfileStages(t *testing.T) {
 				t.Fatal("profile changed output")
 			}
 			fmt.Println("STAGE," + probe.first.row(path, "prefill", run, len(ids), r.Prefill, probe.pre, probe.bytes-bytes, probe.hits-hits, probe.requests-requests))
-			fmt.Println("STAGE," + probe.row(path, "decode", run, n-1, r.Decode, *p.Timing, p.Uploaded-probe.bytes, p.Hits-probe.hits, p.Requests-probe.requests))
+			if n > 1 {
+				fmt.Println("STAGE," + probe.row(path, "decode", run, n-1, r.Decode, *p.Timing, p.Uploaded-probe.bytes, p.Hits-probe.hits, p.Requests-probe.requests))
+			}
 			p.Timing = nil
 		}
 	}

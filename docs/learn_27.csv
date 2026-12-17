@@ -1,0 +1,13 @@
+case,mode,engine,run,input_tokens,output_tokens,prefill_ms,prefill_tok_s,ttft_ms,decode_ms,decode_tok_s,tpot_ms,total_ms,output_tok_s,server_predicted_ms,draft,accepted
+0,batch8,Gufo,median,32,1,69.534,460.207,77.216,0.000,,,77.216,12.951,18.124,0.000,0.000
+0,batch8,Perch-cache-registered,median,32,1,353.704,90.471,353.705,0.000,,,353.705,2.827,,,
+0,wide,Perch-cache-registered,median,32,1,250.627,127.680,250.628,0.000,,,250.628,3.990,,,
+0,mixed,Perch-cache-registered,median,32,1,157.318,203.410,157.319,0.000,,,157.319,6.357,,,
+1,batch8,Gufo,median,64,1,85.386,749.534,94.844,0.000,,,94.844,10.544,19.698,0.000,0.000
+1,batch8,Perch-cache-registered,median,64,1,741.242,86.342,741.244,0.000,,,741.244,1.349,,,
+1,wide,Perch-cache-registered,median,64,1,506.584,126.336,506.587,0.000,,,506.587,1.974,,,
+1,mixed,Perch-cache-registered,median,64,1,261.799,244.462,261.801,0.000,,,261.801,3.820,,,
+2,batch8,Gufo,median,128,1,108.383,1181.002,116.930,0.000,,,116.930,8.552,19.468,0.000,0.000
+2,batch8,Perch-cache-registered,median,128,1,2057.894,62.200,2057.896,0.000,,,2057.896,0.486,,,
+2,wide,Perch-cache-registered,median,128,1,1213.412,105.488,1213.414,0.000,,,1213.414,0.824,,,
+2,mixed,Perch-cache-registered,median,128,1,572.345,223.641,572.347,0.000,,,572.347,1.747,,,

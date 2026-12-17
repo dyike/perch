@@ -9,11 +9,12 @@ import (
 )
 
 const (
-	width      = 2048
-	streams    = 4
-	wide       = streams * width
-	layers     = 40   // 第 41 块用于 MTP 辅助预测，不属于主干。
-	MaxContext = 2048 // 此长度内稀疏注意力仍可见全部历史。
+	RoutedExpertCount = 256 // 每层可选的专家总数，每个位置只激活其中 8 个。
+	width             = 2048
+	streams           = 4
+	wide              = streams * width
+	layers            = 40   // 第 41 块用于 MTP 辅助预测，不属于主干。
+	MaxContext        = 2048 // 此长度内稀疏注意力仍可见全部历史。
 )
 
 type vector = []float32
@@ -24,7 +25,19 @@ type session struct {
 	blocks     [layers]state
 	prev       [2]uint64
 	pleHistory vector
-	pos        int
+	// 每层依次消费混合输入和子层增量，跨层复用。单位置路径的返回值可被调用方保留。
+	mixBuf, deltaBuf vector
+	pos              int
+}
+
+func batchBuffer(buf *vector, n int) vector {
+	if n <= 8*width {
+		return make(vector, n)
+	}
+	if cap(*buf) < n {
+		*buf = make(vector, n)
+	}
+	return (*buf)[:n]
 }
 
 func sigmoid(x float32) float32 { return float32(1 / (1 + math.Exp(-float64(x)))) }
@@ -77,22 +90,43 @@ func (s *session) values(name string) vector { return s.tensors[name+".weight"].
 
 // 四条残差流先混合成一个宽度 2048 的输入，再将子层的输出按不同系数写回。
 func (s *session) mix(name string, res vector) (vector, vector) {
-	x := grouped(res, s.values(name+"_norm"))
+	x, inject, _ := s.mixRoute(name, res, compute.PackedMatrix{}, nil)
+	return x, inject
+}
+
+// 让路由器直接读取四路混合的输出。主机一次取回混合值、写回系数和专家分数。
+func (s *session) mixRoute(name string, res vector, router compute.PackedMatrix, state *compute.ResidualBatch) (vector, vector, vector) {
+	x := res
+	w := s.values(name + "_norm")
+	if state == nil {
+		x = grouped(res, w)
+	} else {
+		state.Norm = w
+	}
 	down := name + "_down"
 	if name != "output_hc" {
 		down += "_inject"
 	}
 	if !s.SplitMix {
 		n := len(res) / wide
-		out := make(vector, n*(width+streams))
+		size := n * (width + streams + router.Rows)
+		var out vector
+		if n > 8 {
+			out = batchBuffer(&s.mixBuf, size)
+		} else {
+			out = make(vector, size)
+		}
 		if name == "output_hc" {
 			out = out[:width]
 		}
 		if s.err == nil {
-			s.err = s.gpu.MixStreams(s.matrix(down), s.matrix(name+"_up"), x, out)
+			s.err = s.gpu.MixStreams(s.matrix(down), s.matrix(name+"_up"), router, x, out, state)
 		}
+		cut := len(out) - n*router.Rows
+		scores := out[cut:]
+		out = out[:cut]
 		if n == 1 {
-			return out[:width], out[width:]
+			return out[:width], out[width:], scores
 		}
 		inject := make(vector, n*streams)
 		// 每行的四个写回系数移出后，原地压紧主向量。
@@ -101,7 +135,7 @@ func (s *session) mix(name string, res vector) (vector, vector) {
 			copy(inject[t*streams:], row[width:width+streams])
 			copy(out[t*width:], row[:width])
 		}
-		return out[:n*width], inject
+		return out[:n*width], inject, scores
 	}
 	z := s.mat(down, x)
 	for i := range 256 {
@@ -112,7 +146,7 @@ func (s *session) mix(name string, res vector) (vector, vector) {
 	for i, v := range x {
 		y[i%width] += v * sigmoid(gate[i]) / streams
 	}
-	return y, z[256:]
+	return y, z[256:], nil
 }
 func combine(res, y, inject vector) {
 	for t := range len(res) / wide {
@@ -126,40 +160,47 @@ func combine(res, y, inject vector) {
 }
 
 // PLE 用最近两、三个 token 的散列值在第二个 GGUF 分片中查表。
-func (s *session) ple(id int, res vector) {
+func (s *session) ple(ids []int, res vector) {
 	const prefix = "blk.1.ple_"
 	const eos = 248044
-	x := make(vector, 0, width)
-	hash := uint64(id) * s.mult[0]
-	for i, t := range s.prev {
-		hash ^= t * s.mult[i+1]
-		for h := i * 8; h < (i+1)*8; h++ {
-			row := hash%s.mod[h] + s.offset[h]
-			x = append(x, s.tensors["per_layer_token_embd.weight"].row(int(row))...)
+	x := make(vector, 0, len(ids)*width)
+	for _, id := range ids {
+		hash := uint64(id) * s.mult[0]
+		for i, t := range s.prev {
+			hash ^= t * s.mult[i+1]
+			for h := i * 8; h < (i+1)*8; h++ {
+				row := hash%s.mod[h] + s.offset[h]
+				x = append(x, s.tensors["per_layer_token_embd.weight"].row(int(row))...)
+			}
 		}
-	}
-	s.prev = [2]uint64{uint64(id), s.prev[0]}
-	if id == eos {
-		s.prev[1] = eos
+		s.prev = [2]uint64{uint64(id), s.prev[0]}
+		if id == eos {
+			s.prev[1] = eos
+		}
 	}
 	key := grouped(s.mat(prefix+"key", x), s.values(prefix+"norm_key"))
 	query := grouped(res, s.values(prefix+"norm_query"))
 	value := s.mat(prefix+"value", x)
-	gated := make(vector, wide)
-	for i := 0; i < wide; i += width {
+	gated := make(vector, len(res))
+	for i := 0; i < len(res); i += width {
 		a := dot(key[i:i+width], query[i:i+width]) / float32(math.Sqrt(width))
 		if a != 0 {
 			a = float32(math.Copysign(math.Sqrt(max(1e-6, math.Abs(float64(a)))), float64(a)))
 		}
 		g := sigmoid(a)
-		for j, v := range value {
+		offset := i / wide * width
+		for j, v := range value[offset : offset+width] {
 			gated[i+j] = v * g
 		}
 	}
 	normalized := grouped(gated, s.values(prefix+"norm_conv"))
-	conv := convolve(&s.pleHistory, normalized, s.values(prefix+"conv1d"), 3)
-	for i := range res {
-		res[i] += gated[i] + conv[i]
+	w := s.values(prefix + "conv1d")
+	for t := range ids {
+		start := t * wide
+		conv := convolve(&s.pleHistory, normalized[start:start+wide], w, 3)
+		for j, c := range conv {
+			res[start+j] += gated[start+j] + c
+		}
 	}
 }
 
@@ -184,7 +225,7 @@ func convolve(history *vector, x, w vector, dilation int) vector {
 }
 
 // 每四层中的前三层用门控 DeltaNet。历史压缩成每个值头一个 128×128 的状态。
-func (s *session) recurrent(layer int, p string, b *state, x vector) vector {
+func (s *session) recurrent(layer int, p string, b *state, x vector, next *compute.ResidualBatch) vector {
 	ab := s.mat(p+"ssm_beta_alpha", x)
 	a, dt := s.tensors[p+"ssm_a"].values(), s.tensors[p+"ssm_dt.bias"].values()
 	for t := range len(x) / width {
@@ -196,8 +237,8 @@ func (s *session) recurrent(layer int, p string, b *state, x vector) vector {
 		}
 	}
 	if !s.SplitDelta {
-		weights := compute.RecurrentWeights{QKV: s.matrix(p + "attn_qkv_gate"), Out: s.matrix(p + "ssm_out"), Conv: s.tensors[p+"ssm_conv1d.weight"].data, Norm: s.tensors[p+"ssm_norm.weight"].data}
-		out := make(vector, len(x))
+		weights := compute.RecurrentWeights{Next: next, QKV: s.matrix(p + "attn_qkv_gate"), Out: s.matrix(p + "ssm_out"), Conv: s.tensors[p+"ssm_conv1d.weight"].data, Norm: s.tensors[p+"ssm_norm.weight"].data}
+		out := batchBuffer(&s.deltaBuf, len(x))
 		if s.err == nil {
 			s.err = s.gpu.Recurrent(layer, s.pos == 0, weights, x, ab, out)
 		}
@@ -229,13 +270,24 @@ func (s *session) recurrent(layer int, p string, b *state, x vector) vector {
 	return s.mat(p+"ssm_out", out)
 }
 
+// 同一位置所有层、所有注意力头使用相同的旋转角度。
+var angles = func() (table [MaxContext * 64]float32) {
+	for i := range 32 {
+		freq := math.Pow(1e7, -float64(i)/32)
+		for pos := range MaxContext {
+			sn, cs := math.Sincos(float64(pos) * freq)
+			table[pos*64+i], table[pos*64+i+32] = float32(sn), float32(cs)
+		}
+	}
+	return
+}()
+
 func rotate(x, w vector, pos int) {
 	norm(x, w)
 	for i := range 32 {
-		sn, cs := math.Sincos(float64(pos) * math.Pow(1e7, -float64(i)/32))
 		a, b := x[i], x[i+32]
-		x[i] = a*float32(cs) - b*float32(sn)
-		x[i+32] = a*float32(sn) + b*float32(cs)
+		sn, cs := angles[pos*64+i], angles[pos*64+i+32]
+		x[i], x[i+32] = a*cs-b*sn, a*sn+b*cs
 	}
 }
 func softmax(x vector) {
@@ -252,24 +304,44 @@ func softmax(x vector) {
 
 // 第四层使用带输出门的分组注意力。Q 和 gate 在每个头内相邻排列。
 func (s *session) attention(p string, b *state, x vector) vector {
-	qg, k, v := s.mat(p+"attn_q", x), s.mat(p+"attn_k", x), s.mat(p+"attn_v", x)
-	qw, kw := s.values(p+"attn_q_norm"), s.values(p+"attn_k_norm")
 	n := len(x) / width
-	out := make(vector, n*4096)
-	// K/V 按位置追加，确保当前查询只能看到自己和更早的位置。
+	qw, kw := s.values(p+"attn_q_norm"), s.values(p+"attn_k_norm")
+	if n > 8 && s.err == nil {
+		total := len(b.k) + n*512
+		batch := compute.AttentionBatch{
+			Query: s.matrix(p + "attn_q"), Key: s.matrix(p + "attn_k"), Value: s.matrix(p + "attn_v"), Output: s.matrix(p + "attn_output"),
+			QNorm: qw, KNorm: kw, Angles: angles[s.pos*64 : (s.pos+n)*64],
+			K: slices.Grow(b.k, n*512)[:total], V: slices.Grow(b.v, n*512)[:total],
+		}
+		y := batchBuffer(&s.deltaBuf, len(x))
+		used, err := s.gpu.Attention(batch, x, y)
+		if err != nil || used {
+			s.err = err
+			b.k, b.v = batch.K, batch.V
+			return y
+		}
+	}
+	qg, k, v := s.mat(p+"attn_q", x), s.mat(p+"attn_k", x), s.mat(p+"attn_v", x)
+	// 整批旋转后追加历史。每次查询的可见上限仍是自己的绝对位置。
 	for t := range n {
 		pos := s.pos + t
-		qg, k, v := qg[t*8192:(t+1)*8192], k[t*512:(t+1)*512], v[t*512:(t+1)*512]
-		out := out[t*4096 : (t+1)*4096]
-		for j := 0; j < 512; j += 256 {
+		for j := t * 512; j < (t+1)*512; j += 256 {
 			rotate(k[j:j+256], kw, pos)
 		}
-		b.k = append(b.k, k...)
-		b.v = append(b.v, v...)
+		for j := t * 8192; j < (t+1)*8192; j += 512 {
+			rotate(qg[j:j+256], qw, pos)
+		}
+	}
+	b.k = append(b.k, k...)
+	b.v = append(b.v, v...)
+	out := make(vector, n*4096)
+	for t := range n {
+		pos := s.pos + t
+		qg := qg[t*8192 : (t+1)*8192]
+		out := out[t*4096 : (t+1)*4096]
 		scores := make(vector, pos+1)
 		for h := range 16 {
 			q := qg[h*512 : h*512+256]
-			rotate(q, qw, pos)
 			for t := range scores {
 				i := t*512 + h/8*256
 				scores[t] = dot(q, b.k[i:i+256]) / 16
@@ -303,8 +375,10 @@ func (m *Model) expertWeights(p string) compute.ExpertWeights {
 	return compute.ExpertWeights{Routed: ffn("exps"), Shared: ffn("shexp"), SharedGate: matrix("gate_inp_shexp")}
 }
 
-func (s *session) moe(p string, x vector) vector {
-	scores := s.mat(p+"ffn_gate_inp", x)
+func (s *session) moe(p string, x, scores vector, next *compute.ResidualBatch) vector {
+	if len(scores) == 0 {
+		scores = s.mat(p+"ffn_gate_inp", x)
+	}
 	n := len(x) / width
 	ids := make([]int, n*8)
 	weight := make(vector, n*8)
@@ -312,22 +386,26 @@ func (s *session) moe(p string, x vector) vector {
 	for t := range n {
 		scores := scores[t*256 : (t+1)*256]
 		ids, weight := ids[t*8:(t+1)*8], weight[t*8:(t+1)*8]
-		for i := range ids {
-			best := 0
-			for j, v := range scores {
-				if v > scores[best] {
-					best = j
-				}
+		// 只扫描一遍，保留降序前八名。同分时先遇到的较小 ID 优先。
+		for j, v := range scores {
+			if j >= 8 && v <= weight[7] {
+				continue
 			}
-			ids[i], weight[i] = best, scores[best]
-			scores[best] = float32(math.Inf(-1))
+			i := min(j, 7)
+			for i > 0 && v > weight[i-1] {
+				ids[i], weight[i] = ids[i-1], weight[i-1]
+				i--
+			}
+			ids[i], weight[i] = j, v
 		}
 		softmax(weight)
 	}
 	if !s.SplitMoE {
-		y := make(vector, len(x))
+		y := batchBuffer(&s.deltaBuf, len(x))
 		if s.err == nil {
-			s.err = s.gpu.Experts(s.expertWeights(p), ids, weight, x, y)
+			w := s.expertWeights(p)
+			w.Next = next
+			s.err = s.gpu.Experts(w, ids, weight, x, y)
 		}
 		return y
 	}
@@ -379,23 +457,58 @@ func (s *session) trunk(ids ...int) vector {
 			copy(res[t*wide+i*width:], emb)
 		}
 	}
+	var state *compute.ResidualBatch
+	// PLE 需要读写完整残差，完成后让剩余 39 层连续使用设备上的副本。
+	update := func(y, inject vector, final bool) {
+		if state == nil {
+			combine(res, y, inject)
+			return
+		}
+		if final {
+			combine(res[len(res)-wide:], y[len(y)-width:], inject[len(inject)-streams:])
+			return
+		}
+		for i, g := range inject {
+			inject[i] = 2 * sigmoid(g/streams)
+		}
+		state.Initial = nil
+		state.Delta, state.Scale = y, inject
+	}
 	for i := range layers {
 		p := fmt.Sprintf("blk.%d.", i)
 		if i == 1 {
-			for t, id := range ids {
-				s.ple(id, res[t*wide:(t+1)*wide])
+			if len(ids) <= 8 {
+				for j := range ids {
+					s.ple(ids[j:j+1], res[j*wide:(j+1)*wide])
+				}
+			} else {
+				s.ple(ids, res)
+			}
+			if len(ids) > 8 && !s.SplitMix {
+				state = &compute.ResidualBatch{Initial: res, Delta: make(vector, len(ids)*width), Scale: make(vector, len(ids)*streams)}
 			}
 		}
-		x, inject := s.mix(p+"hc_attn", res)
+		x, inject, _ := s.mixRoute(p+"hc_attn", res, compute.PackedMatrix{}, state)
 		var y vector
 		if i%4 == 3 {
 			y = s.attention(p, &s.blocks[i], x)
 		} else {
-			y = s.recurrent(i-i/4, p, &s.blocks[i], x)
+			y = s.recurrent(i-i/4, p, &s.blocks[i], x, state)
 		}
-		combine(res, y, inject)
-		x, inject = s.mix(p+"hc_ffn", res)
-		combine(res, s.moe(p, x), inject)
+		update(y, inject, false)
+		if state != nil && i == layers-1 {
+			state.Last = res[len(res)-wide:]
+		}
+		var router compute.PackedMatrix
+		if !s.SplitRouter && !s.SplitMix && !s.SplitMoE {
+			router = s.matrix(p + "ffn_gate_inp")
+		}
+		x, inject, scores := s.mixRoute(p+"hc_ffn", res, router, state)
+		next := state
+		if i == layers-1 {
+			next = nil
+		}
+		update(s.moe(p, x, scores, next), inject, i == layers-1)
 		if s.err != nil {
 			return nil
 		}

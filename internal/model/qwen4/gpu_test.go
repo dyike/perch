@@ -25,6 +25,22 @@ func TestPackedRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Close()
+	// 用第一层实际权重验证整层预载，不要求测试机再腾出整个模型的空间。
+	weights := m.RoutedMatrices()
+	var total int
+	for _, w := range weights {
+		total += len(w.Data)
+	}
+	if len(weights) != 120 || total != 20400<<20 {
+		t.Fatalf("unexpected expert footprint %d matrices, %d bytes", len(weights), total)
+	}
+	budget, eager, err := p.PrepareExperts(weights[:3], 256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !eager || p.DeviceExpertBytes() != budget {
+		t.Fatalf("first layer preload: eager=%t bytes=%d/%d", eager, p.DeviceExpertBytes(), budget)
+	}
 	// Q8_0 的单块只有 32 列，不能传给假设整 256 列的专用内核。
 	block := make([]byte, 34)
 	block[0], block[1], block[2] = 0, 0x3c, 3 // FP16 缩放为 1，首个权重为 3。
@@ -55,6 +71,9 @@ func TestPackedRows(t *testing.T) {
 		got := make(vector, w.rows*max(1, len(ex)))
 		if err := p.Mul(w.data, w.kind, w.cols, w.rows, ex, x, got); err != nil {
 			t.Fatal(err)
+		}
+		if len(ex) > 0 && name[:6] == "blk.0." && p.Uploaded != 0 {
+			t.Fatalf("preloaded matrix uploaded again: %s", name)
 		}
 		generic := make(vector, len(got))
 		p.Generic = true
@@ -148,7 +167,7 @@ func TestGPUDecode(t *testing.T) {
 					for j := range x {
 						x[j] = float32((j+pos)%23-11) / 16
 					}
-					results = append(results, s.recurrent(layer, prefix, &history, x))
+					results = append(results, s.recurrent(layer, prefix, &history, x, nil))
 					if s.err != nil {
 						t.Fatal(s.err)
 					}
@@ -318,13 +337,14 @@ func TestMultiTokenPrefill(t *testing.T) {
 	}
 
 	// 直接比较全部 2048 个分量，避免只看选词掩盖状态偏差。
-	ids := slices.Repeat(prefix, 3)
-	for _, n := range []int{3, 8, 9, 17} {
+	ids := slices.Repeat(prefix, 17)
+	for _, n := range []int{3, 8, 9, 17, 65, 129} {
 		if err := p.SetMapped(n != 3); err != nil {
 			t.Fatal(err)
 		}
 		run := func(serial bool) vector {
 			m.SerialPrefill = serial
+			m.SplitRouter = serial
 			s := m.newSession()
 			last := s.prefill(ids[:n])
 			if s.err != nil {
@@ -358,6 +378,7 @@ func TestMultiTokenPrefill(t *testing.T) {
 			p.Graphs = false
 		}
 		if n == 8 {
+			p.ParallelCopies = true
 			if err := p.SetMappedExperts(true); err != nil {
 				t.Fatal(err)
 			}
@@ -367,6 +388,267 @@ func TestMultiTokenPrefill(t *testing.T) {
 			if err := p.SetMappedExperts(false); err != nil {
 				t.Fatal(err)
 			}
+		}
+	}
+}
+
+// 同一矩阵的前三个专家分别走常驻池、文件注册和临时上传，第四项重复第二个专家。
+func TestRegisteredExpertBudget(t *testing.T) {
+	dir := os.Getenv("PERCH_QWEN4_DIR")
+	if dir == "" {
+		t.Skip("set PERCH_QWEN4_DIR for real checkpoint tests")
+	}
+	m, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	w := m.tensors["blk.0.ffn_gate_exps.weight"]
+	size := uintptr(w.stride * w.rows)
+	ids := []int{0, 1, 2, 1}
+	x := make(vector, w.cols)
+	for i := range x {
+		x[i] = float32(i%31-15) / 8
+	}
+	// 相同地址重新注册，检查 Close 已释放第一轮的注册。
+	for range 2 {
+		p, err := hip.OpenPacked("../../../build/quant.hsaco")
+		if err != nil {
+			t.Fatal(err)
+		}
+		func() {
+			defer func() {
+				if err := p.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}()
+			if err := p.SetMapped(true); err != nil {
+				t.Fatal(err)
+			}
+			project := func() vector {
+				y := make(vector, len(ids)*w.rows)
+				if err := p.Mul(w.data, w.kind, w.cols, w.rows, ids, x, y); err != nil {
+					t.Fatal(err)
+				}
+				return y
+			}
+			want := project()
+			if err := p.CacheExperts(size); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.RegisterExperts(size); err != nil {
+				t.Fatal(err)
+			}
+			if p.RegisterExperts(size) == nil {
+				t.Fatal("accepted second registration budget")
+			}
+			start := p.Uploaded
+			for range 2 {
+				if !slices.Equal(want, project()) {
+					t.Fatal("registered expert output changed")
+				}
+			}
+			if p.RegisteredBytes() != size || p.Uploaded-start != uint64(3*size) || p.Hits != 4 {
+				t.Fatalf("registered=%d copied=%d hits=%d size=%d", p.RegisteredBytes(), p.Uploaded-start, p.Hits, size)
+			}
+		}()
+	}
+}
+
+// 比较完整词表的分数，防止只看最终文本掩盖混合精度偏差。
+func TestWidePrefillScores(t *testing.T) {
+	dir := os.Getenv("PERCH_QWEN4_DIR")
+	if dir == "" {
+		t.Skip("set PERCH_QWEN4_DIR for real checkpoint tests")
+	}
+	m, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	p, err := hip.OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := p.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if err := p.SetMapped(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Prepare(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.RegisterExperts(6144 << 20); err != nil {
+		t.Fatal(err)
+	}
+	river := "When the sun came up over the hills we could see the river from our house and the old bridge that led to the town on the other side of the water"
+	bridge := river + ". We had made plans to cross the bridge before the first train came in but a man with a red hat was standing in the middle of the road and he"
+	for _, text := range []string{river, bridge, "请用简单的语言解释大模型推理中的预填充和解码有什么区别。", "请用简单的语言解释大模型推理中的预填充和解码有什么区别。请举一个具体的例子。", bridge + " " + river} {
+		ids, err := m.Encode(text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		scores := func(fast bool) vector {
+			p.WMMA = fast
+			p.DotExperts = fast
+			s := m.newSession()
+			h := s.prefill(ids)
+			if s.err != nil {
+				t.Fatal(s.err)
+			}
+			v := s.mat("output", h)
+			if s.err != nil {
+				t.Fatal(s.err)
+			}
+			return v
+		}
+		ref, got := scores(false), scores(true)
+		a, err := bestToken(ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := bestToken(got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cos := float64(dot(ref, got)) / math.Sqrt(float64(dot(ref, ref))*float64(dot(got, got)))
+		t.Logf("input=%d reference=%d mixed=%d cosine=%.7f", len(ids), a, b, cos)
+		if a != b {
+			t.Errorf("top token changed %d -> %d", a, b)
+		}
+		if !(cos > 0.98) {
+			t.Errorf("low logit similarity %.6f", cos)
+		}
+	}
+}
+
+// 用恰好落在 int8 网格上的输入隔离位拆解错误，再单独测普通输入的量化误差。
+func TestExpertDot(t *testing.T) {
+	dir := os.Getenv("PERCH_QWEN4_DIR")
+	if dir == "" {
+		t.Skip("set PERCH_QWEN4_DIR for real checkpoint tests")
+	}
+	m, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	p, err := hip.OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if err := p.SetMapped(true); err != nil {
+		t.Fatal(err)
+	}
+	ids := make([]int, 17*8)
+	for i := range ids {
+		ids[i] = i % 33
+	}
+	ids[0] = 255
+	for _, name := range []string{"blk.0.ffn_gate_exps", "blk.0.ffn_down_exps", "blk.30.ffn_down_exps"} {
+		w := m.matrix(name)
+		count := len(ids)
+		if w.Cols == 2048 {
+			count /= 8
+		}
+		x := make(vector, w.Cols*count)
+		ref, got := make(vector, len(ids)*w.Rows), make(vector, len(ids)*w.Rows)
+		for _, exact := range []bool{true, false} {
+			for i := range x {
+				x[i] = float32((i*73)%251-125) / 128
+				if exact && i%16 == 0 {
+					x[i] = 127.0 / 128
+				}
+			}
+			clear(x[:16])
+			for _, fast := range []bool{false, true} {
+				p.DotExperts = fast
+				y := ref
+				if fast {
+					y = got
+				}
+				if err := p.Mul(w.Data, w.Kind, w.Cols, w.Rows, ids, x, y); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var diff, energy float64
+			for i, v := range got {
+				d := float64(v - ref[i])
+				diff += d * d
+				energy += float64(ref[i]) * float64(ref[i])
+			}
+			rel := math.Sqrt(diff / energy)
+			t.Logf("%s exact=%t relative error %.8g", name, exact, rel)
+			if !(rel < 0.01) || (exact && rel > 1e-5) {
+				t.Fatal("expert dot error")
+			}
+		}
+	}
+}
+
+// 先用主机旋转作参照，再验证设备路径的历史前缀、新增 K/V 和输出。
+func TestAttentionWithPast(t *testing.T) {
+	dir := os.Getenv("PERCH_QWEN4_DIR")
+	if dir == "" {
+		t.Skip("set PERCH_QWEN4_DIR for real checkpoint tests")
+	}
+	m, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	p, err := hip.OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	p.WMMA = true
+	if err := m.Prepare(p); err != nil {
+		t.Fatal(err)
+	}
+	const prefix = "blk.3."
+	const n, past = 17, 5
+	for _, mapped := range []bool{false, true} {
+		if err := p.SetMapped(mapped); err != nil {
+			t.Fatal(err)
+		}
+		s := m.newSession()
+		s.pos = past
+		x := make(vector, n*width)
+		for i := range x {
+			x[i] = float32(i%97-48) / 64
+		}
+		q, k, v := s.mat(prefix+"attn_q", x), s.mat(prefix+"attn_k", x), s.mat(prefix+"attn_v", x)
+		if s.err != nil {
+			t.Fatal(s.err)
+		}
+		qw, kw := s.values(prefix+"attn_q_norm"), s.values(prefix+"attn_k_norm")
+		for i := 0; i < len(q); i += 512 {
+			rotate(q[i:i+256], qw, past+i/8192)
+		}
+		for i := 0; i < len(k); i += 256 {
+			rotate(k[i:i+256], kw, past+i/512)
+		}
+		var b state
+		b.k, b.v = make(vector, past*512), make(vector, past*512)
+		for i := range b.k {
+			b.k[i], b.v[i] = float32(i%3), float32(i%7)
+		}
+		keys, values := slices.Concat(b.k, k), slices.Concat(b.v, v)
+		want := make(vector, len(x))
+		if used, err := p.PrefillAttention(s.matrix(prefix+"attn_output"), q, keys, values, want); err != nil || !used {
+			t.Fatalf("reference attention: %v", err)
+		}
+		got := s.attention(prefix, &b, x)
+		if s.err != nil {
+			t.Fatal(s.err)
+		}
+		if !slices.Equal(keys, b.k) || !slices.Equal(values, b.v) || !slices.Equal(want, got) {
+			t.Fatalf("mapped=%t attention or history mismatch", mapped)
 		}
 	}
 }

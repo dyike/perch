@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# 固定输入，只取首个 ID。每种算法单独建缓存，预热一次后统计中位数。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"}
+mkdir -p build/bench
+out=$(mktemp -d "build/bench/prefill-$(date +%Y%m%d-%H%M%S)-XXXXXX")
+printf 'Results: %s\n' "$out"
+./scripts/build-quant
+./scripts/hip-go build -o "$out/qwen4bench" ./cmd/qwen4bench
+root=${ROCM_PATH:-/opt/rocm}
+if [[ $root == /opt/rocm && ! -f $root/lib/librocblas.so ]]; then
+    root=$HOME/.cache/perch/hip/opt/rocm
+fi
+export LD_LIBRARY_PATH="$root/lib:$root/lib/llvm/lib:/opt/rocm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+river='When the sun came up over the hills we could see the river from our house and the old bridge that led to the town on the other side of the water'
+bridge="$river. We had made plans to cross the bridge before the first train came in but a man with a red hat was standing in the middle of the road and he"
+modes=mixed
+if [[ ${GUFO:-false} == true ]]; then modes="batch8 wide mixed"; fi
+prompts=("$river" "$bridge" "$bridge $bridge")
+if (($#)); then prompts=("$@"); fi
+{
+    date -Iseconds
+    sha256sum build/quant.hsaco "$out/qwen4bench"
+    for i in "${!prompts[@]}"; do
+        gufo=${GUFO:-false}
+        for mode in ${MODES:-$modes}; do
+            batch=${BATCH:-128} mixed=false
+            case "$mode" in
+              batch8) batch=8 ;;
+              wide) ;;
+              mixed) mixed=true ;;
+              *) echo "Unknown mode: $mode" >&2; exit 1 ;;
+            esac
+            file="$out/$i-$mode.csv"
+            "$out/qwen4bench" -dir "$PERCH_QWEN4_DIR" -prompt "${prompts[i]}" \
+                -cache-mib "${CACHE_MIB:--1}" -register-mib "${REGISTER_MIB:-0}" -resident-only -tokens "${TOKENS:-1}" \
+                -dot-experts="${DOT_EXPERTS:-true}" -prefill-batch "$batch" -wmma="$mixed" -runs "${RUNS:-5}" -gufo="$gufo" -csv "$file" || exit $?
+            gufo=false # 每个输入只请求一次 Gufo 对照组。
+            if [[ ! -f $out/medians.csv ]]; then
+                { printf 'case,mode,'; head -1 "$file"; } > "$out/medians.csv"
+            fi
+            grep ',median,' "$file" | sed "s/^/$i,$mode,/" >> "$out/medians.csv" || exit 1
+        done
+    done
+} 2>&1 | tee "$out/run.log"
+if [[ ${REQUIRE_EAGER:-false} == true ]]; then
+    if ! grep -q 'eager=true' "$out/run.log" || grep -q 'eager=false' "$out/run.log"; then
+        echo "Expected all routed experts to be preloaded. Check $out/run.log" >&2
+        exit 1
+    fi
+fi
+
+# 仅固定提示、单次预测且不重跑 Gufo 时，引用相同输入的历史服务数据。
+if (( $# == 0 )) && [[ ${TOKENS:-1} == 1 && ${GUFO:-false} == false ]]; then
+    awk -F, '
+      NR==FNR { if ($3=="Gufo" && $4=="median") baseline[$1,$5]=$7; next }
+      FNR==1 { print "mode,input_tokens,perch_ms,gufo_history_ms,ratio"; next }
+      $4=="median" && baseline[$1,$5]>0 {
+        printf "%s,%s,%.3f,%.3f,%.3f\n",$2,$5,$7,baseline[$1,$5],$7/baseline[$1,$5]
+      }
+    ' docs/learn_28.csv "$out/medians.csv" | tee "$out/vs-gufo-history.csv"
+fi
+if [[ ${PROFILE_DOT:-false} == true ]]; then
+    for i in "${!prompts[@]}"; do
+        PERCH_PROFILE_EXPERTS=dot ./scripts/profile-stages "${prompts[i]}" | tee "$out/$i-profile.log"
+    done
+    sed -n 's/^STAGE,//p' "$out/"*-profile.log | awk 'NR==1 || !/^path,/' >"$out/stages.csv"
+fi

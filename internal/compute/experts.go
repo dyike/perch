@@ -1,7 +1,7 @@
 package compute
 
 // MaxPrefillBatch 是当前 Qwen4 投影和专家工作区能容纳的最大连续位置数。
-const MaxPrefillBatch = 8
+const MaxPrefillBatch = 128
 
 // PackedMatrix 描述 GGUF 中按行存储的矩阵，Kind 是 GGUF 量化类型编号。
 type PackedMatrix struct {
@@ -15,10 +15,35 @@ type ExpertFFN struct{ Gate, Up, Down PackedMatrix }
 type ExpertWeights struct {
 	Routed, Shared ExpertFFN
 	SharedGate     PackedMatrix
+	Next           *ResidualBatch
 }
 
 // RecurrentWeights 是 DeltaNet 输入输出投影、四点卷积和归一化所需权重。
 type RecurrentWeights struct {
 	QKV, Out   PackedMatrix
 	Conv, Norm []byte
+	Next       *ResidualBatch
 }
+
+// ResidualBatch 由首层传入初值，后续子层只传增量和四路系数。
+// 最后一次写回仅需最后一个位置的残差。
+type ResidualBatch struct {
+	Initial, Delta, Scale, Norm, Last []float32
+	// 后端可将增量留在工作区，紧接着的 MixStreams 消费后重置。
+	Source DeltaSource
+}
+
+// AttentionBatch 的 K、V 包含历史前缀，并给这批新位置预留了尾部。
+type AttentionBatch struct {
+	Query, Key, Value, Output PackedMatrix
+	QNorm, KNorm, Angles      []float32
+	K, V                      []float32
+}
+
+type DeltaSource uint8
+
+const (
+	HostDelta DeltaSource = iota
+	RecurrentDelta
+	ExpertDelta
+)

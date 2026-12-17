@@ -697,6 +697,13 @@ entry:
   %o1 = mul i32 %k1, %pitch
   %o2 = mul i32 %k2, %pitch
   %o3 = mul i32 %k3, %pitch
+  call void @dot4rows(ptr addrspace(1) %base, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %cols, i32 %kind, i32 %lane, i32 %n, i32 %t0, i32 %t1, i32 %t2, i32 %t3, i32 %o0, i32 %o1, i32 %o2, i32 %o3)
+  ret void
+}
+
+; Dense and routed projections use the same FP32 order for every output.
+define internal void @dot4rows(ptr addrspace(1) %base, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %cols, i32 %kind, i32 %lane, i32 %n, i32 %t0, i32 %t1, i32 %t2, i32 %t3, i32 %o0, i32 %o1, i32 %o2, i32 %o3) alwaysinline {
+entry:
   %groups = lshr i32 %cols, 5
   br label %loop
 loop:
@@ -735,5 +742,71 @@ define amdgpu_kernel void @mm_f32(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr 
 
 define amdgpu_kernel void @mm_bf16(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
   call void @gemm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 30, i32 %rows, i32 %pitch, i32 %n)
+  ret void
+}
+
+; Each descriptor holds a weight address and four original route slots.
+; Gate/up read slot/8, down reads slot. Stores always use the original slot.
+define internal void @routed(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %kind, i32 %rows, i32 %shift, i32 %n) alwaysinline {
+entry:
+  %r = call i32 @llvm.amdgcn.workgroup.id.x()
+  %tile = call i32 @llvm.amdgcn.workgroup.id.y()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %desc = getelementptr <2 x i64>, ptr addrspace(1) %table, i32 %tile
+  %w = load ptr addrspace(1), ptr addrspace(1) %desc
+  %offset = mul i32 %r, %stride
+  %base = getelementptr i8, ptr addrspace(1) %w, i32 %offset
+  %pp = getelementptr i64, ptr addrspace(1) %desc, i32 1
+  %slots = load <4 x i16>, ptr addrspace(1) %pp
+  %u0 = extractelement <4 x i16> %slots, i32 0
+  %t0 = zext i16 %u0 to i32
+  %k0 = call i32 @llvm.umin.i32(i32 %t0, i32 %t0)
+  %u1 = extractelement <4 x i16> %slots, i32 1
+  %t1 = zext i16 %u1 to i32
+  %k1 = call i32 @llvm.umin.i32(i32 %t1, i32 %t0)
+  %u2 = extractelement <4 x i16> %slots, i32 2
+  %t2 = zext i16 %u2 to i32
+  %k2 = call i32 @llvm.umin.i32(i32 %t2, i32 %t0)
+  %u3 = extractelement <4 x i16> %slots, i32 3
+  %t3 = zext i16 %u3 to i32
+  %k3 = call i32 @llvm.umin.i32(i32 %t3, i32 %t0)
+  %s0 = lshr i32 %k0, %shift
+  %o0 = mul i32 %s0, %cols
+  %s1 = lshr i32 %k1, %shift
+  %o1 = mul i32 %s1, %cols
+  %s2 = lshr i32 %k2, %shift
+  %o2 = mul i32 %s2, %cols
+  %s3 = lshr i32 %k3, %shift
+  %o3 = mul i32 %s3, %cols
+  %single = icmp uge i32 %t1, %n
+  br i1 %single, label %one, label %many
+one:
+  %i = phi i32 [0,%entry],[%next,%one]
+  %acc = phi float [0.0,%entry],[%sum,%one]
+  %sum = call float @group(ptr addrspace(1) %base, ptr addrspace(1) %x, i32 %o0, i32 %lane, i32 %kind, i32 %i, float %acc)
+  %next = add i32 %i, 1
+  %end = shl i32 %next, 5
+  %more = icmp ult i32 %end, %cols
+  br i1 %more, label %one, label %save, !llvm.loop !0
+save:
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %t0, i32 %n, i32 %lane, float %sum)
+  ret void
+many:
+  call void @dot4rows(ptr addrspace(1) %base, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %cols, i32 %kind, i32 %lane, i32 %n, i32 %t0, i32 %t1, i32 %t2, i32 %t3, i32 %o0, i32 %o1, i32 %o2, i32 %o3)
+  ret void
+}
+
+define amdgpu_kernel void @route_12(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %shift, i32 %n) #0 {
+  call void @routed(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 12, i32 %rows, i32 %shift, i32 %n)
+  ret void
+}
+
+define amdgpu_kernel void @route_13(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %shift, i32 %n) #0 {
+  call void @routed(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 13, i32 %rows, i32 %shift, i32 %n)
+  ret void
+}
+
+define amdgpu_kernel void @route_14(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %shift, i32 %n) #0 {
+  call void @routed(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 14, i32 %rows, i32 %shift, i32 %n)
   ret void
 }

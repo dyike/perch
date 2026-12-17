@@ -1,0 +1,164 @@
+; Online causal attention. Each wave owns one (position, query head).
+; Keep eight value channels per lane. No attention matrix is materialized.
+declare float @llvm.maxnum.f32(float, float)
+declare float @llvm.vector.reduce.fadd.v8f32(float, <8 x float>)
+declare <8 x float> @llvm.exp2.v8f32(<8 x float>)
+
+define internal <8 x float> @broadcast8(float %v) alwaysinline {
+  %x = insertelement <8 x float> poison, float %v, i32 0
+  %y = shufflevector <8 x float> %x, <8 x float> poison, <8 x i32> zeroinitializer
+  ret <8 x float> %y
+}
+
+define amdgpu_kernel void @causal_heads(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past) #0 {
+entry:
+  %r = call i32 @llvm.amdgcn.workgroup.id.x()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %t = lshr i32 %r, 4
+  %limit = add i32 %past, %t
+  %head = and i32 %r, 15
+  %kv = lshr i32 %head, 3
+  %base = shl i32 %kv, 5
+  %idx = add i32 %base, %lane
+  %qb = shl i32 %r, 6
+  %qi = add i32 %qb, %lane
+  %qp = getelementptr <8 x float>, ptr addrspace(1) %queries, i32 %qi
+  %gp = getelementptr <8 x float>, ptr addrspace(1) %qp, i32 32
+  %q = load <8 x float>, ptr addrspace(1) %qp, align 16
+  %gate = load <8 x float>, ptr addrspace(1) %gp, align 16
+  br label %step
+step:
+  %j = phi i32 [0,%entry],[%next,%step]
+  %peak = phi float [0xFFF0000000000000,%entry],[%high,%step]
+  %z = phi float [0.0,%entry],[%den,%step]
+  %acc = phi <8 x float> [zeroinitializer,%entry],[%sum,%step]
+  %offset = shl i32 %j, 6
+  %ki = add i32 %offset, %idx
+  %kp = getelementptr <8 x float>, ptr addrspace(1) %keys, i32 %ki
+  %vp = getelementptr <8 x float>, ptr addrspace(1) %values, i32 %ki
+  %k = load <8 x float>, ptr addrspace(1) %kp, align 16
+  %v = load <8 x float>, ptr addrspace(1) %vp, align 16
+  %products = fmul <8 x float> %q, %k
+  %part = call reassoc float @llvm.vector.reduce.fadd.v8f32(float 0.0, <8 x float> %products)
+  %s16 = call float @add_peer(float %part, i32 %lane, i32 16)
+  %s8 = call float @add_peer(float %s16, i32 %lane, i32 8)
+  %s4 = call float @add_peer(float %s8, i32 %lane, i32 4)
+  %s2 = call float @add_peer(float %s4, i32 %lane, i32 2)
+  %score = call float @add_peer(float %s2, i32 %lane, i32 1)
+  ; Scale by log2(e) / sqrt(256), keeping the running maximum in base 2.
+  %logit = fmul float %score, 0x3FB7154760000000
+  %high = call float @llvm.maxnum.f32(float %peak, float %logit)
+  %old = fsub float %peak, %high
+  %new = fsub float %logit, %high
+  %a = call float @llvm.exp2.f32(float %old)
+  %b = call float @llvm.exp2.f32(float %new)
+  %za = fmul contract float %z, %a
+  %den = fadd contract float %za, %b
+  %aa = call <8 x float> @broadcast8(float %a)
+  %bb = call <8 x float> @broadcast8(float %b)
+  %prev = fmul <8 x float> %acc, %aa
+  %term = fmul contract <8 x float> %v, %bb
+  %sum = fadd contract <8 x float> %prev, %term
+  %next = add i32 %j, 1
+  %more = icmp ult i32 %j, %limit
+  br i1 %more, label %step, label %write
+write:
+  %neg = fmul <8 x float> %gate, splat (float 0xBFF7154760000000)
+  %e = call <8 x float> @llvm.exp2.v8f32(<8 x float> %neg)
+  %div = fadd <8 x float> %e, splat (float 1.0)
+  %inv = fdiv float 1.0, %den
+  %norm = call <8 x float> @broadcast8(float %inv)
+  %y = fmul <8 x float> %sum, %norm
+  %result = fdiv <8 x float> %y, %div
+  %ob = shl i32 %r, 5
+  %oi = add i32 %ob, %lane
+  %dst = getelementptr <8 x float>, ptr addrspace(1) %out, i32 %oi
+  store <8 x float> %result, ptr addrspace(1) %dst, align 16
+  ret void
+}
+
+; One wave normalizes a 256-channel head. Only channels 0..63 rotate.
+; Query rows are interleaved with gate rows, keys are contiguous.
+define amdgpu_kernel void @rotate_heads(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %w, ptr addrspace(1) %angles) #0 {
+entry:
+  %h = call i32 @llvm.amdgcn.workgroup.id.x()
+  %t = call i32 @llvm.amdgcn.workgroup.id.y()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %isq = icmp ult i32 %h, 16
+  %base = select i1 %isq, ptr addrspace(1) %q, ptr addrspace(1) %k
+  %tq = shl i32 %t, 13
+  %tk = shl i32 %t, 9
+  %hq = shl i32 %h, 9
+  %hk0 = sub i32 %h, 16
+  %hk = shl i32 %hk0, 8
+  %qo = add i32 %tq, %hq
+  %ko = add i32 %tk, %hk
+  %offset = select i1 %isq, i32 %qo, i32 %ko
+  %idx = add i32 %offset, %lane
+  %v = getelementptr float, ptr addrspace(1) %base, i32 %idx
+  %wo = select i1 %isq, i32 0, i32 256
+  %wi = add i32 %wo, %lane
+  %wp = getelementptr float, ptr addrspace(1) %w, i32 %wi
+  br label %norm
+norm:
+  %i = phi i32 [0,%entry],[%next,%norm]
+  %acc = phi double [0.0,%entry],[%sum,%norm]
+  %xp = getelementptr float, ptr addrspace(1) %v, i32 %i
+  %x = load float, ptr addrspace(1) %xp
+  %f = fpext float %x to double
+  %sq = fmul double %f, %f
+  %sum = fadd double %acc, %sq
+  %next = add i32 %i, 32
+  %more = icmp ult i32 %next, 256
+  br i1 %more, label %norm, label %reduce, !llvm.loop !0
+reduce:
+  %s16 = call double @peer64(double %sum, i32 %lane, i32 16)
+  %s8 = call double @peer64(double %s16, i32 %lane, i32 8)
+  %s4 = call double @peer64(double %s8, i32 %lane, i32 4)
+  %s2 = call double @peer64(double %s4, i32 %lane, i32 2)
+  %s1 = call double @peer64(double %s2, i32 %lane, i32 1)
+  %s = fptrunc double %s1 to float
+  %avg = fmul float %s, 0.00390625
+  %eps = fadd float %avg, 0x3EB0C6F7A0000000
+  %wide = fpext float %eps to double
+  %root = call double @llvm.sqrt.f64(double %wide)
+  %inv = fdiv double 1.0, %root
+  %scale = fptrunc double %inv to float
+  %tb = shl i32 %t, 6
+  %ai = add i32 %tb, %lane
+  %sp = getelementptr float, ptr addrspace(1) %angles, i32 %ai
+  %cp = getelementptr float, ptr addrspace(1) %sp, i32 32
+  %sn = load float, ptr addrspace(1) %sp
+  %cs = load float, ptr addrspace(1) %cp
+  br label %pair
+pair:
+  %j = phi i32 [0,%reduce],[%inc,%pair]
+  %ap = getelementptr float, ptr addrspace(1) %v, i32 %j
+  %bp = getelementptr float, ptr addrspace(1) %ap, i32 32
+  %wa = getelementptr float, ptr addrspace(1) %wp, i32 %j
+  %wb = getelementptr float, ptr addrspace(1) %wa, i32 32
+  %a0 = load float, ptr addrspace(1) %ap
+  %b0 = load float, ptr addrspace(1) %bp
+  %aw = load float, ptr addrspace(1) %wa
+  %bw = load float, ptr addrspace(1) %wb
+  %ax = fmul float %a0, %scale
+  %bx = fmul float %b0, %scale
+  %a = fmul float %ax, %aw
+  %b = fmul float %bx, %bw
+  %ac = fmul float %a, %cs
+  %bc = fmul float %b, %cs
+  %as = fmul float %a, %sn
+  %bs = fmul float %b, %sn
+  %ra = fsub float %ac, %bs
+  %rb = fadd float %as, %bc
+  %first = icmp eq i32 %j, 0
+  %ao = select i1 %first, float %ra, float %a
+  %bo = select i1 %first, float %rb, float %b
+  store float %ao, ptr addrspace(1) %ap
+  store float %bo, ptr addrspace(1) %bp
+  %inc = add i32 %j, 64
+  %again = icmp ult i32 %inc, 256
+  br i1 %again, label %pair, label %done, !llvm.loop !0
+done:
+  ret void
+}
