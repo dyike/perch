@@ -122,7 +122,8 @@ func TestProfileStages(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	p.PairExperts = os.Getenv("PERCH_PAIR") == "1"
+	p.HalfDown = os.Getenv("PERCH_HALF_DOWN") == "1"
+	p.PairExperts = p.HalfDown || os.Getenv("PERCH_PAIR") == "1"
 	p.WMMA = os.Getenv("PERCH_WMMA") == "1"
 	n := 16
 	var ref []int
@@ -139,9 +140,12 @@ func TestProfileStages(t *testing.T) {
 			}
 			if p.PairExperts {
 				paths = []string{"pair"}
+				if p.HalfDown {
+					paths = []string{"half-down"}
+				}
 			}
 			p.DotExperts = true
-			fmt.Println("MOE,positions,run,gate_ms,up_ms,activation_ms,down_ms,shared_mix_ms,distinct_experts,slots,groups_per_projection,slots_in_experts_with_16_or_more,mmq_slots_all_projections,pair_slots,pair_padded")
+			fmt.Println("MOE,positions,run,gate_ms,up_ms,activation_ms,down_ms,shared_mix_ms,distinct_experts,slots,groups_per_projection,slots_in_experts_with_16_or_more,mmq_slots_all_projections,pair_slots,pair_padded,half_down_slots")
 		}
 		if mode == "tiles" {
 			paths = []string{"untiled", "tiled"}
@@ -232,7 +236,7 @@ func TestProfileStages(t *testing.T) {
 			}
 			if t := p.Projections; t != nil {
 				ms := func(d time.Duration) float64 { return float64(d) / 1e6 }
-				fmt.Printf("MOE,%d,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%d,%d,%d,%d,%d\n", len(ids), run, ms(t.Gate), ms(t.Up), ms(t.Activation), ms(t.Down), ms(t.Shared), t.Distinct, t.Slots, t.Groups, t.HotSlots, t.MMQSlots, t.PairSlots, t.PairPadded)
+				fmt.Printf("MOE,%d,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%d,%d,%d,%d,%d,%d\n", len(ids), run, ms(t.Gate), ms(t.Up), ms(t.Activation), ms(t.Down), ms(t.Shared), t.Distinct, t.Slots, t.Groups, t.HotSlots, t.MMQSlots, t.PairSlots, t.PairPadded, t.HalfSlots)
 				p.Projections = nil
 			}
 			p.Timing = nil

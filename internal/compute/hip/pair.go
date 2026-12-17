@@ -11,9 +11,9 @@ import (
 )
 
 const pairRows = 32
-const pairWords = 2 + pairRows/4
+const pairWords = 3 + pairRows/4
 
-// 每块保存两个权重地址和最多 32 个原始槽号。尾块的 0xffff 不写回。
+// 每块依次保存 Gate 和 Up 地址、32 个原始槽号、Down 地址。尾块的 0xffff 不写回。
 // 每个专家最多浪费 31 个表项。最多 312 块，仍能放进一张地址表。
 func pairTable(ids []int, gate, up, size uintptr, table []uintptr) (int, error) {
 	var heads [256]uint16
@@ -30,7 +30,7 @@ func pairTable(ids []int, gate, up, size uintptr, table []uintptr) (int, error) 
 		for head != 0 {
 			tile := table[words : words+pairWords]
 			tile[0], tile[1] = gate+uintptr(e)*size, up+uintptr(e)*size
-			for j := 2; j < pairWords; j++ {
+			for j := 2; j < pairWords-1; j++ {
 				word := ^uintptr(0)
 				for shift := 0; shift < 64 && head != 0; shift += 16 {
 					slot := head - 1
@@ -45,8 +45,13 @@ func pairTable(ids []int, gate, up, size uintptr, table []uintptr) (int, error) 
 	return words, nil
 }
 
+type downPlan struct {
+	table, kernel uintptr
+	tiles         uint32
+}
+
 // 只在完整预载时使用连续的设备地址。未命中时由原路径负责上传。
-func (p *Packed) pairedGate(f compute.ExpertFFN, ids []int, x, dst uintptr) (bool, error) {
+func (p *Packed) pairedGate(f compute.ExpertFFN, ids []int, x, dst uintptr, plan *downPlan) (bool, error) {
 	g, u := f.Gate, f.Up
 	if g.Cols != 2048 || g.Rows != 512 || u.Cols != g.Cols || u.Rows != g.Rows || g.Kind != u.Kind || (g.Kind != 12 && g.Kind != 13) {
 		return false, nil
@@ -65,10 +70,27 @@ func (p *Packed) pairedGate(f compute.ExpertFFN, ids []int, x, dst uintptr) (boo
 	if err != nil {
 		return false, err
 	}
+	kernel := p.pairKernel[g.Kind-12]
+	if d := f.Down; p.HalfDown && dotDownShape(d) {
+		stride := uintptr(2048 * 2 * (176 + 34*(d.Kind-13)))
+		if uintptr(len(d.Data)) == 256*stride {
+			down := p.resident.whole[&d.Data[0]]
+			if down.end-down.next == 256*stride {
+				for i := 0; i < words; i += pairWords {
+					e := (table[i] - a.next) / size
+					table[i+pairWords-1] = down.next + e*stride
+				}
+				kernel = p.pairHalf[g.Kind-12]
+				plan.kernel = p.downHalf[d.Kind-13]
+				plan.tiles = uint32(words / pairWords)
+			}
+		}
+	}
 	addr, err := p.expertTable(table[:words])
 	if err != nil {
 		return false, err
 	}
+	plan.table = addr
 	// 借用路由专家的量化区。融合完成后，Down 才会复用这块内存。
 	half := p.history + 30*historyBytes
 	pack := [2]unsafe.Pointer{unsafe.Pointer(&x), unsafe.Pointer(&half)}
@@ -78,7 +100,7 @@ func (p *Packed) pairedGate(f compute.ExpertFFN, ids []int, x, dst uintptr) (boo
 		return false, err
 	}
 	args := [3]unsafe.Pointer{unsafe.Pointer(&addr), unsafe.Pointer(&half), unsafe.Pointer(&dst)}
-	status = p.launch(p.pairKernel[g.Kind-12], 64, uint32(words/pairWords), 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+	status = p.launch(kernel, 64, uint32(words/pairWords), 1, 32, 1, 1, 0, p.stream, &args[0], 0)
 	runtime.KeepAlive(args)
 	if err := p.check("paired gate/up", status); err != nil {
 		return false, err
@@ -96,4 +118,20 @@ func (p *Packed) pairedGate(f compute.ExpertFFN, ids []int, x, dst uintptr) (boo
 	p.Hits += uint64(2 * len(ids))
 	p.Requests += uint64(2 * len(ids))
 	return true, nil
+}
+
+// 与 Gate/Up 同一条流、同一张表。按原始槽号写回，后续加权顺序保持不变。
+func (p *Packed) projectHalf(plan downPlan, x, y uintptr, slots int) error {
+	args := [3]unsafe.Pointer{unsafe.Pointer(&plan.table), unsafe.Pointer(&x), unsafe.Pointer(&y)}
+	status := p.launch(plan.kernel, 128, plan.tiles, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+	runtime.KeepAlive(args)
+	if err := p.check("FP16 expert down", status); err != nil {
+		return err
+	}
+	p.Hits += uint64(slots)
+	p.Requests += uint64(slots)
+	if p.Projections != nil {
+		p.Projections.HalfSlots += slots
+	}
+	return nil
 }

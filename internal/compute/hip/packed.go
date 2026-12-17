@@ -16,6 +16,7 @@ import (
 
 // ProjectionTiming 强制在每个投影后同步，只在拆分耗时时启用。
 type ProjectionTiming struct {
+	HalfSlots                          int // 直接消费半精度激活的 Down 路由槽数。
 	PairSlots, PairPadded              int // 融合路径的有效槽数和补齐后的总数。
 	MMQSlots                           int // 三次投影中交给整数矩阵指令的槽数之和。
 	Gate, Up, Activation, Down, Shared time.Duration
@@ -49,6 +50,8 @@ type Packed struct {
 	SerialExperts            bool // 对照测试时顺序执行共享专家和路由专家。
 	deltaGates               uintptr
 	PairExperts              bool // 试验半精度 Gate、Up 和 SwiGLU 融合。
+	HalfDown                 bool // 融合激活直接写半精度，交给矩阵指令处理 Down。
+	pairHalf, downHalf       [2]uintptr
 	pairInput                uintptr
 	pairKernel               [2]uintptr
 	packX8, packSwiGLU       uintptr
@@ -79,6 +82,7 @@ type Packed struct {
 	residualNorm, addDelta   uintptr
 	activateHC, mixHC        uintptr
 	swiglu, mix              uintptr
+	delta8                   uintptr
 	delta, state, table      uintptr
 	resident                 residency
 	pool, used, capacity     uintptr
@@ -138,6 +142,7 @@ func OpenPacked(path string) (*Packed, error) {
 	}
 	for name, fn := range map[string]*uintptr{
 		"ple_gate": &p.pleGate, "ple_conv": &p.pleConv,
+		"pair_half_12": &p.pairHalf[0], "pair_half_13": &p.pairHalf[1], "down_13": &p.downHalf[0], "down_14": &p.downHalf[1],
 		"pair_input": &p.pairInput, "pair_12": &p.pairKernel[0], "pair_13": &p.pairKernel[1],
 		"mmq_12": &p.mmq[12], "mmq_13": &p.mmq[13],
 		"router_block": &p.routerBlock, "route_top8": &p.routeTop8, "pack_x8": &p.packX8, "pack_swiglu": &p.packSwiGLU, "dot_13_down": &p.dotDown, "dot_12": &p.dotRoute[12], "dot_13": &p.dotRoute[13], "dot_14": &p.dotRoute[14],
@@ -150,7 +155,7 @@ func OpenPacked(path string) (*Packed, error) {
 		"mv_f32": &p.special[0],
 		"mv_q8":  &p.special[8], "mv_q4k": &p.special[12],
 		"mv_q5k": &p.special[13], "mv_q6k": &p.special[14],
-		"packed_mv": &p.fn, "delta": &p.delta,
+		"packed_mv": &p.fn, "delta": &p.delta, "delta8": &p.delta8,
 		"swiglu": &p.swiglu, "mix_experts": &p.mix,
 	} {
 		if err := p.check("hipModuleGetFunction "+name, getFunction(fn, p.mod, name)); err != nil {
@@ -434,13 +439,21 @@ func (p *Packed) Delta(layer int, reset bool, input, output []float32) error {
 }
 
 func (p *Packed) runDelta(layer int, reset bool, x, y, params uintptr, tokens uint32) error {
+	// 预填充时每八个线程处理一行，单步解码沿用 32 线程版本。
+	if tokens > 8 {
+		return p.launchDelta(p.delta8, 1024, layer, reset, x, y, params, tokens)
+	}
+	return p.launchDelta(p.delta, 4096, layer, reset, x, y, params, tokens)
+}
+
+func (p *Packed) launchDelta(fn uintptr, waves uint32, layer int, reset bool, x, y, params uintptr, tokens uint32) error {
 	state := p.state + uintptr(layer)*stateBytes
 	var clearState uint32
 	if reset {
 		clearState = 1
 	}
 	args := [6]unsafe.Pointer{unsafe.Pointer(&state), unsafe.Pointer(&x), unsafe.Pointer(&y), unsafe.Pointer(&clearState), unsafe.Pointer(&params), unsafe.Pointer(&tokens)}
-	status := p.launch(p.delta, 4096, 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+	status := p.launch(fn, waves, 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
 	runtime.KeepAlive(args)
 	if err := p.check("delta", status); err != nil {
 		return err
@@ -523,16 +536,17 @@ func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []flo
 			p.Projections.Slots += len(ids)
 			start = time.Now()
 		}
+		var plan downPlan
 		fused := false
-		if p.PairExperts && len(ids) >= 8*9 && !p.Generic && p.WMMA && p.DotExperts {
+		if (p.PairExperts || p.HalfDown) && len(ids) >= 8*9 && !p.Generic && p.WMMA && p.DotExperts {
 			var err error
-			fused, err = p.pairedGate(f, ids, p.x, gate)
+			fused, err = p.pairedGate(f, ids, p.x, gate, &plan)
 			if err != nil {
 				return err
 			}
 		}
 		if fused {
-			// 融合耗时记入 Gate，Down 仍按原来格式量化输入。
+			// 融合耗时记入 Gate。
 			if measure {
 				if err := p.markProjection(&p.Projections.Gate, start); err != nil {
 					return err
@@ -579,7 +593,11 @@ func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []flo
 				start = time.Now()
 			}
 		}
-		if err := proj(f.Down, gate, out, n, width*batch); err != nil {
+		if plan.kernel != 0 {
+			if err := p.projectHalf(plan, gate, out, len(ids)); err != nil {
+				return err
+			}
+		} else if err := proj(f.Down, gate, out, n, width*batch); err != nil {
 			return err
 		}
 		if measure {

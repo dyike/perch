@@ -17,7 +17,7 @@ export PERCH_QWEN4_DIR
 printf 'baseline=%s\nworking_tree=%s\n' "$commit" "$(git rev-parse HEAD)" >"$out/revisions"
 git status --short >>"$out/revisions"
 source scripts/prefill-prompts
-(cd "$old" && PERCH_PAIR=${BASE_PAIR:-0} PERCH_MMQ=${BASE_MMQ:-0} BATCH=${BASE_BATCH:-0} PROFILE_MOE=${PROFILE_BASELINE:-false} ./scripts/bench-prefill "${prompts[@]}") | tee "$out/baseline.log"
+(cd "$old" && PERCH_HALF_DOWN=${BASE_HALF_DOWN:-0} PERCH_PAIR=${BASE_PAIR:-0} PERCH_MMQ=${BASE_MMQ:-0} BATCH=${BASE_BATCH:-0} PROFILE_MOE=${PROFILE_BASELINE:-false} ./scripts/bench-prefill "${prompts[@]}") | tee "$out/baseline.log"
 PROFILE_MOE=${PROFILE_MOE:-true} ./scripts/bench-prefill | tee "$out/current.log"
 base="$old/$(awk '/^Results:/ {print $2;exit}' "$out/baseline.log")"
 current=$(awk '/^Results:/ {print $2;exit}' "$out/current.log")

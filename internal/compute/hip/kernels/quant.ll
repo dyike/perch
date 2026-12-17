@@ -547,7 +547,7 @@ step:
   store float %out, ptr addrspace(1) %xp
   %next = add i32 %t, 1
   %more = icmp ult i32 %next, %tokens
-  br i1 %more, label %step, label %finish
+  br i1 %more, label %step, label %finish, !llvm.loop !0
 finish:
   store float %u1, ptr addrspace(1) %h0
   store float %u2, ptr addrspace(1) %h1

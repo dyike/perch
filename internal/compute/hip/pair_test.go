@@ -73,21 +73,26 @@ func TestPairKernel(t *testing.T) {
 			for i := 2; i < 18; i++ {
 				ids[i*8+1] = 9
 			}
-			block := map[int]int{12: 144, 13: 176}[kind]
-			makeWeight := func(seed int) compute.PackedMatrix {
+			makeWeight := func(seed, format int) compute.PackedMatrix {
+				block := map[int]int{12: 144, 13: 176, 14: 210}[format]
 				size := 512 * 8 * block
 				data := make([]byte, 256*size)
 				for i := 0; i < 10*size; i++ {
 					data[i] = byte((i*37 + i/113 + seed) % 256)
 				}
 				for i := 0; i < 10*size; i += block {
+					if format == 14 {
+						binary.LittleEndian.PutUint16(data[i+208:], 0x0800)
+						continue
+					}
 					binary.LittleEndian.PutUint16(data[i:], 0x0800)
 					binary.LittleEndian.PutUint16(data[i+2:], 0x0700)
 				}
-				return compute.PackedMatrix{Kind: kind, Data: data, Rows: 512, Cols: 2048}
+				return compute.PackedMatrix{Kind: format, Data: data, Rows: 512, Cols: 2048}
 			}
-			f := compute.ExpertFFN{Gate: makeWeight(3), Up: makeWeight(97)}
-			if _, ok, err := p.PrepareExperts([]compute.PackedMatrix{f.Gate, f.Up}, 256); err != nil || !ok {
+			f := compute.ExpertFFN{Gate: makeWeight(3, kind), Up: makeWeight(97, kind), Down: makeWeight(41, kind+1)}
+			f.Down.Rows, f.Down.Cols = 2048, 512
+			if _, ok, err := p.PrepareExperts([]compute.PackedMatrix{f.Gate, f.Up, f.Down}, 256); err != nil || !ok {
 				t.Fatalf("preload %t %v", ok, err)
 			}
 			x := make([]float32, n*2048)
@@ -112,7 +117,7 @@ func TestPairKernel(t *testing.T) {
 			if err := p.writeInput(p.y, got); err != nil {
 				t.Fatal(err)
 			}
-			if used, err := p.pairedGate(f, ids, p.x, p.y); err != nil || !used {
+			if used, err := p.pairedGate(f, ids, p.x, p.y, &downPlan{}); err != nil || !used {
 				t.Fatalf("paired %t %v", used, err)
 			}
 			if err := p.readOutput(p.y, got); err != nil {
@@ -129,6 +134,38 @@ func TestPairKernel(t *testing.T) {
 			t.Logf("relative error=%g", rel)
 			if !(rel < 0.003) {
 				t.Fatal("paired projection mismatch")
+			}
+			// 同一份激活值交给普通 FP32 Down，与半精度直接消费的结果比较。
+			ref := make([]float32, len(ids)*2048)
+			if err := p.Mul(f.Down.Data, f.Down.Kind, 512, 2048, ids, got, ref); err != nil {
+				t.Fatal(err)
+			}
+			p.HalfDown = true
+			var plan downPlan
+			if err := p.writeInput(p.x, x); err != nil {
+				t.Fatal(err)
+			}
+			if used, err := p.pairedGate(f, ids, p.x, p.y, &plan); err != nil || !used || plan.kernel == 0 {
+				t.Fatalf("half-down %t %v", used, err)
+			}
+			dst := p.y + workspace
+			if err := p.projectHalf(plan, p.y, dst, len(ids)); err != nil {
+				t.Fatal(err)
+			}
+			out := make([]float32, len(ref))
+			if err := p.readOutput(dst, out); err != nil {
+				t.Fatal(err)
+			}
+			diff, norm = 0, 0
+			for i, v := range ref {
+				d := float64(v - out[i])
+				diff += d * d
+				norm += float64(v) * float64(v)
+			}
+			rel = math.Sqrt(diff / norm)
+			t.Logf("Down kind=%d relative error=%g", f.Down.Kind, rel)
+			if !(rel < 0.003) {
+				t.Fatal("half down projection mismatch")
 			}
 		})
 	}
