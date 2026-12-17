@@ -89,22 +89,41 @@ func TestProfileStages(t *testing.T) {
 	paths := []string{"uncached", "uncached-mapped", "cached", "cached-mapped", "cached-step"}
 	mode := os.Getenv("PERCH_PROFILE_EXPERTS")
 	switch mode {
-	case "dot":
+	case "dot", "tiles":
 		paths = []string{"float", "dot"}
+		if mode == "tiles" {
+			paths = []string{"untiled", "tiled"}
+			p.DotExperts = true
+		}
+		if mode == "dot" && os.Getenv("Q8_TILES") != "false" {
+			if _, err := p.PrepareTiles(m.DenseQ8()); err != nil {
+				t.Fatal(err)
+			}
+		}
 		n = 1
 		p.WMMA = true
-		if _, _, err := p.PrepareExperts(m.RoutedMatrices(), RoutedExpertCount); err != nil {
+		_, eager, err := p.PrepareExperts(m.RoutedMatrices(), RoutedExpertCount)
+		if err != nil {
 			t.Fatal(err)
 		}
+		if !eager && os.Getenv("REQUIRE_EAGER") == "true" {
+			t.Fatal("expert preload required")
+		}
+		t.Logf("expert preload=%t", eager)
 	case "parallel":
 		paths = []string{"uncached", "uncached-parallel", "cached", "cached-parallel"}
 	case "router":
 		paths = []string{"cached", "cached-split-router", "registered", "registered-split-router"}
 	case "":
 	default:
-		t.Fatal("PERCH_PROFILE_EXPERTS must be dot, parallel or router")
+		t.Fatal("PERCH_PROFILE_EXPERTS must be tiles, dot, parallel or router")
 	}
 	for _, path := range paths {
+		if path == "tiled" {
+			if size, err := p.PrepareTiles(m.DenseQ8()); err != nil || size == 0 {
+				t.Fatalf("Q8 tiles unavailable: %v", err)
+			}
+		}
 		if mode == "dot" {
 			p.DotExperts = path == "dot"
 			ref = nil

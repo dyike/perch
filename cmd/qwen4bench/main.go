@@ -161,6 +161,7 @@ func bench() (resultErr error) {
 	cache := flag.Int("cache-mib", -1, "expert device cache MiB (-1 targets all routed weights, 0 disables)")
 	diagnose := flag.Bool("probe-prefix", false, "only compare scores after the fixed eight-token Hello prefix")
 	only := flag.Bool("resident-only", false, "measure only the final requested expert cache configuration")
+	tiles := flag.Bool("q8-tiles", true, "prepare tiled Q8 matrices for mixed prefill")
 	dot := flag.Bool("dot-experts", true, "use int8 activation dot products for wide mixed prefill")
 	wmma := flag.Bool("wmma", true, "use mixed precision for wide Q8 prefill (may change token IDs)")
 	batch := flag.Int("prefill-batch", 0, "prefill positions per pass, 0 uses maximum")
@@ -224,6 +225,14 @@ func bench() (resultErr error) {
 	fmt.Printf("dot_experts=%t\n", p.DotExperts)
 	if err := m.Prepare(p); err != nil {
 		return err
+	}
+	if *tiles && p.WMMA && len(ids) > 8 && (*batch == 0 || *batch > 8) {
+		start := time.Now()
+		size, err := p.PrepareTiles(m.DenseQ8())
+		if err != nil {
+			return err
+		}
+		fmt.Printf("q8_tiles_mib=%.2f q8_prepare_ms=%.3f\n", float64(size)/(1<<20), float64(time.Since(start))/1e6)
 	}
 	if *diagnose {
 		if err := p.SetMapped(true); err != nil {

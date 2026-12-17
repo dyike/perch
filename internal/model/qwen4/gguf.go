@@ -233,6 +233,17 @@ func (m *Model) Decode(ids []int) string {
 	return out.String()
 }
 
+// DenseQ8 列出预填充所需的主干稠密 Q8 投影，顺序与加载顺序无关。
+func (m *Model) DenseQ8() []compute.PackedMatrix {
+	var out []compute.PackedMatrix
+	for name, t := range m.tensors {
+		if t.kind == q8 && t.rows >= 256 && t.experts == 1 && !strings.HasPrefix(name, "blk.40.") && !strings.Contains(name, "indexer.") {
+			out = append(out, compute.PackedMatrix{Data: t.data, Kind: t.kind, Cols: t.cols, Rows: t.rows})
+		}
+	}
+	return out
+}
+
 // Prepare 只上传主干使用的稠密矩阵。专家和嵌入表按需读取。
 func (m *Model) Prepare(gpu Accelerator) error {
 	for name, t := range m.tensors {

@@ -67,7 +67,23 @@ func (p *Packed) dense(m compute.PackedMatrix, x, y uintptr, n, pitch, rows int)
 	if p.WMMA && m.Kind == 8 && n > 8 && rows >= 256 && pitch%4 == 0 && x%16 == 0 {
 		fn = p.wmmaQ8
 		gx, gy = (rows+15)/16, (n+15)/16
-
+		if panel := p.tiles.weights[tileKey{addr, rows, m.Cols}]; panel != 0 {
+			// 大矩阵让一份权重服务两组位置。窄输出保留更多独立波前。
+			tiles := 1
+			if n >= 32 && rows >= 1024 {
+				tiles = 2
+			}
+			gy = (gy + tiles - 1) / tiles
+			// 与专家输入量化共用临时区，两类投影在同一流里依次执行。
+			tmp := p.history + 30*historyBytes
+			pack := [5]unsafe.Pointer{unsafe.Pointer(&x), unsafe.Pointer(&tmp), unsafe.Pointer(&dims[0]), unsafe.Pointer(&dims[3]), unsafe.Pointer(&dims[4])}
+			result := p.launch(p.packHalf, uint32(m.Cols/32), uint32(gy*tiles), 1, 32, 1, 1, 0, p.stream, &pack[0], 0)
+			runtime.KeepAlive(pack)
+			if err := p.check("pack WMMA input", result); err != nil {
+				return err
+			}
+			addr, x, fn = panel, tmp, p.tileMM[tiles-1]
+		}
 	}
 	status := p.launch(fn, uint32(gx), uint32(gy), 1, 32, 1, 1, 0, p.stream, &args[0], 0)
 	runtime.KeepAlive(args)
@@ -113,7 +129,10 @@ func (p *Packed) groupedProject(m compute.PackedMatrix, ids []int, ptrs []uintpt
 	}
 	fn := p.routed[m.Kind]
 	var stats uintptr
-	if p.DotExperts && m.Cols%512 == 0 {
+	// 与 dot.ll 的固定列数和输入索引一一对应。其他形状沿用通用路径。
+	gateUp := shared && m.Cols == 2048 && (m.Kind == 12 || m.Kind == 13)
+	down := !shared && m.Cols == 512 && (m.Kind == 13 || m.Kind == 14)
+	if p.DotExperts && (gateUp || down) {
 		// 两个连续的独立区域分别存 int8 向量、每 16 个数的缩放系数与整数和。
 		packed := p.history + 30*historyBytes
 		stats = packed + workspace
@@ -134,6 +153,9 @@ func (p *Packed) groupedProject(m compute.PackedMatrix, ids []int, ptrs []uintpt
 		}
 		x = packed
 		fn = p.dotRoute[m.Kind]
+		if down && m.Kind == 13 {
+			fn = p.dotDown
+		}
 	}
 	args := [9]unsafe.Pointer{unsafe.Pointer(&addr), unsafe.Pointer(&x), unsafe.Pointer(&y), 8: unsafe.Pointer(&stats)}
 	for i := range dims {

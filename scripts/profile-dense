@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+./scripts/build-quant
+mkdir -p build/bench
+out=$(mktemp -d build/bench/dense-XXXXXX)
+echo "Results: $out"
+PERCH_DENSE_PROFILE=1 ./scripts/hip-go test -count=1 -v -run '^TestDenseProfile$' ./internal/compute/hip |tee "$out/run.log"
+sed -n 's/^DENSE,//p' "$out/run.log" >"$out/dense.csv"

@@ -38,6 +38,8 @@ PERCH_PROFILE=1 ./scripts/test-qwen4 -tokens 7
 
 Qwen4 基准默认按全部主干路由专家的大小设置设备缓存目标（20400 MiB）。可用内存充足时预载，否则按需分块增长，保留 4 GiB 余量。查看日志中的 `eager`、`device_experts_mib` 和 `allocated_mib`，区分预载、有效权重和实际分配。用 `GUFO=true CACHE_MIB=4096 REGISTER_MIB=2048 ./scripts/bench-prefill` 复现旧预算。见[第 28 步](docs/learn_28.md)。
 
+使用 `./scripts/profile-dense` 按实际矩阵形状测量 GPU 稠密投影。Qwen4 混合精度预填充默认重排 Q8 权重，额外占用约 1.74 GiB。用 `Q8_TILES=false ./scripts/bench-prefill` 关闭。用 `MODES="untiled mixed" PROFILE_TILES=true ./scripts/bench-prefill` 对照两种布局的整段耗时和分项数据。见[第 31 步](docs/learn_31.md)。
+
 ## 用 Qwen 进行中文单轮问答
 
 在仓库根目录执行。首次下载约 995 MB，后续只校验已有文件。每次运行 `chat` 都会新建会话。分词器和对话模板见[第 16 篇](docs/learn_16.md)。
@@ -168,3 +170,4 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 28. [对齐 Gufo 的专家容量，区分预载、按需分配和热跑](docs/learn_28.md)
 29. [单独运行 Perch，验证全部 40 层专家预载](docs/learn_29.md)
 30. [用整数点积计算专家投影，测量剩下的差距](docs/learn_30.md)
+31. [按 16 行重排 Q8 权重，复用预填充输入](docs/learn_31.md)

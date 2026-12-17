@@ -25,17 +25,18 @@ if (($#)); then prompts=("$@"); fi
     for i in "${!prompts[@]}"; do
         gufo=${GUFO:-false}
         for mode in ${MODES:-$modes}; do
-            batch=${BATCH:-128} mixed=false
+            batch=${BATCH:-128} mixed=false tiles=${Q8_TILES:-true}
             case "$mode" in
               batch8) batch=8 ;;
               wide) ;;
               mixed) mixed=true ;;
+              untiled) mixed=true; tiles=false ;;
               *) echo "Unknown mode: $mode" >&2; exit 1 ;;
             esac
             file="$out/$i-$mode.csv"
             "$out/qwen4bench" -dir "$PERCH_QWEN4_DIR" -prompt "${prompts[i]}" \
                 -cache-mib "${CACHE_MIB:--1}" -register-mib "${REGISTER_MIB:-0}" -resident-only -tokens "${TOKENS:-1}" \
-                -dot-experts="${DOT_EXPERTS:-true}" -prefill-batch "$batch" -wmma="$mixed" -runs "${RUNS:-5}" -gufo="$gufo" -csv "$file" || exit $?
+                -q8-tiles="$tiles" -dot-experts="${DOT_EXPERTS:-true}" -prefill-batch "$batch" -wmma="$mixed" -runs "${RUNS:-5}" -gufo="$gufo" -csv "$file" || exit $?
             gufo=false # 每个输入只请求一次 Gufo 对照组。
             if [[ ! -f $out/medians.csv ]]; then
                 { printf 'case,mode,'; head -1 "$file"; } > "$out/medians.csv"
@@ -61,9 +62,12 @@ if (( $# == 0 )) && [[ ${TOKENS:-1} == 1 && ${GUFO:-false} == false ]]; then
       }
     ' docs/learn_28.csv "$out/medians.csv" | tee "$out/vs-gufo-history.csv"
 fi
-if [[ ${PROFILE_DOT:-false} == true ]]; then
+profile=
+if [[ ${PROFILE_DOT:-false} == true ]]; then profile=dot; fi
+if [[ ${PROFILE_TILES:-false} == true ]]; then profile=tiles; fi
+if [[ -n $profile ]]; then
     for i in "${!prompts[@]}"; do
-        PERCH_PROFILE_EXPERTS=dot ./scripts/profile-stages "${prompts[i]}" | tee "$out/$i-profile.log"
+        PERCH_PROFILE_EXPERTS="$profile" ./scripts/profile-stages "${prompts[i]}" | tee "$out/$i-profile.log"
     done
     sed -n 's/^STAGE,//p' "$out/"*-profile.log | awk 'NR==1 || !/^path,/' >"$out/stages.csv"
 fi

@@ -182,3 +182,66 @@ func TestExpertBlockReserve(t *testing.T) {
 		t.Fatal("unexpected growth below reserve")
 	}
 }
+
+// 两种 WMMA 布局必须逐项相同，覆盖非整齐行数、跨 32 的尾批和带间距的输入。
+func TestPackedQ8Tiles(t *testing.T) {
+	if os.Getenv("PERCH_QWEN4_DIR") == "" {
+		t.Skip("enable HIP integration tests")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	p.WMMA = true
+	var matrices []compute.PackedMatrix
+	for _, rows := range []int{260, 1025} {
+		const cols = 256
+		data := make([]byte, rows*cols/32*34)
+		for i := 0; i < len(data); i += 34 {
+			binary.LittleEndian.PutUint16(data[i:], 0x2000+uint16(i%1024))
+			for j := range 32 {
+				data[i+2+j] = byte((i*13 + j*71) % 256)
+			}
+		}
+		if err := p.PreparePacked(data); err != nil {
+			t.Fatal(err)
+		}
+		matrices = append(matrices, compute.PackedMatrix{Kind: 8, Rows: rows, Cols: cols, Data: data})
+	}
+	if size, err := p.PrepareTiles(matrices); err != nil || size != (272+1040)*8*34 {
+		t.Fatalf("tiles size=%d err=%v", size, err)
+	}
+	tiles := p.tiles.weights
+	for _, mapped := range []bool{false, true} {
+		if err := p.SetMapped(mapped); err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range matrices {
+			for _, n := range []int{9, 16, 17, 31, 32, 33, 47, 64, 97, 128} {
+				pitch := m.Cols + 4
+				x := make([]float32, n*pitch)
+				for i := range x {
+					x[i] = float32((i*31)%151-75) / 32
+				}
+				run := func(layout map[tileKey]uintptr) []float32 {
+					p.tiles.weights = layout
+					if err := p.writeInput(p.x, x); err != nil {
+						t.Fatal(err)
+					}
+					if err := p.dense(m, p.x, p.y, n, pitch, m.Rows); err != nil {
+						t.Fatal(err)
+					}
+					y := make([]float32, n*m.Rows)
+					if err := p.readOutput(p.y, y); err != nil {
+						t.Fatal(err)
+					}
+					return y
+				}
+				if !slices.Equal(run(nil), run(tiles)) {
+					t.Fatalf("mapped=%t n=%d rows=%d", mapped, n, m.Rows)
+				}
+			}
+		}
+	}
+}

@@ -481,6 +481,9 @@ func TestWidePrefillScores(t *testing.T) {
 	if err := m.Prepare(p); err != nil {
 		t.Fatal(err)
 	}
+	if size, err := p.PrepareTiles(m.DenseQ8()); err != nil || size == 0 {
+		t.Fatalf("preparing Q8 tiles: %v", err)
+	}
 	if err := p.RegisterExperts(6144 << 20); err != nil {
 		t.Fatal(err)
 	}

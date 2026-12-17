@@ -29,8 +29,12 @@ type Packed struct {
 	WMMA                     bool            // 仅预填充，使用半精度操作数和单精度累加。
 	DotExperts               bool            // 将路由专家输入按 16 个数一组量化，用整数点积。
 	packX8                   uintptr
+	dotDown                  uintptr
 	dotRoute                 [15]uintptr
 	rotateHeads              uintptr
+	packHalf, packQ8         uintptr
+	tileMM                   [2]uintptr
+	tiles                    q8Tiles
 	wmmaQ8, causalHeads      uintptr
 	mmQ8, mmF32, mmBF16      uintptr
 	SerialState              bool // 对照模式，每个位置单独提交循环状态更新。
@@ -99,9 +103,10 @@ func OpenPacked(path string) (*Packed, error) {
 		return nil, err
 	}
 	for name, fn := range map[string]*uintptr{
-		"pack_x8": &p.packX8, "dot_12": &p.dotRoute[12], "dot_13": &p.dotRoute[13], "dot_14": &p.dotRoute[14],
+		"pack_x8": &p.packX8, "dot_13_down": &p.dotDown, "dot_12": &p.dotRoute[12], "dot_13": &p.dotRoute[13], "dot_14": &p.dotRoute[14],
 		"route_12": &p.routed[12], "route_13": &p.routed[13], "route_14": &p.routed[14],
-		"rotate_heads": &p.rotateHeads, "causal_heads": &p.causalHeads, "wmma_q8": &p.wmmaQ8, "mm_q8": &p.mmQ8, "mm_f32": &p.mmF32, "mm_bf16": &p.mmBF16,
+		"rotate_heads": &p.rotateHeads, "causal_heads": &p.causalHeads, "wmma_tile1": &p.tileMM[0], "wmma_tile2": &p.tileMM[1],
+		"pack_q8": &p.packQ8, "pack_half": &p.packHalf, "wmma_q8": &p.wmmaQ8, "mm_q8": &p.mmQ8, "mm_f32": &p.mmF32, "mm_bf16": &p.mmBF16,
 		"argmax":      &p.argmax,
 		"causal_conv": &p.conv, "normalize_head": &p.normalize,
 		"residual_norm": &p.residualNorm, "hc_activate": &p.activateHC, "hc_mix": &p.mixHC,
@@ -142,6 +147,10 @@ func (p *Packed) Close() error {
 		err = errors.Join(err, p.check("hipFree", p.free(addr)))
 	}
 	p.cache = nil
+	if p.tiles.pool != 0 {
+		err = errors.Join(err, p.check("free Q8 tiles", p.free(p.tiles.pool)))
+	}
+	p.tiles = q8Tiles{}
 	if p.pool != 0 {
 		err = errors.Join(err, p.check("free experts", p.free(p.pool)))
 		p.pool = 0

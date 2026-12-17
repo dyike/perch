@@ -268,7 +268,7 @@ done:
 !40 = distinct !{!40, !50}
 !50 = !{!"llvm.loop.unroll.count", i32 2}
 
-define amdgpu_kernel void @dot_12(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %shift, i32 %n, ptr addrspace(1) %stats) #0 {
+define internal void @dot_width(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %shift, i32 %n, ptr addrspace(1) %stats, i32 %kind) alwaysinline {
   %tile = call i32 @llvm.amdgcn.workgroup.id.y()
   %desc = getelementptr <2 x i64>, ptr addrspace(1) %table, i32 %tile
   %p = getelementptr i16, ptr addrspace(1) %desc, i32 5
@@ -281,58 +281,32 @@ check:
   %two = icmp eq i16 %s2, -1
   br i1 %two, label %pair, label %multi
 single:
-  call void @route_dot(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %shift, i32 %n, ptr addrspace(1) %stats, i32 12, i32 1)
+  call void @route_dot(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %shift, i32 %n, ptr addrspace(1) %stats, i32 %kind, i32 1)
   ret void
 pair:
-  call void @route_dot(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %shift, i32 %n, ptr addrspace(1) %stats, i32 12, i32 2)
+  call void @route_dot(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %shift, i32 %n, ptr addrspace(1) %stats, i32 %kind, i32 2)
   ret void
 multi:
-  call void @route_dot(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %shift, i32 %n, ptr addrspace(1) %stats, i32 12, i32 4)
+  call void @route_dot(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %shift, i32 %n, ptr addrspace(1) %stats, i32 %kind, i32 4)
+  ret void
+}
+
+define amdgpu_kernel void @dot_12(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %shift, i32 %n, ptr addrspace(1) %stats) #0 {
+  call void @dot_width(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 2048, i32 %stride, i32 %rows, i32 3, i32 %n, ptr addrspace(1) %stats, i32 12)
   ret void
 }
 
 define amdgpu_kernel void @dot_13(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %shift, i32 %n, ptr addrspace(1) %stats) #0 {
-  %tile = call i32 @llvm.amdgcn.workgroup.id.y()
-  %desc = getelementptr <2 x i64>, ptr addrspace(1) %table, i32 %tile
-  %p = getelementptr i16, ptr addrspace(1) %desc, i32 5
-  %s = load i16, ptr addrspace(1) %p
-  %one = icmp eq i16 %s, -1
-  br i1 %one, label %single, label %check
-check:
-  %p2 = getelementptr i16, ptr addrspace(1) %desc, i32 6
-  %s2 = load i16, ptr addrspace(1) %p2
-  %two = icmp eq i16 %s2, -1
-  br i1 %two, label %pair, label %multi
-single:
-  call void @route_dot(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %shift, i32 %n, ptr addrspace(1) %stats, i32 13, i32 1)
+  call void @dot_width(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 2048, i32 %stride, i32 %rows, i32 3, i32 %n, ptr addrspace(1) %stats, i32 13)
   ret void
-pair:
-  call void @route_dot(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %shift, i32 %n, ptr addrspace(1) %stats, i32 13, i32 2)
-  ret void
-multi:
-  call void @route_dot(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %shift, i32 %n, ptr addrspace(1) %stats, i32 13, i32 4)
+}
+
+define amdgpu_kernel void @dot_13_down(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %shift, i32 %n, ptr addrspace(1) %stats) #0 {
+  call void @dot_width(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 512, i32 %stride, i32 %rows, i32 0, i32 %n, ptr addrspace(1) %stats, i32 13)
   ret void
 }
 
 define amdgpu_kernel void @dot_14(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %shift, i32 %n, ptr addrspace(1) %stats) #0 {
-  %tile = call i32 @llvm.amdgcn.workgroup.id.y()
-  %desc = getelementptr <2 x i64>, ptr addrspace(1) %table, i32 %tile
-  %p = getelementptr i16, ptr addrspace(1) %desc, i32 5
-  %s = load i16, ptr addrspace(1) %p
-  %one = icmp eq i16 %s, -1
-  br i1 %one, label %single, label %check
-check:
-  %p2 = getelementptr i16, ptr addrspace(1) %desc, i32 6
-  %s2 = load i16, ptr addrspace(1) %p2
-  %two = icmp eq i16 %s2, -1
-  br i1 %two, label %pair, label %multi
-single:
-  call void @route_dot(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %shift, i32 %n, ptr addrspace(1) %stats, i32 14, i32 1)
-  ret void
-pair:
-  call void @route_dot(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %shift, i32 %n, ptr addrspace(1) %stats, i32 14, i32 2)
-  ret void
-multi:
-  call void @route_dot(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %shift, i32 %n, ptr addrspace(1) %stats, i32 14, i32 4)
+  call void @dot_width(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 512, i32 %stride, i32 %rows, i32 0, i32 %n, ptr addrspace(1) %stats, i32 14)
   ret void
 }
