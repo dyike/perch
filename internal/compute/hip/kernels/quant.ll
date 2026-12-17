@@ -278,7 +278,7 @@ define internal float @dot128(<4 x float> %a, <4 x float> %b, i32 %lane) alwaysi
 }
 
 ; x = q[2048], k[2048], v[4096]. params = decay[32], beta[32].
-define amdgpu_kernel void @delta(ptr addrspace(1) %state, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %reset, ptr addrspace(1) %params) #0 {
+define amdgpu_kernel void @delta(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens) #0 {
 entry:
   %r = call i32 @llvm.amdgcn.workgroup.id.x()
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
@@ -286,26 +286,35 @@ entry:
   %head = and i32 %h, 15
   %off = shl i32 %head, 5
   %idx = add i32 %off, %lane
-  %qp = getelementptr <4 x float>, ptr addrspace(1) %x, i32 %idx
-  %kp = getelementptr float, ptr addrspace(1) %qp, i32 2048
-  %q = load <4 x float>, ptr addrspace(1) %qp
-  %k = load <4 x float>, ptr addrspace(1) %kp
   %start = shl i32 %r, 5
   %col = add i32 %start, %lane
   %sp = getelementptr <4 x float>, ptr addrspace(1) %state, i32 %col
   %zero = icmp ne i32 %reset, 0
-  br i1 %zero, label %update, label %history
+  br i1 %zero, label %steps, label %history
 history:
   %old = load <4 x float>, ptr addrspace(1) %sp
+  br label %steps
+; Keep each state row in registers across positions. Only the last row
+; update goes back to memory, but each position needs a separate score.
+steps:
+  %t = phi i32 [0,%entry],[0,%history],[%next,%advance]
+  %stateRow = phi <4 x float> [zeroinitializer,%entry],[%old,%history],[%new,%advance]
+  %xo = mul i32 %t, 12288
+  %yo = mul i32 %t, 4096
+  %po = mul i32 %t, 64
+  %x = getelementptr float, ptr addrspace(1) %inputs, i32 %xo
+  %y = getelementptr float, ptr addrspace(1) %outputs, i32 %yo
+  %params = getelementptr float, ptr addrspace(1) %coeffs, i32 %po
+  %qp = getelementptr <4 x float>, ptr addrspace(1) %x, i32 %idx
+  %kp = getelementptr float, ptr addrspace(1) %qp, i32 2048
+  %q = load <4 x float>, ptr addrspace(1) %qp
+  %k = load <4 x float>, ptr addrspace(1) %kp
   %di = add i32 %h, 0
   %dp = getelementptr float, ptr addrspace(1) %params, i32 %di
   %d = load float, ptr addrspace(1) %dp
   %d0 = insertelement <4 x float> poison, float %d, i32 0
   %decay = shufflevector <4 x float> %d0, <4 x float> poison, <4 x i32> zeroinitializer
-  %prev = fmul <4 x float> %old, %decay
-  br label %update
-update:
-  %row = phi <4 x float> [zeroinitializer,%entry],[%prev,%history]
+  %row = fmul <4 x float> %stateRow, %decay
   %pred = call float @dot128(<4 x float> %row, <4 x float> %k, i32 %lane)
   %vi = add i32 %r, 4096
   %vp = getelementptr float, ptr addrspace(1) %x, i32 %vi
@@ -319,15 +328,19 @@ update:
   %f = shufflevector <4 x float> %f0, <4 x float> poison, <4 x i32> zeroinitializer
   %change = fmul <4 x float> %k, %f
   %new = fadd <4 x float> %row, %change
-  store <4 x float> %new, ptr addrspace(1) %sp
   %score = call float @dot128(<4 x float> %new, <4 x float> %q, i32 %lane)
   %leader = icmp eq i32 %lane, 0
-  br i1 %leader, label %write, label %done
+  br i1 %leader, label %write, label %advance
 write:
   %dst = getelementptr float, ptr addrspace(1) %y, i32 %r
   store float %score, ptr addrspace(1) %dst
-  br label %done
+  br label %advance
+advance:
+  %next = add i32 %t, 1
+  %more = icmp ult i32 %next, %tokens
+  br i1 %more, label %steps, label %done
 done:
+  store <4 x float> %new, ptr addrspace(1) %sp
   ret void
 }
 
@@ -459,10 +472,9 @@ write:
 }
 
 ; Process one channel per thread. History is three vectors, oldest first.
-define amdgpu_kernel void @causal_conv(ptr addrspace(1) %x, ptr addrspace(1) %w, ptr addrspace(1) %history, i32 %reset) #0 {
+define amdgpu_kernel void @causal_conv(ptr addrspace(1) %inputs, ptr addrspace(1) %w, ptr addrspace(1) %history, i32 %reset, i32 %tokens) #0 {
+entry:
   %i = call i32 @feature()
-  %xp = getelementptr float, ptr addrspace(1) %x, i32 %i
-  %v = load float, ptr addrspace(1) %xp
   %h0 = getelementptr float, ptr addrspace(1) %history, i32 %i
   %h1 = getelementptr float, ptr addrspace(1) %h0, i32 8192
   %h2 = getelementptr float, ptr addrspace(1) %h1, i32 8192
@@ -470,18 +482,25 @@ define amdgpu_kernel void @causal_conv(ptr addrspace(1) %x, ptr addrspace(1) %w,
   %b = load float, ptr addrspace(1) %h1
   %c = load float, ptr addrspace(1) %h2
   %clear = icmp ne i32 %reset, 0
-  %u0 = select i1 %clear, float 0.0, float %a
-  %u1 = select i1 %clear, float 0.0, float %b
-  %u2 = select i1 %clear, float 0.0, float %c
-  store float %u1, ptr addrspace(1) %h0
-  store float %u2, ptr addrspace(1) %h1
-  store float %v, ptr addrspace(1) %h2
+  %init0 = select i1 %clear, float 0.0, float %a
+  %init1 = select i1 %clear, float 0.0, float %b
+  %init2 = select i1 %clear, float 0.0, float %c
   %wp = getelementptr <4 x float>, ptr addrspace(1) %w, i32 %i
   %weights = load <4 x float>, ptr addrspace(1) %wp
   %w0 = extractelement <4 x float> %weights, i32 0
   %w1 = extractelement <4 x float> %weights, i32 1
   %w2 = extractelement <4 x float> %weights, i32 2
   %w3 = extractelement <4 x float> %weights, i32 3
+  br label %step
+step:
+  %t = phi i32 [0,%entry],[%next,%step]
+  %u0 = phi float [%init0,%entry],[%u1,%step]
+  %u1 = phi float [%init1,%entry],[%u2,%step]
+  %u2 = phi float [%init2,%entry],[%v,%step]
+  %base = mul i32 %t, 12288
+  %index = add i32 %base, %i
+  %xp = getelementptr float, ptr addrspace(1) %inputs, i32 %index
+  %v = load float, ptr addrspace(1) %xp
   %p0 = fmul float %u0, %w0
   %p1 = fmul float %u1, %w1
   %p2 = fmul float %u2, %w2
@@ -492,6 +511,13 @@ define amdgpu_kernel void @causal_conv(ptr addrspace(1) %x, ptr addrspace(1) %w,
   %sig = call float @sigmoid(float %s2)
   %out = fmul float %s2, %sig
   store float %out, ptr addrspace(1) %xp
+  %next = add i32 %t, 1
+  %more = icmp ult i32 %next, %tokens
+  br i1 %more, label %step, label %finish
+finish:
+  store float %u1, ptr addrspace(1) %h0
+  store float %u2, ptr addrspace(1) %h1
+  store float %v, ptr addrspace(1) %h2
   ret void
 }
 
@@ -502,9 +528,14 @@ define amdgpu_kernel void @normalize_head(ptr addrspace(1) %x, ptr addrspace(1) 
 entry:
   %i = call i32 @feature()
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
-  %xp = getelementptr <4 x float>, ptr addrspace(1) %x, i32 %i
-  %v = load <4 x float>, ptr addrspace(1) %xp
+  ; Pitch in float4 units: 12288 QKV/gate inputs or 4096 output floats.
   %gated = icmp ne ptr addrspace(1) %gate, null
+  %t = call i32 @llvm.amdgcn.workgroup.id.y()
+  %pitch = select i1 %gated, i32 1024, i32 3072
+  %base = mul i32 %t, %pitch
+  %index = add i32 %base, %i
+  %xp = getelementptr <4 x float>, ptr addrspace(1) %x, i32 %index
+  %v = load <4 x float>, ptr addrspace(1) %xp
   %sum = call float @dot128(<4 x float> %v, <4 x float> %v, i32 %lane)
   ; RMSNorm(v / sqrt(128)) = v / sqrt(sum(v*v)/128 + 128*eps)
   %mean = fmul float %sum, 0.0078125
@@ -519,7 +550,9 @@ entry:
   br i1 %gated, label %apply, label %write
 apply:
   %wp = getelementptr <4 x float>, ptr addrspace(1) %weight, i32 %lane
-  %gp = getelementptr <4 x float>, ptr addrspace(1) %gate, i32 %i
+  %gb = mul i32 %t, 3072
+  %gi = add i32 %gb, %i
+  %gp = getelementptr <4 x float>, ptr addrspace(1) %gate, i32 %gi
   %w = load <4 x float>, ptr addrspace(1) %wp
   %g = load <4 x float>, ptr addrspace(1) %gp
   %neg = fmul <4 x float> %g, splat (float 0xBFF7154760000000)

@@ -4,21 +4,25 @@ package hip
 
 import (
 	"errors"
+	"time"
 	"unsafe"
 )
 
 // Radeon 8060S 的 CPU 和 GPU 共享物理内存，但两边的地址可能不同。
-// 只把高频通信区映射给主机。权重、专家临时区和循环状态仍由 hipMalloc 管理。
+// 高频通信区与可选的专家临时区各有一对主机地址和设备地址。
 type mappedBuffers struct {
-	host     unsafe.Pointer
-	device   uintptr
-	active   bool
-	pending  bool
-	tables   int
-	allocate func(*unsafe.Pointer, uintptr, uint32) int32
-	release  func(unsafe.Pointer) int32
-	address  func(*uintptr, unsafe.Pointer, uint32) int32
-	sync     func(uintptr) int32
+	expertHost   unsafe.Pointer
+	expertDevice uintptr
+	stageExperts bool
+	host         unsafe.Pointer
+	device       uintptr
+	active       bool
+	pending      bool
+	tables       int
+	allocate     func(*unsafe.Pointer, uintptr, uint32) int32
+	release      func(unsafe.Pointer) int32
+	address      func(*uintptr, unsafe.Pointer, uint32) int32
+	sync         func(uintptr) int32
 }
 
 const tableBytes = maxTokens * 8 * 8
@@ -34,18 +38,16 @@ func (p *Packed) SetMapped(enable bool) error {
 	}
 	m := &p.mapped
 	if enable && m.host == nil {
-		const hipHostMallocNonCoherent = 0x80000000
-		var host unsafe.Pointer
-		if err := p.check("hipHostMalloc", m.allocate(&host, 8*maxFloats+tableCount*tableBytes, hipHostMallocNonCoherent)); err != nil {
+		var err error
+		m.host, m.device, err = p.allocateMapped(8*maxFloats + tableCount*tableBytes)
+		if err != nil {
 			return err
 		}
-		if err := p.check("hipHostGetDevicePointer", m.address(&m.device, host, 0)); err != nil {
-			m.release(host)
-			return err
-		}
-		m.host = host
 	}
 	m.active = enable
+	if !enable {
+		m.stageExperts = false
+	}
 	p.x = p.scratch + scratchSize
 	if enable {
 		p.x = m.device
@@ -76,7 +78,16 @@ func (p *Packed) finishMapped() error {
 		return nil
 	}
 	// 非一致性内存只能在 HIP 同步完成后交还给主机读取。
-	if err := p.check("hipStreamSynchronize", p.mapped.sync(p.stream)); err != nil {
+	var start time.Time
+	if p.Timing != nil {
+		start = time.Now()
+	}
+	status := p.mapped.sync(p.stream)
+	if p.Timing != nil {
+		p.Timing.Wait += time.Since(start)
+		p.Timing.Syncs++
+	}
+	if err := p.check("hipStreamSynchronize", status); err != nil {
 		return err
 	}
 	p.stream = 0
@@ -110,4 +121,39 @@ func (p *Packed) expertTable(ptrs []uintptr) (uintptr, error) {
 	dst := unsafe.Add(p.mapped.host, addr-p.x)
 	copy(unsafe.Slice((*uintptr)(dst), len(ptrs)), ptrs)
 	return addr, nil
+}
+
+func (p *Packed) allocateMapped(size uintptr) (unsafe.Pointer, uintptr, error) {
+	const hipHostMallocNonCoherent = 0x80000000
+	var host unsafe.Pointer
+	var device uintptr
+	m := &p.mapped
+	if err := p.check("hipHostMalloc", m.allocate(&host, size, hipHostMallocNonCoherent)); err != nil {
+		return nil, 0, err
+	}
+	if err := p.check("hipHostGetDevicePointer", m.address(&device, host, 0)); err != nil {
+		return nil, 0, errors.Join(err, p.check("free mapped", m.release(host)))
+	}
+	return host, device, nil
+}
+
+// SetMappedExperts 在共享物理内存上试用主机写入、GPU 直接读取的临时区。
+// Gate、Up、Down 可能尚未执行完，必须各占一个区，下一层同步后再复用。
+func (p *Packed) SetMappedExperts(enable bool) error {
+	m := &p.mapped
+	if p.mod == 0 || enable && !m.active {
+		return errors.New("mapped experts require active mapped buffers")
+	}
+	if err := p.finishMapped(); err != nil {
+		return err
+	}
+	if enable && m.expertHost == nil {
+		var err error
+		m.expertHost, m.expertDevice, err = p.allocateMapped(tableCount * scratchSize)
+		if err != nil {
+			return err
+		}
+	}
+	m.stageExperts = enable
+	return nil
 }

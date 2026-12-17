@@ -21,11 +21,14 @@ Perch 是用 Go 学习文本推理引擎构建的项目，目前在 AMD Strix Ha
 PERCH_PROFILE=1 ./scripts/test-qwen4 -tokens 7
 ./scripts/test-qwen4 -probe-prefix
 ./scripts/bench-stages
+./scripts/profile-stages
 ```
 
 已支持中英文多 token 纯文本输入。矩阵投影和循环状态更新在 AMD GPU 上运行，仍有部分算子在主机上执行。模型和术语见[第 17 篇](docs/learn_17.md)，专家优化见[第 18 篇](docs/learn_18.md)。加上 `PERCH_PROFILE=1` 会记录分项耗时，并对比通用内核、专用内核和 GPU 残差混合，见[第 19 篇](docs/learn_19.md)。默认基准对照共享内存映射和 GPU 循环层优化，见[第 20 篇](docs/learn_20.md)。第 21 步将选词放到 GPU 上，增加了 HIP 图重放和[固定前缀分数对照](docs/learn_21.md)。
 
 使用 `./scripts/bench-stages` 比较 5 种输入长度下的预填充、首个 token 延迟、解码和总耗时。逐轮 CSV 与 `medians.csv` 保存在 `build/bench/stages-*/`。默认同时测逐位置和最多 8 个 token 一批的预填充，传入 `-compare-prefill=false` 可跳过逐位置对照。查看[计时口径](docs/learn_22.md)、[批处理实测](docs/learn_23.md)和[中位数数据](docs/learn_23.csv)。
+
+使用 `./scripts/profile-stages` 查看[专家搬运与同步等待](docs/learn_24.md)等分项耗时。使用 `./scripts/bench-stages -compare-prefill=false -compare-state` 单独对照[循环层批处理](docs/learn_25.md)。
 
 ## 用 Qwen 进行中文单轮问答
 
@@ -150,3 +153,5 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 21. [跟 Gufo 学 GPU 选词与 HIP 图重放，核对第 8 个 token 的分数](docs/learn_21.md)
 22. [对照 Gufo 分开测预填充、首个 token 延迟、解码和总耗时](docs/learn_22.md)
 23. [跟 Gufo 学批量预填充，核对每个分量并测量加速](docs/learn_23.md)
+24. [拆分预填充和解码的算子耗时，实测专家权重搬运](docs/learn_24.md)
+25. [把 DeltaNet 的时间循环移到 GPU，减少状态读写](docs/learn_25.md)

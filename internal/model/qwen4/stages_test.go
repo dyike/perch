@@ -1,0 +1,122 @@
+//go:build hip && linux && amd64
+
+package qwen4
+
+import (
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/dyike/perch/internal/compute"
+	"github.com/dyike/perch/internal/compute/hip"
+)
+
+// 首次选词后更换计数器，保留同一次 RunIDs 的历史与专家缓存。
+type phaseProbe struct {
+	*profileGPU
+	device                *hip.Packed
+	first                 *profileGPU
+	pre                   hip.TransferTiming
+	bytes, hits, requests uint64
+}
+
+func newCounters(p *hip.Packed) *profileGPU {
+	p.Timing = &hip.TransferTiming{}
+	return &profileGPU{p, map[string]time.Duration{}, map[string]int{}}
+}
+
+func (g *phaseProbe) Greedy(w compute.PackedMatrix, x []float32) (int, error) {
+	id, err := g.profileGPU.Greedy(w, x)
+	if g.first == nil {
+		p := g.device
+		g.first, g.pre = g.profileGPU, *p.Timing
+		g.bytes, g.hits, g.requests = p.Uploaded, p.Hits, p.Requests
+		g.profileGPU = newCounters(p)
+	}
+	return id, err
+}
+
+func (g *profileGPU) row(path, phase string, run, n int, total time.Duration, tr hip.TransferTiming, bytes, hits, requests uint64) string {
+	d := map[string]time.Duration{}
+	other := total
+	for k, v := range g.costs {
+		other -= v
+		switch {
+		case strings.HasPrefix(k, "matvec "), strings.HasPrefix(k, "GEMM "):
+			k = "projection"
+		}
+		d[k] += v
+	}
+	ms := func(v time.Duration) float64 { return float64(v) / 1e6 }
+	return fmt.Sprintf("%s,%s,%d,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%.3f,%d,%.3f,%d,%d", path, phase, run, n, ms(total), ms(d["experts"]), ms(d["recurrent"]), ms(d["residual mix"]), ms(d["projection"]), ms(d["output + argmax"]), ms(other), ms(tr.ExpertCopy), tr.Copies, ms(tr.Wait), tr.Syncs, float64(bytes)/(1<<20), hits, requests)
+}
+
+func TestProfileStages(t *testing.T) {
+	if os.Getenv("PERCH_STAGE_PROFILE") != "1" {
+		t.Skip("use scripts/profile-stages")
+	}
+	m, err := Open(os.Getenv("PERCH_QWEN4_DIR"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	ids, err := m.Encode(os.Getenv("PERCH_STAGE_PROMPT"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := hip.OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if err = p.SetMapped(true); err != nil {
+		t.Fatal(err)
+	}
+	if err = m.Prepare(p); err != nil {
+		t.Fatal(err)
+	}
+	const n = 16
+	var ref []int
+	fmt.Println("STAGE,path,phase,run,positions,total_ms,experts_ms,recurrent_ms,mix_ms,projection_ms,output_ms,other_ms,copy_ms,copies,wait_ms,syncs,uploaded_mib,hits,requests")
+	for _, path := range []string{"uncached", "uncached-mapped", "cached", "cached-mapped", "cached-step"} {
+		if path == "cached" {
+			if err = p.CacheExperts(4096 << 20); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err = p.SetMappedExperts(strings.HasSuffix(path, "-mapped")); err != nil {
+			t.Fatal(err)
+		}
+		p.SerialState = path == "cached-step"
+		m.gpu = p
+		warm, err := m.RunIDs(ids, n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ref == nil {
+			ref = warm.IDs
+		}
+		if len(ref) != n || !slices.Equal(ref, warm.IDs) {
+			t.Fatal("warmup output changed or stopped early")
+		}
+		t.Logf("%s input=%d output IDs=%v", path, len(ids), ref)
+		for run := 1; run <= 3; run++ {
+			probe := &phaseProbe{profileGPU: newCounters(p), device: p}
+			m.gpu = probe
+			bytes, hits, requests := p.Uploaded, p.Hits, p.Requests
+			r, err := m.RunIDs(ids, n)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(r.IDs, ref) {
+				t.Fatal("profile changed output")
+			}
+			fmt.Println("STAGE," + probe.first.row(path, "prefill", run, len(ids), r.Prefill, probe.pre, probe.bytes-bytes, probe.hits-hits, probe.requests-requests))
+			fmt.Println("STAGE," + probe.row(path, "decode", run, n-1, r.Decode, *p.Timing, p.Uploaded-probe.bytes, p.Hits-probe.hits, p.Requests-probe.requests))
+			p.Timing = nil
+		}
+	}
+}

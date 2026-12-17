@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"}
+export PERCH_STAGE_PROFILE=1
+export PERCH_STAGE_PROMPT=${1:-"When the sun came up over the hills we could see the river from our house and the old bridge that led to the town on the other side of the water"}
+mkdir -p build/bench
+out=$(mktemp -d "build/bench/profile-$(date +%Y%m%d-%H%M%S)-XXXXXX")
+printf 'Results: %s\n' "$out"
+./scripts/build-quant
+{
+ printf 'prompt=%q model=%q\n' "$PERCH_STAGE_PROMPT" "$PERCH_QWEN4_DIR"
+ ./scripts/hip-go test -count=1 -v -run '^TestProfileStages$' ./internal/model/qwen4
+} | tee "$out/run.log"
+sed -n 's/^STAGE,//p' "$out/run.log" > "$out/stages.csv"

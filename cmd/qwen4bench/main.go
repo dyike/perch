@@ -155,6 +155,7 @@ func bench() error {
 	runs := flag.Int("runs", 3, "measurements after one warmup")
 	cache := flag.Int("cache-mib", 4096, "expert weight cache in MiB, 0 skips cached run")
 	diagnose := flag.Bool("probe-prefix", false, "only compare scores after the fixed eight-token Hello prefix")
+	state := flag.Bool("compare-state", false, "compare per-position and batched GPU recurrence with identical projections")
 	prefill := flag.Bool("compare-prefill", false, "compare serial and batched GPU prefill")
 	graphs := flag.Bool("compare-graphs", false, "compare GPU graph replay")
 	argmax := flag.Bool("compare-argmax", false, "compare full logits readback and GPU argmax")
@@ -190,7 +191,7 @@ func bench() error {
 			}
 			defer file.Close()
 		}
-		fmt.Printf("prompt=%q input=%d tokens=%d cache=%d MiB runs=%d gufo=%t compare_split=%t compare_kernels=%t compare_transfers=%t compare_argmax=%t compare_graphs=%t compare_prefill=%t\n", *prompt, len(ids), *n, *cache, *runs, *compare, *split, *kernels, *transfers, *argmax, *graphs, *prefill)
+		fmt.Printf("prompt=%q input=%d tokens=%d cache=%d MiB runs=%d gufo=%t compare_split=%t compare_kernels=%t compare_transfers=%t compare_argmax=%t compare_graphs=%t compare_prefill=%t compare_state=%t\n", *prompt, len(ids), *n, *cache, *runs, *compare, *split, *kernels, *transfers, *argmax, *graphs, *prefill, *state)
 		if *compare {
 			reference, err = report.measure("Gufo", *runs, nil, func() (qwen4.Result, error) { return gufo(*prompt, len(ids), *n) })
 			if err != nil {
@@ -214,6 +215,7 @@ func bench() error {
 	}
 	run := func() (qwen4.Result, error) { return m.RunIDs(ids, *n) }
 	type variant struct {
+		serialState                                     bool
 		serial                                          bool
 		graph                                           bool
 		greedy                                          bool
@@ -239,6 +241,9 @@ func bench() error {
 	if *prefill {
 		paths = append(paths, variant{suffix: "-serial", mapped: true, greedy: true, serial: true})
 	}
+	if *state {
+		paths = append(paths, variant{suffix: "-step", mapped: true, greedy: true, serialState: true})
+	}
 	paths = append(paths, variant{mapped: true, greedy: true})
 	if *graphs {
 		paths = append(paths, variant{suffix: "-graph", mapped: true, greedy: true, graph: true})
@@ -260,6 +265,7 @@ func bench() error {
 			if err := p.SetMapped(path.mapped); err != nil {
 				return err
 			}
+			p.SerialState = path.serialState
 			p.Graphs = path.graph
 			m.SerialPrefill = path.serial
 			m.ReadLogits = !path.greedy

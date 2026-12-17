@@ -345,5 +345,28 @@ func TestMultiTokenPrefill(t *testing.T) {
 				t.Fatalf("prefix=%d component=%d serial=%g batch=%g", n, i, x, got[i])
 			}
 		}
+
+		// 使用同一批量投影，独立检查逐位置提交和图重放两种路径。
+		if n == 17 {
+			p.Graphs = true
+			for _, step := range []bool{true, false} {
+				p.SerialState = step
+				if !slices.Equal(want, run(false)) {
+					t.Fatalf("graph changed state, serial steps=%t", step)
+				}
+			}
+			p.Graphs = false
+		}
+		if n == 8 {
+			if err := p.SetMappedExperts(true); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(want, run(false)) {
+				t.Fatal("mapped expert staging changed state")
+			}
+			if err := p.SetMappedExperts(false); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 }

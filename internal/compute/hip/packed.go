@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"time"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -13,10 +14,18 @@ import (
 	"github.com/dyike/perch/internal/compute"
 )
 
+// TransferTiming 只统计主机调用耗时。同步等待可能包含队列中已有的 GPU 工作。
+type TransferTiming struct {
+	ExpertCopy, Wait time.Duration
+	Copies, Syncs    int
+}
+
 // Packed 直接使用量化权重。单线程同步调用，模型的稠密矩阵常驻，专家按需上传。
 type Packed struct {
 	*api
+	Timing                   *TransferTiming // 仅在分项测量时设置。
 	mmQ8, mmF32, mmBF16      uintptr
+	SerialState              bool // 对照模式，每个位置单独提交循环状态更新。
 	Graphs                   bool // 实验选项，只在映射缓冲区上捕获残差混合和循环层。
 	graph                    graphCache
 	stream                   uintptr
@@ -108,6 +117,10 @@ func (p *Packed) Close() error {
 	if p.mapped.host != nil {
 		err = errors.Join(err, p.check("sync mapped", p.mapped.sync(0)), p.check("free mapped", p.mapped.release(p.mapped.host)))
 		p.mapped.host = nil
+	}
+	if p.mapped.expertHost != nil {
+		err = errors.Join(err, p.check("free mapped experts", p.mapped.release(p.mapped.expertHost)))
+		p.mapped.expertHost = nil
 	}
 	for _, addr := range p.cache {
 		err = errors.Join(err, p.check("hipFree", p.free(addr)))
@@ -223,7 +236,27 @@ func (p *Packed) project(m compute.PackedMatrix, experts []int, x, y uintptr, nx
 			if keep {
 				dst = p.pool + p.used
 			}
-			if err := p.check("upload expert", p.uploadBytes(dst, key, uintptr(size), hostToDevice)); err != nil {
+			var start time.Time
+			if p.Timing != nil {
+				start = time.Now()
+			}
+			var status int32
+			if !keep && p.mapped.stageExperts {
+				m := &p.mapped
+				if m.tables >= tableCount {
+					return errors.New("expert staging areas exhausted")
+				}
+				offset := uintptr(m.tables*scratchSize + i*size)
+				copy(unsafe.Slice((*byte)(unsafe.Add(m.expertHost, offset)), size), w[e*size:(e+1)*size])
+				dst = m.expertDevice + offset
+			} else {
+				status = p.uploadBytes(dst, key, uintptr(size), hostToDevice)
+			}
+			if p.Timing != nil {
+				p.Timing.ExpertCopy += time.Since(start)
+				p.Timing.Copies++
+			}
+			if err := p.check("upload expert", status); err != nil {
 				return err
 			}
 			if keep {
@@ -289,19 +322,19 @@ func (p *Packed) Delta(layer int, reset bool, input, output []float32) error {
 	if err := p.writeInput(p.x, input); err != nil {
 		return err
 	}
-	if err := p.runDelta(layer, reset, p.x, p.y, p.x+8192*4); err != nil {
+	if err := p.runDelta(layer, reset, p.x, p.y, p.x+8192*4, 1); err != nil {
 		return err
 	}
 	return p.readOutput(p.y, output)
 }
 
-func (p *Packed) runDelta(layer int, reset bool, x, y, params uintptr) error {
+func (p *Packed) runDelta(layer int, reset bool, x, y, params uintptr, tokens uint32) error {
 	state := p.state + uintptr(layer)*stateBytes
 	var clearState uint32
 	if reset {
 		clearState = 1
 	}
-	args := [5]unsafe.Pointer{unsafe.Pointer(&state), unsafe.Pointer(&x), unsafe.Pointer(&y), unsafe.Pointer(&clearState), unsafe.Pointer(&params)}
+	args := [6]unsafe.Pointer{unsafe.Pointer(&state), unsafe.Pointer(&x), unsafe.Pointer(&y), unsafe.Pointer(&clearState), unsafe.Pointer(&params), unsafe.Pointer(&tokens)}
 	status := p.launch(p.delta, 4096, 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
 	runtime.KeepAlive(args)
 	if err := p.check("delta", status); err != nil {
@@ -425,9 +458,9 @@ func (p *Packed) MixStreams(down, up compute.PackedMatrix, x, out []float32) err
 
 const historyBytes = 3 * 8192 * 4
 
-func (p *Packed) normalizeHeads(x, gate, w uintptr) error {
+func (p *Packed) normalizeHeads(x, gate, w uintptr, tokens uint32) error {
 	args := [3]unsafe.Pointer{unsafe.Pointer(&x), unsafe.Pointer(&gate), unsafe.Pointer(&w)}
-	status := p.launch(p.normalize, 32, 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+	status := p.launch(p.normalize, 32, tokens, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
 	runtime.KeepAlive(args)
 	return p.check("normalize_head", status)
 }
@@ -452,34 +485,39 @@ func (p *Packed) Recurrent(layer int, reset bool, w compute.RecurrentWeights, x,
 	if len(w.QKV.Data) == 0 || len(w.Out.Data) == 0 {
 		return errors.New("empty recurrent weight")
 	}
-	if err := p.replay(graphKey{tokens: tokens, first: p.cache[&w.QKV.Data[0]], second: p.cache[&w.Out.Data[0]], conv: conv, norm: norm, layer: layer, reset: reset}, func() error {
+	if err := p.replay(graphKey{serial: p.SerialState, tokens: tokens, first: p.cache[&w.QKV.Data[0]], second: p.cache[&w.Out.Data[0]], conv: conv, norm: norm, layer: layer, reset: reset}, func() error {
 		if err := p.dense(w.QKV, p.x, p.y, tokens, 2048, 12288); err != nil {
 			return err
 		}
 		history := p.history + uintptr(layer)*historyBytes
 		deltaBatch := p.y + uintptr(12288*4*tokens)
 		// 同一层的位置按顺序读写历史。两端的投影可并行处理整批。
-		for t := range tokens {
+		step := tokens
+		if p.SerialState {
+			step = 1
+		}
+		count := uint32(step)
+		for t := 0; t < tokens; t += step {
 			qkv := p.y + uintptr(t*12288*4)
 			first := reset && t == 0
 			var clearState uint32
 			if first {
 				clearState = 1
 			}
-			args := [4]unsafe.Pointer{unsafe.Pointer(&qkv), unsafe.Pointer(&conv), unsafe.Pointer(&history), unsafe.Pointer(&clearState)}
+			args := [5]unsafe.Pointer{unsafe.Pointer(&qkv), unsafe.Pointer(&conv), unsafe.Pointer(&history), unsafe.Pointer(&clearState), unsafe.Pointer(&count)}
 			status := p.launch(p.conv, 8192/32, 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
 			runtime.KeepAlive(args)
 			if err := p.check("causal_conv", status); err != nil {
 				return err
 			}
-			if err := p.normalizeHeads(qkv, 0, 0); err != nil {
+			if err := p.normalizeHeads(qkv, 0, 0, count); err != nil {
 				return err
 			}
 			deltaOut := deltaBatch + uintptr(t*4096*4)
-			if err := p.runDelta(layer, first, qkv, deltaOut, params+uintptr(t*64*4)); err != nil {
+			if err := p.runDelta(layer, first, qkv, deltaOut, params+uintptr(t*64*4), count); err != nil {
 				return err
 			}
-			if err := p.normalizeHeads(deltaOut, qkv+8192*4, norm); err != nil {
+			if err := p.normalizeHeads(deltaOut, qkv+8192*4, norm, count); err != nil {
 				return err
 			}
 		}
