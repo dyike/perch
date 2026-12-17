@@ -38,10 +38,14 @@ type ResidualBatch struct {
 	KeepInput bool
 	// MixStreams 将 64 项原始门控投影留在设备，紧接的 Recurrent 消费。
 	DeviceGates bool
+	// DeviceScale 表示下次残差更新使用设备上的四路系数。
+	DeviceScale bool
 }
 
 // AttentionBatch 的 K、V 包含历史前缀，并给这批新位置预留了尾部。
 type AttentionBatch struct {
+	// Next 非空时直接消费混合向量，投影留给下一次残差更新。
+	Next                      *ResidualBatch
 	Query, Key, Value, Output PackedMatrix
 	QNorm, KNorm, Angles      []float32
 	K, V                      []float32
@@ -57,6 +61,8 @@ const (
 
 // PLEBatch 是首层按 token 引入额外信息时使用的投影、归一化和卷积权重。
 type PLEBatch struct {
+	// State 非空时先合并首层专家增量，卷积结果保留在同一设备残差区。
+	State                              *ResidualBatch
 	Key, Value                         PackedMatrix
 	KeyNorm, QueryNorm, ConvNorm, Conv []float32
 }

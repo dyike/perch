@@ -98,7 +98,10 @@ define internal <16 x half> @unpack_q8(<16 x i8> %codes) alwaysinline {
 ; rows of 32 biased bytes. Each wave reads one, two or four activation tiles.
 define internal void @wmma_packed(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 %tiles) alwaysinline {
 entry:
-  %m = call i32 @llvm.amdgcn.workgroup.id.x()
+  %mx = call i32 @llvm.amdgcn.workgroup.id.x()
+  %mz = call i32 @llvm.amdgcn.workgroup.id.z()
+  %strip = mul i32 %mz, 32
+  %m = add i32 %mx, %strip
   %b = call i32 @llvm.amdgcn.workgroup.id.y()
   %l = call i32 @llvm.amdgcn.workitem.id.x()
   %lane = and i32 %l, 15

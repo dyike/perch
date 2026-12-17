@@ -48,3 +48,21 @@ if [[ -f $out/baseline-projections.csv && -f $out/projections.csv ]]; then
         }
     ' "$out/baseline-projections.csv" "$out/projections.csv" >"$out/projection-savings.csv"
 fi
+
+# 异步门控将一部分等待从混合移到循环层。合并两段后再比较。
+if [[ -f $out/baseline-stages.csv && -f $out/stages.csv ]]; then
+    awk -F, '
+        BEGIN {print "phase,positions,run,total_saved_ms,experts_saved_ms,recurrent_mix_saved_ms,projection_saved_ms,output_saved_ms,other_saved_ms,syncs_removed"}
+        FNR==1 {next}
+        NR==FNR {for(i=5;i<=15;i++) old[$2,$4,$3,i]=$i; next}
+        ($2,$4,$3,5) in old {
+            printf "%s,%d,%d",$2,$4,$3
+            for(i=5;i<=11;i++) {
+                d=old[$2,$4,$3,i]-$i
+                if(i==7) {i++; d+=old[$2,$4,$3,i]-$i}
+                printf ",%.3f",d
+            }
+            printf ",%d\n",old[$2,$4,$3,15]-$15
+        }
+    ' "$out/baseline-stages.csv" "$out/stages.csv" >"$out/stage-savings.csv"
+fi

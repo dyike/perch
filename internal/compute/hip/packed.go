@@ -38,14 +38,17 @@ type TransferTiming struct {
 // Packed 直接使用量化权重。单线程同步调用，模型的稠密矩阵常驻，专家按需上传。
 type Packed struct {
 	*api
+	side                     sideQueue
 	registered               registeredExperts
 	ParallelCopies           bool            // 在映射区并行搬运未命中专家。
 	Timing                   *TransferTiming // 仅在分项测量时设置。
 	Projections              *ProjectionTiming
 	WMMA                     bool // 仅预填充，使用半精度操作数和单精度累加。
 	DotExperts               bool // 将路由专家输入按 16 个数一组量化，用整数点积。
+	SerialExperts            bool // 对照测试时顺序执行共享专家和路由专家。
 	deltaGates               uintptr
 	packX8, packSwiGLU       uintptr
+	routerBlock              uintptr
 	dotDown, routeTop8       uintptr
 	pleGate, pleConv         uintptr
 	mixedTokens, mixedRows   int  // 上一次 MixStreams 留在输入区的批大小和附加投影行数。
@@ -69,7 +72,7 @@ type Packed struct {
 	argmax                   uintptr
 	Generic                  bool // 仅用于对照通用投影内核。
 	conv, normalize, history uintptr
-	residualNorm             uintptr
+	residualNorm, addDelta   uintptr
 	activateHC, mixHC        uintptr
 	swiglu, mix              uintptr
 	delta, state, table      uintptr
@@ -104,6 +107,7 @@ func OpenPacked(path string) (*Packed, error) {
 	var loadModule func(*uintptr, string) int32
 	var getFunction func(*uintptr, uintptr, string) int32
 	for name, fn := range map[string]any{
+		"hipStreamCreateWithFlags": &p.side.create, "hipEventCreateWithFlags": &p.side.newEvent, "hipEventRecord": &p.side.record, "hipStreamWaitEvent": &p.side.wait, "hipEventDestroy": &p.side.destroy,
 		"hipStreamCreate": &p.graph.create, "hipStreamDestroy": &p.graph.destroy,
 		"hipStreamBeginCapture": &p.graph.begin, "hipStreamEndCapture": &p.graph.end,
 		"hipGraphInstantiate": &p.graph.instantiate, "hipGraphDestroy": &p.graph.release,
@@ -131,13 +135,13 @@ func OpenPacked(path string) (*Packed, error) {
 	for name, fn := range map[string]*uintptr{
 		"ple_gate": &p.pleGate, "ple_conv": &p.pleConv,
 		"mmq_12": &p.mmq[12], "mmq_13": &p.mmq[13],
-		"route_top8": &p.routeTop8, "pack_x8": &p.packX8, "pack_swiglu": &p.packSwiGLU, "dot_13_down": &p.dotDown, "dot_12": &p.dotRoute[12], "dot_13": &p.dotRoute[13], "dot_14": &p.dotRoute[14],
+		"router_block": &p.routerBlock, "route_top8": &p.routeTop8, "pack_x8": &p.packX8, "pack_swiglu": &p.packSwiGLU, "dot_13_down": &p.dotDown, "dot_12": &p.dotRoute[12], "dot_13": &p.dotRoute[13], "dot_14": &p.dotRoute[14],
 		"route_12": &p.routed[12], "route_13": &p.routed[13], "route_14": &p.routed[14],
 		"rotate_heads": &p.rotateHeads, "causal_heads": &p.causalHeads, "wmma_tile1": &p.tileMM[0], "wmma_tile2": &p.tileMM[1], "wmma_tile4": &p.tileMM[2],
 		"pack_q8": &p.packQ8, "pack_half": &p.packHalf, "wmma_q8": &p.wmmaQ8, "mm_q8": &p.mmQ8, "mm_f32": &p.mmF32, "mm_bf16": &p.mmBF16,
 		"argmax":      &p.argmax,
 		"causal_conv": &p.conv, "normalize_head": &p.normalize,
-		"residual_norm": &p.residualNorm, "hc_activate": &p.activateHC, "hc_mix": &p.mixHC,
+		"add_delta": &p.addDelta, "residual_norm": &p.residualNorm, "hc_activate": &p.activateHC, "hc_mix": &p.mixHC,
 		"mv_f32": &p.special[0],
 		"mv_q8":  &p.special[8], "mv_q4k": &p.special[12],
 		"mv_q5k": &p.special[13], "mv_q6k": &p.special[14],
@@ -162,7 +166,7 @@ func OpenPacked(path string) (*Packed, error) {
 }
 
 func (p *Packed) Close() error {
-	err := errors.Join(p.closeGraphs(), p.releaseExperts())
+	err := errors.Join(p.closeSide(), p.closeGraphs(), p.releaseExperts())
 	if p.mapped.host != nil {
 		err = errors.Join(err, p.check("sync mapped", p.mapped.sync(0)), p.check("free mapped", p.mapped.release(p.mapped.host)))
 		p.mapped.host = nil
@@ -446,6 +450,10 @@ func (p *Packed) mixInput(x []float32, tokens, rows int) error {
 			return errors.New("missing device mix input")
 		}
 		p.mixedTokens, p.mixedRows = 0, 0
+		// 循环层只消费上一项留下的投影，参数有独立地址，无需交还主机。
+		if rows == 64 && p.mapped.pending && !p.Graphs && p.stream == 0 && p.WMMA && p.deltaGates != 0 {
+			return nil
+		}
 		return p.beginInput()
 	}
 	return p.writeInput(p.x, x)
@@ -471,7 +479,7 @@ func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []flo
 	if err := p.writeInput(coeff, weights); err != nil {
 		return err
 	}
-	ffn := func(f compute.ExpertFFN, ids []int, out uintptr) error {
+	ffn := func(f compute.ExpertFFN, ids []int, out, gate uintptr) error {
 		batch := max(tokens, len(ids))
 		packed := false
 		proj := func(m compute.PackedMatrix, x, y uintptr, nx, ny int) error {
@@ -556,17 +564,34 @@ func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []flo
 		}
 		return nil
 	}
-	if err := ffn(w.Routed, ids, parts); err != nil {
+	sharedFFN := func(buf uintptr) error {
+		if err := ffn(w.Shared, nil, shared, buf); err != nil {
+			return err
+		}
+		return p.dense(w.SharedGate, p.x, scalar, tokens, width, 1)
+	}
+	// MixStreams 已同步路由结果。共享专家只读主向量，用独立的中间缓冲区。
+	overlap := !p.SerialExperts && p.DotExperts && p.WMMA && tokens >= 32 && p.mapped.active && p.stream == 0 && !p.Graphs && w.Routed.Gate.Rows == 512 && w.Shared.Gate.Rows == 512
+	if overlap {
+		if err := p.startSide(func() error { return sharedFFN(gate + uintptr(8*512*len(ids))) }); err != nil {
+			return err
+		}
+	}
+	if err := ffn(w.Routed, ids, parts, gate); err != nil {
+		if overlap {
+			return errors.Join(err, p.joinSide())
+		}
 		return err
 	}
 	var sharedStart time.Time
 	if p.Projections != nil {
 		sharedStart = time.Now()
 	}
-	if err := ffn(w.Shared, nil, shared); err != nil {
-		return err
-	}
-	if err := p.dense(w.SharedGate, p.x, scalar, tokens, width, 1); err != nil {
+	if overlap {
+		if err := p.joinSide(); err != nil {
+			return err
+		}
+	} else if err := sharedFFN(gate); err != nil {
 		return err
 	}
 	args := [4]unsafe.Pointer{unsafe.Pointer(&parts), unsafe.Pointer(&coeff), unsafe.Pointer(&shared), unsafe.Pointer(&scalar)}
@@ -598,7 +623,7 @@ func (p *Packed) MixStreams(down, up, router compute.PackedMatrix, x, out []floa
 		return errors.New("invalid residual mix dimensions")
 	}
 	p.mixedTokens, p.mixedRows = 0, 0
-	if keep && router.Rows == 0 {
+	if keep && router.Rows == 0 && !p.DevicePrefill() {
 		return errors.New("missing projection for device mix input")
 	}
 	normalized, mixed := p.x, p.y
@@ -675,6 +700,11 @@ func (p *Packed) MixStreams(down, up, router compute.PackedMatrix, x, out []floa
 		state.DeviceGates = keep && router.Rows == 64 && p.deltaGates != 0 && p.WMMA
 	}
 	if keep {
+		if state.DeviceGates && !p.Graphs && p.mapped.active && p.stream == 0 {
+			p.mixedTokens, p.mixedRows = tokens, router.Rows
+			state.DeviceScale = true
+			return nil
+		}
 		end := len(out)
 		if state.DeviceGates {
 			end -= tokens * projected
@@ -717,7 +747,10 @@ func (p *Packed) Recurrent(layer int, reset bool, w compute.RecurrentWeights, x,
 		}
 		// MixStreams 的输出按主向量、四个系数、原始门控投影排列。
 		raw := p.y + uintptr(tokens*(2048+4)*4)
-		a := params + uintptr(tokens*64*4)
+		// 放在主向量与持久残差之间的空闲尾部，避开队列中仍在使用的归一化输入。
+		inject := p.y + uintptr(tokens*2048*4)
+		coeff := p.deviceCoefficients()
+		a := coeff - 64*4
 		dt := a + 32*4
 		if err := p.writeInput(a, w.A); err != nil {
 			return err
@@ -725,7 +758,7 @@ func (p *Packed) Recurrent(layer int, reset bool, w compute.RecurrentWeights, x,
 		if err := p.writeInput(dt, w.DT); err != nil {
 			return err
 		}
-		args := [4]unsafe.Pointer{unsafe.Pointer(&raw), unsafe.Pointer(&a), unsafe.Pointer(&dt), unsafe.Pointer(&params)}
+		args := [6]unsafe.Pointer{unsafe.Pointer(&raw), unsafe.Pointer(&a), unsafe.Pointer(&dt), unsafe.Pointer(&params), unsafe.Pointer(&inject), unsafe.Pointer(&coeff)}
 		status := p.launch(p.deltaGates, uint32(tokens), 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
 		runtime.KeepAlive(args)
 		if err := p.check("delta_gates", status); err != nil {

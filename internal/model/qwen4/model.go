@@ -90,19 +90,19 @@ func (s *session) values(name string) vector { return s.tensors[name+".weight"].
 
 // 四条残差流先混合成一个宽度 2048 的输入，再将子层的输出按不同系数写回。
 func (s *session) mix(name string, res vector) (vector, vector) {
-	x, inject, _ := s.mixRoute(name, res, compute.PackedMatrix{}, nil)
+	x, inject, _ := s.mixRoute(name, res, compute.PackedMatrix{}, nil, false)
 	return x, inject
 }
 
 // 主向量留在设备时只取回写回系数和门控参数或路由分数。
-func (s *session) mixRoute(name string, res vector, router compute.PackedMatrix, state *compute.ResidualBatch) (vector, vector, vector) {
+func (s *session) mixRoute(name string, res vector, router compute.PackedMatrix, state *compute.ResidualBatch, attention bool) (vector, vector, vector) {
 	x := res
 	w := s.values(name + "_norm")
 	if state == nil {
 		x = grouped(res, w)
 	} else {
 		state.Norm = w
-		state.KeepInput = !s.HostMix && router.Rows != 0
+		state.KeepInput = !s.HostMix && (router.Rows != 0 || attention)
 	}
 	down := name + "_down"
 	if name != "output_hc" {
@@ -154,7 +154,7 @@ func combine(res, y, inject vector) {
 }
 
 // PLE 用最近两、三个 token 的散列值在第二个 GGUF 分片中查表。
-func (s *session) ple(ids []int, res vector) {
+func (s *session) ple(ids []int, res vector, state *compute.ResidualBatch) {
 	const prefix = "blk.1.ple_"
 	const eos = 248044
 	x := make(vector, 0, len(ids)*width)
@@ -177,7 +177,8 @@ func (s *session) ple(ids []int, res vector) {
 			s.pleHistory = make(vector, 9*wide)
 		}
 		w := compute.PLEBatch{
-			Key: s.matrix(prefix + "key"), Value: s.matrix(prefix + "value"),
+			State: state,
+			Key:   s.matrix(prefix + "key"), Value: s.matrix(prefix + "value"),
 			KeyNorm: s.values(prefix + "norm_key"), QueryNorm: s.values(prefix + "norm_query"),
 			ConvNorm: s.values(prefix + "norm_conv"), Conv: s.values(prefix + "conv1d"),
 		}
@@ -186,6 +187,12 @@ func (s *session) ple(ids []int, res vector) {
 			s.err = err
 			return
 		}
+	}
+	if state != nil {
+		if s.err == nil {
+			s.err = fmt.Errorf("device PLE unavailable with pending residual")
+		}
+		return
 	}
 	key := grouped(s.mat(prefix+"key", x), s.values(prefix+"norm_key"))
 	query := grouped(res, s.values(prefix+"norm_query"))
@@ -321,23 +328,33 @@ func softmax(x vector) {
 }
 
 // 第四层使用带输出门的分组注意力。Q 和 gate 在每个头内相邻排列。
-func (s *session) attention(p string, b *state, x vector) vector {
+func (s *session) attention(p string, b *state, x vector, next *compute.ResidualBatch) vector {
 	n := len(x) / width
+	if next != nil {
+		n = len(next.Delta) / width
+	}
 	qw, kw := s.values(p+"attn_q_norm"), s.values(p+"attn_k_norm")
 	if n > 8 && s.err == nil {
 		total := len(b.k) + n*512
 		batch := compute.AttentionBatch{
+			Next:  next,
 			Query: s.matrix(p + "attn_q"), Key: s.matrix(p + "attn_k"), Value: s.matrix(p + "attn_v"), Output: s.matrix(p + "attn_output"),
 			QNorm: qw, KNorm: kw, Angles: angles[s.pos*64 : (s.pos+n)*64],
 			K: slices.Grow(b.k, n*512)[:total], V: slices.Grow(b.v, n*512)[:total],
 		}
-		y := batchBuffer(&s.deltaBuf, len(x))
+		y := batchBuffer(&s.deltaBuf, n*width)
 		used, err := s.gpu.Attention(batch, x, y)
 		if err != nil || used {
 			s.err = err
 			b.k, b.v = batch.K, batch.V
 			return y
 		}
+	}
+	if next != nil {
+		if s.err == nil {
+			s.err = fmt.Errorf("device attention unavailable with pending input")
+		}
+		return nil
 	}
 	qg, k, v := s.mat(p+"attn_q", x), s.mat(p+"attn_k", x), s.mat(p+"attn_v", x)
 	// 整批旋转后追加历史。每次查询的可见上限仍是自己的绝对位置。
@@ -487,7 +504,14 @@ func (s *session) trunk(ids ...int) vector {
 		}
 	}
 	var state *compute.ResidualBatch
-	// PLE 需要读写完整残差，完成后让剩余 39 层连续使用设备上的副本。
+	// 连续路径从首层开始保留残差。其他后端可在 PLE 之后再切换。
+	device := len(ids) > 8 && !s.SplitMix && !s.SplitMoE && !s.HostMix && s.gpu.DevicePrefill()
+	startResidual := func() *compute.ResidualBatch {
+		return &compute.ResidualBatch{Initial: res, Delta: make(vector, len(ids)*width), Scale: make(vector, len(ids)*streams)}
+	}
+	if device {
+		state = startResidual()
+	}
 	update := func(y, inject vector, final bool) {
 		if state == nil {
 			combine(res, y, inject)
@@ -497,8 +521,10 @@ func (s *session) trunk(ids ...int) vector {
 			combine(res[len(res)-wide:], y[len(y)-width:], inject[len(inject)-streams:])
 			return
 		}
-		for i, g := range inject {
-			inject[i] = 2 * sigmoid(g/streams)
+		if !state.DeviceScale {
+			for i, g := range inject {
+				inject[i] = 2 * sigmoid(g/streams)
+			}
 		}
 		state.Initial = nil
 		state.Delta, state.Scale = y, inject
@@ -508,13 +534,13 @@ func (s *session) trunk(ids ...int) vector {
 		if i == 1 {
 			if len(ids) <= 8 {
 				for j := range ids {
-					s.ple(ids[j:j+1], res[j*wide:(j+1)*wide])
+					s.ple(ids[j:j+1], res[j*wide:(j+1)*wide], nil)
 				}
 			} else {
-				s.ple(ids, res)
+				s.ple(ids, res, state)
 			}
-			if len(ids) > 8 && !s.SplitMix {
-				state = &compute.ResidualBatch{Initial: res, Delta: make(vector, len(ids)*width), Scale: make(vector, len(ids)*streams)}
+			if state == nil && len(ids) > 8 && !s.SplitMix {
+				state = startResidual()
 			}
 		}
 		// 循环层可在设备上直接消费每个位置的 64 个门控参数。
@@ -522,10 +548,17 @@ func (s *session) trunk(ids ...int) vector {
 		if i%4 != 3 && state != nil && !s.HostMix && !s.SplitDelta {
 			params = s.matrix(p + "ssm_beta_alpha")
 		}
-		x, inject, ab := s.mixRoute(p+"hc_attn", res, params, state)
+		var attn *compute.ResidualBatch
+		if device && i%4 == 3 {
+			attn = state
+		}
+		x, inject, ab := s.mixRoute(p+"hc_attn", res, params, state, attn != nil)
+		if s.err != nil {
+			return nil
+		}
 		var y vector
 		if i%4 == 3 {
-			y = s.attention(p, &s.blocks[i], x)
+			y = s.attention(p, &s.blocks[i], x, attn)
 		} else {
 			y = s.recurrent(i-i/4, p, &s.blocks[i], x, ab, state)
 		}
@@ -537,7 +570,10 @@ func (s *session) trunk(ids ...int) vector {
 		if !s.SplitRouter && !s.SplitMix && !s.SplitMoE {
 			router = s.matrix(p + "ffn_gate_inp")
 		}
-		x, inject, scores := s.mixRoute(p+"hc_ffn", res, router, state)
+		x, inject, scores := s.mixRoute(p+"hc_ffn", res, router, state, false)
+		if s.err != nil {
+			return nil
+		}
 		next := state
 		if i == layers-1 {
 			next = nil

@@ -63,7 +63,12 @@ func (p *Packed) dense(m compute.PackedMatrix, x, y uintptr, n, pitch, rows int)
 	for i := range dims {
 		args[i+3] = unsafe.Pointer(&dims[i])
 	}
+	gz := 1
 	gx, gy := rows, (n+3)/4
+	if m.Kind == 0 && rows == 256 && m.Cols == 2048 && n >= 32 {
+		// 每个 wave 同时算 4 个专家和 4 个位置，复用输入与权重。
+		fn, gx, gy = p.routerBlock, rows/4, (n+3)/4
+	}
 	if p.WMMA && m.Kind == 8 && n > 8 && rows >= 256 && pitch%4 == 0 && x%16 == 0 {
 		fn = p.wmmaQ8
 		gx, gy = (rows+15)/16, (n+15)/16
@@ -76,9 +81,17 @@ func (p *Packed) dense(m compute.PackedMatrix, x, y uintptr, n, pitch, rows int)
 					tiles = 4
 				}
 			}
+			// 每 512 行权重先遍历所有输入块，再切换到下一组权重，增加缓存复用。
+			const stripe = 32
+			if gx%stripe == 0 && n >= 64 {
+				gx, gz = stripe, gx/stripe
+			}
 			gy = (gy + tiles - 1) / tiles
 			// 与专家输入量化共用临时区，两类投影在同一流里依次执行。
 			tmp := p.history + 30*historyBytes
+			if p.stream != 0 && p.stream == p.side.stream {
+				tmp += workspace + workspace/2
+			}
 			pack := [5]unsafe.Pointer{unsafe.Pointer(&x), unsafe.Pointer(&tmp), unsafe.Pointer(&dims[0]), unsafe.Pointer(&dims[3]), unsafe.Pointer(&dims[4])}
 			result := p.launch(p.packHalf, uint32(m.Cols/32), uint32(gy*tiles), 1, 32, 1, 1, 0, p.stream, &pack[0], 0)
 			runtime.KeepAlive(pack)
@@ -88,7 +101,7 @@ func (p *Packed) dense(m compute.PackedMatrix, x, y uintptr, n, pitch, rows int)
 			addr, x, fn = panel, tmp, p.tileMM[tiles/2]
 		}
 	}
-	status := p.launch(fn, uint32(gx), uint32(gy), 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+	status := p.launch(fn, uint32(gx), uint32(gy), uint32(gz), 32, 1, 1, 0, p.stream, &args[0], 0)
 	runtime.KeepAlive(args)
 	return p.check("packed GEMM", status)
 }
@@ -240,6 +253,10 @@ func (p *Packed) groupedProject(m compute.PackedMatrix, ids []int, ptrs []uintpt
 	return p.check("grouped expert projection", status)
 }
 
+func (p *Packed) deviceCoefficients() uintptr {
+	return p.x + 2*workspace - maxTokens*4*4
+}
+
 // 输入区后半段保留四条残差流；前半段按顺序存归一化输出、增量、系数和权重。
 // 其他层只使用前半段，中间结果在各次 MixStreams 之间保持有效。
 func (p *Packed) residual(b *compute.ResidualBatch, n int, normalized uintptr) error {
@@ -275,7 +292,12 @@ func (p *Packed) residual(b *compute.ResidualBatch, n int, normalized uintptr) e
 		return errors.New("invalid residual source")
 	}
 	b.Source = compute.HostDelta
-	if err := p.writeInput(coeff, b.Scale); err != nil {
+	if b.DeviceScale {
+		coeff = p.deviceCoefficients()
+		// 上一次归一化可能还在执行，使用第二份权重缓冲区。
+		weight = coeff - (64+8192)*4
+		b.DeviceScale = false
+	} else if err := p.writeInput(coeff, b.Scale); err != nil {
 		return err
 	}
 	if err := p.writeInput(weight, b.Norm); err != nil {
@@ -324,21 +346,30 @@ func (p *Packed) causalProject(proj compute.PackedMatrix, q, keys, values, heads
 	if err := p.dense(proj, heads, p.y, n, 4096, 2048); err != nil {
 		return false, err
 	}
+	if out == nil {
+		return true, nil
+	}
 	return true, p.readOutput(p.y, out)
 }
 
 // Attention 将 Q/K/V 投影、归一化和旋转留在设备，只回传新 K/V 供后续解码。
 func (p *Packed) Attention(b compute.AttentionBatch, x, out []float32) (bool, error) {
-	n := len(x) / 2048
+	n := len(out) / 2048
 	if !p.WMMA || n <= 8 {
 		return false, nil
 	}
 	history := len(b.K) / 512
-	if n > maxTokens || len(x) != n*2048 || len(out) != len(x) || len(b.K) != history*512 || len(b.V) != len(b.K) || history < n || history > 2048 || len(b.QNorm) != 256 || len(b.KNorm) != 256 || len(b.Angles) != 64*n || b.Output.Cols != 4096 || b.Query.Cols != 2048 || b.Key.Cols != 2048 || b.Value.Cols != 2048 {
+	if n > maxTokens || len(out) != n*2048 || (b.Next == nil && len(x) != len(out)) || (b.Next != nil && x != nil) || len(b.K) != history*512 || len(b.V) != len(b.K) || history < n || history > 2048 || len(b.QNorm) != 256 || len(b.KNorm) != 256 || len(b.Angles) != 64*n || b.Output.Cols != 4096 || b.Query.Cols != 2048 || b.Key.Cols != 2048 || b.Value.Cols != 2048 {
 		return false, errors.New("invalid attention batch")
 	}
 	// x 的后半段保存跨层残差。y 开头的查询在输出投影时即可覆盖。
-	w := p.x + uintptr(len(x)*4)
+	w := p.x + uintptr(len(out)*4)
+	if b.Next != nil {
+		if err := p.mixInput(nil, n, 0); err != nil {
+			return false, err
+		}
+		out = nil
+	}
 	angles := w + 512*4
 	heads := angles + uintptr(len(b.Angles)*4)
 	keys := p.y + uintptr(n*8192*4)
@@ -377,6 +408,9 @@ func (p *Packed) Attention(b compute.AttentionBatch, x, out []float32) (bool, er
 	}
 	if err := p.readOutput(kp, b.K[past:]); err != nil {
 		return false, err
+	}
+	if b.Next != nil {
+		b.Next.Source = compute.RecurrentDelta
 	}
 	return true, p.readOutput(vp, b.V[past:])
 }

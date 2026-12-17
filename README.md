@@ -180,3 +180,4 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 36. [把 256 个位置放进一批，减少专家和循环层的中间读写](docs/learn_36.md)
 37. [高频专家的八槽分组与点积循环展开](docs/learn_37.md)
 38. [用 AMD 整数矩阵指令计算高频专家](docs/learn_38.md)
+39. [让预填充跨层留在 GPU，并行执行两类专家](docs/learn_39.md)

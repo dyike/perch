@@ -82,3 +82,23 @@ done:
 
 !62 = distinct !{!62, !63}
 !63 = !{!"llvm.loop.unroll.count", i32 32}
+
+; Apply the first expert output before PLE consumes all four residual streams.
+define amdgpu_kernel void @add_delta(ptr addrspace(1) %res, ptr addrspace(1) %delta, ptr addrspace(1) %coeff) #0 {
+  %i = call i32 @feature()
+  %stream = lshr i32 %i, 11
+  %token = lshr i32 %i, 13
+  %base = shl i32 %token, 11
+  %col = and i32 %i, 2047
+  %j = add i32 %base, %col
+  %cp = getelementptr float, ptr addrspace(1) %coeff, i32 %stream
+  %dp = getelementptr float, ptr addrspace(1) %delta, i32 %j
+  %rp = getelementptr float, ptr addrspace(1) %res, i32 %i
+  %a = load float, ptr addrspace(1) %cp
+  %v = load float, ptr addrspace(1) %dp
+  %old = load float, ptr addrspace(1) %rp
+  %add = fmul float %a, %v
+  %next = fadd float %old, %add
+  store float %next, ptr addrspace(1) %rp
+  ret void
+}

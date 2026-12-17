@@ -557,6 +557,11 @@ func TestWidePrefillScores(t *testing.T) {
 	}
 	for _, n := range []int{128, 256} {
 		ref, fast := scores(ids[:n], true, false), scores(ids[:n], true, true)
+		p.SerialExperts = true
+		if !slices.Equal(ref, scores(ids[:n], true, false)) || !slices.Equal(fast, scores(ids[:n], true, true)) {
+			t.Fatalf("parallel experts changed logits for %d tokens", n)
+		}
+		p.SerialExperts = false
 		p.MMQ = false
 		a, err := bestToken(ref)
 		if err != nil {
@@ -730,7 +735,7 @@ func TestAttentionWithPast(t *testing.T) {
 		if used, err := p.PrefillAttention(s.matrix(prefix+"attn_output"), q, keys, values, want); err != nil || !used {
 			t.Fatalf("reference attention: %v", err)
 		}
-		got := s.attention(prefix, &b, x)
+		got := s.attention(prefix, &b, x, nil)
 		if s.err != nil {
 			t.Fatal(s.err)
 		}
@@ -775,9 +780,9 @@ func TestPLEHistory(t *testing.T) {
 			}
 			y := slices.Clone(x)
 			p.HostPLE = true
-			ref.ple(ids, x)
+			ref.ple(ids, x, nil)
 			p.HostPLE = false
-			fast.ple(ids, y)
+			fast.ple(ids, y, nil)
 			if ref.err != nil || fast.err != nil {
 				t.Fatalf("reference=%v gpu=%v", ref.err, fast.err)
 			}

@@ -493,3 +493,46 @@ func TestPackSwiGLU(t *testing.T) {
 		}
 	}
 }
+
+// 多放一行权重走通用 FP32 内核，逐项检查路由分数，包括末尾不足四个位置的情况。
+func TestRouterBlock(t *testing.T) {
+	if os.Getenv("PERCH_QWEN4_DIR") == "" {
+		t.Skip("build quant.hsaco and enable HIP integration tests")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if err := p.SetMapped(true); err != nil {
+		t.Fatal(err)
+	}
+	const cols, rows = 2048, 256
+	data := make([]byte, (rows+1)*cols*4)
+	for i := range len(data) / 4 {
+		binary.LittleEndian.PutUint32(data[i*4:], math.Float32bits(float32(i%103-51)/103))
+	}
+	if err := p.PreparePacked(data); err != nil {
+		t.Fatal(err)
+	}
+	x := make([]float32, maxTokens*cols)
+	for i := range x {
+		x[i] = float32(i%73-36) / 73
+	}
+	for _, n := range []int{32, 33, 128, 255, 256} {
+		run := func(r int) []float32 {
+			y := make([]float32, n*r)
+			m := compute.PackedMatrix{Data: data[:r*cols*4], Rows: r, Cols: cols}
+			if err := p.Dense(m, x[:n*cols], y); err != nil {
+				t.Fatal(err)
+			}
+			return y
+		}
+		want, got := run(rows+1), run(rows)
+		for i := range n {
+			if !slices.Equal(want[i*(rows+1):i*(rows+1)+rows], got[i*rows:(i+1)*rows]) {
+				t.Fatalf("router mismatch n=%d token=%d", n, i)
+			}
+		}
+	}
+}

@@ -2,7 +2,7 @@
 declare double @__ocml_exp_f64(double)
 declare double @__ocml_log1p_f64(double)
 declare double @llvm.fabs.f64(double)
-define amdgpu_kernel void @delta_gates(ptr addrspace(1) %ab, ptr addrspace(1) %a, ptr addrspace(1) %dt, ptr addrspace(1) %out) #0 {
+define amdgpu_kernel void @delta_gates(ptr addrspace(1) %ab, ptr addrspace(1) %a, ptr addrspace(1) %dt, ptr addrspace(1) %out, ptr addrspace(1) %inject, ptr addrspace(1) %coeff) #0 {
   %t = call i32 @llvm.amdgcn.workgroup.id.x()
   %h = call i32 @llvm.amdgcn.workitem.id.x()
   %base = shl i32 %t, 6
@@ -38,5 +38,23 @@ define amdgpu_kernel void @delta_gates(ptr addrspace(1) %ab, ptr addrspace(1) %a
   %sout = getelementptr float, ptr addrspace(1) %dout, i32 32
   store float %d, ptr addrspace(1) %dout
   store float %s, ptr addrspace(1) %sout
+  %active = icmp ult i32 %h, 4
+  br i1 %active, label %scale4, label %done
+scale4:
+  %start = shl i32 %t, 2
+  %idx = add i32 %start, %h
+  %src = getelementptr float, ptr addrspace(1) %inject, i32 %idx
+  %dst = getelementptr float, ptr addrspace(1) %coeff, i32 %idx
+  %g = load float, ptr addrspace(1) %src
+  %q = fmul float %g, -0.25
+  %x = fpext float %q to double
+  %gx = call double @__ocml_exp_f64(double %x)
+  %gd = fadd double %gx, 1.0
+  %gs = fdiv double 1.0, %gd
+  %sf = fptrunc double %gs to float
+  %c = fmul float %sf, 2.0
+  store float %c, ptr addrspace(1) %dst
+  br label %done
+done:
   ret void
 }

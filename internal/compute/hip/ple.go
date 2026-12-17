@@ -10,6 +10,8 @@ import (
 	"github.com/dyike/perch/internal/compute"
 )
 
+func (p *Packed) DevicePrefill() bool { return p.WMMA && !p.HostPLE }
+
 // PLE 将四路残差的门控、归一化和因果卷积放在同一条 GPU 队列。
 func (p *Packed) PLE(w compute.PLEBatch, x, res, history []float32) (bool, error) {
 	const width, wide = 2048, 8192
@@ -37,7 +39,26 @@ func (p *Packed) PLE(w compute.PLEBatch, x, res, history []float32) (bool, error
 			return false, err
 		}
 	}
-	if err := p.writeInput(residual, res); err != nil {
+	if b := w.State; b != nil {
+		if b.Source != compute.ExpertDelta || len(b.Scale) != 4*n {
+			return false, errors.New("missing PLE expert delta")
+		}
+		delta := p.y + uintptr(n*8*width*4)
+		scale := weights + 7*wide*4
+		if err := p.writeInput(scale, b.Scale); err != nil {
+			return false, err
+		}
+		args := [3]unsafe.Pointer{unsafe.Pointer(&residual), unsafe.Pointer(&delta), unsafe.Pointer(&scale)}
+		status := p.launch(p.addDelta, uint32(len(res)/32), 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+		runtime.KeepAlive(args)
+		if err := p.check("PLE residual", status); err != nil {
+			return false, err
+		}
+		// 下一次归一化从卷积结果开始，不再重复加首层的增量。
+		b.Source = compute.HostDelta
+		clear(b.Delta)
+		clear(b.Scale)
+	} else if err := p.writeInput(residual, res); err != nil {
 		return false, err
 	}
 	if err := p.writeInput(past, history); err != nil {
@@ -66,6 +87,9 @@ func (p *Packed) PLE(w compute.PLEBatch, x, res, history []float32) (bool, error
 	}
 	if err := p.readOutput(past+uintptr(4*len(res)), history); err != nil {
 		return false, err
+	}
+	if w.State != nil {
+		return true, nil
 	}
 	return true, p.readOutput(residual, res)
 }
