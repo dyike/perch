@@ -83,6 +83,47 @@ func TestDenseTiles(t *testing.T) {
 	}
 }
 
+func TestPairRoutes(t *testing.T) {
+	// 首个专家只有一组，下一对移到表头时源和目标相互重叠。
+	for _, counts := range [][]int{{8, 16, 15, 32, 17, 7}, {8, 8, 8}, {16}, {256, 255, 1}} {
+		var ids []int
+		var ptrs []uintptr
+		want := 0
+		for e, n := range counts {
+			want += n / 16
+			for range n {
+				ids = append(ids, e)
+				ptrs = append(ptrs, uintptr(e+1))
+			}
+		}
+		table := make([]uintptr, 4*len(ids))
+		_, words := routeTiles(ids, ptrs, table, true)
+		got := pairRoutes(table[:words])
+		if got != want {
+			t.Fatalf("counts %v pairs=%d want=%d", counts, got, want)
+		}
+		seen := make([]bool, len(ids))
+		for i := 0; i < words; i += 4 {
+			if i < 8*got && table[i] != table[i/8*8] {
+				t.Fatal("mixed expert pair")
+			}
+			for j := range 8 {
+				slot := int(uint16(table[i+1+j/4] >> (16 * (j % 4))))
+				if slot == 0xffff && i >= 8*got {
+					break
+				}
+				if slot >= len(ids) || seen[slot] || ptrs[slot] != table[i] {
+					t.Fatalf("invalid slot %d in %v", slot, counts)
+				}
+				seen[slot] = true
+			}
+		}
+		if slices.Contains(seen, false) {
+			t.Fatal("missing route")
+		}
+	}
+}
+
 func TestRouteTiles(t *testing.T) {
 	var ids []int
 	var ptrs []uintptr
@@ -383,6 +424,15 @@ func TestDotGroupParity(t *testing.T) {
 		for i := range want {
 			if got[i] != want[i] {
 				t.Fatalf("shape=%+v slot=%d row=%d got %g want %g", shape, i/shape.rows, i%shape.rows, got[i], want[i])
+			}
+		}
+		// 所有槽指向同一份测试权重，覆盖全满的 16 槽组及后面的尾组。
+		p.MMQ = true
+		mixed := run(grouped)
+		p.MMQ = false
+		for i, v := range mixed {
+			if !(math.Abs(float64(v-want[i])) <= 1e-5*(1+math.Abs(float64(want[i])))) {
+				t.Fatalf("MMQ shape=%+v slot=%d row=%d got %g want %g", shape, i/shape.rows, i%shape.rows, v, want[i])
 			}
 		}
 	}

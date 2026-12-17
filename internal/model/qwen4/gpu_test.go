@@ -490,28 +490,29 @@ func TestWidePrefillScores(t *testing.T) {
 	}
 	river := "When the sun came up over the hills we could see the river from our house and the old bridge that led to the town on the other side of the water"
 	bridge := river + ". We had made plans to cross the bridge before the first train came in but a man with a red hat was standing in the middle of the road and he"
+	scores := func(ids []int, fast, mmq bool) vector {
+		p.MMQ = mmq
+		p.WMMA = fast
+		p.DotExperts = fast
+		s := m.newSession()
+		h := s.prefill(ids)
+		if s.err != nil {
+			t.Fatal(s.err)
+		}
+		v := s.mat("output", h)
+		if s.err != nil {
+			t.Fatal(s.err)
+		}
+		return v
+	}
 	for _, text := range []string{river, bridge, "请用简单的语言解释大模型推理中的预填充和解码有什么区别。", "请用简单的语言解释大模型推理中的预填充和解码有什么区别。请举一个具体的例子。", bridge + " " + river} {
 		ids, err := m.Encode(text)
 		if err != nil {
 			t.Fatal(err)
 		}
-		scores := func(fast bool) vector {
-			p.WMMA = fast
-			p.DotExperts = fast
-			s := m.newSession()
-			h := s.prefill(ids)
-			if s.err != nil {
-				t.Fatal(s.err)
-			}
-			v := s.mat("output", h)
-			if s.err != nil {
-				t.Fatal(s.err)
-			}
-			return v
-		}
-		ref, got := scores(false), scores(true)
+		ref, got := scores(ids, false, false), scores(ids, true, false)
 		m.HostMix = true
-		viaHost := scores(true)
+		viaHost := scores(ids, true, false)
 		m.HostMix = false
 		if !slices.Equal(got, viaHost) {
 			t.Fatalf("device mix changed logits for %d tokens", len(ids))
@@ -553,6 +554,23 @@ func TestWidePrefillScores(t *testing.T) {
 			t.Fatalf("position=%d", s.pos)
 		}
 		return slices.Concat(last, next)
+	}
+	for _, n := range []int{128, 256} {
+		ref, fast := scores(ids[:n], true, false), scores(ids[:n], true, true)
+		p.MMQ = false
+		a, err := bestToken(ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := bestToken(fast)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cos := float64(dot(ref, fast)) / math.Sqrt(float64(dot(ref, ref))*float64(dot(fast, fast)))
+		t.Logf("MMQ n=%d dot=%d mmq=%d cosine=%.7f", n, a, b, cos)
+		if a != b || !(cos > 0.98) {
+			t.Errorf("MMQ logits changed for %d tokens", n)
+		}
 	}
 	want, got := run(128), run(0)
 	for i := range want {
@@ -623,6 +641,25 @@ func checkExpertDotBatch(t *testing.T, m *Model, p *hip.Packed, n int) {
 				}
 				if err := p.Mul(w.Data, w.Kind, w.Cols, w.Rows, ids, x, y); err != nil {
 					t.Fatal(err)
+				}
+			}
+			if n >= 128 && w.Kind <= 13 {
+				p.MMQ = true
+				mmq := make(vector, len(got))
+				if err := p.Mul(w.Data, w.Kind, w.Cols, w.Rows, ids, x, mmq); err != nil {
+					t.Fatal(err)
+				}
+				p.MMQ = false
+				var sum, energy float64
+				for i, v := range got {
+					d := float64(mmq[i] - v)
+					sum += d * d
+					energy += float64(v) * float64(v)
+				}
+				rel := math.Sqrt(sum / energy)
+				t.Logf("MMQ %s kind=%d n=%d rel=%g", name, w.Kind, n, rel)
+				if !(rel < 1e-5) {
+					t.Fatal("MMQ error")
 				}
 			}
 			var diff, energy float64

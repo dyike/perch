@@ -132,6 +132,27 @@ func routeTiles(ids []int, ptrs, table []uintptr, dot bool) (int, int) {
 	return words / stride, words
 }
 
+// pairRoutes 把同一专家的两组满槽移到表头，尾组仍由点积内核处理。
+// 两次交换只改描述符顺序。每组里的槽号始终指向原输出位置。
+func pairRoutes(table []uintptr) int {
+	const words = 4
+	first := 0
+	for i := 0; i+2*words <= len(table); {
+		a, b := (*[words]uintptr)(table[i:]), (*[words]uintptr)(table[i+words:])
+		// 每个描述符的第三个字存第 5 到 8 个槽，0xffff 表示空位。
+		if a[0] != b[0] || a[2]>>48 == 0xffff || b[2]>>48 == 0xffff {
+			i += words
+			continue
+		}
+		left, right := (*[words]uintptr)(table[first:]), (*[words]uintptr)(table[first+words:])
+		*left, *a = *a, *left
+		*right, *b = *b, *right
+		first += 2 * words
+		i += 2 * words
+	}
+	return first / (2 * words)
+}
+
 func dotDownShape(m compute.PackedMatrix) bool {
 	return m.Rows == 2048 && m.Cols == 512 && (m.Kind == 13 || m.Kind == 14)
 }
@@ -143,7 +164,14 @@ func (p *Packed) groupedProject(m compute.PackedMatrix, ids []int, ptrs []uintpt
 	useDot := p.DotExperts && (gateUp || down)
 	var tiles [maxTokens * 8 * 2]uintptr
 	count, words := routeTiles(ids, ptrs, tiles[:], useDot)
-	// 三个投影使用相同的路由分组，仅在 Down 统计一次。
+	pairs := 0
+	if p.MMQ && useDot && (m.Kind == 12 || m.Kind == 13) {
+		pairs = pairRoutes(tiles[:words])
+	}
+	// 统一按原始八槽组数统计，另记真正交给矩阵指令的槽数。
+	if p.Projections != nil {
+		p.Projections.MMQSlots += 16 * pairs
+	}
 	if p.Projections != nil && down {
 		p.Projections.Groups += count
 	}
@@ -185,6 +213,18 @@ func (p *Packed) groupedProject(m compute.PackedMatrix, ids []int, ptrs []uintpt
 	args := [9]unsafe.Pointer{unsafe.Pointer(&addr), unsafe.Pointer(&x), unsafe.Pointer(&y), 8: unsafe.Pointer(&stats)}
 	for i := range dims {
 		args[i+3] = unsafe.Pointer(&dims[i])
+	}
+	if pairs > 0 {
+		status := p.launch(p.mmq[m.Kind], uint32(m.Rows/16), uint32(pairs), 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+		runtime.KeepAlive(args)
+		if err := p.check("mmq", status); err != nil {
+			return err
+		}
+		count -= 2 * pairs
+		if count == 0 {
+			return nil
+		}
+		addr += uintptr(pairs * 64)
 	}
 	// 与 dot.ll 的 route_rows 配套。Down 每个波前算 8 行，Gate 和 Up 各算 2 行。
 	gx, gz := m.Rows, 1

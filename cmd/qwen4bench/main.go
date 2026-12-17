@@ -162,6 +162,7 @@ func bench() (resultErr error) {
 	diagnose := flag.Bool("probe-prefix", false, "only compare scores after the fixed eight-token Hello prefix")
 	only := flag.Bool("resident-only", false, "measure only the final requested expert cache configuration")
 	tiles := flag.Bool("q8-tiles", true, "prepare tiled Q8 matrices for mixed prefill")
+	mmq := flag.Bool("mmq", false, "use experimental integer WMMA for full Q4_K/Q5_K expert tiles")
 	dot := flag.Bool("dot-experts", true, "use int8 activation dot products for wide mixed prefill")
 	hostMix := flag.Bool("host-mix", false, "return mixed hidden vectors to the host between layers")
 	hostPLE := flag.Bool("host-ple", false, "use the original host PLE gate and convolution")
@@ -226,7 +227,8 @@ func bench() (resultErr error) {
 	p.HostPLE = *hostPLE
 	m.HostMix = *hostMix
 	p.DotExperts = *dot && *wmma
-	fmt.Printf("dot_experts=%t\n", p.DotExperts)
+	p.MMQ = *mmq && p.DotExperts
+	fmt.Printf("dot_experts=%t mmq=%t\n", p.DotExperts, p.MMQ)
 	if err := m.Prepare(p); err != nil {
 		return err
 	}

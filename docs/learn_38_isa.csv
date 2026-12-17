@@ -1,0 +1,7 @@
+module,kernel,vgpr,vgpr_spills,private_bytes,static_dot4,static_load128,static_load64,static_int_wmma
+build/quant.hsaco,dot_12,177,0,0,480,92,60,0
+build/quant.hsaco,dot_13,210,0,0,480,124,60,0
+build/quant.hsaco,dot_13_down,95,0,0,480,79,15,0
+build/quant.hsaco,dot_14,99,0,0,480,79,15,0
+build/quant.hsaco,mmq_12,217,0,0,0,38,0,18
+build/quant.hsaco,mmq_13,209,0,0,0,42,0,18

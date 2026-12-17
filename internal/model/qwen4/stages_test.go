@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -115,6 +116,12 @@ func TestProfileStages(t *testing.T) {
 	if err = m.Prepare(p); err != nil {
 		t.Fatal(err)
 	}
+	if v := os.Getenv("PERCH_MMQ"); v != "" {
+		p.MMQ, err = strconv.ParseBool(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	p.WMMA = os.Getenv("PERCH_WMMA") == "1"
 	n := 16
 	var ref []int
@@ -126,8 +133,11 @@ func TestProfileStages(t *testing.T) {
 		paths = []string{"float", "dot"}
 		if mode == "projections" {
 			paths = []string{"dot"}
+			if p.MMQ {
+				paths = []string{"mmq"}
+			}
 			p.DotExperts = true
-			fmt.Println("MOE,positions,run,gate_ms,up_ms,activation_ms,down_ms,shared_mix_ms,distinct_experts,slots,groups_per_projection,slots_in_experts_with_16_or_more")
+			fmt.Println("MOE,positions,run,gate_ms,up_ms,activation_ms,down_ms,shared_mix_ms,distinct_experts,slots,groups_per_projection,slots_in_experts_with_16_or_more,mmq_slots_all_projections")
 		}
 		if mode == "tiles" {
 			paths = []string{"untiled", "tiled"}
@@ -218,7 +228,7 @@ func TestProfileStages(t *testing.T) {
 			}
 			if t := p.Projections; t != nil {
 				ms := func(d time.Duration) float64 { return float64(d) / 1e6 }
-				fmt.Printf("MOE,%d,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%d,%d\n", len(ids), run, ms(t.Gate), ms(t.Up), ms(t.Activation), ms(t.Down), ms(t.Shared), t.Distinct, t.Slots, t.Groups, t.HotSlots)
+				fmt.Printf("MOE,%d,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%d,%d,%d\n", len(ids), run, ms(t.Gate), ms(t.Up), ms(t.Activation), ms(t.Down), ms(t.Shared), t.Distinct, t.Slots, t.Groups, t.HotSlots, t.MMQSlots)
 				p.Projections = nil
 			}
 			p.Timing = nil

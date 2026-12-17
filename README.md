@@ -40,6 +40,8 @@ Qwen4 基准默认按全部主干路由专家的大小设置设备缓存目标�
 
 使用 `./scripts/profile-dense` 按实际矩阵形状测量 GPU 稠密投影。Qwen4 混合精度预填充默认重排 Q8 权重，额外占用约 1.74 GiB。用 `Q8_TILES=false ./scripts/bench-prefill` 关闭。用 `MODES="untiled mixed" PROFILE_TILES=true ./scripts/bench-prefill` 对照两种布局的整段耗时和分项数据。见[第 31 步](docs/learn_31.md)。
 
+使用 `PERCH_MMQ=1 ./scripts/bench-prefill` 试用高频专家的整数矩阵投影。默认关闭，分组和求和顺序可能影响选词。见[第 38 步](docs/learn_38.md)。
+
 ## 用 Qwen 进行中文单轮问答
 
 在仓库根目录执行。首次下载约 995 MB，后续只校验已有文件。每次运行 `chat` 都会新建会话。分词器和对话模板见[第 16 篇](docs/learn_16.md)。
@@ -177,3 +179,4 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 35. [让同一个波前同时写回多个专家结果](docs/learn_35.md)
 36. [把 256 个位置放进一批，减少专家和循环层的中间读写](docs/learn_36.md)
 37. [高频专家的八槽分组与点积循环展开](docs/learn_37.md)
+38. [用 AMD 整数矩阵指令计算高频专家](docs/learn_38.md)

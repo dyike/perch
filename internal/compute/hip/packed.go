@@ -16,6 +16,7 @@ import (
 
 // ProjectionTiming 强制在每个投影后同步，只在拆分耗时时启用。
 type ProjectionTiming struct {
+	MMQSlots                           int // 三次投影中交给整数矩阵指令的槽数之和。
 	Gate, Up, Activation, Down, Shared time.Duration
 	Groups, Slots, Distinct, HotSlots  int
 }
@@ -49,6 +50,8 @@ type Packed struct {
 	pleGate, pleConv         uintptr
 	mixedTokens, mixedRows   int  // 上一次 MixStreams 留在输入区的批大小和附加投影行数。
 	HostPLE                  bool // 对照实验保留原有的主机门控与卷积。
+	MMQ                      bool // 试验 16 个路由槽共用一块整数矩阵。
+	mmq                      [14]uintptr
 	dotRoute                 [15]uintptr
 	rotateHeads              uintptr
 	packHalf, packQ8         uintptr
@@ -127,6 +130,7 @@ func OpenPacked(path string) (*Packed, error) {
 	}
 	for name, fn := range map[string]*uintptr{
 		"ple_gate": &p.pleGate, "ple_conv": &p.pleConv,
+		"mmq_12": &p.mmq[12], "mmq_13": &p.mmq[13],
 		"route_top8": &p.routeTop8, "pack_x8": &p.packX8, "pack_swiglu": &p.packSwiGLU, "dot_13_down": &p.dotDown, "dot_12": &p.dotRoute[12], "dot_13": &p.dotRoute[13], "dot_14": &p.dotRoute[14],
 		"route_12": &p.routed[12], "route_13": &p.routed[13], "route_14": &p.routed[14],
 		"rotate_heads": &p.rotateHeads, "causal_heads": &p.causalHeads, "wmma_tile1": &p.tileMM[0], "wmma_tile2": &p.tileMM[1], "wmma_tile4": &p.tileMM[2],

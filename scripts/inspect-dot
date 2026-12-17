@@ -8,7 +8,7 @@ fi
 llvm="$root/lib/llvm/bin"
 export LD_LIBRARY_PATH="$root/lib:$root/lib/llvm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 if (( $# == 0 )); then set -- build/quant.hsaco; fi
-echo 'module,kernel,vgpr,vgpr_spills,private_bytes,static_dot4,static_load128,static_load64'
+echo 'module,kernel,vgpr,vgpr_spills,private_bytes,static_dot4,static_load128,static_load64,static_int_wmma'
 for module in "$@"; do
     {
         "$llvm/llvm-readobj" --notes "$module"
@@ -21,8 +21,9 @@ for module in "$@"; do
         /^[[:xdigit:]]+ <.*>:/ {
             kernel=$2
             gsub(/^<|>:$/,"",kernel)
-            if (kernel ~ /^dot_/) order[++n]=kernel
+            if (kernel ~ /^(dot|mmq)_/) order[++n]=kernel
         }
+        $1=="v_wmma_i32_16x16x16_iu8" {mmq[kernel]++}
         $1=="v_dot4_i32_i8" {dot[kernel]++}
         $1=="global_load_b128" {wide[kernel]++}
         $1=="global_load_b64" {pair[kernel]++}
@@ -31,7 +32,7 @@ for module in "$@"; do
             for (i=1;i<=n;i++) {
                 k=order[i]
                 if (!(k in regs)) exit 1
-                printf "%s,%s,%d,%d,%d,%d,%d,%d\n",module,k,regs[k],spills[k],bytes[k],dot[k],wide[k],pair[k]
+                printf "%s,%s,%d,%d,%d,%d,%d,%d,%d\n",module,k,regs[k],spills[k],bytes[k],dot[k],wide[k],pair[k],mmq[k]
             }
         }
     '
