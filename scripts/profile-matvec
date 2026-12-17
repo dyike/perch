@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+./scripts/build-quant
+out=$(mktemp -d build/matvec-XXXXXX)
+echo "Results: $out"
+PERCH_MV=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestDecodeProjections$' | tee "$out/run.log"
+sed -n 's/^MV,//p' "$out/run.log" >"$out/projections.csv"

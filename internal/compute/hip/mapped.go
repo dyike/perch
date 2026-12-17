@@ -71,6 +71,9 @@ func (p *Packed) beginInput() error {
 }
 
 func (p *Packed) writeInput(addr uintptr, v []float32) error {
+	if p.step.recording {
+		return errors.New("unexpected host input during decode capture")
+	}
 	if addr == p.x {
 		p.mixedTokens, p.mixedRows = 0, 0
 	}
@@ -111,6 +114,9 @@ func (p *Packed) finishMapped() error {
 }
 
 func (p *Packed) readOutput(addr uintptr, v []float32) error {
+	if p.step.recording {
+		return errors.New("unexpected host read during decode capture")
+	}
 	if p.mapped.active {
 		if err := p.finishMapped(); err != nil {
 			return err

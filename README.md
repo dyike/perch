@@ -18,6 +18,14 @@ Perch 是用 Go 学习文本推理引擎构建的项目，目前在 AMD Strix Ha
 
 交互模式用 `/clear` 清空历史、`/exit` 退出。服务默认地址为 `http://127.0.0.1:8080/v1`，支持模型列表和文本聊天。要在任意目录使用 `perch`，可在项目根目录执行 `ln -s "$PWD/scripts/perch" ~/.local/bin/perch`，确保该目录已在 PATH 中。
 
+交互和服务启动时会先预热，再显示就绪，时间计入启动总耗时。用 `-warmup=false` 跳过。单次 `-prompt` 直接处理你的问题。
+
+普通 `run` 和 `serve` 默认启用 GPU 解码、前缀复用和自动 MTP 推测解码。追问时可查看复用的 token 数。引擎会根据草稿命中情况和文本重复程度选择每轮候选数。最多验证 3 个候选，全部正确时一次生成 4 个 token。首词需要额外准备草稿历史。
+
+对照测试可加 `-mtp=false` 关闭推测，或用 `-mtp-depth 1`、`-mtp-depth 2`、`-mtp-depth 3` 限制候选数。加 `-reuse=false` 可对照完整重算。`./scripts/test-mtp-depth` 一次对比关闭、自动和三档手动设置，`./scripts/test-decode` 检查中文聊天、取消请求和前缀复用。见[第 51 步](docs/learn_51.md)。
+
+实验性整步 HIP Graph 可通过 `./scripts/perch run qwen4-35b-a3b -decode-graph` 启用，服务入口也支持这个参数。需要额外约 11 GiB 的统一内存，不能与 `-mtp` 同开。对照测试见[第 48 步](docs/learn_48.md)。
+
 ## 推理引擎目标
 
 首个小模型目标选用 [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/blob/main/config.json)。Perch 已能读取真实 BF16 权重，运行全部 24 层并连续预测 token ID。已接入纯 Go 分词器，支持中文单轮问答。
@@ -204,3 +212,8 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 44. [独立复测第 43 步的预填充优化与跨版本词表分数](docs/learn_44.md)
 45. [用 Qwen4 进行多轮对话与本地 HTTP 流式推理](docs/learn_45.md)
 46. [区分首字等待与持续出字速度](docs/learn_46.md)
+47. [单步 GPU 解码、跨轮复用和 MTP 验证](docs/learn_47.md)
+48. [让一次普通 Decode 只提交一张 HIP Graph](docs/learn_48.md)
+49. [合并 Decode 的八个路由专家和共享专家](docs/learn_49.md)
+50. [MTP 推测解码提速与草稿置信度](docs/learn_50.md)
+51. [自动选择 MTP 候选数和部分回滚](docs/learn_51.md)

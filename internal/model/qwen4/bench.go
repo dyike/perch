@@ -3,18 +3,23 @@ package qwen4
 import (
 	"fmt"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/dyike/perch/internal/compute"
 )
 
 type Result struct {
-	Stopped                bool
-	IDs                    []int
-	Text                   string
-	Prefill, First, Decode time.Duration
-	ServerDecode           time.Duration // 仅 Gufo 提供，包含首个 token 的选择。
-	Draft, Accepted        int
+	Cached                             int
+	Stopped                            bool
+	IDs                                []int
+	Text                               string
+	Prefill, First, Decode             time.Duration
+	ServerDecode                       time.Duration // 仅 Gufo 提供，包含首个 token 的选择。
+	Draft, Accepted, Skipped, Copied   int
+	VerifyBatches, Restores            int
+	Widths                             [4]int        // 各候选长度的验证轮数。
+	DraftTime, VerifyTime, RestoreTime time.Duration // 草稿、主干批量验证及选词、拒绝后的状态恢复。
 }
 
 func (m *Model) Run(prompt, count int) (Result, error) {
@@ -36,21 +41,84 @@ func (m *Model) Generate(prompt []int, count int, emit func(string) error) (Resu
 			return Result{}, fmt.Errorf("invalid token ID %d", id)
 		}
 	}
+	if m.MTP {
+		if m.MTPDepth < 0 || m.MTPDepth > 3 || m.decoder != nil {
+			return Result{}, fmt.Errorf("invalid MTP depth or graph mode")
+		}
+		if _, ok := m.gpu.(checkpointer); !ok || !m.DeviceDecode || !m.gpu.DevicePrefill() || m.HostMix || m.SplitMix || m.SplitDelta || m.SplitMoE || m.ReadLogits {
+			return Result{}, fmt.Errorf("MTP requires device decode with fused layers")
+		}
+	}
 	start := time.Now()
-	s := m.newSession()
-	x := s.prefill(prompt)
-	var id int
 	var result Result
+	streak := 0
+	s := m.cached
+	if m.ReusePrefix && s != nil && (s.draft != nil) == m.MTP && len(prompt) > len(m.prefix) && slices.Equal(prompt[:len(m.prefix)], m.prefix) {
+		result.Cached = len(m.prefix)
+		// 运行期间撤销旧缓存，任何错误（包括取消请求）都不能发布半写状态。
+		m.ClearPrefix()
+	} else {
+		s = m.newSession()
+		if m.MTP {
+			s.draft = &session{Model: m}
+		}
+	}
+	x := s.prefill(prompt[result.Cached:])
+	var id int
 	var first time.Time
-	for i := range count {
-		if i > 0 {
-			x = s.hidden(id)
+	var graphSteps int
+	var history []int
+	if m.MTP && m.MTPDepth != 1 {
+		history = make([]int, len(prompt), len(prompt)+count)
+		copy(history, prompt)
+	}
+	for len(result.IDs) < count {
+		i := len(result.IDs)
+		if i > 0 && m.decoder == nil {
+			var err error
+			if history != nil {
+				history = append(history, result.IDs[len(history)-len(prompt):]...)
+			}
+			before := result.Restores
+			x, err = s.step(id, count-i, history, streak, &result)
+			if before == result.Restores && len(result.IDs) > i {
+				streak += len(result.IDs) - i
+			} else {
+				streak = 0
+			}
+			if err != nil {
+				return Result{}, err
+			}
+			for _, accepted := range result.IDs[i:] {
+				piece := m.Decode([]int{accepted})
+				result.Text += piece
+				if emit != nil {
+					if err := emit(piece); err != nil {
+						return Result{}, err
+					}
+				}
+			}
 		}
 		if s.err != nil {
 			return Result{}, s.err
 		}
 		var err error
-		if m.ReadLogits {
+		if i > 0 && m.decoder != nil {
+			var initial vector
+			if graphSteps == 0 {
+				initial = s.pleHistory
+			}
+			next, e := m.decoder.DecodeStep(id, s.pos, s.prev, initial, m.recordDecode)
+			if e != nil {
+				return Result{}, e
+			}
+			s.prev = [2]uint64{uint64(id), s.prev[0]}
+			s.pos++
+			graphSteps++
+			id = next
+		} else if x == nil && s.draft != nil {
+			id = s.verified
+		} else if m.ReadLogits {
 			logits := s.mat("output", x)
 			if s.err != nil {
 				return Result{}, s.err
@@ -84,6 +152,14 @@ func (m *Model) Generate(prompt []int, count int, emit func(string) error) (Resu
 	}
 	if len(result.IDs) > 1 {
 		result.Decode = time.Since(first)
+	}
+	if m.ReusePrefix {
+		if graphSteps > 0 {
+			m.decoder.DecodeHistory(s.pleHistory)
+		}
+		// 最后选出的 token 尚未送回主干。下次连同新问题一起消费。
+		m.prefix = append(slices.Clone(prompt), result.IDs[:len(result.IDs)-1]...)
+		m.cached = s
 	}
 	return result, nil
 }
@@ -146,7 +222,7 @@ func (s *session) prefill(ids []int) vector {
 	var res vector
 	for len(ids) > 0 {
 		n := min(len(ids), batch)
-		res = s.trunk(ids[:n]...)
+		res = s.consume(ids[:n])
 		if s.err != nil {
 			return nil
 		}

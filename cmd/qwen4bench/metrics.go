@@ -49,7 +49,7 @@ func (r report) write(name, run string, data []float64) error {
 	fmt.Printf("%s %s", name, run)
 	for i, x := range data {
 		value := strconv.FormatFloat(x, 'f', 3, 64)
-		if (r.n == 1 && (i == 4 || i == 5)) || (name != "Gufo" && i >= 8) {
+		if (r.n == 1 && (i == 4 || i == 5)) || (name != "Gufo" && (i == 8 || i > 8 && data[9] == 0)) {
 			value = ""
 		}
 		if value != "" {

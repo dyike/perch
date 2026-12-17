@@ -307,7 +307,7 @@ define internal float @dot128(<4 x float> %a, <4 x float> %b, i32 %lane) alwaysi
 }
 
 ; x = q[2048], k[2048], v[4096]. params = decay[32], beta[32].
-define amdgpu_kernel void @delta(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens) #0 {
+define amdgpu_kernel void @delta_save(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens, ptr addrspace(1) %backup, i32 %snapshotBytes) #0 {
 entry:
   %r = call i32 @llvm.amdgcn.workgroup.id.x()
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
@@ -326,8 +326,8 @@ history:
 ; Keep each state row in registers across positions. Only the last row
 ; update goes back to memory, but each position needs a separate score.
 steps:
-  %t = phi i32 [0,%entry],[0,%history],[%next,%advance]
-  %stateRow = phi <4 x float> [zeroinitializer,%entry],[%old,%history],[%new,%advance]
+  %t = phi i32 [0,%entry],[0,%history],[%next,%resume]
+  %stateRow = phi <4 x float> [zeroinitializer,%entry],[%old,%history],[%new,%resume]
   %xo = mul i32 %t, 12288
   %yo = mul i32 %t, 4096
   %po = mul i32 %t, 64
@@ -367,6 +367,17 @@ write:
 advance:
   %next = add i32 %t, 1
   %more = icmp ult i32 %next, %tokens
+  ; A rejected suffix needs the exact state after the accepted prefix.
+  %save = icmp ne ptr addrspace(1) %backup, null
+  %checkpoint = and i1 %more, %save
+  br i1 %checkpoint, label %snapshot, label %resume
+snapshot:
+  %offset = mul i32 %t, %snapshotBytes
+  %slot = getelementptr i8, ptr addrspace(1) %backup, i32 %offset
+  %saved = getelementptr <4 x float>, ptr addrspace(1) %slot, i32 %col
+  store <4 x float> %new, ptr addrspace(1) %saved
+  br label %resume
+resume:
   br i1 %more, label %steps, label %done
 done:
   store <4 x float> %new, ptr addrspace(1) %sp
@@ -506,7 +517,7 @@ write:
 }
 
 ; Process one channel per thread. History is three vectors, oldest first.
-define amdgpu_kernel void @causal_conv(ptr addrspace(1) %inputs, ptr addrspace(1) %w, ptr addrspace(1) %history, i32 %reset, i32 %tokens) #0 {
+define amdgpu_kernel void @causal_conv_save(ptr addrspace(1) %inputs, ptr addrspace(1) %w, ptr addrspace(1) %history, i32 %reset, i32 %tokens, ptr addrspace(1) %backup, i32 %snapshotBytes) #0 {
 entry:
   %i = call i32 @feature()
   %h0 = getelementptr float, ptr addrspace(1) %history, i32 %i
@@ -527,10 +538,10 @@ entry:
   %w3 = extractelement <4 x float> %weights, i32 3
   br label %step
 step:
-  %t = phi i32 [0,%entry],[%next,%step]
-  %u0 = phi float [%init0,%entry],[%u1,%step]
-  %u1 = phi float [%init1,%entry],[%u2,%step]
-  %u2 = phi float [%init2,%entry],[%v,%step]
+  %t = phi i32 [0,%entry],[%next,%resume]
+  %u0 = phi float [%init0,%entry],[%u1,%resume]
+  %u1 = phi float [%init1,%entry],[%u2,%resume]
+  %u2 = phi float [%init2,%entry],[%v,%resume]
   %base = mul i32 %t, 12288
   %index = add i32 %base, %i
   %xp = getelementptr float, ptr addrspace(1) %inputs, i32 %index
@@ -547,6 +558,20 @@ step:
   store float %out, ptr addrspace(1) %xp
   %next = add i32 %t, 1
   %more = icmp ult i32 %next, %tokens
+  %save = icmp ne ptr addrspace(1) %backup, null
+  %checkpoint = and i1 %more, %save
+  br i1 %checkpoint, label %snapshot, label %resume
+snapshot:
+  %offset = mul i32 %t, %snapshotBytes
+  %slot = getelementptr i8, ptr addrspace(1) %backup, i32 %offset
+  %s0p = getelementptr float, ptr addrspace(1) %slot, i32 %i
+  %s1p = getelementptr float, ptr addrspace(1) %s0p, i32 8192
+  %s2p = getelementptr float, ptr addrspace(1) %s1p, i32 8192
+  store float %u1, ptr addrspace(1) %s0p
+  store float %u2, ptr addrspace(1) %s1p
+  store float %v, ptr addrspace(1) %s2p
+  br label %resume
+resume:
   br i1 %more, label %step, label %finish, !llvm.loop !0
 finish:
   store float %u1, ptr addrspace(1) %h0
@@ -606,14 +631,20 @@ write:
 ; A wave owns a strided subset. On the final pass it reads 512 winning IDs.
 ; Non-finite logits outrank everything and are reported as an error.
 declare float @llvm.fabs.f32(float)
-define amdgpu_kernel void @argmax(ptr addrspace(1) %logits, ptr addrspace(1) %partials, ptr addrspace(1) %result, i32 %finish) #0 {
+define amdgpu_kernel void @argmax(ptr addrspace(1) %all_logits, ptr addrspace(1) %all_partials, ptr addrspace(1) %all_results, i32 %finish, i32 %rows) #0 {
 entry:
+  %batch = call i32 @llvm.amdgcn.workgroup.id.y()
+  %rowstart = mul i32 %batch, %rows
+  %partstart = shl i32 %batch, 9
+  %logits = getelementptr float, ptr addrspace(1) %all_logits, i32 %rowstart
+  %partials = getelementptr i32, ptr addrspace(1) %all_partials, i32 %partstart
+  %result = getelementptr i32, ptr addrspace(1) %all_results, i32 %batch
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
   %group = call i32 @llvm.amdgcn.workgroup.id.x()
   %start = call i32 @feature()
   %last = icmp ne i32 %finish, 0
   %stride = select i1 %last, i32 32, i32 16384
-  %count = select i1 %last, i32 512, i32 248320
+  %count = select i1 %last, i32 512, i32 %rows
   br label %loop
 loop:
   %i = phi i32 [%start,%entry],[%next,%compare]
@@ -764,8 +795,42 @@ save:
   ret void
 }
 
+define amdgpu_kernel void @mm_q4k(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @gemm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 12, i32 %rows, i32 %pitch, i32 %n)
+  ret void
+}
+
+define amdgpu_kernel void @mm_q5k(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @gemm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 13, i32 %rows, i32 %pitch, i32 %n)
+  ret void
+}
+
+define amdgpu_kernel void @mm_q6k(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @gemm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 14, i32 %rows, i32 %pitch, i32 %n)
+  ret void
+}
+
 define amdgpu_kernel void @mm_q8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
   call void @gemm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 8, i32 %rows, i32 %pitch, i32 %n)
+  ret void
+}
+
+; Two-row verification: fixed indices eliminate the two unused dot products.
+define amdgpu_kernel void @mm_q8_pair(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  %r = call i32 @llvm.amdgcn.workgroup.id.x()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %offset = mul i32 %r, %stride
+  %base = getelementptr i8, ptr addrspace(1) %w, i32 %offset
+  call void @dot4rows(ptr addrspace(1) %base, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %cols, i32 8, i32 %lane, i32 2, i32 0, i32 1, i32 2, i32 3, i32 0, i32 %pitch, i32 0, i32 0)
+  ret void
+}
+
+define amdgpu_kernel void @mm_q6k_pair(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  %r = call i32 @llvm.amdgcn.workgroup.id.x()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %offset = mul i32 %r, %stride
+  %base = getelementptr i8, ptr addrspace(1) %w, i32 %offset
+  call void @dot4rows(ptr addrspace(1) %base, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %cols, i32 14, i32 %lane, i32 2, i32 0, i32 1, i32 2, i32 3, i32 0, i32 %pitch, i32 0, i32 0)
   ret void
 }
 

@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source scripts/prefill-prompts
+export PERCH_RIVER="$river" PERCH_BRIDGE="$bridge"
+export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"}
+./scripts/build-quant
+out=$(mktemp -d build/mtp-XXXXXX)
+echo "Results: $out"
+PERCH_TEST_MTP=1 ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestMTPDepth$' | tee "$out/run.log"
+{
+    echo 'input_tokens,output_tokens,run,depth,first_ms,decode_tok_s,drafts,skipped,accepted,width1,width2,width3,restores,copied'
+    sed -n 's/^DEPTH,//p' "$out/run.log"
+} >"$out/compare.csv"
+python3 - "$out/compare.csv" <<'PY'
+import csv
+import statistics
+import sys
+
+with open(sys.argv[1]) as f:
+    rows = list(csv.DictReader(f))
+print("input output    off    auto     one     two   three   auto/off   auto batches 1/2/3   copied")
+for pair in dict.fromkeys((r["input_tokens"],r["output_tokens"]) for r in rows):
+    def median(depth, key):
+        return statistics.median(float(r[key]) for r in rows if (r["input_tokens"],r["output_tokens"]) == pair and int(r["depth"]) == depth)
+    off,auto,a,b,c = (median(d,"decode_tok_s") for d in (-1,0,1,2,3))
+    counts = "/".join(str(int(median(0,key))) for key in ("width1","width2","width3"))
+    print(f"{pair[0]:>5}  {pair[1]:>6} {off:6.2f} {auto:7.2f} {a:7.2f} {b:7.2f} {c:7.2f} {auto/off-1:+9.1%}     {counts:>12}   {median(0,'copied'):6.0f}")
+PY

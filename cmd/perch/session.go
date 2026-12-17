@@ -72,6 +72,13 @@ func interact(in io.Reader, out, log io.Writer, m generator, prompt string, limi
 			history = append(messages, qwen4.Message{Role: "assistant", Content: r.Text})
 		}
 		fmt.Fprintf(log, "输入 %d · 输出 %d · 首 token %.1f ms", len(ids), len(r.IDs), r.First.Seconds()*1000)
+		fmt.Fprintf(log, " · 复用 %d · 新处理 %d", r.Cached, len(ids)-r.Cached)
+		if r.Draft > 0 {
+			fmt.Fprintf(log, " · MTP 预测 %d · 跳过 %d · 验证 %d · 接受 %d", r.Draft, r.Skipped, r.Draft-r.Skipped, r.Accepted)
+			if r.Copied > 0 {
+				fmt.Fprintf(log, " · 片段候选 %d", r.Copied)
+			}
+		}
 		if r.Decode > 0 {
 			fmt.Fprintf(log, " · 解码 %.1f tok/s", float64(len(r.IDs)-1)/r.Decode.Seconds())
 		}
@@ -97,6 +104,9 @@ func interact(in io.Reader, out, log io.Writer, m generator, prompt string, limi
 			continue
 		case "/clear":
 			history = nil
+			if cache, ok := m.(interface{ ClearPrefix() }); ok {
+				cache.ClearPrefix()
+			}
 			fmt.Fprintln(log, "历史已清空")
 		case "/exit", "/quit":
 			return nil

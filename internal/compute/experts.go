@@ -31,6 +31,7 @@ type RecurrentWeights struct {
 // ResidualBatch 由首层传入初值，后续子层只传增量和四路系数。
 // 最后一次写回仅需最后一个位置的残差。
 type ResidualBatch struct {
+	DeviceRoute                       bool // 请求设备生成专家地址和权重，MixStreams 可回退到主机。
 	Initial, Delta, Scale, Norm, Last []float32
 	NormBytes                         []byte
 	// 后端可将增量留在工作区，紧接着的 MixStreams 消费后重置。
@@ -46,6 +47,9 @@ type ResidualBatch struct {
 
 // AttentionBatch 的 K、V 包含历史前缀，并给这批新位置预留了尾部。
 type AttentionBatch struct {
+	// Slot 为 1..10 时，在设备上按层保存历史，Past 是已写位置数。
+	Slot, Past int
+	Draft      bool // 使用独立的 MTP 设备历史。输出为空时仅追加 K/V。
 	// Next 非空时直接消费混合向量，投影留给下一次残差更新。
 	Next                      *ResidualBatch
 	Query, Key, Value, Output PackedMatrix

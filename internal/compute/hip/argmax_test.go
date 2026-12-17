@@ -43,6 +43,25 @@ func TestArgmax(t *testing.T) {
 				t.Fatalf("mapped=%t got %d error %v want %d", mapped, got, err, want)
 			}
 		}
+		// 部分词表外的高分不能参与草稿竞争。两个同分词应各占一半概率。
+		for i := range logits {
+			logits[i] = -100
+		}
+		logits[0], logits[32767], logits[32768] = 0, 0, 80
+		if err := p.check("draft scores", p.upload(p.scratch, &logits[0], 4*maxFloats, hostToDevice)); err != nil {
+			t.Fatal(err)
+		}
+		for _, rows := range []uint32{32768, maxFloats} {
+			p.mapped.pending = mapped
+			var prob float32
+			id, err := p.selectRows(rows, &prob)
+			if err != nil || rows == 32768 && (id != 0 || prob != 0.5) || rows == maxFloats && (id != 32768 || prob != 1) {
+				t.Fatalf("rows=%d id=%d probability=%g error=%v", rows, id, prob, err)
+			}
+		}
+		for i := range logits {
+			logits[i] = -5
+		}
 		check(0)
 		logits[maxFloats-1] = -1
 		check(maxFloats - 1)

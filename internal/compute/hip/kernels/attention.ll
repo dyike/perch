@@ -11,6 +11,18 @@ define internal <8 x float> @broadcast8(float %v) alwaysinline {
 }
 
 define amdgpu_kernel void @causal_heads(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past) #0 {
+  call void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past)
+  ret void
+}
+
+define amdgpu_kernel void @decode_causal_heads(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, ptr addrspace(1) %control) #0 {
+  %pp = getelementptr i32, ptr addrspace(1) %control, i32 3
+  %past = load i32, ptr addrspace(1) %pp
+  call void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past)
+  ret void
+}
+
+define internal void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past) alwaysinline {
 entry:
   %r = call i32 @llvm.amdgcn.workgroup.id.x()
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
@@ -80,6 +92,29 @@ write:
 ; One wave normalizes a 256-channel head. Only channels 0..63 rotate.
 ; Query rows are interleaved with gate rows, keys are contiguous.
 define amdgpu_kernel void @rotate_heads(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %w, ptr addrspace(1) %angles) #0 {
+  ; Draft catch-up appends only keys and values. Skip query waves.
+  %head = call i32 @llvm.amdgcn.workgroup.id.x()
+  %query = icmp ult i32 %head, 16
+  %kvonly = icmp eq ptr addrspace(1) %q, null
+  %skip = and i1 %query, %kvonly
+  br i1 %skip, label %end, label %rotate
+rotate:
+  call void @rotate_heads_impl(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %w, ptr addrspace(1) %angles)
+  br label %end
+end:
+  ret void
+}
+
+define amdgpu_kernel void @decode_rotate_heads(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %w, ptr addrspace(1) %angles, ptr addrspace(1) %control) #0 {
+  %pp = getelementptr i32, ptr addrspace(1) %control, i32 3
+  %past = load i32, ptr addrspace(1) %pp
+  %offset = shl i32 %past, 6
+  %row = getelementptr float, ptr addrspace(1) %angles, i32 %offset
+  call void @rotate_heads_impl(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %w, ptr addrspace(1) %row)
+  ret void
+}
+
+define internal void @rotate_heads_impl(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %w, ptr addrspace(1) %angles) alwaysinline {
 entry:
   %h = call i32 @llvm.amdgcn.workgroup.id.x()
   %t = call i32 @llvm.amdgcn.workgroup.id.y()

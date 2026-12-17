@@ -16,7 +16,7 @@ func (p *Packed) DevicePrefill() bool { return p.WMMA && !p.HostPLE }
 func (p *Packed) PLE(w compute.PLEBatch, x, res, history []float32) (bool, error) {
 	const width, wide = 2048, 8192
 	n := len(x) / width
-	if !p.WMMA || p.HostPLE || n <= 8 {
+	if !p.WMMA || p.HostPLE || (n <= 8 && w.State == nil) || n < 1 {
 		return false, nil
 	}
 	if p.mod == 0 || n > maxTokens || len(x) != n*width || len(res) != n*wide || len(history) != 9*wide ||
@@ -29,14 +29,29 @@ func (p *Packed) PLE(w compute.PLEBatch, x, res, history []float32) (bool, error
 	keys := p.y
 	values := keys + uintptr(4*len(res))
 	// 九行历史与本批归一化结果相邻，卷积只读这段连续内存。
-	past := values + uintptr(4*len(x))
+	// 短批的九行历史可能覆盖尚未消费的专家输出，放到增量尾部之后。
+	past := p.y + uintptr(n*9*width*4)
 	norm := past + uintptr(4*len(history))
-	if err := p.writeInput(p.x, x); err != nil {
-		return false, err
-	}
-	for i, v := range [][]float32{w.KeyNorm, w.QueryNorm, w.ConvNorm, w.Conv} {
-		if err := p.writeInput(weights+uintptr(i*4*wide), v); err != nil {
+	if p.step.recording {
+		d := &p.step
+		if err := p.decodeKernel(d.pleFn, 64, d.control, d.params, d.ple, p.x); err != nil {
 			return false, err
+		}
+		var err error
+		weights, err = d.constants(w.KeyNorm, w.QueryNorm, w.ConvNorm, w.Conv)
+		if err != nil {
+			return false, err
+		}
+		past = d.control + pleOffset
+		norm = past + 9*pleRow
+	} else {
+		if err := p.writeInput(p.x, x); err != nil {
+			return false, err
+		}
+		for i, v := range [][]float32{w.KeyNorm, w.QueryNorm, w.ConvNorm, w.Conv} {
+			if err := p.writeInput(weights+uintptr(i*4*wide), v); err != nil {
+				return false, err
+			}
 		}
 	}
 	if b := w.State; b != nil {
@@ -45,7 +60,10 @@ func (p *Packed) PLE(w compute.PLEBatch, x, res, history []float32) (bool, error
 		}
 		delta := p.y + uintptr(n*8*width*4)
 		scale := weights + 7*wide*4
-		if err := p.writeInput(scale, b.Scale); err != nil {
+		if b.DeviceScale {
+			scale = p.deviceCoefficients()
+			b.DeviceScale = false
+		} else if err := p.writeInput(scale, b.Scale); err != nil {
 			return false, err
 		}
 		args := [3]unsafe.Pointer{unsafe.Pointer(&residual), unsafe.Pointer(&delta), unsafe.Pointer(&scale)}
@@ -61,8 +79,10 @@ func (p *Packed) PLE(w compute.PLEBatch, x, res, history []float32) (bool, error
 	} else if err := p.writeInput(residual, res); err != nil {
 		return false, err
 	}
-	if err := p.writeInput(past, history); err != nil {
-		return false, err
+	if !p.step.recording {
+		if err := p.writeInput(past, history); err != nil {
+			return false, err
+		}
 	}
 	if err := p.dense(w.Key, p.x, keys, n, width, wide); err != nil {
 		return false, err
@@ -84,6 +104,9 @@ func (p *Packed) PLE(w compute.PLEBatch, x, res, history []float32) (bool, error
 	}
 	if err := launch(p.pleConv, len(res)/32, past, weights+3*4*wide, keys, residual); err != nil {
 		return false, err
+	}
+	if p.step.recording {
+		return true, p.decodeKernel(p.step.shiftFn, 256, past)
 	}
 	if err := p.readOutput(past+uintptr(4*len(res)), history); err != nil {
 		return false, err

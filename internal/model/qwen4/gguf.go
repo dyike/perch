@@ -48,6 +48,14 @@ type Accelerator interface {
 }
 
 type Model struct {
+	decoder     stepDecoder
+	MTP         bool // 加载第 41 层并启用推测解码。
+	MTPDepth    int  // 一轮最多提出 1 到 3 个候选，零值按命中情况和历史匹配自动选择。
+	ReusePrefix bool // 单个活跃对话。只有输入完整包含已计算的 token 序列才命中。
+	cached      *session
+	prefix      []int
+
+	DeviceDecode  bool // 短批也使用设备残差及常驻 KV。
 	tokenizer     *qwen.Qwen4Text
 	merges        []string
 	HostMix       bool // 对照实验，逐层回传主向量。
@@ -247,13 +255,14 @@ func (m *Model) DenseQ8() []compute.PackedMatrix {
 	return out
 }
 
-// Prepare 只上传主干使用的稠密矩阵。专家和嵌入表按需读取。
+// Prepare 上传主干和可选预测层的稠密矩阵。专家和嵌入表按需读取。
 func (m *Model) Prepare(gpu Accelerator) error {
 	for name, t := range m.tensors {
-		if t.experts != 1 || t.kind == iq4 || strings.HasPrefix(name, "blk.40.") || strings.Contains(name, "indexer.") {
+		draft := strings.HasPrefix(name, "blk.40.")
+		if t.experts != 1 || t.kind == iq4 || (draft && !m.MTP) || strings.Contains(name, "indexer.") {
 			continue
 		}
-		if t.kind == q8 || t.kind == q6k || t.kind == bf16 || t.kind == f32 && (strings.Contains(name, "ffn_gate_inp") || strings.HasSuffix(name, ".ssm_conv1d.weight") || strings.HasSuffix(name, ".ssm_norm.weight") || strings.HasSuffix(name, ".hc_attn_norm.weight") || strings.HasSuffix(name, ".hc_ffn_norm.weight") || strings.HasSuffix(name, ".ssm_a") || strings.HasSuffix(name, ".ssm_dt.bias")) {
+		if name == "output_hc_norm.weight" || (draft && t.kind == q5k) || t.kind == q8 || t.kind == q6k || t.kind == bf16 || t.kind == f32 && (strings.Contains(name, "ffn_gate_inp") || strings.HasSuffix(name, ".ssm_conv1d.weight") || strings.HasSuffix(name, ".ssm_norm.weight") || strings.HasSuffix(name, ".hc_attn_norm.weight") || strings.HasSuffix(name, ".hc_ffn_norm.weight") || strings.HasSuffix(name, ".ssm_a") || strings.HasSuffix(name, ".ssm_dt.bias")) {
 			if err := gpu.PreparePacked(t.data); err != nil {
 				return fmt.Errorf("%s: %w", name, err)
 			}
@@ -263,10 +272,14 @@ func (m *Model) Prepare(gpu Accelerator) error {
 	return nil
 }
 
-// RoutedMatrices 只返回主干的路由专家。共享专家已由 Prepare 加载。
+// RoutedMatrices 返回主干和可选预测层的路由专家。共享专家已由 Prepare 加载。
 func (m *Model) RoutedMatrices() []compute.PackedMatrix {
 	out := make([]compute.PackedMatrix, 0, layers*3)
-	for i := range layers {
+	n := layers
+	if m.MTP {
+		n++
+	}
+	for i := range n {
 		w := m.expertWeights(fmt.Sprintf("blk.%d.", i)).Routed
 		out = append(out, w.Gate, w.Up, w.Down)
 	}

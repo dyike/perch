@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source scripts/prefill-prompts
+export PERCH_RIVER="$river" PERCH_BRIDGE="$bridge"
+export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"}
+./scripts/build-quant
+out=$(mktemp -d build/decode-experts-XXXXXX)
+echo "Results: $out"
+PERCH_TEST_EXPERTS=1 ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestDecodeExperts$' | tee "$out/run.log"
+{
+    echo 'input_tokens,run,output_tokens,split_first_ms,fused_first_ms,split_tok_s,fused_tok_s'
+    sed -n 's/^EXPERTS,//p' "$out/run.log"
+} >"$out/compare.csv"
+python3 - "$out/compare.csv" <<'PY'
+import csv
+import statistics
+import sys
+
+with open(sys.argv[1]) as f:
+    rows = list(csv.DictReader(f))
+print("input   first ms (split / fused)   decode tok/s (split / fused)   gain")
+for size in dict.fromkeys(row["input_tokens"] for row in rows):
+    group = [row for row in rows if row["input_tokens"] == size]
+    a, b, c, d = (statistics.median(float(row[key]) for row in group)
+                  for key in ("split_first_ms", "fused_first_ms", "split_tok_s", "fused_tok_s"))
+    print(f"{size:>5}   {a:8.2f} / {b:7.2f}          {c:8.2f} / {d:7.2f}        {d/c-1:+.1%}")
+PY

@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source scripts/prefill-prompts
+export PERCH_RIVER="$river" PERCH_BRIDGE="$bridge"
+export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"}
+./scripts/build-quant
+out=$(mktemp -d build/mtp-XXXXXX)
+echo "Results: $out"
+PERCH_TEST_MTP=1 ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestMTPThroughput$' | tee "$out/run.log"
+{
+    echo 'input_tokens,run,mtp,first_ms,decode_tok_s,drafts,accepted,skipped,draft_ms,verify_ms,restore_ms'
+    sed -n 's/^MTP,//p' "$out/run.log"
+} >"$out/compare.csv"
+python3 - "$out/compare.csv" <<'PY'
+import csv
+import statistics
+import sys
+
+with open(sys.argv[1]) as f:
+    rows = list(csv.DictReader(f))
+print("input    first ms (off/on)   decode tok/s (off/on)    gain    draft / skip / accept")
+for size in dict.fromkeys(row["input_tokens"] for row in rows):
+    def median(mode, field):
+        return statistics.median(float(r[field]) for r in rows if r["input_tokens"] == size and r["mtp"] == mode)
+    a, b, c, d = (median(mode, key) for key in ("first_ms", "decode_tok_s") for mode in ("false", "true"))
+    counts = " / ".join(str(int(median("true", key))) for key in ("drafts", "skipped", "accepted"))
+    print(f"{size:>5}    {a:7.2f} / {b:6.2f}      {c:6.2f} / {d:6.2f}      {d/c-1:+6.1%}      {counts}")
+PY

@@ -50,6 +50,19 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 		fn, stride = p.mmF32, m.Cols*4
 	case 8:
 		fn, stride = p.mmQ8, m.Cols/32*34
+		if n == 2 {
+			fn = p.mmQ8Pair
+		}
+	case 12, 13, 14:
+		// 草稿层的 eh_proj 复用一次解量化的权重计算四条流。
+		// 混合层升维按 pitch=260 跳过每行末尾的四个写回系数。
+		if m.Cols%256 != 0 {
+			return errors.New("invalid K projection width")
+		}
+		fn, stride = p.mmK[m.Kind-12], m.Cols/256*[...]int{144, 176, 210}[m.Kind-12]
+		if m.Kind == 14 && n == 2 {
+			fn = p.mmQ6Pair
+		}
 	case 30:
 		fn, stride = p.mmBF16, m.Cols*2
 	default:
@@ -274,7 +287,7 @@ func (p *Packed) residual(b *compute.ResidualBatch, n int, normalized uintptr) e
 		weight = p.cache[&b.NormBytes[0]]
 	}
 	if len(b.Delta) != n*2048 || len(b.Scale) != n*4 || (weight == 0 && len(b.Norm) != 8192) ||
-		(len(b.Initial) != 0 && len(b.Initial) != n*8192) || (len(b.Last) != 0 && len(b.Last) != 8192) {
+		(len(b.Initial) != 0 && len(b.Initial) != n*8192) || (len(b.Last) != 0 && len(b.Last) != 8192 && len(b.Last) != n*8192) {
 		return errors.New("invalid residual batch")
 	}
 	res := p.x + 2*workspace
@@ -283,47 +296,64 @@ func (p *Packed) residual(b *compute.ResidualBatch, n int, normalized uintptr) e
 	if weight == 0 {
 		weight = coeff + uintptr(4*len(b.Scale))
 	}
-	// 同一默认流里，前一项只读输入区开头，系数和归一化权重位于其后。
-	if b.Source == compute.HostDelta || !p.mapped.pending || len(b.Initial) > 0 {
-		if err := p.beginInput(); err != nil {
-			return err
-		}
-	}
-	if len(b.Initial) != 0 {
-		if err := p.writeInput(res, b.Initial); err != nil {
-			return err
-		}
-	}
-	switch b.Source {
-	case compute.ExpertDelta:
-		delta = p.y + uintptr(4*len(b.Delta)*8)
-	case compute.RecurrentDelta:
-		delta = p.y
-	case compute.HostDelta:
-		if err := p.writeInput(delta, b.Delta); err != nil {
-			return err
-		}
-	default:
-		return errors.New("invalid residual source")
-	}
-	b.Source = compute.HostDelta
-	if b.DeviceScale {
-		coeff = p.deviceCoefficients()
-		// 上一次归一化可能还在执行，使用第二份权重缓冲区。
+	if p.step.recording {
 		if len(b.NormBytes) != 8192*4 || p.cache[&b.NormBytes[0]] == 0 {
-			weight = coeff - (64+8192)*4
+			return errors.New("graph requires resident normalization")
 		}
+		coeff = p.deviceCoefficients()
+		switch b.Source {
+		case compute.HostDelta:
+			delta, coeff = p.step.zero, p.step.zero
+		case compute.ExpertDelta:
+			delta = p.y + 8*2048*4
+		case compute.RecurrentDelta:
+			delta = p.y
+		}
+		b.Source = compute.HostDelta
 		b.DeviceScale = false
-	} else if err := p.writeInput(coeff, b.Scale); err != nil {
-		return err
-	}
-	if len(b.NormBytes) != 8192*4 || p.cache[&b.NormBytes[0]] == 0 {
-		if err := p.writeInput(weight, b.Norm); err != nil {
+	} else {
+		// 同一默认流里，前一项只读输入区开头，系数和归一化权重位于其后。
+		if b.Source == compute.HostDelta || !p.mapped.pending || len(b.Initial) > 0 {
+			if err := p.beginInput(); err != nil {
+				return err
+			}
+		}
+		if len(b.Initial) != 0 {
+			if err := p.writeInput(res, b.Initial); err != nil {
+				return err
+			}
+		}
+		switch b.Source {
+		case compute.ExpertDelta:
+			delta = p.y + uintptr(4*len(b.Delta)*8)
+		case compute.RecurrentDelta:
+			delta = p.y
+		case compute.HostDelta:
+			if err := p.writeInput(delta, b.Delta); err != nil {
+				return err
+			}
+		default:
+			return errors.New("invalid residual source")
+		}
+		b.Source = compute.HostDelta
+		if b.DeviceScale {
+			coeff = p.deviceCoefficients()
+			// 上一次归一化可能还在执行，使用第二份权重缓冲区。
+			if len(b.NormBytes) != 8192*4 || p.cache[&b.NormBytes[0]] == 0 {
+				weight = coeff - (64+8192)*4
+			}
+			b.DeviceScale = false
+		} else if err := p.writeInput(coeff, b.Scale); err != nil {
 			return err
+		}
+		if len(b.NormBytes) != 8192*4 || p.cache[&b.NormBytes[0]] == 0 {
+			if err := p.writeInput(weight, b.Norm); err != nil {
+				return err
+			}
 		}
 	}
 	args := [5]unsafe.Pointer{unsafe.Pointer(&res), unsafe.Pointer(&delta), unsafe.Pointer(&coeff), unsafe.Pointer(&weight), unsafe.Pointer(&normalized)}
-	status := p.launch(p.residualNorm, uint32(n*4), 1, 1, 32, 1, 1, 0, 0, &args[0], 0)
+	status := p.launch(p.residualNorm, uint32(n*4), 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
 	runtime.KeepAlive(args)
 	return p.check("residual normalization", status)
 }
@@ -374,15 +404,40 @@ func (p *Packed) causalProject(proj compute.PackedMatrix, q, keys, values, heads
 // Attention 将 Q/K/V 投影、归一化和旋转留在设备，只回传新 K/V 供后续解码。
 func (p *Packed) Attention(b compute.AttentionBatch, x, out []float32) (bool, error) {
 	n := len(out) / 2048
-	if !p.WMMA || n <= 8 {
+	kvOnly := b.Draft && out == nil
+	if kvOnly {
+		n = len(x) / 2048
+	}
+	if !p.WMMA || (n <= 8 && b.Next == nil && !b.Draft) || n < 1 {
 		return false, nil
 	}
 	history := len(b.K) / 512
-	if n > maxTokens || len(out) != n*2048 || (b.Next == nil && len(x) != len(out)) || (b.Next != nil && x != nil) || len(b.K) != history*512 || len(b.V) != len(b.K) || history < n || history > 2048 || len(b.QNorm) != 256 || len(b.KNorm) != 256 || len(b.Angles) != 64*n || b.Output.Cols != 4096 || b.Query.Cols != 2048 || b.Key.Cols != 2048 || b.Value.Cols != 2048 {
+	if b.Draft {
+		if b.Slot != 0 || b.Next != nil || len(b.K)+len(b.V) != 0 || b.Past < 0 || b.Past > 2048-n || p.step.recording {
+			return false, errors.New("invalid draft KV")
+		}
+		if p.draftKV == 0 {
+			if err := p.check("allocate draft KV", p.malloc(&p.draftKV, 2*kvBytes)); err != nil {
+				return false, err
+			}
+		}
+		history = b.Past + n
+	} else if b.Slot != 0 {
+		if b.Slot < 1 || b.Slot > 10 || b.Next == nil || b.Past < 0 || b.Past > 2048-n || len(b.K)+len(b.V) != 0 {
+			return false, errors.New("invalid device KV slot")
+		}
+		if p.kv == 0 {
+			if err := p.check("allocate KV", p.malloc(&p.kv, 20*kvBytes)); err != nil {
+				return false, err
+			}
+		}
+		history = b.Past + n
+	}
+	if n > maxTokens || (!kvOnly && len(out) != n*2048) || (b.Next == nil && len(x) != n*2048) || (b.Next != nil && x != nil) || (!b.Draft && b.Slot == 0 && len(b.K) != history*512) || len(b.V) != len(b.K) || history < n || history > 2048 || len(b.QNorm) != 256 || len(b.KNorm) != 256 || len(b.Angles) != 64*n || b.Output.Cols != 4096 || b.Query.Cols != 2048 || b.Key.Cols != 2048 || b.Value.Cols != 2048 {
 		return false, errors.New("invalid attention batch")
 	}
 	// x 的后半段保存跨层残差。y 开头的查询在输出投影时即可覆盖。
-	w := p.x + uintptr(len(out)*4)
+	w := p.x + uintptr(n*2048*4)
 	if b.Next != nil {
 		if err := p.mixInput(nil, n, 0); err != nil {
 			return false, err
@@ -394,12 +449,21 @@ func (p *Packed) Attention(b compute.AttentionBatch, x, out []float32) (bool, er
 	keys := p.y + uintptr(n*8192*4)
 	values := keys + uintptr(len(b.K)*4)
 	past := (history - n) * 512
+	if b.Draft {
+		keys, values = p.draftKV, p.draftKV+kvBytes
+	} else if b.Slot != 0 {
+		keys = p.kv + uintptr(b.Slot-1)*2*kvBytes
+		values = keys + kvBytes
+		if p.step.recording {
+			return true, p.decodeAttention(b, keys, values)
+		}
+	}
 	kp, vp := keys+uintptr(past*4), values+uintptr(past*4)
 	for _, in := range []struct {
 		addr uintptr
 		data []float32
 	}{
-		{p.x, x}, {w, b.QNorm}, {w + 256*4, b.KNorm}, {angles, b.Angles}, {keys, b.K[:past]}, {values, b.V[:past]},
+		{p.x, x}, {w, b.QNorm}, {w + 256*4, b.KNorm}, {angles, b.Angles}, {keys, b.K[:min(past, len(b.K))]}, {values, b.V[:min(past, len(b.V))]},
 	} {
 		if len(in.data) > 0 {
 			if err := p.writeInput(in.addr, in.data); err != nil {
@@ -408,7 +472,10 @@ func (p *Packed) Attention(b compute.AttentionBatch, x, out []float32) (bool, er
 		}
 	}
 	var packedHalf bool
-	if err := p.denseWith(b.Query, p.x, p.y, n, 2048, 8192, &packedHalf); err != nil {
+	query := p.y
+	if kvOnly {
+		query = 0
+	} else if err := p.denseWith(b.Query, p.x, p.y, n, 2048, 8192, &packedHalf); err != nil {
 		return false, err
 	}
 	if err := p.denseWith(b.Key, p.x, kp, n, 2048, 512, &packedHalf); err != nil {
@@ -417,14 +484,24 @@ func (p *Packed) Attention(b compute.AttentionBatch, x, out []float32) (bool, er
 	if err := p.denseWith(b.Value, p.x, vp, n, 2048, 512, &packedHalf); err != nil {
 		return false, err
 	}
-	args := [4]unsafe.Pointer{unsafe.Pointer(&p.y), unsafe.Pointer(&kp), unsafe.Pointer(&w), unsafe.Pointer(&angles)}
+	args := [4]unsafe.Pointer{unsafe.Pointer(&query), unsafe.Pointer(&kp), unsafe.Pointer(&w), unsafe.Pointer(&angles)}
 	status := p.launch(p.rotateHeads, 18, uint32(n), 1, 32, 1, 1, 0, p.stream, &args[0], 0)
 	runtime.KeepAlive(args)
 	if err := p.check("rotate attention heads", status); err != nil {
 		return false, err
 	}
+	if kvOnly {
+		return true, p.finishMapped()
+	}
 	if _, err := p.causalProject(b.Output, p.y, keys, values, heads, n, history, out); err != nil {
 		return false, err
+	}
+	if b.Draft {
+		return true, nil
+	}
+	if b.Slot != 0 {
+		b.Next.Source = compute.RecurrentDelta
+		return true, p.deferDelta()
 	}
 	if err := p.readOutput(kp, b.K[past:]); err != nil {
 		return false, err
@@ -437,6 +514,9 @@ func (p *Packed) Attention(b compute.AttentionBatch, x, out []float32) (bool, er
 
 // 设备增量由下一次残差内核直接消费。分项计时仍在边界同步，以免把等待算入后一项。
 func (p *Packed) deferDelta() error {
+	if p.step.recording {
+		return nil
+	}
 	if p.Graphs || p.Timing != nil || p.stream != 0 {
 		return p.finishMapped()
 	}

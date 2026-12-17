@@ -1,0 +1,7 @@
+input_tokens,run,mtp,output_tokens,first_ms,decode_tok_s,drafts,skipped,accepted
+46,1,true,64,90.004,53.823,37,0,25
+46,1,false,64,86.156,45.259,0,0,0
+46,2,false,64,84.210,45.590,0,0,0
+46,2,true,64,89.361,54.300,37,0,25
+46,3,true,64,90.641,54.465,37,0,25
+46,3,false,64,84.592,45.567,0,0,0

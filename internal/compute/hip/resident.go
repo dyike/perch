@@ -58,6 +58,16 @@ func (p *Packed) available(sourceBytes uintptr) (uintptr, error) {
 
 // PrepareExperts 尽量在推理前一次装入所有专家。内存紧张时按路由分块分配。
 func (p *Packed) PrepareExperts(weights []compute.PackedMatrix, count int) (budget uintptr, eager bool, err error) {
+	return p.prepareExperts(weights, count, false)
+}
+
+// PrepareDecodeExperts 预留只读 PLE 的驻留空间。GGUF 原始权重按矩阵顺序
+// 读取，允许内核回收已上传矩阵的文件页，不要求全部源页同时留在缓存中。
+func (p *Packed) PrepareDecodeExperts(weights []compute.PackedMatrix, count int) (uintptr, bool, error) {
+	return p.prepareExperts(weights, count, true)
+}
+func (p *Packed) prepareExperts(weights []compute.PackedMatrix, count int, graph bool) (uintptr, bool, error) {
+	var budget uintptr
 	if count <= 0 || len(weights) == 0 || p.experts != nil || p.mod == 0 {
 		return 0, false, errors.New("invalid expert preload")
 	}
@@ -67,9 +77,22 @@ func (p *Packed) PrepareExperts(weights []compute.PackedMatrix, count int) (budg
 		}
 		budget += uintptr(len(w.Data))
 	}
-	free, err := p.available(budget)
+	reserve := budget
+	if graph {
+		reserve = decodeTableBytes + kvBytes*20 + (512 << 20)
+	}
+	free, err := p.available(reserve)
 	if err != nil {
 		return 0, false, err
+	}
+	// 已有映射缓冲时可分段上传，无需同时保留全部 GGUF 文件页。
+	staged := graph
+	if free < budget && !graph && p.mapped.active && !p.mapped.pending {
+		staged = true
+		free, err = p.available(512 << 20)
+		if err != nil {
+			return 0, false, err
+		}
 	}
 	if free < budget {
 		p.capacity = budget
@@ -77,13 +100,35 @@ func (p *Packed) PrepareExperts(weights []compute.PackedMatrix, count int) (budg
 		p.resident.active = make(map[uintptr]expertBlock)
 		return budget, false, nil
 	}
+	if graph {
+		if err := p.SetMapped(true); err != nil {
+			return 0, false, err
+		}
+		if p.step.ple != 0 || p.kv != 0 {
+			return 0, false, errors.New("decode buffers already allocated")
+		}
+		p.step.host, p.step.control, err = p.allocateMapped(decodeBytes)
+		if err != nil {
+			return 0, false, err
+		}
+		if err := p.check("allocate KV", p.malloc(&p.kv, 20*kvBytes)); err != nil {
+			return 0, false, err
+		}
+		if err := p.check("allocate PLE", p.malloc(&p.step.ple, decodeTableBytes)); err != nil {
+			return 0, false, err
+		}
+	}
 	if err := p.CacheExperts(budget); err != nil {
 		return 0, false, err
 	}
 	p.resident.whole = make(map[*byte]expertBlock, len(weights))
 	for _, w := range weights {
 		dst := p.pool + p.used
-		if err := p.check("preload experts", p.uploadBytes(dst, &w.Data[0], uintptr(len(w.Data)), hostToDevice)); err != nil {
+		if staged {
+			if err := p.stageDecode(dst, w.Data); err != nil {
+				return 0, false, err
+			}
+		} else if err := p.check("preload experts", p.uploadBytes(dst, &w.Data[0], uintptr(len(w.Data)), hostToDevice)); err != nil {
 			return 0, false, err
 		}
 		p.resident.whole[&w.Data[0]] = expertBlock{dst, dst + uintptr(len(w.Data))}

@@ -58,3 +58,100 @@ scale4:
 done:
   ret void
 }
+
+; Decode only. Each of eight lanes builds one expert pointer per projection.
+; Keep the host softmax's accumulation order and its FP32 rounding points.
+define amdgpu_kernel void @decode_routes(ptr addrspace(1) %inject, ptr addrspace(1) %weights, ptr addrspace(1) %scale, ptr addrspace(1) %tables, i64 %gate, i64 %up, i64 %down, i64 %gs, i64 %us, i64 %ds, i32 %n) #0 {
+entry:
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %t = call i32 @llvm.amdgcn.workgroup.id.x()
+  %active = icmp ult i32 %lane, 8
+  br i1 %active, label %route, label %done
+route:
+  %offset = mul i32 %n, 4
+  %base = shl i32 %t, 4
+  %start = add i32 %offset, %base
+  %row = getelementptr float, ptr addrspace(1) %inject, i32 %start
+  %ip = getelementptr float, ptr addrspace(1) %row, i32 %lane
+  %id = load float, ptr addrspace(1) %ip
+  %index = fptoui float %id to i64
+  %go = mul i64 %index, %gs
+  %uo = mul i64 %index, %us
+  %do = mul i64 %index, %ds
+  %ga = add i64 %gate, %go
+  %ua = add i64 %up, %uo
+  %da = add i64 %down, %do
+  %at = shl i32 %t, 3
+  %i = add i32 %at, %lane
+  %size = shl i32 %n, 3
+  %gp = getelementptr i64, ptr addrspace(1) %tables, i32 %i
+  %uptr = getelementptr i64, ptr addrspace(1) %gp, i32 %size
+  %dp = getelementptr i64, ptr addrspace(1) %uptr, i32 %size
+  store i64 %ga, ptr addrspace(1) %gp
+  store i64 %ua, ptr addrspace(1) %uptr
+  store i64 %da, ptr addrspace(1) %dp
+  %scores = getelementptr float, ptr addrspace(1) %row, i32 8
+  %peak = load float, ptr addrspace(1) %scores
+  br label %loop
+loop:
+  %j = phi i32 [0,%route],[%next,%loop]
+  %total = phi double [0.0,%route],[%sum,%loop]
+  %mine = phi float [0.0,%route],[%value,%loop]
+  %p = getelementptr float, ptr addrspace(1) %scores, i32 %j
+  %score = load float, ptr addrspace(1) %p
+  %diff = fsub float %score, %peak
+  %d = fpext float %diff to double
+  %e = call double @__ocml_exp_f64(double %d)
+  %f = fptrunc double %e to float
+  %v = fpext float %f to double
+  %sum = fadd double %total, %v
+  %match = icmp eq i32 %lane, %j
+  %value = select i1 %match, float %f, float %mine
+  %next = add i32 %j, 1
+  %more = icmp ult i32 %next, 8
+  br i1 %more, label %loop, label %write
+write:
+  %num = fpext float %value to double
+  %weight = fdiv double %num, %sum
+  %result = fptrunc double %weight to float
+  %dst = getelementptr float, ptr addrspace(1) %weights, i32 %i
+  store float %result, ptr addrspace(1) %dst
+  %four = icmp ult i32 %lane, 4
+  br i1 %four, label %coeff, label %done
+coeff:
+  %r = shl i32 %t, 2
+  %k = add i32 %r, %lane
+  %src = getelementptr float, ptr addrspace(1) %inject, i32 %k
+  %raw = load float, ptr addrspace(1) %src
+  %q = fmul float %raw, -0.25
+  %x = fpext float %q to double
+  %ex = call double @__ocml_exp_f64(double %x)
+  %den = fadd double %ex, 1.0
+  %sig = fdiv double 2.0, %den
+  %a = fptrunc double %sig to float
+  %out = getelementptr float, ptr addrspace(1) %scale, i32 %k
+  store float %a, ptr addrspace(1) %out
+  br label %done
+done:
+  ret void
+}
+
+define amdgpu_kernel void @decode_scale(ptr addrspace(1) %inject, ptr addrspace(1) %scale) #0 {
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %active = icmp ult i32 %lane, 4
+  br i1 %active, label %write, label %done
+write:
+  %src = getelementptr float, ptr addrspace(1) %inject, i32 %lane
+  %raw = load float, ptr addrspace(1) %src
+  %q = fmul float %raw, -0.25
+  %x = fpext float %q to double
+  %ex = call double @__ocml_exp_f64(double %x)
+  %den = fadd double %ex, 1.0
+  %sig = fdiv double 2.0, %den
+  %a = fptrunc double %sig to float
+  %out = getelementptr float, ptr addrspace(1) %scale, i32 %lane
+  store float %a, ptr addrspace(1) %out
+  br label %done
+done:
+  ret void
+}

@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"}
+./scripts/build-quant
+out=$(mktemp -d build/decode-XXXXXX)
+echo "Results: $out"
+PERCH_TEST_DECODE=1 ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestDeviceDecodeAndReuse$' | tee "$out/run.log"
+{
+    echo 'input_tokens,run,mtp,output_tokens,first_ms,decode_tok_s,drafts,skipped,accepted'
+    sed -n 's/^.*: CHAT,//p' "$out/run.log"
+} >"$out/chat.csv"

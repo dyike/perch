@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source scripts/prefill-prompts
+export PERCH_RIVER="$river" PERCH_BRIDGE="$bridge"
+export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"}
+./scripts/build-quant
+out=$(mktemp -d build/decode-graph-XXXXXX)
+echo "Results: $out"
+PERCH_TEST_GRAPH=1 ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestWholeDecodeGraph$' | tee "$out/run.log"
+{
+    echo 'input_tokens,run,output_tokens,device_first_ms,graph_first_ms,device_tok_s,graph_tok_s'
+    sed -n 's/^GRAPH,//p' "$out/run.log"
+} >"$out/compare.csv"

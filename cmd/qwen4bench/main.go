@@ -152,6 +152,10 @@ func (report report) measure(name string, runs int, p *hip.Packed, run func() (q
 
 func bench() (resultErr error) {
 	dir := flag.String("dir", filepath.Join(os.Getenv("HOME"), "gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"), "directory with both GGUF shards")
+	whole := flag.Bool("decode-graph", false, "capture the full decode step")
+	depth := flag.Int("mtp-depth", 0, "MTP candidate limit (0 automatic, 1-3 manual)")
+	mtp := flag.Bool("mtp", false, "experimental MTP verification")
+	deviceDecode := flag.Bool("device-decode", false, "use device KV and residuals during decode")
 	kernel := flag.String("kernel", "build/quant.hsaco", "HIP code object")
 	prompt := flag.String("prompt", "Hello", "plain text prompt")
 	csvPath := flag.String("csv", "", "new CSV file for stage metrics")
@@ -192,6 +196,14 @@ func bench() (resultErr error) {
 		return err
 	}
 	defer m.Close()
+	m.DeviceDecode = *deviceDecode
+	if *whole && (*mtp || !*deviceDecode || *registered != 0 || *cache != -1 || !*only || *diagnose) {
+		return fmt.Errorf("-decode-graph requires ordinary -device-decode -resident-only with full preload")
+	}
+	if *depth < 0 || *depth > 3 || !*mtp && *depth != 0 {
+		return fmt.Errorf("-mtp-depth requires MTP and a value from 0 to 3")
+	}
+	m.MTP, m.MTPDepth = *mtp, *depth
 	m.PrefillBatch = *batch
 	var ids []int
 	report := report{n: *n}
@@ -301,7 +313,16 @@ func bench() (resultErr error) {
 			}
 			if *cache == -1 {
 				start := time.Now()
-				budget, eager, err := p.PrepareExperts(m.RoutedMatrices(), qwen4.RoutedExpertCount)
+				if *mtp {
+					if err := p.SetMapped(true); err != nil {
+						return err
+					}
+				}
+				prepare := p.PrepareExperts
+				if *whole {
+					prepare = p.PrepareDecodeExperts
+				}
+				budget, eager, err := prepare(m.RoutedMatrices(), qwen4.RoutedExpertCount)
 				if err != nil {
 					return err
 				}
@@ -330,6 +351,17 @@ func bench() (resultErr error) {
 		if *only && ((mode == "base" && (*cache != 0 || *registered != 0)) || (mode == "cache" && *registered != 0)) {
 			continue
 		}
+		if *whole {
+			if len(paths) != 1 {
+				return fmt.Errorf("whole decode graph requires -resident-only -device-decode and no path comparisons")
+			}
+			if err := p.SetMapped(true); err != nil {
+				return err
+			}
+			if err := m.EnableDecodeGraph(); err != nil {
+				return err
+			}
+		}
 		for _, path := range paths {
 			label := name + path.suffix
 			if err := p.SetMapped(path.mapped); err != nil {
@@ -345,6 +377,10 @@ func bench() (resultErr error) {
 			current, err := report.measure(label, *runs, p, run)
 			if err != nil {
 				return err
+			}
+			if *whole {
+				launches, syncs := p.DecodeStats()
+				fmt.Printf("graph_launches=%d graph_syncs=%d\n", launches, syncs)
 			}
 			if base.IDs == nil {
 				base = current

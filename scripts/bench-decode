@@ -4,5 +4,6 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/prefill-prompts
 export PERCH_HALF_DOWN=1 PERCH_PAIR=1 PERCH_MMQ=1 REQUIRE_EAGER=true
+export DEVICE_DECODE=${DEVICE_DECODE:-true}
 export GUFO=false MODES=mixed RUNS=${RUNS:-5} TOKENS=16
 exec ./scripts/bench-prefill "$river" "$bridge"

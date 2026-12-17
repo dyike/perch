@@ -18,9 +18,17 @@ const (
 )
 
 type vector = []float32
-type state struct{ conv, k, v vector }
+type state struct {
+	slot       int
+	conv, k, v vector
+}
 type session struct {
-	err error
+	recording  bool
+	confidence float32 // 草稿层选中词在候选词表内的概率。
+	verified   int     // 主干在最后一个有效位置选出的下一个 token。
+	draft      *session
+	rows       vector // 推测时保留当前批的完整主干输出，供错位输入与多位置验证使用。
+	err        error
 	*Model
 	blocks     [layers]state
 	prev       [2]uint64
@@ -111,7 +119,8 @@ func (s *session) mixRoute(name string, res vector, router compute.PackedMatrix,
 		state.KeepInput = !s.HostMix && (router.Rows != 0 || attention)
 	}
 	down := name + "_down"
-	if name != "output_hc" {
+	head := name == "output_hc" || name == "blk.40.nextn.hc_head"
+	if !head {
 		down += "_inject"
 	}
 	if !s.SplitMix {
@@ -125,7 +134,7 @@ func (s *session) mixRoute(name string, res vector, router compute.PackedMatrix,
 		} else {
 			out = make(vector, size)
 		}
-		if name == "output_hc" {
+		if head {
 			out = out[:width]
 		}
 		if s.err == nil {
@@ -164,21 +173,25 @@ func (s *session) ple(ids []int, res vector, state *compute.ResidualBatch) {
 	const prefix = "blk.1.ple_"
 	const eos = 248044
 	x := make(vector, 0, len(ids)*width)
-	for _, id := range ids {
-		hash := uint64(id) * s.mult[0]
-		for i, t := range s.prev {
-			hash ^= t * s.mult[i+1]
-			for h := i * 8; h < (i+1)*8; h++ {
-				row := hash%s.mod[h] + s.offset[h]
-				x = append(x, s.tensors["per_layer_token_embd.weight"].row(int(row))...)
+	if s.recording {
+		x = x[:width]
+	} else {
+		for _, id := range ids {
+			hash := uint64(id) * s.mult[0]
+			for i, t := range s.prev {
+				hash ^= t * s.mult[i+1]
+				for h := i * 8; h < (i+1)*8; h++ {
+					row := hash%s.mod[h] + s.offset[h]
+					x = append(x, s.tensors["per_layer_token_embd.weight"].row(int(row))...)
+				}
+			}
+			s.prev = [2]uint64{uint64(id), s.prev[0]}
+			if id == eos {
+				s.prev[1] = eos
 			}
 		}
-		s.prev = [2]uint64{uint64(id), s.prev[0]}
-		if id == eos {
-			s.prev[1] = eos
-		}
 	}
-	if len(ids) > 8 && s.err == nil {
+	if (len(ids) > 8 || state != nil) && s.err == nil {
 		if s.pleHistory == nil {
 			s.pleHistory = make(vector, 9*wide)
 		}
@@ -345,13 +358,19 @@ func (s *session) attention(p string, b *state, x vector, next *compute.Residual
 		n = len(next.Delta) / width
 	}
 	qw, kw := s.values(p+"attn_q_norm"), s.values(p+"attn_k_norm")
-	if n > 8 && s.err == nil {
+	if (n > 8 || next != nil) && s.err == nil {
 		total := len(b.k) + n*512
 		batch := compute.AttentionBatch{
 			Next:  next,
 			Query: s.matrix(p + "attn_q"), Key: s.matrix(p + "attn_k"), Value: s.matrix(p + "attn_v"), Output: s.matrix(p + "attn_output"),
 			QNorm: qw, KNorm: kw, Angles: angles[s.pos*64 : (s.pos+n)*64],
-			K: slices.Grow(b.k, n*512)[:total], V: slices.Grow(b.v, n*512)[:total],
+		}
+		if b.slot != 0 && next != nil {
+			batch.Slot = b.slot
+			batch.Past = s.pos
+		} else {
+			batch.K = slices.Grow(b.k, n*512)[:total]
+			batch.V = slices.Grow(b.v, n*512)[:total]
 		}
 		y := batchBuffer(&s.deltaBuf, n*width)
 		used, err := s.gpu.Attention(batch, x, y)
@@ -432,6 +451,9 @@ func (s *session) moe(p string, x, scores vector, next *compute.ResidualBatch) v
 	weight := make(vector, n*8)
 	// 每个位置从自己的 256 个分数里选出 8 个专家，分别归一化。
 	for t := range n {
+		if next != nil && next.DeviceRoute {
+			break
+		}
 		ids, weight := ids[t*8:(t+1)*8], weight[t*8:(t+1)*8]
 		if compact {
 			row := scores[t*16 : (t+1)*16]
@@ -493,7 +515,16 @@ func (s *session) splitExperts(p string, x vector, ids []int, weight vector) vec
 	return y
 }
 
-func (m *Model) newSession() *session { return &session{Model: m, prev: [2]uint64{248044, 248044}} }
+// ClearPrefix 让下次输入从位置零开始，重置 GPU 上的历史状态。
+func (m *Model) ClearPrefix() {
+	m.cached = nil
+	m.prefix = nil
+}
+
+func (m *Model) newSession() *session {
+	m.ClearPrefix()
+	return &session{Model: m, prev: [2]uint64{248044, 248044}}
+}
 
 // 每个输入位置都要更新状态，但只有最后一个位置需要词表投影。
 func (s *session) hidden(id int) vector {
@@ -508,15 +539,17 @@ func (s *session) hidden(id int) vector {
 // trunk 按层处理一批连续位置。调用方只取最后一个位置做词表预测。
 func (s *session) trunk(ids ...int) vector {
 	res := make(vector, len(ids)*wide)
-	for t, id := range ids {
-		emb := s.tensors["token_embd.weight"].row(id)
-		for i := range streams {
-			copy(res[t*wide+i*width:], emb)
+	if !s.recording {
+		for t, id := range ids {
+			emb := s.tensors["token_embd.weight"].row(id)
+			for i := range streams {
+				copy(res[t*wide+i*width:], emb)
+			}
 		}
 	}
 	var state *compute.ResidualBatch
 	// 连续路径从首层开始保留残差。其他后端可在 PLE 之后再切换。
-	device := len(ids) > 8 && !s.SplitMix && !s.SplitMoE && !s.HostMix && s.gpu.DevicePrefill()
+	device := (len(ids) > 8 || s.DeviceDecode) && !s.SplitMix && !s.SplitMoE && !s.HostMix && s.gpu.DevicePrefill()
 	startResidual := func() *compute.ResidualBatch {
 		return &compute.ResidualBatch{Initial: res, Delta: make(vector, len(ids)*width), Scale: make(vector, len(ids)*streams)}
 	}
@@ -525,6 +558,13 @@ func (s *session) trunk(ids ...int) vector {
 	}
 	update := func(y, inject vector, final bool) {
 		if state == nil {
+			combine(res, y, inject)
+			return
+		}
+		if final && state.DeviceRoute {
+			return
+		}
+		if final && s.MTP {
 			combine(res, y, inject)
 			return
 		}
@@ -543,7 +583,7 @@ func (s *session) trunk(ids ...int) vector {
 	for i := range layers {
 		p := fmt.Sprintf("blk.%d.", i)
 		if i == 1 {
-			if len(ids) <= 8 {
+			if len(ids) <= 8 && !device {
 				for j := range ids {
 					s.ple(ids[j:j+1], res[j*wide:(j+1)*wide], nil)
 				}
@@ -562,6 +602,9 @@ func (s *session) trunk(ids ...int) vector {
 		var attn *compute.ResidualBatch
 		if device && i%4 == 3 {
 			attn = state
+			if s.DeviceDecode {
+				s.blocks[i].slot = i/4 + 1
+			}
 		}
 		x, inject, ab := s.mixRoute(p+"hc_attn", res, params, state, attn != nil)
 		if s.err != nil {
@@ -576,23 +619,32 @@ func (s *session) trunk(ids ...int) vector {
 		update(y, inject, false)
 		if state != nil && i == layers-1 {
 			state.Last = res[len(res)-wide:]
+			if s.MTP {
+				state.Last = res
+			}
 		}
 		var router compute.PackedMatrix
 		if !s.SplitRouter && !s.SplitMix && !s.SplitMoE {
 			router = s.matrix(p + "ffn_gate_inp")
+		}
+		if state != nil {
+			state.DeviceRoute = s.DeviceDecode && len(ids) <= 4 && router.Rows == 256
 		}
 		x, inject, scores := s.mixRoute(p+"hc_ffn", res, router, state, false)
 		if s.err != nil {
 			return nil
 		}
 		next := state
-		if i == layers-1 {
+		if i == layers-1 && (state == nil || !state.DeviceRoute) {
 			next = nil
 		}
 		update(s.moe(p, x, scores, next), inject, i == layers-1)
 		if s.err != nil {
 			return nil
 		}
+	}
+	if s.MTP {
+		s.rows = res
 	}
 	s.pos += len(ids)
 	return res[len(res)-wide:]

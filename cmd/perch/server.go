@@ -130,7 +130,7 @@ func api(m generator, limit int) http.Handler {
 			return
 		}
 		body := response("chat.completion", object{"index": 0, "message": qwen4.Message{Role: "assistant", Content: result.Text}, "finish_reason": reason})
-		body["usage"] = object{"prompt_tokens": len(ids), "completion_tokens": len(result.IDs), "total_tokens": len(ids) + len(result.IDs)}
+		body["usage"] = object{"prompt_tokens_details": object{"cached_tokens": result.Cached}, "prompt_tokens": len(ids), "completion_tokens": len(result.IDs), "total_tokens": len(ids) + len(result.IDs)}
 		json.NewEncoder(w).Encode(body)
 	})
 	return mux
