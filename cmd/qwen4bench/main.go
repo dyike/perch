@@ -139,6 +139,7 @@ func bench() error {
 	n := flag.Int("tokens", 16, "generated tokens")
 	runs := flag.Int("runs", 3, "measurements after one warmup")
 	cache := flag.Int("cache-mib", 4096, "expert weight cache in MiB, 0 skips cached run")
+	split := flag.Bool("compare-split", false, "also benchmark GPU projections with host-side mixing")
 	compare := flag.Bool("gufo", true, "compare with local Gufo on port 8732")
 	flag.Parse()
 	if *n < 2 || *n > qwen4.MaxContext || *runs < 1 || *cache < 0 || *cache > 32768 {
@@ -153,7 +154,7 @@ func bench() error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("prompt=%q id=%d tokens=%d cache=%d MiB\n", *prompt, id, *n, *cache)
+	fmt.Printf("prompt=%q id=%d tokens=%d cache=%d MiB runs=%d gufo=%t compare_split=%t\n", *prompt, id, *n, *cache, *runs, *compare, *split)
 	var reference qwen4.Result
 	if *compare {
 		reference, err = measure("Gufo", *n, *runs, nil, func() (qwen4.Result, error) { return gufo(*prompt, *n) })
@@ -170,27 +171,43 @@ func bench() error {
 		return err
 	}
 	run := func() (qwen4.Result, error) { return m.Run(id, *n) }
-	base, err := measure("Perch", *n, *runs, p, run)
-	if err != nil {
-		return err
+	var base qwen4.Result
+	for _, cached := range []bool{false, true} {
+		name := "Perch"
+		if cached {
+			if *cache == 0 {
+				break
+			}
+			if err := p.CacheExperts(uintptr(*cache) << 20); err != nil {
+				return err
+			}
+			name += "-cache"
+		}
+		for _, separate := range []bool{true, false} {
+			if separate && !*split {
+				continue
+			}
+			label := name
+			if separate {
+				label += "-split"
+			}
+			m.SplitMoE = separate
+			current, err := measure(label, *n, *runs, p, run)
+			if err != nil {
+				return err
+			}
+			if base.IDs == nil {
+				base = current
+			}
+			if !slices.Equal(base.IDs, current.IDs) {
+				return fmt.Errorf("%s changed token IDs", label)
+			}
+		}
 	}
 	if *compare {
 		fmt.Printf("Perch vs Gufo same text=%t\n", base.Text == reference.Text)
 	}
-	if *cache == 0 {
-		return nil
-	}
-	if err := p.CacheExperts(uintptr(*cache) << 20); err != nil {
-		return err
-	}
-	opt, err := measure("Perch-cache", *n, *runs, p, run)
-	if err != nil {
-		return err
-	}
-	if !slices.Equal(base.IDs, opt.IDs) {
-		return fmt.Errorf("cache changed token IDs")
-	}
-	fmt.Println("Perch cache on/off identical token IDs")
+	fmt.Println("Perch token IDs consistent across measured runs")
 	return nil
 }
 func main() {

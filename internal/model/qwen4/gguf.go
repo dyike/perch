@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/dyike/perch/internal/compute"
 	mmap "github.com/edsrzf/mmap-go"
 )
 
@@ -32,12 +33,15 @@ type tensor struct {
 
 // Accelerator accepts GGUF byte blocks without converting entire matrices.
 type Accelerator interface {
+	Experts(compute.ExpertWeights, []int, []float32, []float32, []float32) error
 	Delta(layer int, reset bool, input, output []float32) error
 	PreparePacked([]byte) error
 	Mul([]byte, int, int, int, []int, []float32, []float32) error
 }
 
 type Model struct {
+	// SplitMoE 用于复现第 17 步的逐投影 GPU 基准。
+	SplitMoE          bool
 	gpu               Accelerator
 	files             []mmap.MMap
 	tensors           map[string]*tensor

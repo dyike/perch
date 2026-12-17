@@ -9,11 +9,14 @@ import (
 	"unsafe"
 
 	"github.com/ebitengine/purego"
+
+	"github.com/dyike/perch/internal/compute"
 )
 
 // Packed 直接使用量化权重。单线程同步调用，模型的稠密矩阵常驻，专家按需上传。
 type Packed struct {
 	*api
+	swiglu, mix              uintptr
 	delta, state, table      uintptr
 	pool, used, capacity     uintptr
 	experts                  map[*byte]uintptr
@@ -56,13 +59,11 @@ func OpenPacked(path string) (*Packed, error) {
 	if err := p.check("hipModuleLoad", loadModule(&p.mod, path)); err != nil {
 		return nil, err
 	}
-	if err := p.check("hipModuleGetFunction", getFunction(&p.fn, p.mod, "packed_mv")); err != nil {
-		p.Close()
-		return nil, err
-	}
-	if err := p.check("delta", getFunction(&p.delta, p.mod, "delta")); err != nil {
-		p.Close()
-		return nil, err
+	for name, fn := range map[string]*uintptr{"packed_mv": &p.fn, "delta": &p.delta, "swiglu": &p.swiglu, "mix_experts": &p.mix} {
+		if err := p.check("hipModuleGetFunction "+name, getFunction(fn, p.mod, name)); err != nil {
+			p.Close()
+			return nil, err
+		}
 	}
 	if err := p.check("hipMalloc", p.malloc(&p.scratch, scratchSize+8*maxFloats+64+30*stateBytes)); err != nil {
 		p.Close()
@@ -118,8 +119,24 @@ func (p *Packed) PreparePacked(w []byte) error {
 
 // Mul 的输入可由全部专家共享，或为每个专家提供一个向量。
 func (p *Packed) Mul(w []byte, kind, cols, rows int, experts []int, x, y []float32) error {
+	if p.mod == 0 || len(x) == 0 || len(x) > maxFloats || len(y) == 0 || len(y) > maxFloats {
+		return errors.New("invalid packed buffers")
+	}
+	if err := p.check("upload vector", p.upload(p.x, &x[0], uintptr(len(x))*4, hostToDevice)); err != nil {
+		return err
+	}
+	m := compute.PackedMatrix{Data: w, Kind: kind, Cols: cols, Rows: rows}
+	if err := p.project(m, experts, p.x, p.y, len(x), len(y)); err != nil {
+		return err
+	}
+	return p.check("download result", p.download(&y[0], p.y, uintptr(len(y))*4, deviceToHost))
+}
+
+// project 只提交 GPU 计算，输入和输出地址均属于当前设备工作区。
+func (p *Packed) project(m compute.PackedMatrix, experts []int, x, y uintptr, nx, ny int) error {
+	w, kind, cols, rows := m.Data, m.Kind, m.Cols, m.Rows
 	batch := max(1, len(experts))
-	if p.mod == 0 || batch > 8 || rows <= 0 || cols <= 0 || cols > 8192 || rows > maxFloats || cols%32 != 0 || len(y) > maxFloats || len(y) != rows*batch || len(x) > maxFloats || (len(x) != cols && len(x) != cols*batch) {
+	if p.mod == 0 || batch > 8 || rows <= 0 || cols <= 0 || cols > 8192 || rows > maxFloats || cols%32 != 0 || ny > maxFloats || ny != rows*batch || nx > maxFloats || (nx != cols && nx != cols*batch) {
 		return errors.New("invalid packed matrix dimensions")
 	}
 	var stride int
@@ -184,26 +201,23 @@ func (p *Packed) Mul(w []byte, kind, cols, rows int, experts []int, x, y []float
 			return err
 		}
 	}
-	if err := p.check("upload vector", p.upload(p.x, &x[0], uintptr(len(x))*4, hostToDevice)); err != nil {
-		return err
-	}
 	dims := [6]uint32{uint32(cols), uint32(stride), uint32(kind), uint32(rows), 0}
-	if len(x) > cols {
+	if nx > cols {
 		dims[4] = uint32(cols)
 	}
 	if len(experts) > 0 {
 		dims[5] = 1
 	}
-	args := [9]unsafe.Pointer{unsafe.Pointer(&addr), unsafe.Pointer(&p.x), unsafe.Pointer(&p.y)}
+	args := [9]unsafe.Pointer{unsafe.Pointer(&addr), unsafe.Pointer(&x), unsafe.Pointer(&y)}
 	for i := range dims {
 		args[i+3] = unsafe.Pointer(&dims[i])
 	}
-	status := p.launch(p.fn, uint32(len(y)), 1, 1, 32, 1, 1, 0, 0, &args[0], 0)
+	status := p.launch(p.fn, uint32(ny), 1, 1, 32, 1, 1, 0, 0, &args[0], 0)
 	runtime.KeepAlive(args)
 	if err := p.check("packed_mv", status); err != nil {
 		return err
 	}
-	return p.check("download result", p.download(&y[0], p.y, uintptr(len(y))*4, deviceToHost))
+	return nil
 }
 
 // CacheExperts 保留最先访问的专家矩阵。空间耗尽后新矩阵走临时区，不驱逐已有项。
@@ -241,4 +255,66 @@ func (p *Packed) Delta(layer int, reset bool, input, output []float32) error {
 		return err
 	}
 	return p.check("delta output", p.download(&output[0], p.y, uintptr(len(output)*4), deviceToHost))
+}
+
+// Experts 串联路由专家和共享专家。复用当前流的执行顺序，中途无需读回激活值。
+func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []float32) error {
+	const width = 2048
+	const count = 8
+	if p.mod == 0 || len(ids) != count || len(weights) != count || len(x) != width || len(y) != width {
+		return errors.New("invalid expert inputs")
+	}
+	// x 区存输入和路由权重。y 区依次存 8 份输出、共享输出、共享门和两份中间值。
+	coeff := p.x + 4*width
+	parts := p.y
+	shared := parts + 4*width*count
+	scalar := shared + 4*width
+	gate := scalar + 4
+	if err := p.check("expert input", p.upload(p.x, &x[0], 4*width, hostToDevice)); err != nil {
+		return err
+	}
+	if err := p.check("router weights", p.upload(coeff, &weights[0], 4*count, hostToDevice)); err != nil {
+		return err
+	}
+	ffn := func(f compute.ExpertFFN, ids []int, out uintptr) error {
+		batch := max(1, len(ids))
+		hidden := f.Gate.Rows
+		if hidden <= 0 || hidden > 8192 || hidden%32 != 0 || f.Gate.Cols != width || f.Up.Cols != width || f.Down.Cols != hidden || f.Down.Rows != width {
+			return errors.New("invalid expert projection")
+		}
+		n := hidden * batch
+		up := gate + uintptr(4*n)
+		if up+uintptr(4*n) > p.table {
+			return errors.New("expert workspace too small")
+		}
+		if err := p.project(f.Gate, ids, p.x, gate, width, n); err != nil {
+			return err
+		}
+		if err := p.project(f.Up, ids, p.x, up, width, n); err != nil {
+			return err
+		}
+		args := [2]unsafe.Pointer{unsafe.Pointer(&gate), unsafe.Pointer(&up)}
+		status := p.launch(p.swiglu, uint32(n/32), 1, 1, 32, 1, 1, 0, 0, &args[0], 0)
+		runtime.KeepAlive(args)
+		if err := p.check("swiglu", status); err != nil {
+			return err
+		}
+		return p.project(f.Down, ids, gate, out, n, width*batch)
+	}
+	if err := ffn(w.Routed, ids, parts); err != nil {
+		return err
+	}
+	if err := ffn(w.Shared, nil, shared); err != nil {
+		return err
+	}
+	if err := p.project(w.SharedGate, nil, p.x, scalar, width, 1); err != nil {
+		return err
+	}
+	args := [4]unsafe.Pointer{unsafe.Pointer(&parts), unsafe.Pointer(&coeff), unsafe.Pointer(&shared), unsafe.Pointer(&scalar)}
+	status := p.launch(p.mix, width/32, 1, 1, 32, 1, 1, 0, 0, &args[0], 0)
+	runtime.KeepAlive(args)
+	if err := p.check("mix_experts", status); err != nil {
+		return err
+	}
+	return p.check("expert result", p.download(&y[0], shared, 4*width, deviceToHost))
 }

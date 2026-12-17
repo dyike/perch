@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"math"
 	"slices"
+
+	"github.com/dyike/perch/internal/compute"
 )
 
 const (
@@ -235,6 +237,17 @@ func (s *session) attention(p string, b *state, x vector) vector {
 	return s.mat(p+"attn_output", out)
 }
 
+func (m *Model) expertWeights(p string) compute.ExpertWeights {
+	matrix := func(name string) compute.PackedMatrix {
+		t := m.tensors[p+"ffn_"+name+".weight"]
+		return compute.PackedMatrix{Data: t.data, Kind: t.kind, Cols: t.cols, Rows: t.rows}
+	}
+	ffn := func(suffix string) compute.ExpertFFN {
+		return compute.ExpertFFN{Gate: matrix("gate_" + suffix), Up: matrix("up_" + suffix), Down: matrix("down_" + suffix)}
+	}
+	return compute.ExpertWeights{Routed: ffn("exps"), Shared: ffn("shexp"), SharedGate: matrix("gate_inp_shexp")}
+}
+
 func (s *session) moe(p string, x vector) vector {
 	scores := s.mat(p+"ffn_gate_inp", x)
 	var ids [8]int
@@ -250,6 +263,17 @@ func (s *session) moe(p string, x vector) vector {
 		scores[best] = float32(math.Inf(-1))
 	}
 	softmax(weight)
+	if !s.SplitMoE {
+		y := make(vector, width)
+		if s.err == nil {
+			s.err = s.gpu.Experts(s.expertWeights(p), ids[:], weight, x, y)
+		}
+		return y
+	}
+	return s.splitExperts(p, x, ids[:], weight)
+}
+
+func (s *session) splitExperts(p string, x vector, ids []int, weight vector) vector {
 	// 每个投影一次提交 8 个专家。gate 和 up 共享输入，down 每个专家独立输入。
 	gate := s.batch(p+"ffn_gate_exps", x, ids[:])
 	up := s.batch(p+"ffn_up_exps", x, ids[:])

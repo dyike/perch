@@ -257,3 +257,64 @@ write:
 done:
   ret void
 }
+
+; One thread per feature. Keep the gate and up projections on the device.
+declare float @llvm.exp2.f32(float)
+define internal float @sigmoid(float %x) alwaysinline {
+  %neg = fmul float %x, 0xBFF7154760000000
+  %e = call float @llvm.exp2.f32(float %neg)
+  %den = fadd float %e, 1.0
+  %s = fdiv float 1.0, %den
+  ret float %s
+}
+
+define internal i32 @feature() alwaysinline {
+  %group = call i32 @llvm.amdgcn.workgroup.id.x()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %offset = shl i32 %group, 5
+  %i = add i32 %offset, %lane
+  ret i32 %i
+}
+
+define amdgpu_kernel void @swiglu(ptr addrspace(1) %gate, ptr addrspace(1) %up) #0 {
+  %i = call i32 @feature()
+  %gp = getelementptr float, ptr addrspace(1) %gate, i32 %i
+  %uptr = getelementptr float, ptr addrspace(1) %up, i32 %i
+  %g = load float, ptr addrspace(1) %gp
+  %u = load float, ptr addrspace(1) %uptr
+  %sig = call float @sigmoid(float %g)
+  %act = fmul float %g, %sig
+  %value = fmul float %act, %u
+  store float %value, ptr addrspace(1) %gp
+  ret void
+}
+
+; Sum eight routed experts in router order, then add the gated shared expert.
+define amdgpu_kernel void @mix_experts(ptr addrspace(1) %parts, ptr addrspace(1) %weights, ptr addrspace(1) %shared, ptr addrspace(1) %gate) #0 {
+entry:
+  %i = call i32 @feature()
+  br label %loop
+loop:
+  %j = phi i32 [0,%entry],[%next,%loop]
+  %acc = phi float [0.0,%entry],[%sum,%loop]
+  %offset = shl i32 %j, 11
+  %index = add i32 %offset, %i
+  %pp = getelementptr float, ptr addrspace(1) %parts, i32 %index
+  %wp = getelementptr float, ptr addrspace(1) %weights, i32 %j
+  %p = load float, ptr addrspace(1) %pp
+  %w = load float, ptr addrspace(1) %wp
+  %prod = fmul float %p, %w
+  %sum = fadd float %acc, %prod
+  %next = add i32 %j, 1
+  %more = icmp ult i32 %next, 8
+  br i1 %more, label %loop, label %write
+write:
+  %sp = getelementptr float, ptr addrspace(1) %shared, i32 %i
+  %s = load float, ptr addrspace(1) %sp
+  %g = load float, ptr addrspace(1) %gate
+  %sig = call float @sigmoid(float %g)
+  %scaled = fmul float %sig, %s
+  %result = fadd float %sum, %scaled
+  store float %result, ptr addrspace(1) %sp
+  ret void
+}

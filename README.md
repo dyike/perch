@@ -14,14 +14,14 @@ Perch 是用 Go 学习文本推理引擎构建的项目，目前在 AMD Strix Ha
 
 ## 在 Radeon 8060S 上对比 Qwen4-35B-A3B
 
-专用基准直接读取本地 Gufo 的两片 UD-Q4_K_XL 权重。需要 Linux amd64、ROCm LLVM、HIP 和 rocBLAS。默认访问本机 8732 端口，串行测 Gufo、Perch 和开启 4 GiB 专家缓存的 Perch。只测 Perch 可加 `-gufo=false`。
+专用基准直接读取本地 Gufo 的两片 UD-Q4_K_XL 权重。需要 Linux amd64、ROCm LLVM、HIP 和 rocBLAS。默认访问本机 8732 端口。脚本会构建 GPU 内核、运行真实权重测试，串行测 Gufo 和 Perch 的四种组合，并保存日志到 `build/bench/`。只测 Perch 可加 `-gufo=false`。
 
 ```sh
-./scripts/build-quant
-./scripts/hip-go run ./cmd/qwen4bench
+./scripts/test-qwen4
+./scripts/test-qwen4 -tokens 7
 ```
 
-该实验支持单 token 输入。矩阵投影和循环状态更新在 AMD GPU 上运行，仍有部分算子在主机上执行。结果、限制和术语见[第 17 篇](docs/learn_17.md)。
+该实验支持单 token 输入。矩阵投影和循环状态更新在 AMD GPU 上运行，仍有部分算子在主机上执行。模型和术语见[第 17 篇](docs/learn_17.md)，脚本参数与专家优化见[第 18 篇](docs/learn_18.md)。
 
 ## 用 Qwen 进行中文单轮问答
 
@@ -140,3 +140,4 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 15. [从 24 层隐藏状态到下一个 token，核对缓存续算与完整重算](docs/learn_15.md)
 16. [从中文字节到模型回答，手算 BPE 并读懂对话模板](docs/learn_16.md)
 17. [同一份 Qwen4 权重，在 8060S 上测专家缓存和 Gufo 的差距](docs/learn_17.md)
+18. [让专家中间值留在 GPU 上，用一个脚本核对精度和速度](docs/learn_18.md)

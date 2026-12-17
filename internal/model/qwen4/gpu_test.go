@@ -77,12 +77,41 @@ func TestGPUDecode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	m.SplitMoE = true
 	r, err := m.Run(id, 8)
+	m.SplitMoE = false
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(r.IDs) != 8 || !slices.Equal(r.IDs[:7], []int{11, 353, 2688, 4313, 310, 958, 279}) {
 		t.Fatalf("unexpected Hello completion: %+v", r)
+	}
+	// 比较混合后的全部 2048 个元素，避免只检查最后选中的 token。
+	x := make(vector, width)
+	for i := range x {
+		x[i] = float32(i%23-11) / 16
+	}
+	ids := []int{255, 17, 32, 0, 128, 7, 93, 6}
+	weights := vector{.3, .2, .15, .1, .1, .07, .05, .03}
+	for _, prefix := range []string{"blk.0.", "blk.30."} {
+		s := m.newSession()
+		want := s.splitExperts(prefix, x, ids, weights)
+		if s.err != nil {
+			t.Fatal(s.err)
+		}
+		got := make(vector, width)
+		if err := p.Experts(m.expertWeights(prefix), ids, weights, x, got); err != nil {
+			t.Fatal(err)
+		}
+		var peak float64
+		for j, v := range got {
+			diff := math.Abs(float64(v - want[j]))
+			if !(diff < 1e-4) {
+				t.Fatalf("%s feature %d: got %g, want %g", prefix, j, v, want[j])
+			}
+			peak = max(peak, diff)
+		}
+		t.Logf("%s max absolute difference %.3g", prefix, peak)
 	}
 	// 故意只存下少量矩阵，同时覆盖常驻和临时区两条路径。
 	if err := p.CacheExperts(8 << 20); err != nil {
@@ -101,7 +130,6 @@ func TestGPUDecode(t *testing.T) {
 			t.Fatal("expected expert hits")
 		}
 	}
-
 }
 
 // 令 q、k 只在末列取值 1，便能手算每行状态，且覆盖 wave 的最后一个线程。
