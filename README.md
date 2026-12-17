@@ -176,3 +176,4 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 34. [GPU 选专家与 Q8 权重快速还原](docs/learn_34.md)
 35. [让同一个波前同时写回多个专家结果](docs/learn_35.md)
 36. [把 256 个位置放进一批，减少专家和循环层的中间读写](docs/learn_36.md)
+37. [高频专家的八槽分组与点积循环展开](docs/learn_37.md)

@@ -1,0 +1,9 @@
+module,kernel,vgpr,vgpr_spills,private_bytes,static_dot4,static_load128,static_load64
+6b02ef6,dot_12,79,0,0,120,38,30
+6b02ef6,dot_13,85,0,0,120,46,30
+6b02ef6,dot_13_down,121,0,0,480,124,60
+6b02ef6,dot_14,106,0,0,480,122,58
+unroll4,dot_12,177,0,0,480,92,60
+unroll4,dot_13,210,0,0,480,124,60
+unroll4,dot_13_down,95,0,0,480,79,15
+unroll4,dot_14,99,0,0,480,79,15

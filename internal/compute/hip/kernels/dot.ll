@@ -345,8 +345,10 @@ last:
   ret float %reduce2
 }
 
+; A wave covers 512 columns per iteration. Fully unroll the four Gate/Up
+; iterations so adjacent rows can reuse activation loads. Down has only one.
 !40 = distinct !{!40, !50}
-!50 = !{!"llvm.loop.unroll.count", i32 1}
+!50 = !{!"llvm.loop.unroll.count", i32 4}
 
 ; Each wave keeps the same input slots for multiple output rows.
 ; Gate and Up span two stripes of 128 waves. Down uses one stripe.

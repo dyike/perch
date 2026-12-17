@@ -586,12 +586,20 @@ func TestExpertDot(t *testing.T) {
 	if _, eager, err := p.PrepareExperts(m.RoutedMatrices()[:3], 256); err != nil || !eager {
 		t.Fatalf("preload first layer: eager=%t err=%v", eager, err)
 	}
-	ids := make([]int, 17*8)
+	// 短批覆盖尾组。长批让同一专家连续处理多个满组，同时保留低频专家。
+	for _, n := range []int{17, 128, 256} {
+		checkExpertDotBatch(t, m, p, n)
+	}
+}
+
+func checkExpertDotBatch(t *testing.T, m *Model, p *hip.Packed, n int) {
+	t.Helper()
+	ids := make([]int, n*8)
 	for i := range ids {
 		ids[i] = i % 13
 	}
 	ids[0] = 255
-	for _, name := range []string{"blk.0.ffn_gate_exps", "blk.0.ffn_down_exps", "blk.30.ffn_down_exps"} {
+	for _, name := range []string{"blk.0.ffn_gate_exps", "blk.0.ffn_up_exps", "blk.0.ffn_down_exps", "blk.30.ffn_down_exps"} {
 		w := m.matrix(name)
 		count := len(ids)
 		if w.Cols == 2048 {
@@ -624,7 +632,7 @@ func TestExpertDot(t *testing.T) {
 				energy += float64(ref[i]) * float64(ref[i])
 			}
 			rel := math.Sqrt(diff / energy)
-			t.Logf("%s exact=%t relative error %.8g", name, exact, rel)
+			t.Logf("%s tokens=%d exact=%t relative error %.8g", name, n, exact, rel)
 			if !(rel < 0.01) || (exact && rel > 1e-5) {
 				t.Fatal("expert dot error")
 			}

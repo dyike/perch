@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# 只看编译结果，静态指令数包含所有分支，不等于 GPU 动态执行次数。
+set -euo pipefail
+root=${ROCM_PATH:-/opt/rocm}
+if [[ $root == /opt/rocm && ! -x $root/lib/llvm/bin/llvm-objdump ]]; then
+    root=$HOME/.cache/perch/hip/opt/rocm
+fi
+llvm="$root/lib/llvm/bin"
+export LD_LIBRARY_PATH="$root/lib:$root/lib/llvm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+if (( $# == 0 )); then set -- build/quant.hsaco; fi
+echo 'module,kernel,vgpr,vgpr_spills,private_bytes,static_dot4,static_load128,static_load64'
+for module in "$@"; do
+    {
+        "$llvm/llvm-readobj" --notes "$module"
+        "$llvm/llvm-objdump" -d --mcpu=gfx1151 "$module"
+    } | awk -v module="$module" '
+        $1==".name:" {name=$2}
+        $1==".vgpr_count:" {regs[name]=$2}
+        $1==".vgpr_spill_count:" {spills[name]=$2}
+        $1==".private_segment_fixed_size:" {bytes[name]=$2}
+        /^[[:xdigit:]]+ <.*>:/ {
+            kernel=$2
+            gsub(/^<|>:$/,"",kernel)
+            if (kernel ~ /^dot_/) order[++n]=kernel
+        }
+        $1=="v_dot4_i32_i8" {dot[kernel]++}
+        $1=="global_load_b128" {wide[kernel]++}
+        $1=="global_load_b64" {pair[kernel]++}
+        END {
+            if (!n) exit 1
+            for (i=1;i<=n;i++) {
+                k=order[i]
+                if (!(k in regs)) exit 1
+                printf "%s,%s,%d,%d,%d,%d,%d,%d\n",module,k,regs[k],spills[k],bytes[k],dot[k],wide[k],pair[k]
+            }
+        }
+    '
+done
