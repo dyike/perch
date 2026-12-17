@@ -110,7 +110,9 @@ func (s *session) mixRoute(name string, res vector, router compute.PackedMatrix,
 	}
 	if !s.SplitMix {
 		n := len(res) / wide
-		size := n * (width + streams + router.Rows)
+		keep := state != nil && state.KeepInput
+		projected := compute.MixProjectionSize(router.Rows, keep)
+		size := n * (width + streams + projected)
 		var out vector
 		if n > 8 {
 			out = batchBuffer(&s.mixBuf, size)
@@ -123,8 +125,8 @@ func (s *session) mixRoute(name string, res vector, router compute.PackedMatrix,
 		if s.err == nil {
 			s.err = s.gpu.MixStreams(s.matrix(down), s.matrix(name+"_up"), router, x, out, state)
 		}
-		cut := len(out) - n*router.Rows
-		if state != nil && state.KeepInput {
+		cut := len(out) - n*projected
+		if keep {
 			return nil, out[n*width : cut], out[cut:]
 		}
 		return out[:n*width], out[n*width : cut], out[cut:]
@@ -389,13 +391,24 @@ func (s *session) moe(p string, x, scores vector, next *compute.ResidualBatch) v
 	if len(scores) == 0 {
 		scores = s.mat(p+"ffn_gate_inp", x)
 	}
-	n := len(scores) / 256
+	// 设备保留主向量时，路由内核已按分数降序选出八个专家。
+	compact := x == nil
+	n := len(scores) / compute.MixProjectionSize(256, compact)
 	ids := make([]int, n*8)
 	weight := make(vector, n*8)
 	// 每个位置从自己的 256 个分数里选出 8 个专家，分别归一化。
 	for t := range n {
-		scores := scores[t*256 : (t+1)*256]
 		ids, weight := ids[t*8:(t+1)*8], weight[t*8:(t+1)*8]
+		if compact {
+			row := scores[t*16 : (t+1)*16]
+			for i := range ids {
+				ids[i] = int(row[i])
+			}
+			copy(weight, row[8:])
+			softmax(weight)
+			continue
+		}
+		scores := scores[t*256 : (t+1)*256]
 		// 只扫描一遍，保留降序前八名。同分时先遇到的较小 ID 优先。
 		for j, v := range scores {
 			if j >= 8 && v <= weight[7] {

@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# 在同一设备上先后测指定提交和当前工作区，不切换分支，不启动或停止服务。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+ref=${1:?usage: scripts/compare-prefill <baseline-commit>}
+commit=$(git rev-parse --verify --end-of-options "$ref^{commit}")
+mkdir -p build/bench
+out=$(mktemp -d build/bench/compare-XXXXXX)
+echo "Comparison: $out"
+old="$out/baseline"
+mkdir "$old"
+git archive "$commit" | tar -x -C "$old"
+export RUNS=${RUNS:-9} REQUIRE_EAGER=${REQUIRE_EAGER:-true}
+export MODES=mixed GUFO=false TOKENS=1 PROFILE_TILES=false PROFILE_DOT=false
+PERCH_QWEN4_DIR=$(realpath "${PERCH_QWEN4_DIR:-$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL}")
+export PERCH_QWEN4_DIR
+printf 'baseline=%s\nworking_tree=%s\n' "$commit" "$(git rev-parse HEAD)" >"$out/revisions"
+git status --short >>"$out/revisions"
+(cd "$old" && PROFILE_MOE=false ./scripts/bench-prefill) | tee "$out/baseline.log"
+PROFILE_MOE=${PROFILE_MOE:-true} ./scripts/bench-prefill | tee "$out/current.log"
+base="$old/$(awk '/^Results:/ {print $2;exit}' "$out/baseline.log")"
+current=$(awk '/^Results:/ {print $2;exit}' "$out/current.log")
+{
+    sed 's/,mixed,/,baseline,/' "$base/medians.csv"
+    tail -n +2 "$current/medians.csv"
+} >"$out/medians.csv"
+for name in stages projections; do
+    if [[ -f $current/$name.csv ]]; then cp "$current/$name.csv" "$out/"; fi
+done
+awk -F, '
+    BEGIN { print "tokens,baseline_ms,current_ms,reduction_pct" }
+    $2=="baseline" { ms[$5]=$7 }
+    $2=="mixed" && ms[$5]>0 {printf "%d,%.3f,%.3f,%.2f\n",$5,ms[$5],$7,100*(1-$7/ms[$5])}
+' "$out/medians.csv" | tee "$out/comparison.csv"

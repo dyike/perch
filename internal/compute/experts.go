@@ -56,3 +56,12 @@ type PLEBatch struct {
 	Key, Value                         PackedMatrix
 	KeyNorm, QueryNorm, ConvNorm, Conv []float32
 }
+
+// MixProjectionSize 返回每个位置需要读回的投影长度。设备保留主向量时，
+// 256 路专家分数只回传前八名的 ID 和对应分数。循环层仍取回全部门控参数。
+func MixProjectionSize(rows int, keep bool) int {
+	if keep && rows == 256 {
+		return 16
+	}
+	return rows
+}

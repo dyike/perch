@@ -79,8 +79,23 @@ done:
 !4 = distinct !{!4, !5}
 !5 = !{!"llvm.loop.unroll.count", i32 2}
 
+; pack_q8 flips the sign bit and interleaves pairs of bytes. Extract two
+; biased codes per word. Half bits 0x6400 | (q + 128) represent 1152 + q
+; exactly, so one packed subtraction recovers two signed values.
+define internal <16 x half> @unpack_q8(<16 x i8> %codes) alwaysinline {
+  %raw = bitcast <16 x i8> %codes to <4 x i32>
+  %low = and <4 x i32> %raw, <i32 16711935, i32 16711935, i32 16711935, i32 16711935>
+  %high = lshr <4 x i32> %raw, <i32 8, i32 8, i32 8, i32 8>
+  %hi = and <4 x i32> %high, <i32 16711935, i32 16711935, i32 16711935, i32 16711935>
+  %a = or <4 x i32> %low, <i32 1677747200, i32 1677747200, i32 1677747200, i32 1677747200>
+  %b = or <4 x i32> %hi, <i32 1677747200, i32 1677747200, i32 1677747200, i32 1677747200>
+  %both = shufflevector <4 x i32> %a, <4 x i32> %b, <8 x i32> <i32 0,i32 4,i32 1,i32 5,i32 2,i32 6,i32 3,i32 7>
+  %h = bitcast <8 x i32> %both to <16 x half>
+  %v = fsub <16 x half> %h, <half 1152.0, half 1152.0, half 1152.0, half 1152.0, half 1152.0, half 1152.0, half 1152.0, half 1152.0, half 1152.0, half 1152.0, half 1152.0, half 1152.0, half 1152.0, half 1152.0, half 1152.0, half 1152.0>
+  ret <16 x half> %v
+}
 ; Each K32 block contains sixteen FP16 scales followed by sixteen
-; rows of 32 signed bytes. Each wave reads one or two activation tiles.
+; rows of 32 biased bytes. Each wave reads one or two activation tiles.
 define internal void @wmma_packed(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 %tiles) alwaysinline {
 entry:
   %m = call i32 @llvm.amdgcn.workgroup.id.x()
@@ -120,8 +135,8 @@ loop:
   %p1 = getelementptr i8, ptr addrspace(1) %p0, i32 16
   %q0 = load <16 x i8>, ptr addrspace(1) %p0, align 16
   %q1 = load <16 x i8>, ptr addrspace(1) %p1, align 16
-  %h0 = sitofp <16 x i8> %q0 to <16 x half>
-  %h1 = sitofp <16 x i8> %q1 to <16 x half>
+  %h0 = call <16 x half> @unpack_q8(<16 x i8> %q0)
+  %h1 = call <16 x half> @unpack_q8(<16 x i8> %q1)
   %a0 = fmul <16 x half> %scale, %h0
   %a1 = fmul <16 x half> %scale, %h1
   %k = shl i32 %i, 5
@@ -233,7 +248,12 @@ define amdgpu_kernel void @pack_q8(ptr addrspace(1) %src, ptr addrspace(1) %out,
   %o = add i32 %pair, %half
   %index = add i32 %o, 32
   %dp = getelementptr i8, ptr addrspace(1) %dst, i32 %index
-  store <16 x i8> %codes, ptr addrspace(1) %dp, align 16
+  ; [a,c,b,d] puts a,b and c,d in alternate bytes for packed conversion.
+  %swapped = shufflevector <16 x i8> %codes, <16 x i8> poison, <16 x i32> <i32 0, i32 2, i32 1, i32 3, i32 4, i32 6, i32 5, i32 7, i32 8, i32 10, i32 9, i32 11, i32 12, i32 14, i32 13, i32 15>
+  %signed = bitcast <16 x i8> %swapped to <4 x i32>
+  %flip = xor <4 x i32> %signed, <i32 -2139062144, i32 -2139062144, i32 -2139062144, i32 -2139062144>
+  %biased = bitcast <4 x i32> %flip to <16 x i8>
+  store <16 x i8> %biased, ptr addrspace(1) %dp, align 16
   %even = icmp eq i32 %half, 0
   br i1 %even, label %scale, label %done
 scale:

@@ -553,6 +553,10 @@ func TestExpertDot(t *testing.T) {
 	if err := p.SetMapped(true); err != nil {
 		t.Fatal(err)
 	}
+	// 同一批用第 0 层检查连续设备地址，第 30 层检查按需上传。
+	if _, eager, err := p.PrepareExperts(m.RoutedMatrices()[:3], 256); err != nil || !eager {
+		t.Fatalf("preload first layer: eager=%t err=%v", eager, err)
+	}
 	ids := make([]int, 17*8)
 	for i := range ids {
 		ids[i] = i % 13

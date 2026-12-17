@@ -44,7 +44,7 @@ type Packed struct {
 	WMMA                     bool // 仅预填充，使用半精度操作数和单精度累加。
 	DotExperts               bool // 将路由专家输入按 16 个数一组量化，用整数点积。
 	packX8                   uintptr
-	dotDown                  uintptr
+	dotDown, routeTop8       uintptr
 	pleGate, pleConv         uintptr
 	mixedTokens, mixedRows   int  // 上一次 MixStreams 留在输入区的批大小和附加投影行数。
 	HostPLE                  bool // 对照实验保留原有的主机门控与卷积。
@@ -122,7 +122,7 @@ func OpenPacked(path string) (*Packed, error) {
 	}
 	for name, fn := range map[string]*uintptr{
 		"ple_gate": &p.pleGate, "ple_conv": &p.pleConv,
-		"pack_x8": &p.packX8, "dot_13_down": &p.dotDown, "dot_12": &p.dotRoute[12], "dot_13": &p.dotRoute[13], "dot_14": &p.dotRoute[14],
+		"route_top8": &p.routeTop8, "pack_x8": &p.packX8, "dot_13_down": &p.dotDown, "dot_12": &p.dotRoute[12], "dot_13": &p.dotRoute[13], "dot_14": &p.dotRoute[14],
 		"route_12": &p.routed[12], "route_13": &p.routed[13], "route_14": &p.routed[14],
 		"rotate_heads": &p.rotateHeads, "causal_heads": &p.causalHeads, "wmma_tile1": &p.tileMM[0], "wmma_tile2": &p.tileMM[1],
 		"pack_q8": &p.packQ8, "pack_half": &p.packHalf, "wmma_q8": &p.wmmaQ8, "mm_q8": &p.mmQ8, "mm_f32": &p.mmF32, "mm_bf16": &p.mmBF16,
@@ -266,6 +266,19 @@ func (p *Packed) projectInput(m compute.PackedMatrix, experts []int, x, y uintpt
 			return errors.New("expert batch exceeds scratch")
 		}
 		var ptrs [8 * maxTokens]uintptr
+		grouped := batch >= 8*9 && kind >= 12 && kind <= 14 && !p.Generic && (nx == cols*batch || nx == cols*(batch/8))
+		// 一次查表得到基址，避免每个路由槽都查询设备缓存。
+		if block, ok := p.resident.whole[&w[0]]; ok && block.end-block.next == uintptr(len(w)) && grouped {
+			for i, e := range experts {
+				if e < 0 || e >= 256 || e >= len(w)/size {
+					return errors.New("expert index out of bounds")
+				}
+				ptrs[i] = block.next + uintptr(e*size)
+			}
+			p.Requests += uint64(batch)
+			p.Hits += uint64(batch)
+			return p.groupedProject(m, experts, ptrs[:batch], x, y, stride, nx != cols*batch, reuse)
+		}
 		var staged [256]uintptr
 		var pending [8 * maxTokens]int
 		var jobs, temporary int
@@ -339,7 +352,7 @@ func (p *Packed) projectInput(m compute.PackedMatrix, experts []int, x, y uintpt
 			p.stageMisses(w, size, pending[:jobs])
 		}
 		var err error
-		if batch >= 8*9 && kind >= 12 && kind <= 14 && !p.Generic && (nx == cols*batch || nx == cols*(batch/8)) {
+		if grouped {
 			return p.groupedProject(m, experts, ptrs[:batch], x, y, stride, nx != cols*batch, reuse)
 		}
 		addr, err = p.expertTable(ptrs[:batch])
@@ -565,11 +578,12 @@ func (p *Packed) MixStreams(down, up, router compute.PackedMatrix, x, out []floa
 	const width = 2048
 	const bottleneck = 256
 	tokens := len(x) / (4 * width)
-	if p.mod == 0 || tokens < 1 || tokens > maxTokens || len(x) != 4*width*tokens || down.Cols != 4*width || up.Cols != bottleneck || (tokens > 1 && down.Rows != 260) || (down.Rows != bottleneck && down.Rows != bottleneck+4) || len(out) != (width+down.Rows-bottleneck+router.Rows)*tokens {
+	keep := state != nil && state.KeepInput
+	projected := compute.MixProjectionSize(router.Rows, keep)
+	if p.mod == 0 || tokens < 1 || tokens > maxTokens || len(x) != 4*width*tokens || down.Cols != 4*width || up.Cols != bottleneck || (tokens > 1 && down.Rows != 260) || (down.Rows != bottleneck && down.Rows != bottleneck+4) || len(out) != (width+down.Rows-bottleneck+projected)*tokens {
 		return errors.New("invalid residual mix dimensions")
 	}
 	p.mixedTokens, p.mixedRows = 0, 0
-	keep := state != nil && state.KeepInput
 	if keep && router.Rows == 0 {
 		return errors.New("missing projection for device mix input")
 	}
@@ -601,7 +615,7 @@ func (p *Packed) MixStreams(down, up, router compute.PackedMatrix, x, out []floa
 	}
 	if err := p.replay(graphKey{keepInput: keep, router: routeAddr, tokens: tokens, first: p.cache[&down.Data[0]], second: p.cache[&up.Data[0]]}, func() error {
 		// 工作区按批次分成输出、降维和门控三个互不重叠的区域。
-		z := p.y + uintptr(4*(len(out)-tokens*router.Rows))
+		z := p.y + uintptr(4*(len(out)-tokens*projected))
 		gate := z + uintptr(4*tokens*down.Rows)
 		if err := p.dense(down, normalized, z, tokens, 4*width, down.Rows); err != nil {
 			return err
@@ -625,6 +639,12 @@ func (p *Packed) MixStreams(down, up, router compute.PackedMatrix, x, out []floa
 			return err
 		}
 		// 路由分数复用已消费的降维区域。
+		if keep && router.Rows == 256 {
+			if err := p.dense(router, mixed, gate, tokens, width, router.Rows); err != nil {
+				return err
+			}
+			return p.topExperts(gate, z, tokens)
+		}
 		if routeAddr != 0 {
 			return p.dense(router, mixed, z, tokens, width, router.Rows)
 		}
@@ -764,4 +784,11 @@ func (p *Packed) selectToken() (int, error) {
 		return 0, fmt.Errorf("invalid token ID %d", id)
 	}
 	return int(id), nil
+}
+
+func (p *Packed) topExperts(scores, out uintptr, tokens int) error {
+	args := [2]unsafe.Pointer{unsafe.Pointer(&scores), unsafe.Pointer(&out)}
+	status := p.launch(p.routeTop8, uint32(tokens), 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+	runtime.KeepAlive(args)
+	return p.check("route_top8", status)
 }

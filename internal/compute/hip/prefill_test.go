@@ -252,3 +252,56 @@ func TestPackedQ8Tiles(t *testing.T) {
 		}
 	}
 }
+
+// 同分时选择较小的专家编号，包括同一线程内和跨线程的并列。
+func TestRouteTop8(t *testing.T) {
+	if os.Getenv("PERCH_QWEN4_DIR") == "" {
+		t.Skip("enable HIP integration tests")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	for _, mapped := range []bool{false, true} {
+		if err := p.SetMapped(mapped); err != nil {
+			t.Fatal(err)
+		}
+		for _, n := range []int{1, 9, 128} {
+			x, y := make([]float32, n*256), make([]float32, n*16)
+			for i := range x {
+				row, j := i/256, i%256
+				switch row % 4 {
+				case 0:
+					x[i] = -3
+				case 1:
+					x[i] = float32(j - 256)
+				case 2:
+					x[i] = float32((j*71+row)%23 - 13)
+				case 3:
+					x[i] = float32(-j)
+				}
+			}
+			if err := p.writeInput(p.x, x); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.topExperts(p.x, p.y, n); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.readOutput(p.y, y); err != nil {
+				t.Fatal(err)
+			}
+			for tkn := range n {
+				row := x[tkn*256 : (tkn+1)*256]
+				for k := range 8 {
+					best := slices.Max(row)
+					id := slices.Index(row, best)
+					if y[tkn*16+k] != float32(id) || y[tkn*16+k+8] != best {
+						t.Fatalf("mapped=%t token=%d rank=%d want %d/%g got %v", mapped, tkn, k, id, best, y[tkn*16:(tkn+1)*16])
+					}
+					row[id] = float32(math.Inf(-1))
+				}
+			}
+		}
+	}
+}

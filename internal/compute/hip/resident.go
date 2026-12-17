@@ -14,6 +14,8 @@ import (
 type expertBlock struct{ next, end uintptr }
 
 type residency struct {
+	// 完整预载时，矩阵内的所有专家按原始顺序连续存放。
+	whole     map[*byte]expertBlock
 	info      func(*uintptr, *uintptr) int32
 	blocks    []uintptr
 	active    map[uintptr]expertBlock // 相同大小的专家共用块，避免尾部碎片。
@@ -78,11 +80,13 @@ func (p *Packed) PrepareExperts(weights []compute.PackedMatrix, count int) (budg
 	if err := p.CacheExperts(budget); err != nil {
 		return 0, false, err
 	}
+	p.resident.whole = make(map[*byte]expertBlock, len(weights))
 	for _, w := range weights {
 		dst := p.pool + p.used
 		if err := p.check("preload experts", p.uploadBytes(dst, &w.Data[0], uintptr(len(w.Data)), hostToDevice)); err != nil {
 			return 0, false, err
 		}
+		p.resident.whole[&w.Data[0]] = expertBlock{dst, dst + uintptr(len(w.Data))}
 		size := len(w.Data) / count
 		for offset := 0; offset < len(w.Data); offset += size {
 			p.experts[&w.Data[offset]] = dst + uintptr(offset)
