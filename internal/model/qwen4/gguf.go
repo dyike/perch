@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/dyike/perch/internal/compute"
+	"github.com/dyike/perch/internal/tokenizer/qwen"
 	mmap "github.com/edsrzf/mmap-go"
 )
 
@@ -33,6 +34,10 @@ type tensor struct {
 
 // Accelerator accepts GGUF byte blocks without converting entire matrices.
 type Accelerator interface {
+	Dense(compute.PackedMatrix, []float32, []float32) error
+	Greedy(compute.PackedMatrix, []float32) (int, error)
+	Recurrent(layer int, reset bool, w compute.RecurrentWeights, x, ab, out []float32) error
+	MixStreams(down, up compute.PackedMatrix, x, out []float32) error
 	Experts(compute.ExpertWeights, []int, []float32, []float32, []float32) error
 	Delta(layer int, reset bool, input, output []float32) error
 	PreparePacked([]byte) error
@@ -40,6 +45,12 @@ type Accelerator interface {
 }
 
 type Model struct {
+	tokenizer     *qwen.Qwen4Text
+	merges        []string
+	SerialPrefill bool // 逐位置执行，作为批处理的数值和性能基准。
+	ReadLogits    bool // 第 20 步的对照路径，读回全部词表分数。
+	SplitDelta    bool // 保留主机卷积和归一化作为对照。
+	SplitMix      bool // 保留逐投影的残差混合作为对照。
 	// SplitMoE 用于复现第 17 步的逐投影 GPU 基准。
 	SplitMoE          bool
 	gpu               Accelerator
@@ -107,6 +118,11 @@ func (m *Model) mapFile(path string, size int64, header int, digest string) erro
 			m.offset = r.ints(kind, count)
 		case "qwen4exp.ple.head_vocab_sizes":
 			m.mod = r.ints(kind, count)
+		case "tokenizer.ggml.merges":
+			m.merges = make([]string, count)
+			for i := range m.merges {
+				m.merges[i] = r.str()
+			}
 		case "tokenizer.ggml.tokens":
 			m.tokens = make([]string, count)
 			for i := range m.tokens {
@@ -161,19 +177,35 @@ func (r *cursor) ints(kind, n int) []uint64 {
 	return out
 }
 
-// 本基准只接受 GGUF 词表中的单个 ASCII 单词，不套用 Qwen2 的分词规则。
+// Encode 首次调用时从固定 GGUF 构建合并表。基准在计时前完成初始化。
+func (m *Model) Encode(text string) ([]int, error) {
+	if text == "" || strings.Contains(text, "<|") {
+		return nil, errors.New("expected nonempty plain text without control markers")
+	}
+	if m.tokenizer == nil {
+		t, err := qwen.NewQwen4Text(m.tokens, m.merges)
+		if err != nil {
+			return nil, err
+		}
+		m.tokenizer = t
+		m.merges = nil
+	}
+	ids := m.tokenizer.Encode(text)
+	if m.Decode(ids) != text {
+		return nil, errors.New("Qwen4 prompt round-trip failed")
+	}
+	return ids, nil
+}
+
 func (m *Model) Prompt(word string) (int, error) {
-	for _, c := range word {
-		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z') {
-			return 0, errors.New("expected a single ASCII word")
-		}
+	ids, err := m.Encode(word)
+	if err != nil {
+		return 0, err
 	}
-	for id, v := range m.tokens {
-		if v == word && word != "" {
-			return id, nil
-		}
+	if len(ids) != 1 {
+		return 0, fmt.Errorf("%q is not a single token", word)
 	}
-	return 0, fmt.Errorf("%q is not a single token", word)
+	return ids[0], nil
 }
 
 func (m *Model) Decode(ids []int) string {
@@ -204,7 +236,7 @@ func (m *Model) Prepare(gpu Accelerator) error {
 		if t.experts != 1 || t.kind == iq4 || strings.HasPrefix(name, "blk.40.") || strings.Contains(name, "indexer.") {
 			continue
 		}
-		if t.kind == q8 || t.kind == q6k || t.kind == bf16 || t.kind == f32 && strings.Contains(name, "ffn_gate_inp") {
+		if t.kind == q8 || t.kind == q6k || t.kind == bf16 || t.kind == f32 && (strings.Contains(name, "ffn_gate_inp") || strings.HasSuffix(name, ".ssm_conv1d.weight") || strings.HasSuffix(name, ".ssm_norm.weight")) {
 			if err := gpu.PreparePacked(t.data); err != nil {
 				return fmt.Errorf("%s: %w", name, err)
 			}

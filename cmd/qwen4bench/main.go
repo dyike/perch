@@ -23,7 +23,7 @@ import (
 var client = http.Client{Timeout: 2 * time.Minute}
 
 // 从接收首段文本到接收末段文本计时，避免把服务端的推测解码轮次当成 token。
-func gufo(prompt string, n int) (qwen4.Result, error) {
+func gufo(prompt string, input, n int) (qwen4.Result, error) {
 	var r qwen4.Result
 	body, err := json.Marshal(map[string]any{"model": "qwen4-35b-a3b", "prompt": prompt, "temperature": 0, "max_tokens": n, "stream": true, "cache_prompt": false, "stream_options": map[string]bool{"include_usage": true}})
 	if err != nil {
@@ -47,7 +47,7 @@ func gufo(prompt string, n int) (qwen4.Result, error) {
 			continue
 		}
 		if data == "[DONE]" {
-			if checked && r.Decode > 0 {
+			if checked && r.First > 0 && (n == 1 || r.Decode > 0) {
 				return r, nil
 			}
 			break
@@ -55,10 +55,13 @@ func gufo(prompt string, n int) (qwen4.Result, error) {
 		var event struct {
 			Choices []struct{ Text string }
 			Timings *struct {
-				Prompt    int `json:"prompt_n"`
-				Cached    int `json:"cache_n"`
-				Generated int `json:"predicted_n"`
-				Draft     int `json:"draft_n"`
+				Prompt    int     `json:"prompt_n"`
+				Cached    int     `json:"cache_n"`
+				Generated int     `json:"predicted_n"`
+				Draft     int     `json:"draft_n"`
+				Accepted  int     `json:"draft_n_accepted"`
+				Prefill   float64 `json:"prompt_ms"`
+				Decode    float64 `json:"predicted_ms"`
 			}
 		}
 		if err := json.Unmarshal([]byte(data), &event); err != nil {
@@ -74,10 +77,12 @@ func gufo(prompt string, n int) (qwen4.Result, error) {
 			r.Text += event.Choices[0].Text
 		}
 		if t := event.Timings; t != nil {
-			if t.Prompt != 1 || t.Cached != 0 || t.Generated != n {
+			if t.Prompt != input || t.Prefill <= 0 || t.Cached != 0 || t.Generated != n {
 				return r, fmt.Errorf("unexpected Gufo counts %+v", *t)
 			}
-			fmt.Printf("Gufo prompt=1 cached=0 generated=%d draft=%d ", n, t.Draft)
+			r.Prefill = time.Duration(t.Prefill * float64(time.Millisecond))
+			r.ServerDecode = time.Duration(t.Decode * float64(time.Millisecond))
+			r.Draft, r.Accepted = t.Draft, t.Accepted
 			checked = true
 		}
 	}
@@ -92,8 +97,9 @@ func median(x []float64) float64 {
 	return (x[len(x)/2] + x[(len(x)-1)/2]) / 2
 }
 
-func measure(name string, n, runs int, p *hip.Packed, run func() (qwen4.Result, error)) (qwen4.Result, error) {
-	var first, rate, total []float64
+func (report report) measure(name string, runs int, p *hip.Packed, run func() (qwen4.Result, error)) (qwen4.Result, error) {
+	n := report.n
+	samples := make([][]float64, len(columns))
 	var ref qwen4.Result
 	for i := 0; i <= runs; i++ {
 		var hits, requests, uploaded uint64
@@ -111,7 +117,7 @@ func measure(name string, n, runs int, p *hip.Packed, run func() (qwen4.Result, 
 			ref = r
 			fmt.Printf("%s warmup text=%q", name, r.Text)
 			if p != nil {
-				fmt.Printf(" ids=%v expert_hits=%d/%d upload=%.1f MiB/token", r.IDs, p.Hits-hits, p.Requests-requests, float64(p.Uploaded-uploaded)/(1<<20)/float64(n))
+				fmt.Printf(" ids=%v expert_hits=%d/%d upload=%.1f MiB/position", r.IDs, p.Hits-hits, p.Requests-requests, float64(p.Uploaded-uploaded)/(1<<20)/float64(report.input+n-1))
 			}
 			fmt.Println()
 			continue
@@ -119,30 +125,45 @@ func measure(name string, n, runs int, p *hip.Packed, run func() (qwen4.Result, 
 		if !slices.Equal(ref.IDs, r.IDs) || r.Text != ref.Text {
 			return r, fmt.Errorf("%s output changed: %q", name, r.Text)
 		}
-		first = append(first, r.First.Seconds()*1000)
-		total = append(total, (r.First+r.Decode).Seconds()*1000)
-		rate = append(rate, float64(n-1)/r.Decode.Seconds())
-		fmt.Printf("%s run=%d first=%.2fms total=%.2fms decode=%.2f tok/s", name, i, first[i-1], total[i-1], rate[i-1])
-		if p != nil {
-			fmt.Printf(" expert_hits=%d/%d upload=%.1f MiB/token", p.Hits-hits, p.Requests-requests, float64(p.Uploaded-uploaded)/(1<<20)/float64(n))
+		row := metrics(r, report.input, n)
+		for j, v := range row {
+			samples[j] = append(samples[j], v)
 		}
-		fmt.Println()
+		if p != nil {
+			fmt.Printf("expert_hits=%d/%d upload=%.1f MiB/position ", p.Hits-hits, p.Requests-requests, float64(p.Uploaded-uploaded)/(1<<20)/float64(report.input+n-1))
+		}
+		if err := report.write(name, fmt.Sprintf("run=%d", i), row); err != nil {
+			return r, err
+		}
 	}
-	fmt.Printf("%s median first=%.2fms total=%.2fms decode=%.2f tok/s\n", name, median(first), median(total), median(rate))
+	med := make([]float64, len(columns))
+	for j := range med {
+		med[j] = median(samples[j])
+	}
+	if err := report.write(name, "median", med); err != nil {
+		return ref, err
+	}
 	return ref, nil
 }
 
 func bench() error {
 	dir := flag.String("dir", filepath.Join(os.Getenv("HOME"), "gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"), "directory with both GGUF shards")
 	kernel := flag.String("kernel", "build/quant.hsaco", "HIP code object")
-	prompt := flag.String("prompt", "Hello", "one ASCII token")
+	prompt := flag.String("prompt", "Hello", "plain text prompt")
+	csvPath := flag.String("csv", "", "new CSV file for stage metrics")
 	n := flag.Int("tokens", 16, "generated tokens")
 	runs := flag.Int("runs", 3, "measurements after one warmup")
 	cache := flag.Int("cache-mib", 4096, "expert weight cache in MiB, 0 skips cached run")
+	diagnose := flag.Bool("probe-prefix", false, "only compare scores after the fixed eight-token Hello prefix")
+	prefill := flag.Bool("compare-prefill", false, "compare serial and batched GPU prefill")
+	graphs := flag.Bool("compare-graphs", false, "compare GPU graph replay")
+	argmax := flag.Bool("compare-argmax", false, "compare full logits readback and GPU argmax")
+	transfers := flag.Bool("compare-transfers", false, "compare staged copies, mapped buffers and GPU DeltaNet")
+	kernels := flag.Bool("compare-kernels", false, "compare generic, specialized and GPU residual mixing paths")
 	split := flag.Bool("compare-split", false, "also benchmark GPU projections with host-side mixing")
 	compare := flag.Bool("gufo", true, "compare with local Gufo on port 8732")
 	flag.Parse()
-	if *n < 2 || *n > qwen4.MaxContext || *runs < 1 || *cache < 0 || *cache > 32768 {
+	if *n < 1 || *n > qwen4.MaxContext || *runs < 1 || *cache < 0 || *cache > 32768 {
 		return fmt.Errorf("invalid token count, runs or cache size")
 	}
 	m, err := qwen4.Open(*dir)
@@ -150,16 +171,31 @@ func bench() error {
 		return err
 	}
 	defer m.Close()
-	id, err := m.Prompt(*prompt)
-	if err != nil {
-		return err
-	}
-	fmt.Printf("prompt=%q id=%d tokens=%d cache=%d MiB runs=%d gufo=%t compare_split=%t\n", *prompt, id, *n, *cache, *runs, *compare, *split)
+	var ids []int
+	report := report{n: *n}
 	var reference qwen4.Result
-	if *compare {
-		reference, err = measure("Gufo", *n, *runs, nil, func() (qwen4.Result, error) { return gufo(*prompt, *n) })
+	if !*diagnose {
+		ids, err = m.Encode(*prompt)
 		if err != nil {
 			return err
+		}
+		if len(ids)+*n-1 > qwen4.MaxContext {
+			return fmt.Errorf("prompt and generation exceed context")
+		}
+		report.input = len(ids)
+		if *csvPath != "" {
+			file, err := report.open(*csvPath)
+			if err != nil {
+				return err
+			}
+			defer file.Close()
+		}
+		fmt.Printf("prompt=%q input=%d tokens=%d cache=%d MiB runs=%d gufo=%t compare_split=%t compare_kernels=%t compare_transfers=%t compare_argmax=%t compare_graphs=%t compare_prefill=%t\n", *prompt, len(ids), *n, *cache, *runs, *compare, *split, *kernels, *transfers, *argmax, *graphs, *prefill)
+		if *compare {
+			reference, err = report.measure("Gufo", *runs, nil, func() (qwen4.Result, error) { return gufo(*prompt, len(ids), *n) })
+			if err != nil {
+				return err
+			}
 		}
 	}
 	p, err := hip.OpenPacked(*kernel)
@@ -170,7 +206,43 @@ func bench() error {
 	if err := m.Prepare(p); err != nil {
 		return err
 	}
-	run := func() (qwen4.Result, error) { return m.Run(id, *n) }
+	if *diagnose {
+		if err := p.SetMapped(true); err != nil {
+			return err
+		}
+		return probe(m, *compare)
+	}
+	run := func() (qwen4.Result, error) { return m.RunIDs(ids, *n) }
+	type variant struct {
+		serial                                          bool
+		graph                                           bool
+		greedy                                          bool
+		suffix                                          string
+		generic, splitMix, splitMoE, splitDelta, mapped bool
+	}
+	var paths []variant
+	if *kernels {
+		paths = append(paths, variant{suffix: "-generic", generic: true, splitMix: true, splitDelta: true}, variant{suffix: "-specialized", splitMix: true, splitDelta: true})
+	}
+	if *split {
+		paths = append(paths, variant{suffix: "-split", splitMoE: true, splitDelta: true})
+	}
+	if *kernels || *split || *transfers {
+		paths = append(paths, variant{suffix: "-copy", splitDelta: true})
+	}
+	if *transfers {
+		paths = append(paths, variant{suffix: "-mapped", splitDelta: true, mapped: true})
+	}
+	if *argmax || *transfers {
+		paths = append(paths, variant{suffix: "-logits", mapped: true})
+	}
+	if *prefill {
+		paths = append(paths, variant{suffix: "-serial", mapped: true, greedy: true, serial: true})
+	}
+	paths = append(paths, variant{mapped: true, greedy: true})
+	if *graphs {
+		paths = append(paths, variant{suffix: "-graph", mapped: true, greedy: true, graph: true})
+	}
 	var base qwen4.Result
 	for _, cached := range []bool{false, true} {
 		name := "Perch"
@@ -183,16 +255,17 @@ func bench() error {
 			}
 			name += "-cache"
 		}
-		for _, separate := range []bool{true, false} {
-			if separate && !*split {
-				continue
+		for _, path := range paths {
+			label := name + path.suffix
+			if err := p.SetMapped(path.mapped); err != nil {
+				return err
 			}
-			label := name
-			if separate {
-				label += "-split"
-			}
-			m.SplitMoE = separate
-			current, err := measure(label, *n, *runs, p, run)
+			p.Graphs = path.graph
+			m.SerialPrefill = path.serial
+			m.ReadLogits = !path.greedy
+			m.SplitDelta = path.splitDelta
+			p.Generic, m.SplitMix, m.SplitMoE = path.generic, path.splitMix, path.splitMoE
+			current, err := report.measure(label, *runs, p, run)
 			if err != nil {
 				return err
 			}

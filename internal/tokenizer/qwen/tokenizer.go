@@ -126,16 +126,25 @@ func Load(dir string) (*Tokenizer, error) {
 	return t, nil
 }
 
+func nextPiece(text string, split *regexp.Regexp) string {
+	piece := split.FindString(text)
+	if piece == "" {
+		_, size := utf8.DecodeRuneInString(text)
+		return text[:size]
+	}
+	if len(piece) < len(text) && strings.TrimSpace(piece) == "" && !strings.ContainsAny(piece, "\r\n") {
+		_, size := utf8.DecodeLastRuneInString(piece)
+		if len(piece) > size {
+			piece = piece[:len(piece)-size]
+		}
+	}
+	return piece
+}
+
 func (t *Tokenizer) encodeText(ids []int, text string) []int {
 	text = norm.NFC.String(text)
 	for len(text) > 0 {
-		piece := split.FindString(text)
-		if len(piece) < len(text) && strings.TrimSpace(piece) == "" && !strings.ContainsAny(piece, "\r\n") {
-			_, size := utf8.DecodeLastRuneInString(piece)
-			if len(piece) > size {
-				piece = piece[:len(piece)-size]
-			}
-		}
+		piece := nextPiece(text, split)
 		ids = t.piece(ids, piece)
 		text = text[len(piece):]
 	}

@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# 每个提示启动独立的 Perch 进程，避免上一个提示先占满专家缓存。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"}
+mkdir -p build/bench
+out=$(mktemp -d "build/bench/stages-$(date +%Y%m%d-%H%M%S)-XXXXXX")
+printf 'Results: %s\n' "$out"
+./scripts/build-quant
+./scripts/hip-go build -o "$out/qwen4bench" ./cmd/qwen4bench
+root=${ROCM_PATH:-/opt/rocm}
+if [[ $root == /opt/rocm && ! -f $root/lib/librocblas.so ]]; then
+    root=$HOME/.cache/perch/hip/opt/rocm
+fi
+export LD_LIBRARY_PATH="$root/lib:$root/lib/llvm/lib:/opt/rocm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+river='When the sun came up over the hills we could see the river from our house and the old bridge that led to the town on the other side of the water'
+prompts=('Hello' "Hello, I'm trying to use the" '请用简单的语言解释大模型推理中的预填充和解码有什么区别。' "$river" "$river. We had made plans to cross the bridge before the first train came in but a man with a red hat was standing in the middle of the road and he")
+{
+    date -Iseconds
+    go version
+    git describe --always --dirty || echo "Git revision unavailable"
+    sha256sum build/quant.hsaco "$out/qwen4bench"
+    printf 'model=%q\n' "$PERCH_QWEN4_DIR"
+    for i in "${!prompts[@]}"; do
+        file="$out/case-$i.csv"
+        "$out/qwen4bench" -dir "$PERCH_QWEN4_DIR" -prompt "${prompts[i]}" -csv "$file" -compare-prefill "$@" || exit $?
+        if ((i==0)); then head -1 "$file" > "$out/medians.csv"; fi
+        grep ',median,' "$file" >> "$out/medians.csv" || exit 1
+    done
+} 2>&1 | tee "$out/run.log"

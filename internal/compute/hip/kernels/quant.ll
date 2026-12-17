@@ -28,12 +28,53 @@ define internal float @add_peer(float %s, i32 %lane, i32 %mask) alwaysinline {
 }
 
 ; batch of experts, with either one input vector or a vector per expert.
+declare void @llvm.assume(i1)
+!0 = distinct !{!0, !1}
+!1 = !{!"llvm.loop.unroll.count", i32 8}
+!2 = distinct !{!2, !3}
+!3 = !{!"llvm.loop.unroll.count", i32 32}
+
+; Pass a constant format so LLVM removes unused decoding paths before
+; unrolling eight groups of 32 columns. Keep the FP32 addition order.
 define amdgpu_kernel void @packed_mv(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %kind, i32 %rows, i32 %xstride, i32 %indirect) #0 {
+  call void @project(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %kind, i32 %rows, i32 %xstride, i32 %indirect, i1 true)
+  ret void
+}
+define amdgpu_kernel void @mv_f32(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %kind, i32 %rows, i32 %xstride, i32 %indirect) #0 {
+  call void @project(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 0, i32 %rows, i32 %xstride, i32 %indirect, i1 false)
+  ret void
+}
+define amdgpu_kernel void @mv_q8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %kind, i32 %rows, i32 %xstride, i32 %indirect) #0 {
+  call void @project(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 8, i32 %rows, i32 %xstride, i32 %indirect, i1 false)
+  ret void
+}
+define amdgpu_kernel void @mv_q4k(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %kind, i32 %rows, i32 %xstride, i32 %indirect) #0 {
+  call void @project(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 12, i32 %rows, i32 %xstride, i32 %indirect, i1 false)
+  ret void
+}
+define amdgpu_kernel void @mv_q5k(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %kind, i32 %rows, i32 %xstride, i32 %indirect) #0 {
+  call void @project(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 13, i32 %rows, i32 %xstride, i32 %indirect, i1 false)
+  ret void
+}
+define amdgpu_kernel void @mv_q6k(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %kind, i32 %rows, i32 %xstride, i32 %indirect) #0 {
+  call void @project(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 14, i32 %rows, i32 %xstride, i32 %indirect, i1 false)
+  ret void
+}
+define internal void @project(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %kind, i32 %rows, i32 %xstride, i32 %indirect, i1 %generic) alwaysinline {
 entry:
+  ; Fast entry points accept complete 256-column tiles only.
+  %tail = and i32 %cols, 255
+  %aligned = icmp eq i32 %tail, 0
+  %valid = or i1 %generic, %aligned
+  call void @llvm.assume(i1 %valid)
   %r = call i32 @llvm.amdgcn.workgroup.id.x()
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
   %expert = udiv i32 %r, %rows
-  %xbase = mul i32 %expert, %xstride
+  ; Gate/up share one input across the eight routes for a token.
+  %shared = icmp eq i32 %indirect, 2
+  %token = lshr i32 %expert, 3
+  %source = select i1 %shared, i32 %token, i32 %expert
+  %xbase = mul i32 %source, %xstride
   %table = icmp ne i32 %indirect, 0
   br i1 %table, label %lookup, label %setup
 lookup:
@@ -46,17 +87,66 @@ setup:
   %row = mul i32 %local, %stride
   %base = getelementptr i8, ptr addrspace(1) %matrix, i32 %row
   %n = lshr i32 %cols, 5
-  %five = icmp eq i32 %kind, 13
-  %blocksize = select i1 %five, i32 176, i32 144
-  br label %loop
-loop:
-  %i = phi i32 [0,%setup],[%next,%join]
-  %sum = phi float [0.0,%setup],[%acc,%join]
+  br i1 %generic, label %single, label %choose
+single:
+  %i = phi i32 [0,%setup],[%next,%single]
+  %sum = phi float [0.0,%setup],[%a,%single]
+  %a = call float @group(ptr addrspace(1) %base, ptr addrspace(1) %x, i32 %xbase, i32 %lane, i32 %kind, i32 %i, float %sum)
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, %n
+  br i1 %more, label %single, label %reduce
+choose:
+  %q8row = icmp eq i32 %kind, 8
+  %long = icmp eq i32 %cols, 8192
+  %prefetch = and i1 %q8row, %long
+  br i1 %prefetch, label %wide, label %tile
+wide:
+  %k = phi i32 [0,%choose],[%incr,%wide]
+  %part = phi float [0.0,%choose],[%c,%wide]
+  %c = call float @group(ptr addrspace(1) %base, ptr addrspace(1) %x, i32 %xbase, i32 %lane, i32 8, i32 %k, float %part)
+  %incr = add i32 %k, 1
+  %run = icmp ult i32 %incr, 256
+  br i1 %run, label %wide, label %reduce, !llvm.loop !2
+tile:
+  %j = phi i32 [0,%choose],[%inc,%tile]
+  %partial = phi float [0.0,%choose],[%b,%tile]
+  %b = call float @group(ptr addrspace(1) %base, ptr addrspace(1) %x, i32 %xbase, i32 %lane, i32 %kind, i32 %j, float %partial)
+  %inc = add i32 %j, 1
+  %again = icmp ult i32 %inc, %n
+  br i1 %again, label %tile, label %reduce, !llvm.loop !0
+reduce:
+  %acc = phi float [%a,%single],[%b,%tile],[%c,%wide]
+  %v16 = call float @add_peer(float %acc, i32 %lane, i32 16)
+  %v8s = call float @add_peer(float %v16, i32 %lane, i32 8)
+  %v4 = call float @add_peer(float %v8s, i32 %lane, i32 4)
+  %v2 = call float @add_peer(float %v4, i32 %lane, i32 2)
+  %v1 = call float @add_peer(float %v2, i32 %lane, i32 1)
+  %leader = icmp eq i32 %lane, 0
+  br i1 %leader, label %write, label %done
+write:
+  %dst = getelementptr float, ptr addrspace(1) %y, i32 %r
+  store float %v1, ptr addrspace(1) %dst
+  br label %done
+done:
+  ret void
+}
+define internal float @group(ptr addrspace(1) %base, ptr addrspace(1) %x, i32 %xbase, i32 %lane, i32 %kind, i32 %i, float %sum) alwaysinline {
   %col0 = shl i32 %i, 5
   %col = add i32 %col0, %lane
   %xi = add i32 %xbase, %col
   %xp = getelementptr float, ptr addrspace(1) %x, i32 %xi
   %input = load float, ptr addrspace(1) %xp
+  %weight = call float @unpack(ptr addrspace(1) %base, i32 %lane, i32 %kind, i32 %i)
+  %prod = fmul contract float %input, %weight
+  %acc = fadd contract float %sum, %prod
+  ret float %acc
+}
+
+define internal float @unpack(ptr addrspace(1) %base, i32 %lane, i32 %kind, i32 %i) alwaysinline {
+  %col0 = shl i32 %i, 5
+  %col = add i32 %col0, %lane
+  %five = icmp eq i32 %kind, 13
+  %blocksize = select i1 %five, i32 176, i32 144
   %b = lshr i32 %i, 3
   %g = and i32 %i, 7
   switch i32 %kind, label %q45 [i32 8, label %q8 i32 14, label %q6 i32 0, label %fp32 i32 30, label %bf16]
@@ -168,26 +258,9 @@ q45:
   br label %join
 join:
   %weight = phi float [%w8,%q8],[%w6,%q6],[%w45,%q45],[%fw,%fp32],[%bf,%bf16]
-  %prod = fmul contract float %input, %weight
-  %acc = fadd contract float %sum, %prod
-  %next = add i32 %i, 1
-  %more = icmp ult i32 %next, %n
-  br i1 %more, label %loop, label %reduce
-reduce:
-  %v16 = call float @add_peer(float %acc, i32 %lane, i32 16)
-  %v8s = call float @add_peer(float %v16, i32 %lane, i32 8)
-  %v4 = call float @add_peer(float %v8s, i32 %lane, i32 4)
-  %v2 = call float @add_peer(float %v4, i32 %lane, i32 2)
-  %v1 = call float @add_peer(float %v2, i32 %lane, i32 1)
-  %leader = icmp eq i32 %lane, 0
-  br i1 %leader, label %write, label %done
-write:
-  %dst = getelementptr float, ptr addrspace(1) %y, i32 %r
-  store float %v1, ptr addrspace(1) %dst
-  br label %done
-done:
-  ret void
+  ret float %weight
 }
+
 attributes #0 = { "amdgpu-flat-work-group-size"="32,32" }
 
 ; One wave owns one 128-float row. Each lane keeps four adjacent values
@@ -204,8 +277,8 @@ define internal float @dot128(<4 x float> %a, <4 x float> %b, i32 %lane) alwaysi
   ret float %s1
 }
 
-; x = q[2048], k[2048], v[4096], decay[32], beta[32].
-define amdgpu_kernel void @delta(ptr addrspace(1) %state, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %reset) #0 {
+; x = q[2048], k[2048], v[4096]. params = decay[32], beta[32].
+define amdgpu_kernel void @delta(ptr addrspace(1) %state, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %reset, ptr addrspace(1) %params) #0 {
 entry:
   %r = call i32 @llvm.amdgcn.workgroup.id.x()
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
@@ -224,8 +297,8 @@ entry:
   br i1 %zero, label %update, label %history
 history:
   %old = load <4 x float>, ptr addrspace(1) %sp
-  %di = add i32 %h, 8192
-  %dp = getelementptr float, ptr addrspace(1) %x, i32 %di
+  %di = add i32 %h, 0
+  %dp = getelementptr float, ptr addrspace(1) %params, i32 %di
   %d = load float, ptr addrspace(1) %dp
   %d0 = insertelement <4 x float> poison, float %d, i32 0
   %decay = shufflevector <4 x float> %d0, <4 x float> poison, <4 x i32> zeroinitializer
@@ -237,8 +310,8 @@ update:
   %vi = add i32 %r, 4096
   %vp = getelementptr float, ptr addrspace(1) %x, i32 %vi
   %v = load float, ptr addrspace(1) %vp
-  %bi = add i32 %h, 8224
-  %bp = getelementptr float, ptr addrspace(1) %x, i32 %bi
+  %bi = add i32 %h, 32
+  %bp = getelementptr float, ptr addrspace(1) %params, i32 %bi
   %beta = load float, ptr addrspace(1) %bp
   %err = fsub float %v, %pred
   %diff = fmul float %err, %beta
@@ -292,15 +365,21 @@ define amdgpu_kernel void @swiglu(ptr addrspace(1) %gate, ptr addrspace(1) %up) 
 ; Sum eight routed experts in router order, then add the gated shared expert.
 define amdgpu_kernel void @mix_experts(ptr addrspace(1) %parts, ptr addrspace(1) %weights, ptr addrspace(1) %shared, ptr addrspace(1) %gate) #0 {
 entry:
+  %t = call i32 @llvm.amdgcn.workgroup.id.y()
   %i = call i32 @feature()
+  %base = shl i32 %t, 11
+  %dst = add i32 %base, %i
+  %gptr = getelementptr float, ptr addrspace(1) %gate, i32 %t
+  %slots = shl i32 %t, 3
   br label %loop
 loop:
   %j = phi i32 [0,%entry],[%next,%loop]
   %acc = phi float [0.0,%entry],[%sum,%loop]
-  %offset = shl i32 %j, 11
+  %route = add i32 %slots, %j
+  %offset = shl i32 %route, 11
   %index = add i32 %offset, %i
   %pp = getelementptr float, ptr addrspace(1) %parts, i32 %index
-  %wp = getelementptr float, ptr addrspace(1) %weights, i32 %j
+  %wp = getelementptr float, ptr addrspace(1) %weights, i32 %route
   %p = load float, ptr addrspace(1) %pp
   %w = load float, ptr addrspace(1) %wp
   %prod = fmul float %p, %w
@@ -309,12 +388,319 @@ loop:
   %more = icmp ult i32 %next, 8
   br i1 %more, label %loop, label %write
 write:
-  %sp = getelementptr float, ptr addrspace(1) %shared, i32 %i
+  %sp = getelementptr float, ptr addrspace(1) %shared, i32 %dst
   %s = load float, ptr addrspace(1) %sp
-  %g = load float, ptr addrspace(1) %gate
+  %g = load float, ptr addrspace(1) %gptr
   %sig = call float @sigmoid(float %g)
   %scaled = fmul float %sig, %s
   %result = fadd float %sum, %scaled
   store float %result, ptr addrspace(1) %sp
+  ret void
+}
+
+; Hyper-connection bottleneck. Only the first 256 outputs are activated.
+; The optional four injection coefficients immediately following them stay raw.
+define amdgpu_kernel void @hc_activate(ptr addrspace(1) %input, ptr addrspace(1) %outbuf, i32 %rows) #0 {
+  %t = call i32 @llvm.amdgcn.workgroup.id.y()
+  %start = mul i32 %t, %rows
+  %z = getelementptr float, ptr addrspace(1) %input, i32 %start
+  %i = call i32 @feature()
+  %p = getelementptr float, ptr addrspace(1) %z, i32 %i
+  %v = load float, ptr addrspace(1) %p
+  %a = fmul float %v, 0.25
+  %s = call float @sigmoid(float %a)
+  %out = fmul float %a, %s
+  store float %out, ptr addrspace(1) %p
+  %h = add i32 %i, 256
+  %extra = icmp ult i32 %h, %rows
+  br i1 %extra, label %inject, label %done
+inject:
+  %src = getelementptr float, ptr addrspace(1) %z, i32 %h
+  %coeff = load float, ptr addrspace(1) %src
+  %off = mul i32 %t, 2052
+  %idx = add i32 %off, %i
+  %pos = add i32 %idx, 2048
+  %dst = getelementptr float, ptr addrspace(1) %outbuf, i32 %pos
+  store float %coeff, ptr addrspace(1) %dst
+  br label %done
+done:
+  ret void
+}
+
+; One thread per hidden channel, four residual streams.
+define amdgpu_kernel void @hc_mix(ptr addrspace(1) %inputs, ptr addrspace(1) %gates, ptr addrspace(1) %outputs) #0 {
+entry:
+  %t = call i32 @llvm.amdgcn.workgroup.id.y()
+  %start = mul i32 %t, 8192
+  %end = mul i32 %t, 2052
+  %x = getelementptr float, ptr addrspace(1) %inputs, i32 %start
+  %gate = getelementptr float, ptr addrspace(1) %gates, i32 %start
+  %out = getelementptr float, ptr addrspace(1) %outputs, i32 %end
+  %i = call i32 @feature()
+  br label %loop
+loop:
+  %j = phi i32 [%i,%entry],[%next,%loop]
+  %acc = phi float [0.0,%entry],[%sum,%loop]
+  %xp = getelementptr float, ptr addrspace(1) %x, i32 %j
+  %gp = getelementptr float, ptr addrspace(1) %gate, i32 %j
+  %v = load float, ptr addrspace(1) %xp
+  %g = load float, ptr addrspace(1) %gp
+  %s = call float @sigmoid(float %g)
+  %weighted = fmul float %v, %s
+  %part = fmul float %weighted, 0.25
+  %sum = fadd float %acc, %part
+  %next = add i32 %j, 2048
+  %more = icmp ult i32 %next, 8192
+  br i1 %more, label %loop, label %write
+write:
+  %dst = getelementptr float, ptr addrspace(1) %out, i32 %i
+  store float %sum, ptr addrspace(1) %dst
+  ret void
+}
+
+; Process one channel per thread. History is three vectors, oldest first.
+define amdgpu_kernel void @causal_conv(ptr addrspace(1) %x, ptr addrspace(1) %w, ptr addrspace(1) %history, i32 %reset) #0 {
+  %i = call i32 @feature()
+  %xp = getelementptr float, ptr addrspace(1) %x, i32 %i
+  %v = load float, ptr addrspace(1) %xp
+  %h0 = getelementptr float, ptr addrspace(1) %history, i32 %i
+  %h1 = getelementptr float, ptr addrspace(1) %h0, i32 8192
+  %h2 = getelementptr float, ptr addrspace(1) %h1, i32 8192
+  %a = load float, ptr addrspace(1) %h0
+  %b = load float, ptr addrspace(1) %h1
+  %c = load float, ptr addrspace(1) %h2
+  %clear = icmp ne i32 %reset, 0
+  %u0 = select i1 %clear, float 0.0, float %a
+  %u1 = select i1 %clear, float 0.0, float %b
+  %u2 = select i1 %clear, float 0.0, float %c
+  store float %u1, ptr addrspace(1) %h0
+  store float %u2, ptr addrspace(1) %h1
+  store float %v, ptr addrspace(1) %h2
+  %wp = getelementptr <4 x float>, ptr addrspace(1) %w, i32 %i
+  %weights = load <4 x float>, ptr addrspace(1) %wp
+  %w0 = extractelement <4 x float> %weights, i32 0
+  %w1 = extractelement <4 x float> %weights, i32 1
+  %w2 = extractelement <4 x float> %weights, i32 2
+  %w3 = extractelement <4 x float> %weights, i32 3
+  %p0 = fmul float %u0, %w0
+  %p1 = fmul float %u1, %w1
+  %p2 = fmul float %u2, %w2
+  %p3 = fmul float %v, %w3
+  %s0 = fadd float %p3, %p0
+  %s1 = fadd float %s0, %p1
+  %s2 = fadd float %s1, %p2
+  %sig = call float @sigmoid(float %s2)
+  %out = fmul float %s2, %sig
+  store float %out, ptr addrspace(1) %xp
+  ret void
+}
+
+; One wave per 128-wide head. Q/K use L2, DeltaNet output uses gated RMSNorm.
+declare float @llvm.sqrt.f32(float)
+declare <4 x float> @llvm.exp2.v4f32(<4 x float>)
+define amdgpu_kernel void @normalize_head(ptr addrspace(1) %x, ptr addrspace(1) %gate, ptr addrspace(1) %weight) #0 {
+entry:
+  %i = call i32 @feature()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %xp = getelementptr <4 x float>, ptr addrspace(1) %x, i32 %i
+  %v = load <4 x float>, ptr addrspace(1) %xp
+  %gated = icmp ne ptr addrspace(1) %gate, null
+  %sum = call float @dot128(<4 x float> %v, <4 x float> %v, i32 %lane)
+  ; RMSNorm(v / sqrt(128)) = v / sqrt(sum(v*v)/128 + 128*eps)
+  %mean = fmul float %sum, 0.0078125
+  %rms = fadd float %mean, 0x3F20C6F7A0000000
+  %l2 = fadd float %sum, 0x3EB0C6F7A0000000
+  %var = select i1 %gated, float %rms, float %l2
+  %root = call float @llvm.sqrt.f32(float %var)
+  %scale = fdiv float 1.0, %root
+  %first = insertelement <4 x float> poison, float %scale, i32 0
+  %scales = shufflevector <4 x float> %first, <4 x float> poison, <4 x i32> zeroinitializer
+  %normalized = fmul <4 x float> %v, %scales
+  br i1 %gated, label %apply, label %write
+apply:
+  %wp = getelementptr <4 x float>, ptr addrspace(1) %weight, i32 %lane
+  %gp = getelementptr <4 x float>, ptr addrspace(1) %gate, i32 %i
+  %w = load <4 x float>, ptr addrspace(1) %wp
+  %g = load <4 x float>, ptr addrspace(1) %gp
+  %neg = fmul <4 x float> %g, splat (float 0xBFF7154760000000)
+  %e = call <4 x float> @llvm.exp2.v4f32(<4 x float> %neg)
+  %den = fadd <4 x float> %e, splat (float 1.0)
+  %sig = fdiv <4 x float> splat (float 1.0), %den
+  %weighted = fmul <4 x float> %normalized, %w
+  %out = fmul <4 x float> %weighted, %sig
+  br label %write
+write:
+  %value = phi <4 x float> [%normalized,%entry],[%out,%apply]
+  store <4 x float> %value, ptr addrspace(1) %xp
+  ret void
+}
+
+; Two-stage greedy selection, following Gufo's ArgmaxPartial/Finish.
+; A wave owns a strided subset. On the final pass it reads 512 winning IDs.
+; Non-finite logits outrank everything and are reported as an error.
+declare float @llvm.fabs.f32(float)
+define amdgpu_kernel void @argmax(ptr addrspace(1) %logits, ptr addrspace(1) %partials, ptr addrspace(1) %result, i32 %finish) #0 {
+entry:
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %group = call i32 @llvm.amdgcn.workgroup.id.x()
+  %start = call i32 @feature()
+  %last = icmp ne i32 %finish, 0
+  %stride = select i1 %last, i32 32, i32 16384
+  %count = select i1 %last, i32 512, i32 248320
+  br label %loop
+loop:
+  %i = phi i32 [%start,%entry],[%next,%compare]
+  %best = phi float [0xFFF0000000000000,%entry],[%value,%compare]
+  %winner = phi i32 [2147483647,%entry],[%index,%compare]
+  br i1 %last, label %lookup, label %compare
+lookup:
+  %slot = getelementptr i32, ptr addrspace(1) %partials, i32 %i
+  %candidate = load i32, ptr addrspace(1) %slot
+  br label %compare
+compare:
+  %id = phi i32 [%i,%loop],[%candidate,%lookup]
+  %p = getelementptr float, ptr addrspace(1) %logits, i32 %id
+  %v = load float, ptr addrspace(1) %p
+  %abs = call float @llvm.fabs.f32(float %v)
+  %finite = fcmp olt float %abs, 0x7FF0000000000000
+  %score = select i1 %finite, float %v, float 0x7FF0000000000000
+  %gt = fcmp ogt float %score, %best
+  %eq = fcmp oeq float %score, %best
+  %lower = icmp ult i32 %id, %winner
+  %tie = and i1 %eq, %lower
+  %take = or i1 %gt, %tie
+  %value = select i1 %take, float %score, float %best
+  %index = select i1 %take, i32 %id, i32 %winner
+  %next = add i32 %i, %stride
+  %more = icmp ult i32 %next, %count
+  br i1 %more, label %loop, label %reduce
+reduce:
+  %mask = phi i32 [16,%compare],[%half,%reduce]
+  %s = phi float [%value,%compare],[%newscore,%reduce]
+  %j = phi i32 [%index,%compare],[%newid,%reduce]
+  %peer = xor i32 %lane, %mask
+  %addr = shl i32 %peer, 2
+  %bits = bitcast float %s to i32
+  %other = call i32 @llvm.amdgcn.ds.bpermute(i32 %addr, i32 %bits)
+  %os = bitcast i32 %other to float
+  %oj = call i32 @llvm.amdgcn.ds.bpermute(i32 %addr, i32 %j)
+  %better = fcmp ogt float %os, %s
+  %same = fcmp oeq float %os, %s
+  %before = icmp ult i32 %oj, %j
+  %earlier = and i1 %same, %before
+  %use = or i1 %better, %earlier
+  %newscore = select i1 %use, float %os, float %s
+  %newid = select i1 %use, i32 %oj, i32 %j
+  %half = lshr i32 %mask, 1
+  %again = icmp ne i32 %half, 0
+  br i1 %again, label %reduce, label %end
+end:
+  %leader = icmp eq i32 %lane, 0
+  br i1 %leader, label %write, label %done
+write:
+  %bad = fcmp oeq float %newscore, 0x7FF0000000000000
+  %err = and i1 %bad, %last
+  %negative = xor i32 %newid, -1
+  %token = select i1 %err, i32 %negative, i32 %newid
+  %buffer = select i1 %last, ptr addrspace(1) %result, ptr addrspace(1) %partials
+  %dst = getelementptr i32, ptr addrspace(1) %buffer, i32 %group
+  store i32 %token, ptr addrspace(1) %dst
+  br label %done
+done:
+  ret void
+}
+
+; Small GEMM: a wave reads one packed row and accumulates four token columns.
+; Input and output are token-major. Duplicate the last input for an incomplete
+; tile, suppressing stores for its padding. The reduction order matches @project.
+declare i32 @llvm.amdgcn.workgroup.id.y()
+declare i32 @llvm.umin.i32(i32, i32)
+
+define internal float @mac(ptr addrspace(1) %x, i32 %offset, i32 %col, float %w, float %sum) alwaysinline {
+  %k = add i32 %offset, %col
+  %p = getelementptr float, ptr addrspace(1) %x, i32 %k
+  %v = load float, ptr addrspace(1) %p
+  %prod = fmul contract float %v, %w
+  %result = fadd contract float %sum, %prod
+  ret float %result
+}
+
+define internal void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %t, i32 %n, i32 %lane, float %sum) alwaysinline {
+  %a = call float @add_peer(float %sum, i32 %lane, i32 16)
+  %b = call float @add_peer(float %a, i32 %lane, i32 8)
+  %c = call float @add_peer(float %b, i32 %lane, i32 4)
+  %d = call float @add_peer(float %c, i32 %lane, i32 2)
+  %e = call float @add_peer(float %d, i32 %lane, i32 1)
+  %valid = icmp ult i32 %t, %n
+  %first = icmp eq i32 %lane, 0
+  %write = and i1 %valid, %first
+  br i1 %write, label %store, label %done
+store:
+  %base = mul i32 %t, %rows
+  %i = add i32 %base, %r
+  %p = getelementptr float, ptr addrspace(1) %y, i32 %i
+  store float %e, ptr addrspace(1) %p
+  br label %done
+done:
+  ret void
+}
+
+define internal void @gemm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %kind, i32 %rows, i32 %pitch, i32 %n) alwaysinline {
+entry:
+  %r = call i32 @llvm.amdgcn.workgroup.id.x()
+  %tile = call i32 @llvm.amdgcn.workgroup.id.y()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %offset = mul i32 %r, %stride
+  %base = getelementptr i8, ptr addrspace(1) %w, i32 %offset
+  %t0 = shl i32 %tile, 2
+  %t1 = add i32 %t0, 1
+  %t2 = add i32 %t0, 2
+  %t3 = add i32 %t0, 3
+  %last = sub i32 %n, 1
+  %k1 = call i32 @llvm.umin.i32(i32 %t1, i32 %last)
+  %k2 = call i32 @llvm.umin.i32(i32 %t2, i32 %last)
+  %k3 = call i32 @llvm.umin.i32(i32 %t3, i32 %last)
+  %o0 = mul i32 %t0, %pitch
+  %o1 = mul i32 %k1, %pitch
+  %o2 = mul i32 %k2, %pitch
+  %o3 = mul i32 %k3, %pitch
+  %groups = lshr i32 %cols, 5
+  br label %loop
+loop:
+  %i = phi i32 [0,%entry],[%next,%loop]
+  %a = phi float [0.0,%entry],[%a1,%loop]
+  %b = phi float [0.0,%entry],[%b1,%loop]
+  %c = phi float [0.0,%entry],[%c1,%loop]
+  %d = phi float [0.0,%entry],[%d1,%loop]
+  %start = shl i32 %i, 5
+  %col = add i32 %start, %lane
+  %v = call float @unpack(ptr addrspace(1) %base, i32 %lane, i32 %kind, i32 %i)
+  %a1 = call float @mac(ptr addrspace(1) %x, i32 %o0, i32 %col, float %v, float %a)
+  %b1 = call float @mac(ptr addrspace(1) %x, i32 %o1, i32 %col, float %v, float %b)
+  %c1 = call float @mac(ptr addrspace(1) %x, i32 %o2, i32 %col, float %v, float %c)
+  %d1 = call float @mac(ptr addrspace(1) %x, i32 %o3, i32 %col, float %v, float %d)
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, %groups
+  br i1 %more, label %loop, label %save, !llvm.loop !0
+save:
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %t0, i32 %n, i32 %lane, float %a1)
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %t1, i32 %n, i32 %lane, float %b1)
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %t2, i32 %n, i32 %lane, float %c1)
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %t3, i32 %n, i32 %lane, float %d1)
+  ret void
+}
+
+define amdgpu_kernel void @mm_q8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @gemm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 8, i32 %rows, i32 %pitch, i32 %n)
+  ret void
+}
+
+define amdgpu_kernel void @mm_f32(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @gemm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 0, i32 %rows, i32 %pitch, i32 %n)
+  ret void
+}
+
+define amdgpu_kernel void @mm_bf16(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @gemm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 30, i32 %rows, i32 %pitch, i32 %n)
   ret void
 }

@@ -11,20 +11,20 @@
 在 Linux amd64 的 Radeon 8060S 上，从仓库根目录执行。环境和本地 Gufo 服务配置见[第 17 篇](learn_17.md)。
 
 ```sh
-./scripts/test-qwen4
+./scripts/test-qwen4 -compare-split -compare-transfers=false
 ```
 
-[脚本](../scripts/test-qwen4)先重新编译 gfx1151 GPU 内核，记录 Go 版本、Git 版本、内核摘要和命令，关闭 Go 测试缓存执行真实模型测试，成功后才启动[基准程序](../cmd/qwen4bench/main.go)。每次在 `build/bench/` 新建一份带时间戳的日志，包含预热输出、逐轮耗时、缓存命中、上传量和中位数。日志保存在本机，脚本和实验结论随代码入库。
+[脚本](../scripts/test-qwen4 -compare-split -compare-transfers=false)先重新编译 gfx1151 GPU 内核，记录 Go 版本、Git 版本、内核摘要和命令，关闭 Go 测试缓存执行真实模型测试，成功后才启动[基准程序](../cmd/qwen4bench/main.go)。每次在 `build/bench/` 新建一份带时间戳的日志，包含预热输出、逐轮耗时、缓存命中、上传量和中位数。日志保存在本机，脚本和实验结论随代码入库。
 
 | 目的 | 命令 |
 |---|---|
-| 双方生成相同的短文本 | `./scripts/test-qwen4 -tokens 7` |
-| 复测小缓存 | `./scripts/test-qwen4 -cache-mib 1024` |
-| 跳过 Gufo，只比较 Perch 两条 GPU 路径 | `./scripts/test-qwen4 -gufo=false -cache-mib 0` |
-| 每组预热后多测几轮 | `./scripts/test-qwen4 -runs 5` |
-| 换模型目录，测试和基准共用 | `PERCH_QWEN4_DIR=/path/to/UD-Q4_K_XL ./scripts/test-qwen4` |
+| 双方生成相同的短文本 | `./scripts/test-qwen4 -compare-split -compare-transfers=false -tokens 7` |
+| 复测小缓存 | `./scripts/test-qwen4 -compare-split -compare-transfers=false -cache-mib 1024` |
+| 跳过 Gufo，只比较 Perch 两条 GPU 路径 | `./scripts/test-qwen4 -compare-split -compare-transfers=false -gufo=false -cache-mib 0` |
+| 每组预热后多测几轮 | `./scripts/test-qwen4 -compare-split -compare-transfers=false -runs 5` |
+| 换模型目录，测试和基准共用 | `PERCH_QWEN4_DIR=/path/to/UD-Q4_K_XL ./scripts/test-qwen4 -compare-split -compare-transfers=false` |
 
-脚本默认传入 `-compare-split`。日志里带 `split` 的行是第 17 步的分步 GPU 投影，带 `cache` 的行启用专家权重缓存。直接运行 `./scripts/hip-go run ./cmd/qwen4bench` 默认只测新版和 Gufo，需要先运行 `./scripts/build-quant`。
+本篇命令传入 `-compare-split`。日志里带 `split` 的行是第 17 步的分步 GPU 投影，带 `cache` 的行启用专家权重缓存。第 20 步起，本篇的 GPU 混合对照读 `-copy` 行。下表来自第 18 步，复现当时的完整代码请查看提交 `e395566`。直接运行 `./scripts/hip-go run ./cmd/qwen4bench` 默认只测最新版和 Gufo，需要先运行 `./scripts/build-quant`。
 
 ## 这次改了哪段计算
 

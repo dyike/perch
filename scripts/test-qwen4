@@ -3,6 +3,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"}
+# 默认对照拷贝、映射与 GPU 循环层。旧的对照可通过参数追加。
+mode=-compare-transfers
 mkdir -p build/bench
 log=$(mktemp "build/bench/qwen4-$(date +%Y%m%d-%H%M%S)-XXXXXX.log")
 printf 'Log: %s\n' "$log"
@@ -11,11 +13,11 @@ printf 'Log: %s\n' "$log"
     go version
     git describe --always --dirty || echo "Git revision unavailable"
     printf 'model=%q target=gfx1151 CGO_ENABLED=0\n' "$PERCH_QWEN4_DIR"
-    printf 'command: %q' "$0"
+    printf 'command: PERCH_PROFILE=%q %q' "${PERCH_PROFILE:-0}" "$0"
     if (( $# )); then printf ' %q' "$@"; fi
     printf '\n'
     ./scripts/build-quant || exit $?
     sha256sum build/quant.hsaco
-    ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 || exit $?
-    ./scripts/hip-go run ./cmd/qwen4bench -dir "$PERCH_QWEN4_DIR" -compare-split "$@"
+    ./scripts/hip-go test -count=1 -v ./cmd/qwen4bench ./internal/compute/hip ./internal/model/qwen4 || exit $?
+    ./scripts/hip-go run ./cmd/qwen4bench -dir "$PERCH_QWEN4_DIR" "$mode" "$@"
 } 2>&1 | tee "$log"

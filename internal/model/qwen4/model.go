@@ -45,13 +45,23 @@ func norm(x, w vector) {
 func grouped(x, w vector) vector {
 	y := slices.Clone(x)
 	for i := 0; i < len(y); i += width {
-		norm(y[i:i+width], w[i:i+width])
+		norm(y[i:i+width], w[i%len(w):i%len(w)+width])
 	}
 	return y
 }
 
 func (s *session) mat(name string, x vector) vector {
-	return s.batch(name, x, nil)
+	m := s.matrix(name)
+	if len(x) <= m.Cols {
+		return s.batch(name, x, nil)
+	}
+	y := make(vector, len(x)/m.Cols*m.Rows)
+	if s.err == nil {
+		if err := s.gpu.Dense(m, x, y); err != nil {
+			s.err = fmt.Errorf("%s: %w", name, err)
+		}
+	}
+	return y
 }
 func (s *session) batch(name string, x vector, ids []int) vector {
 	t := s.tensors[name+".weight"]
@@ -72,6 +82,27 @@ func (s *session) mix(name string, res vector) (vector, vector) {
 	if name != "output_hc" {
 		down += "_inject"
 	}
+	if !s.SplitMix {
+		n := len(res) / wide
+		out := make(vector, n*(width+streams))
+		if name == "output_hc" {
+			out = out[:width]
+		}
+		if s.err == nil {
+			s.err = s.gpu.MixStreams(s.matrix(down), s.matrix(name+"_up"), x, out)
+		}
+		if n == 1 {
+			return out[:width], out[width:]
+		}
+		inject := make(vector, n*streams)
+		// 每行的四个写回系数移出后，原地压紧主向量。
+		for t := range n {
+			row := out[t*(width+streams):]
+			copy(inject[t*streams:], row[width:width+streams])
+			copy(out[t*width:], row[:width])
+		}
+		return out[:n*width], inject
+	}
 	z := s.mat(down, x)
 	for i := range 256 {
 		z[i] = silu(z[i] / streams)
@@ -84,10 +115,12 @@ func (s *session) mix(name string, res vector) (vector, vector) {
 	return y, z[256:]
 }
 func combine(res, y, inject vector) {
-	for h, g := range inject {
-		a := 2 * sigmoid(g/streams)
-		for j, v := range y {
-			res[h*width+j] += a * v
+	for t := range len(res) / wide {
+		for h, g := range inject[t*streams : (t+1)*streams] {
+			a := 2 * sigmoid(g/streams)
+			for j, v := range y[t*width : (t+1)*width] {
+				res[t*wide+h*width+j] += a * v
+			}
 		}
 	}
 }
@@ -152,20 +185,32 @@ func convolve(history *vector, x, w vector, dilation int) vector {
 
 // 每四层中的前三层用门控 DeltaNet。历史压缩成每个值头一个 128×128 的状态。
 func (s *session) recurrent(layer int, p string, b *state, x vector) vector {
-	fused := s.mat(p+"attn_qkv_gate", x)
 	ab := s.mat(p+"ssm_beta_alpha", x)
+	a, dt := s.tensors[p+"ssm_a"].values(), s.tensors[p+"ssm_dt.bias"].values()
+	for t := range len(x) / width {
+		ab := ab[t*64 : (t+1)*64]
+		for h := range 32 {
+			alpha := float64(ab[32+h] + dt[h])
+			ab[32+h] = sigmoid(ab[h])
+			ab[h] = float32(math.Exp(float64(a[h]) * (max(alpha, 0) + math.Log1p(math.Exp(-math.Abs(alpha))))))
+		}
+	}
+	if !s.SplitDelta {
+		weights := compute.RecurrentWeights{QKV: s.matrix(p + "attn_qkv_gate"), Out: s.matrix(p + "ssm_out"), Conv: s.tensors[p+"ssm_conv1d.weight"].data, Norm: s.tensors[p+"ssm_norm.weight"].data}
+		out := make(vector, len(x))
+		if s.err == nil {
+			s.err = s.gpu.Recurrent(layer, s.pos == 0, weights, x, ab, out)
+		}
+		return out
+	}
+	fused := s.mat(p+"attn_qkv_gate", x)
+	w := s.values(p + "ssm_norm")
+	out := make(vector, 4096)
 	conv := convolve(&b.conv, fused[:8192], s.values(p+"ssm_conv1d"), 1)
 	q, k := conv[:2048], conv[2048:4096]
 	for j := 0; j < 2048; j += 128 {
 		norm(q[j:j+128], nil)
 		norm(k[j:j+128], nil)
-	}
-	a, dt, w := s.tensors[p+"ssm_a"].values(), s.tensors[p+"ssm_dt.bias"].values(), s.values(p+"ssm_norm")
-	out := make(vector, 4096)
-	for h := range 32 {
-		alpha := float64(ab[32+h] + dt[h])
-		ab[32+h] = sigmoid(ab[h])
-		ab[h] = float32(math.Exp(float64(a[h]) * (max(alpha, 0) + math.Log1p(math.Exp(-math.Abs(alpha))))))
 	}
 	// 首个 token 从零开始，后续 token 直接读写 GPU 上的历史。
 	if s.err == nil {
@@ -209,39 +254,49 @@ func softmax(x vector) {
 func (s *session) attention(p string, b *state, x vector) vector {
 	qg, k, v := s.mat(p+"attn_q", x), s.mat(p+"attn_k", x), s.mat(p+"attn_v", x)
 	qw, kw := s.values(p+"attn_q_norm"), s.values(p+"attn_k_norm")
-	for j := 0; j < 512; j += 256 {
-		rotate(k[j:j+256], kw, s.pos)
-	}
-	b.k = append(b.k, k...)
-	b.v = append(b.v, v...)
-	out, scores := make(vector, 4096), make(vector, s.pos+1)
-	for h := range 16 {
-		q := qg[h*512 : h*512+256]
-		rotate(q, qw, s.pos)
-		for t := range scores {
-			i := t*512 + h/8*256
-			scores[t] = dot(q, b.k[i:i+256]) / 16
+	n := len(x) / width
+	out := make(vector, n*4096)
+	// K/V 按位置追加，确保当前查询只能看到自己和更早的位置。
+	for t := range n {
+		pos := s.pos + t
+		qg, k, v := qg[t*8192:(t+1)*8192], k[t*512:(t+1)*512], v[t*512:(t+1)*512]
+		out := out[t*4096 : (t+1)*4096]
+		for j := 0; j < 512; j += 256 {
+			rotate(k[j:j+256], kw, pos)
 		}
-		softmax(scores)
-		y := out[h*256 : h*256+256]
-		for t, a := range scores {
-			i := t*512 + h/8*256
-			for j := range y {
-				y[j] += a * b.v[i+j]
+		b.k = append(b.k, k...)
+		b.v = append(b.v, v...)
+		scores := make(vector, pos+1)
+		for h := range 16 {
+			q := qg[h*512 : h*512+256]
+			rotate(q, qw, pos)
+			for t := range scores {
+				i := t*512 + h/8*256
+				scores[t] = dot(q, b.k[i:i+256]) / 16
 			}
-		}
-		for j := range y {
-			y[j] *= sigmoid(qg[h*512+256+j])
+			softmax(scores)
+			y := out[h*256 : h*256+256]
+			for t, a := range scores {
+				i := t*512 + h/8*256
+				for j := range y {
+					y[j] += a * b.v[i+j]
+				}
+			}
+			for j := range y {
+				y[j] *= sigmoid(qg[h*512+256+j])
+			}
 		}
 	}
 	return s.mat(p+"attn_output", out)
 }
 
+func (m *Model) matrix(name string) compute.PackedMatrix {
+	t := m.tensors[name+".weight"]
+	return compute.PackedMatrix{Data: t.data, Kind: t.kind, Cols: t.cols, Rows: t.rows}
+}
+
 func (m *Model) expertWeights(p string) compute.ExpertWeights {
-	matrix := func(name string) compute.PackedMatrix {
-		t := m.tensors[p+"ffn_"+name+".weight"]
-		return compute.PackedMatrix{Data: t.data, Kind: t.kind, Cols: t.cols, Rows: t.rows}
-	}
+	matrix := func(name string) compute.PackedMatrix { return m.matrix(p + "ffn_" + name) }
 	ffn := func(suffix string) compute.ExpertFFN {
 		return compute.ExpertFFN{Gate: matrix("gate_" + suffix), Up: matrix("up_" + suffix), Down: matrix("down_" + suffix)}
 	}
@@ -250,27 +305,33 @@ func (m *Model) expertWeights(p string) compute.ExpertWeights {
 
 func (s *session) moe(p string, x vector) vector {
 	scores := s.mat(p+"ffn_gate_inp", x)
-	var ids [8]int
-	weight := make(vector, 8)
-	for i := range ids {
-		best := 0
-		for j, v := range scores {
-			if v > scores[best] {
-				best = j
+	n := len(x) / width
+	ids := make([]int, n*8)
+	weight := make(vector, n*8)
+	// 每个位置从自己的 256 个分数里选出 8 个专家，分别归一化。
+	for t := range n {
+		scores := scores[t*256 : (t+1)*256]
+		ids, weight := ids[t*8:(t+1)*8], weight[t*8:(t+1)*8]
+		for i := range ids {
+			best := 0
+			for j, v := range scores {
+				if v > scores[best] {
+					best = j
+				}
 			}
+			ids[i], weight[i] = best, scores[best]
+			scores[best] = float32(math.Inf(-1))
 		}
-		ids[i], weight[i] = best, scores[best]
-		scores[best] = float32(math.Inf(-1))
+		softmax(weight)
 	}
-	softmax(weight)
 	if !s.SplitMoE {
-		y := make(vector, width)
+		y := make(vector, len(x))
 		if s.err == nil {
-			s.err = s.gpu.Experts(s.expertWeights(p), ids[:], weight, x, y)
+			s.err = s.gpu.Experts(s.expertWeights(p), ids, weight, x, y)
 		}
 		return y
 	}
-	return s.splitExperts(p, x, ids[:], weight)
+	return s.splitExperts(p, x, ids, weight)
 }
 
 func (s *session) splitExperts(p string, x vector, ids []int, weight vector) vector {
@@ -298,16 +359,32 @@ func (s *session) splitExperts(p string, x vector, ids []int, weight vector) vec
 }
 
 func (m *Model) newSession() *session { return &session{Model: m, prev: [2]uint64{248044, 248044}} }
-func (s *session) step(id int) vector {
-	emb := s.tensors["token_embd.weight"].row(id)
-	res := make(vector, wide)
-	for i := range streams {
-		copy(res[i*width:], emb)
+
+// 每个输入位置都要更新状态，但只有最后一个位置需要词表投影。
+func (s *session) hidden(id int) vector {
+	res := s.trunk(id)
+	if s.err != nil {
+		return nil
+	}
+	x, _ := s.mix("output_hc", res)
+	return x
+}
+
+// trunk 按层处理一批连续位置。调用方只取最后一个位置做词表预测。
+func (s *session) trunk(ids ...int) vector {
+	res := make(vector, len(ids)*wide)
+	for t, id := range ids {
+		emb := s.tensors["token_embd.weight"].row(id)
+		for i := range streams {
+			copy(res[t*wide+i*width:], emb)
+		}
 	}
 	for i := range layers {
 		p := fmt.Sprintf("blk.%d.", i)
 		if i == 1 {
-			s.ple(id, res)
+			for t, id := range ids {
+				s.ple(id, res[t*wide:(t+1)*wide])
+			}
 		}
 		x, inject := s.mix(p+"hc_attn", res)
 		var y vector
@@ -323,7 +400,6 @@ func (s *session) step(id int) vector {
 			return nil
 		}
 	}
-	s.pos++
-	x, _ := s.mix("output_hc", res)
-	return s.mat("output", x)
+	s.pos += len(ids)
+	return res[len(res)-wide:]
 }

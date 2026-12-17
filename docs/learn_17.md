@@ -1,6 +1,6 @@
 # 17. 在 Radeon 8060S 上对比同一份 Qwen4-35B-A3B
 
-> 本篇记录提交 `c65b5d0`。从第 18 步起，请用 `./scripts/test-qwen4` 复测，日志中带 `split` 的行对应本篇的逐投影实现。
+> 本篇记录提交 `c65b5d0`。从第 18 步起，请用 `./scripts/test-qwen4 -compare-split -compare-transfers=false` 复测，日志中带 `split` 的行对应本篇的逐投影实现。
 ## 每生成一个 token，要搬多少专家权重？
 
 先读结论。本机用 `Hello` 生成 16 个 token，Perch 开启 4 GiB 专家缓存后，解码从 10.49 提升到 12.30 token/s，约快 17%。同机 Gufo 服务达到 59.79 token/s。缓存已经覆盖这次重复请求的所有专家矩阵，剩余差距值得从算子之间的数据往返和 GPU 内核效率查起。
