@@ -17,7 +17,7 @@ export PERCH_QWEN4_DIR
 printf 'baseline=%s\nworking_tree=%s\n' "$commit" "$(git rev-parse HEAD)" >"$out/revisions"
 git status --short >>"$out/revisions"
 source scripts/prefill-prompts
-(cd "$old" && PERCH_MMQ=${BASE_MMQ:-0} BATCH=${BASE_BATCH:-0} PROFILE_MOE=${PROFILE_BASELINE:-false} ./scripts/bench-prefill "${prompts[@]}") | tee "$out/baseline.log"
+(cd "$old" && PERCH_PAIR=${BASE_PAIR:-0} PERCH_MMQ=${BASE_MMQ:-0} BATCH=${BASE_BATCH:-0} PROFILE_MOE=${PROFILE_BASELINE:-false} ./scripts/bench-prefill "${prompts[@]}") | tee "$out/baseline.log"
 PROFILE_MOE=${PROFILE_MOE:-true} ./scripts/bench-prefill | tee "$out/current.log"
 base="$old/$(awk '/^Results:/ {print $2;exit}' "$out/baseline.log")"
 current=$(awk '/^Results:/ {print $2;exit}' "$out/current.log")
@@ -38,13 +38,14 @@ awk -F, '
 # 两次分项采样与正式计时独立。按位置数和轮次匹配，保留每次差值。
 if [[ -f $out/baseline-projections.csv && -f $out/projections.csv ]]; then
     awk -F, '
-        BEGIN {print "positions,run,gate_saved_ms,up_saved_ms,activation_saved_ms,down_saved_ms,shared_mix_saved_ms"}
+        BEGIN {print "positions,run,gate_saved_ms,up_saved_ms,activation_saved_ms,down_saved_ms,shared_mix_saved_ms,gate_up_activation_saved_ms"}
         FNR==1 {next}
         NR==FNR {for(i=3;i<=7;i++) old[$1,$2,i]=$i; next}
         ($1,$2,3) in old {
             printf "%d,%d",$1,$2
             for(i=3;i<=7;i++) printf ",%.3f",old[$1,$2,i]-$i
-            print ""
+            # 融合时三个算子在同一个内核，计时全部记在 Gate。
+            printf ",%.3f\n",old[$1,$2,3]+old[$1,$2,4]+old[$1,$2,5]-$3-$4-$5
         }
     ' "$out/baseline-projections.csv" "$out/projections.csv" >"$out/projection-savings.csv"
 fi

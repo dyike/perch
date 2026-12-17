@@ -1,0 +1,9 @@
+case,mode,engine,run,input_tokens,output_tokens,prefill_ms,prefill_tok_s,ttft_ms,decode_ms,decode_tok_s,tpot_ms,total_ms,output_tok_s,server_predicted_ms,draft,accepted
+0,baseline,Perch-cache,median,32,1,60.688,527.283,60.690,0.000,,,60.690,16.477,,,
+1,baseline,Perch-cache,median,64,1,81.384,786.400,81.385,0.000,,,81.385,12.287,,,
+2,baseline,Perch-cache,median,128,1,129.797,986.156,129.799,0.000,,,129.799,7.704,,,
+3,baseline,Perch-cache,median,256,1,207.538,1233.510,207.539,0.000,,,207.539,4.818,,,
+0,mixed,Perch-cache,median,32,1,60.320,530.501,60.321,0.000,,,60.321,16.578,,,
+1,mixed,Perch-cache,median,64,1,80.477,795.254,80.479,0.000,,,80.479,12.426,,,
+2,mixed,Perch-cache,median,128,1,122.572,1044.283,122.574,0.000,,,122.574,8.158,,,
+3,mixed,Perch-cache,median,256,1,203.543,1257.719,203.545,0.000,,,203.545,4.913,,,

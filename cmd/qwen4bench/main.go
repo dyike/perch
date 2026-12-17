@@ -162,6 +162,7 @@ func bench() (resultErr error) {
 	diagnose := flag.Bool("probe-prefix", false, "only compare scores after the fixed eight-token Hello prefix")
 	only := flag.Bool("resident-only", false, "measure only the final requested expert cache configuration")
 	tiles := flag.Bool("q8-tiles", true, "prepare tiled Q8 matrices for mixed prefill")
+	pair := flag.Bool("pair-experts", false, "use experimental fused FP16 gate/up with preloaded experts")
 	mmq := flag.Bool("mmq", false, "use experimental integer WMMA for full Q4_K/Q5_K expert tiles")
 	dot := flag.Bool("dot-experts", true, "use int8 activation dot products for wide mixed prefill")
 	hostMix := flag.Bool("host-mix", false, "return mixed hidden vectors to the host between layers")
@@ -227,8 +228,12 @@ func bench() (resultErr error) {
 	p.HostPLE = *hostPLE
 	m.HostMix = *hostMix
 	p.DotExperts = *dot && *wmma
+	if *pair && (!p.DotExperts || *cache != -1 || !*only || *registered != 0) {
+		return fmt.Errorf("paired experts require -wmma -dot-experts -resident-only -cache-mib=-1 -register-mib=0")
+	}
+	p.PairExperts = *pair
 	p.MMQ = *mmq && p.DotExperts
-	fmt.Printf("dot_experts=%t mmq=%t\n", p.DotExperts, p.MMQ)
+	fmt.Printf("dot_experts=%t mmq=%t pair_experts=%t\n", p.DotExperts, p.MMQ, p.PairExperts)
 	if err := m.Prepare(p); err != nil {
 		return err
 	}
@@ -299,6 +304,9 @@ func bench() (resultErr error) {
 					return err
 				}
 				fmt.Printf("expert_target_mib=%d eager=%t prepare_ms=%.3f\n", budget>>20, eager, float64(time.Since(start))/1e6)
+				if p.PairExperts && !eager {
+					return fmt.Errorf("paired experts require full preload")
+				}
 			} else if err := p.CacheExperts(uintptr(*cache) << 20); err != nil {
 				return err
 			}

@@ -42,6 +42,8 @@ Qwen4 基准默认按全部主干路由专家的大小设置设备缓存目标�
 
 使用 `PERCH_MMQ=1 ./scripts/bench-prefill` 试用高频专家的整数矩阵投影。默认关闭，分组和求和顺序可能影响选词。见[第 38 步](docs/learn_38.md)。
 
+使用 `PERCH_PAIR=1 PERCH_MMQ=1 ./scripts/bench-prefill` 试用 Gate、Up 与激活融合。需要完整预载专家，默认关闭。见[第 41 步](docs/learn_41.md)。
+
 ## 用 Qwen 进行中文单轮问答
 
 在仓库根目录执行。首次下载约 995 MB，后续只校验已有文件。每次运行 `chat` 都会新建会话。分词器和对话模板见[第 16 篇](docs/learn_16.md)。
@@ -182,3 +184,4 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 38. [用 AMD 整数矩阵指令计算高频专家](docs/learn_38.md)
 39. [让预填充跨层留在 GPU，并行执行两类专家](docs/learn_39.md)
 40. [沿 Gufo 的预填充调用链找专家内核](docs/learn_40.md)
+41. [用半精度矩阵指令融合专家 Gate、Up 和激活](docs/learn_41.md)

@@ -1,35 +1,7 @@
-; Quantized 16x16 expert tile. Only full pairs of eight-slot descriptors enter.
-declare <8 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu8.v8i32.v4i32(i1 immarg, <4 x i32>, i1 immarg, <4 x i32>, <8 x i32>, i1 immarg)
-
-; Both halves of the wave supply the same 16 operand rows. Output lanes
-; own a token and the eight even or odd rows, selected by parity.
-define internal void @mmq_tile(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %shift, i32 %n, ptr addrspace(1) %stats, i1 %five) alwaysinline {
-entry:
-  %tile = call i32 @llvm.amdgcn.workgroup.id.y()
-  %wave = call i32 @llvm.amdgcn.workgroup.id.x()
-  %l = call i32 @llvm.amdgcn.workitem.id.x()
-  %lane = and i32 %l, 15
-  %parity = lshr i32 %l, 4
-  %desc = getelementptr [8 x i64], ptr addrspace(1) %table, i32 %tile
-  %w = load ptr addrspace(1), ptr addrspace(1) %desc
-  %second = and i32 %lane, 8
-  %slotbase = add i32 %second, 4
-  %slotidx = add i32 %slotbase, %lane
-  %slotp = getelementptr i16, ptr addrspace(1) %desc, i32 %slotidx
-  %id = load i16, ptr addrspace(1) %slotp
-  %slot = zext i16 %id to i32
-  %token = lshr i32 %slot, %shift
-  %blocks = lshr i32 %cols, 5
-  %xbase = mul i32 %token, %blocks
-  %mb = shl i32 %wave, 4
-  %row = add i32 %mb, %lane
-  %offset = mul i32 %row, %stride
-  %base = getelementptr i8, ptr addrspace(1) %w, i32 %offset
-  %bs = select i1 %five, i32 176, i32 144
-  br label %loop
-loop:
-  %i = phi i32 [0,%entry],[%next,%advance]
-  %acc = phi <8 x float> [zeroinitializer,%entry],[%updated,%advance]
+; Q4_K/Q5_K codes and affine coefficients shared by integer and FP16 tiles.
+; Integer tiles use chunk 0 and both result halves. Paired FP16 tiles
+; select chunk 0 or 1 and keep only the first half of the returned codes.
+define internal {<8 x i32>, float, float} @expert_group(ptr addrspace(1) %base, i32 %i, i32 %bs, i1 %five, i32 %chunk) alwaysinline {
   ; Each GGUF block has eight groups of 32 columns sharing d and dmin.
   %block = lshr i32 %i, 3
   %bo = mul i32 %block, %bs
@@ -65,7 +37,11 @@ loop:
   %qs = select i1 %five, i32 48, i32 16
   %idx2 = add i32 %pg, %qs
   %qp = getelementptr i8, ptr addrspace(1) %p, i32 %idx2
-  %bits = load <8 x i32>, ptr addrspace(1) %qp, align 16
+  %qpc = getelementptr <4 x i32>, ptr addrspace(1) %qp, i32 %chunk
+  %bits0 = load <4 x i32>, ptr addrspace(1) %qpc, align 16
+  %qp1 = getelementptr <4 x i32>, ptr addrspace(1) %qp, i32 1
+  %bits1 = load <4 x i32>, ptr addrspace(1) %qp1, align 16
+  %bits = shufflevector <4 x i32> %bits0, <4 x i32> %bits1, <8 x i32> <i32 0,i32 1,i32 2,i32 3,i32 4,i32 5,i32 6,i32 7>
   %o = and i32 %g, 1
   %ls = shl i32 %o, 2
   %sl0 = insertelement <8 x i32> poison, i32 %ls, i32 0
@@ -73,7 +49,11 @@ loop:
   %lb = lshr <8 x i32> %bits, %sl
   %ln = and <8 x i32> %lb, <i32 252645135, i32 252645135, i32 252645135, i32 252645135, i32 252645135, i32 252645135, i32 252645135, i32 252645135>
   %fp = getelementptr i8, ptr addrspace(1) %p, i32 16
-  %flags = load <8 x i32>, ptr addrspace(1) %fp, align 16
+  %fpc = getelementptr <4 x i32>, ptr addrspace(1) %fp, i32 %chunk
+  %flags0 = load <4 x i32>, ptr addrspace(1) %fpc, align 16
+  %fp1 = getelementptr <4 x i32>, ptr addrspace(1) %fp, i32 1
+  %flags1 = load <4 x i32>, ptr addrspace(1) %fp1, align 16
+  %flags = shufflevector <4 x i32> %flags0, <4 x i32> %flags1, <8 x i32> <i32 0,i32 1,i32 2,i32 3,i32 4,i32 5,i32 6,i32 7>
   %sh0 = insertelement <8 x i32> poison, i32 %g, i32 0
   %sh = shufflevector <8 x i32> %sh0, <8 x i32> poison, <8 x i32> zeroinitializer
   %fl = lshr <8 x i32> %flags, %sh
@@ -83,6 +63,48 @@ loop:
   %raw = or <8 x i32> %ln, %bit5
   %ds = fmul float %d, %s
   %bias = fmul float %dm, %m
+  %r0 = insertvalue {<8 x i32>, float, float} poison, <8 x i32> %raw, 0
+  %r1 = insertvalue {<8 x i32>, float, float} %r0, float %ds, 1
+  %r2 = insertvalue {<8 x i32>, float, float} %r1, float %bias, 2
+  ret {<8 x i32>, float, float} %r2
+}
+
+; Quantized 16x16 expert tile. Only full pairs of eight-slot descriptors enter.
+declare <8 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu8.v8i32.v4i32(i1 immarg, <4 x i32>, i1 immarg, <4 x i32>, <8 x i32>, i1 immarg)
+
+; Both halves of the wave supply the same 16 operand rows. Output lanes
+; own a token and the eight even or odd rows, selected by parity.
+define internal void @mmq_tile(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %shift, i32 %n, ptr addrspace(1) %stats, i1 %five) alwaysinline {
+entry:
+  %tile = call i32 @llvm.amdgcn.workgroup.id.y()
+  %wave = call i32 @llvm.amdgcn.workgroup.id.x()
+  %l = call i32 @llvm.amdgcn.workitem.id.x()
+  %lane = and i32 %l, 15
+  %parity = lshr i32 %l, 4
+  %desc = getelementptr [8 x i64], ptr addrspace(1) %table, i32 %tile
+  %w = load ptr addrspace(1), ptr addrspace(1) %desc
+  %second = and i32 %lane, 8
+  %slotbase = add i32 %second, 4
+  %slotidx = add i32 %slotbase, %lane
+  %slotp = getelementptr i16, ptr addrspace(1) %desc, i32 %slotidx
+  %id = load i16, ptr addrspace(1) %slotp
+  %slot = zext i16 %id to i32
+  %token = lshr i32 %slot, %shift
+  %blocks = lshr i32 %cols, 5
+  %xbase = mul i32 %token, %blocks
+  %mb = shl i32 %wave, 4
+  %row = add i32 %mb, %lane
+  %offset = mul i32 %row, %stride
+  %base = getelementptr i8, ptr addrspace(1) %w, i32 %offset
+  %bs = select i1 %five, i32 176, i32 144
+  br label %loop
+loop:
+  %i = phi i32 [0,%entry],[%next,%advance]
+  %acc = phi <8 x float> [zeroinitializer,%entry],[%updated,%advance]
+  %group = call {<8 x i32>, float, float} @expert_group(ptr addrspace(1) %base, i32 %i, i32 %bs, i1 %five, i32 0)
+  %raw = extractvalue {<8 x i32>, float, float} %group, 0
+  %ds = extractvalue {<8 x i32>, float, float} %group, 1
+  %bias = extractvalue {<8 x i32>, float, float} %group, 2
   %xidx = add i32 %xbase, %i
   %xp = getelementptr <8 x i32>, ptr addrspace(1) %x, i32 %xidx
   %sp = getelementptr <4 x float>, ptr addrspace(1) %stats, i32 %xidx

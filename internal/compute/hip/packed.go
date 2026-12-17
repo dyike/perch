@@ -16,6 +16,7 @@ import (
 
 // ProjectionTiming 强制在每个投影后同步，只在拆分耗时时启用。
 type ProjectionTiming struct {
+	PairSlots, PairPadded              int // 融合路径的有效槽数和补齐后的总数。
 	MMQSlots                           int // 三次投影中交给整数矩阵指令的槽数之和。
 	Gate, Up, Activation, Down, Shared time.Duration
 	Groups, Slots, Distinct, HotSlots  int
@@ -47,6 +48,9 @@ type Packed struct {
 	DotExperts               bool // 将路由专家输入按 16 个数一组量化，用整数点积。
 	SerialExperts            bool // 对照测试时顺序执行共享专家和路由专家。
 	deltaGates               uintptr
+	PairExperts              bool // 试验半精度 Gate、Up 和 SwiGLU 融合。
+	pairInput                uintptr
+	pairKernel               [2]uintptr
 	packX8, packSwiGLU       uintptr
 	routerBlock              uintptr
 	dotDown, routeTop8       uintptr
@@ -134,6 +138,7 @@ func OpenPacked(path string) (*Packed, error) {
 	}
 	for name, fn := range map[string]*uintptr{
 		"ple_gate": &p.pleGate, "ple_conv": &p.pleConv,
+		"pair_input": &p.pairInput, "pair_12": &p.pairKernel[0], "pair_13": &p.pairKernel[1],
 		"mmq_12": &p.mmq[12], "mmq_13": &p.mmq[13],
 		"router_block": &p.routerBlock, "route_top8": &p.routeTop8, "pack_x8": &p.packX8, "pack_swiglu": &p.packSwiGLU, "dot_13_down": &p.dotDown, "dot_12": &p.dotRoute[12], "dot_13": &p.dotRoute[13], "dot_14": &p.dotRoute[14],
 		"route_12": &p.routed[12], "route_13": &p.routed[13], "route_14": &p.routed[14],
@@ -518,43 +523,61 @@ func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []flo
 			p.Projections.Slots += len(ids)
 			start = time.Now()
 		}
-		if err := proj(f.Gate, p.x, gate, len(y), n); err != nil {
-			return err
-		}
-		if measure {
-			if err := p.markProjection(&p.Projections.Gate, start); err != nil {
+		fused := false
+		if p.PairExperts && len(ids) >= 8*9 && !p.Generic && p.WMMA && p.DotExperts {
+			var err error
+			fused, err = p.pairedGate(f, ids, p.x, gate)
+			if err != nil {
 				return err
 			}
-			start = time.Now()
 		}
-		if err := proj(f.Up, p.x, up, len(y), n); err != nil {
-			return err
-		}
-		if measure {
-			if err := p.markProjection(&p.Projections.Up, start); err != nil {
+		if fused {
+			// 融合耗时记入 Gate，Down 仍按原来格式量化输入。
+			if measure {
+				if err := p.markProjection(&p.Projections.Gate, start); err != nil {
+					return err
+				}
+				start = time.Now()
+			}
+		} else {
+			if err := proj(f.Gate, p.x, gate, len(y), n); err != nil {
 				return err
 			}
-			start = time.Now()
-		}
-		// Gate、Up 共享输入。切换到 Down 时仅在激活已直接量化后复用。
-		packed = p.DotExperts && !p.Generic && len(ids) >= 8*9 && dotDownShape(f.Down)
-		fn := p.swiglu
-		if packed {
-			fn = p.packSwiGLU
-		}
-		values := p.history + 30*historyBytes
-		stats := values + workspace
-		args := [4]unsafe.Pointer{unsafe.Pointer(&gate), unsafe.Pointer(&up), unsafe.Pointer(&values), unsafe.Pointer(&stats)}
-		status := p.launch(fn, uint32(n/32), 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
-		runtime.KeepAlive(args)
-		if err := p.check("swiglu", status); err != nil {
-			return err
-		}
-		if measure {
-			if err := p.markProjection(&p.Projections.Activation, start); err != nil {
+			if measure {
+				if err := p.markProjection(&p.Projections.Gate, start); err != nil {
+					return err
+				}
+				start = time.Now()
+			}
+			if err := proj(f.Up, p.x, up, len(y), n); err != nil {
 				return err
 			}
-			start = time.Now()
+			if measure {
+				if err := p.markProjection(&p.Projections.Up, start); err != nil {
+					return err
+				}
+				start = time.Now()
+			}
+			// Gate、Up 共享输入。切换到 Down 时仅在激活已直接量化后复用。
+			packed = p.DotExperts && !p.Generic && len(ids) >= 8*9 && dotDownShape(f.Down)
+			fn := p.swiglu
+			if packed {
+				fn = p.packSwiGLU
+			}
+			values := p.history + 30*historyBytes
+			stats := values + workspace
+			args := [4]unsafe.Pointer{unsafe.Pointer(&gate), unsafe.Pointer(&up), unsafe.Pointer(&values), unsafe.Pointer(&stats)}
+			status := p.launch(fn, uint32(n/32), 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+			runtime.KeepAlive(args)
+			if err := p.check("swiglu", status); err != nil {
+				return err
+			}
+			if measure {
+				if err := p.markProjection(&p.Projections.Activation, start); err != nil {
+					return err
+				}
+				start = time.Now()
+			}
 		}
 		if err := proj(f.Down, gate, out, n, width*batch); err != nil {
 			return err

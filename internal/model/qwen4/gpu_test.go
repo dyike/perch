@@ -485,7 +485,12 @@ func TestWidePrefillScores(t *testing.T) {
 	if size, err := p.PrepareTiles(m.DenseQ8()); err != nil || size == 0 {
 		t.Fatalf("preparing Q8 tiles: %v", err)
 	}
-	if err := p.RegisterExperts(6144 << 20); err != nil {
+	checkPair := os.Getenv("PERCH_PAIR") == "1"
+	if checkPair {
+		if _, eager, err := p.PrepareExperts(m.RoutedMatrices(), RoutedExpertCount); err != nil || !eager {
+			t.Fatalf("paired expert preload: eager=%t err=%v", eager, err)
+		}
+	} else if err := p.RegisterExperts(6144 << 20); err != nil {
 		t.Fatal(err)
 	}
 	river := "When the sun came up over the hills we could see the river from our house and the old bridge that led to the town on the other side of the water"
@@ -557,6 +562,28 @@ func TestWidePrefillScores(t *testing.T) {
 	}
 	for _, n := range []int{128, 256} {
 		ref, fast := scores(ids[:n], true, false), scores(ids[:n], true, true)
+		if checkPair {
+			p.PairExperts = true
+			fused := scores(ids[:n], true, true)
+			p.SerialExperts = true
+			if !slices.Equal(fused, scores(ids[:n], true, true)) {
+				t.Fatal("parallel fused logits changed")
+			}
+			p.PairExperts = false
+			a, err := bestToken(fast)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, err := bestToken(fused)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cos := float64(dot(fast, fused)) / math.Sqrt(float64(dot(fast, fast))*float64(dot(fused, fused)))
+			t.Logf("pair n=%d mmq=%d fused=%d cosine=%.7f", n, a, b, cos)
+			if a != b || !(cos > 0.98) {
+				t.Errorf("paired logits changed for %d tokens", n)
+			}
+		}
 		p.SerialExperts = true
 		if !slices.Equal(ref, scores(ids[:n], true, false)) || !slices.Equal(fast, scores(ids[:n], true, true)) {
 			t.Fatalf("parallel experts changed logits for %d tokens", n)
@@ -798,6 +825,74 @@ func TestPLEHistory(t *testing.T) {
 			}
 			check("residual", x, y)
 			check("history", ref.pleHistory, fast.pleHistory)
+		}
+	}
+}
+
+// 同一层、同一份路由，比较分开的三个算子和融合算子，包含只有一个槽的专家。
+func TestPairedExperts(t *testing.T) {
+	dir := os.Getenv("PERCH_QWEN4_DIR")
+	if dir == "" {
+		t.Skip("set PERCH_QWEN4_DIR")
+	}
+	m, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	p, err := hip.OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if err = p.SetMapped(true); err != nil {
+		t.Fatal(err)
+	}
+	w := m.expertWeights("blk.0.")
+	for _, data := range [][]byte{w.Shared.Gate.Data, w.Shared.Up.Data, w.Shared.Down.Data, w.SharedGate.Data} {
+		if err = p.PreparePacked(data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, ok, err := p.PrepareExperts(m.RoutedMatrices()[:3], 256); err != nil || !ok {
+		t.Fatalf("preload %t %v", ok, err)
+	}
+	p.WMMA, p.DotExperts, p.MMQ = true, true, true
+	for _, n := range []int{17, 128, 256} {
+		ids, weights, x := make([]int, n*8), make(vector, n*8), make(vector, n*2048)
+		for i := range ids {
+			ids[i] = i % 97
+			weights[i] = 0.125
+		}
+		ids[0] = 255
+		for i := range x {
+			x[i] = float32(i*73%251-125) / 128
+		}
+		run := func(pair bool) vector {
+			p.PairExperts = pair
+			p.Projections = &hip.ProjectionTiming{}
+			y := make(vector, len(x))
+			if err := p.Experts(w, ids, weights, x, y); err != nil {
+				t.Fatal(err)
+			}
+			a := p.Projections
+			if pair && a.PairSlots != len(ids) {
+				t.Fatal("fusion not exercised")
+			}
+			t.Logf("n=%d pair=%t padded=%d gate+up+activation=%v", n, pair, a.PairPadded, a.Gate+a.Up+a.Activation)
+			return y
+		}
+		ref, got := run(false), run(true)
+		var diff, norm float64
+		for i, v := range ref {
+			d := float64(v - got[i])
+			diff += d * d
+			norm += float64(v) * float64(v)
+		}
+		rel := math.Sqrt(diff / norm)
+		t.Logf("n=%d relative error=%g", n, rel)
+		if !(rel < 0.04) {
+			t.Fatal("paired experts mismatch")
 		}
 	}
 }
