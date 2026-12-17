@@ -181,3 +181,4 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 37. [高频专家的八槽分组与点积循环展开](docs/learn_37.md)
 38. [用 AMD 整数矩阵指令计算高频专家](docs/learn_38.md)
 39. [让预填充跨层留在 GPU，并行执行两类专家](docs/learn_39.md)
+40. [沿 Gufo 的预填充调用链找专家内核](docs/learn_40.md)
