@@ -9,6 +9,7 @@ import (
 )
 
 type Result struct {
+	Stopped                bool
 	IDs                    []int
 	Text                   string
 	Prefill, First, Decode time.Duration
@@ -22,6 +23,11 @@ func (m *Model) Run(prompt, count int) (Result, error) {
 
 // RunIDs 分批消费输入 token，同一会话接着生成。首次选词与输出投影在 GPU 上联合执行。
 func (m *Model) RunIDs(prompt []int, count int) (Result, error) {
+	return m.Generate(prompt, count, nil)
+}
+
+// Generate 每选出一个普通 token 就通知调用方。返回错误可提前中断解码。
+func (m *Model) Generate(prompt []int, count int, emit func(string) error) (Result, error) {
 	if m.gpu == nil || len(prompt) == 0 || len(prompt) > MaxContext || count < 1 || count > MaxContext-len(prompt)+1 {
 		return Result{}, fmt.Errorf("invalid input/output length or missing GPU")
 	}
@@ -60,13 +66,20 @@ func (m *Model) RunIDs(prompt []int, count int) (Result, error) {
 			result.Prefill = time.Since(start)
 		}
 		result.IDs = append(result.IDs, id)
-		result.Text += m.Decode([]int{id})
+		piece := m.Decode([]int{id})
+		result.Text += piece
 		if i == 0 {
 			first = time.Now()
 			result.First = first.Sub(start)
 		}
 		if id == 248046 || id == 248044 {
+			result.Stopped = true
 			break
+		}
+		if emit != nil {
+			if err := emit(piece); err != nil {
+				return Result{}, err
+			}
 		}
 	}
 	if len(result.IDs) > 1 {

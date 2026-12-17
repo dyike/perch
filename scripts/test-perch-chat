@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# 用真实 HIP 模型检查多轮、清空和两种 HTTP 返回。系统分配空闲端口。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+printf '%s\n' '我的代号是松树。只回复收到。' '我的代号是什么？' /clear '只回答 2+3 的结果。' /exit |
+    ./scripts/perch run qwen4-35b-a3b -tokens 32
+python3 - <<'PY'
+import json
+import subprocess
+import urllib.request
+
+model = "qwen4-35b-a3b"
+server = subprocess.Popen(["./scripts/perch", "serve", model, "-addr", "127.0.0.1:0"],
+                          stderr=subprocess.PIPE, text=True)
+try:
+    for line in server.stderr:
+        print(line, end="")
+        if line.startswith("Perch API "):
+            base = line.split()[2]
+            break
+    else:
+        raise SystemExit("server failed to start")
+    with urllib.request.urlopen(base + "/models", timeout=10) as resp:
+        assert json.load(resp)["data"][0]["id"] == model
+    answers = []
+    for stream in (False, True):
+        body = dict(model=model, stream=stream, max_tokens=24,
+                    messages=[dict(role="user", content="请只回答中国的首都。")])
+        req = urllib.request.Request(base + "/chat/completions", json.dumps(body).encode(),
+                                     {"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            if stream:
+                events = [line[6:].strip() for line in resp if line.startswith(b"data: ")]
+                assert events.pop() == b"[DONE]"
+                choices = [json.loads(event)["choices"][0] for event in events]
+                assert choices[-1]["finish_reason"] == "stop"
+                answer = "".join(item["delta"].get("content", "") for item in choices)
+            else:
+                answer = json.load(resp)["choices"][0]["message"]["content"]
+            print("stream =", stream, answer)
+            answers.append(answer)
+    assert answers[0] == answers[1] and "北京" in answers[0]
+finally:
+    if server.poll() is None:
+        server.terminate()
+    server.wait(timeout=10)
+PY

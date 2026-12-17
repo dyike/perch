@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# 沿用第 22 步的两段故事和输出长度，不启动 Gufo。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source scripts/prefill-prompts
+export PERCH_HALF_DOWN=1 PERCH_PAIR=1 PERCH_MMQ=1 REQUIRE_EAGER=true
+export GUFO=false MODES=mixed RUNS=${RUNS:-5} TOKENS=16
+exec ./scripts/bench-prefill "$river" "$bridge"

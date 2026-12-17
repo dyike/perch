@@ -6,6 +6,18 @@ Perch 是用 Go 学习文本推理引擎构建的项目，目前在 AMD Strix Ha
 
 第一次接触 Q、K、V 或 RoPE，可以先读[用一次真实输出看懂推理术语](docs/learn_13.md)。
 
+## 快速体验 Qwen4-35B-A3B（Linux AMD gfx1151）
+
+准备好 [第 45 步](docs/learn_45.md) 所用的 ROCm 环境与 GGUF 分片后，任选一种启动方式。启动器自动构建，无需运行 Gufo 服务。
+
+```bash
+./scripts/perch run qwen4-35b-a3b
+./scripts/perch run qwen4-35b-a3b -prompt '用一句话介绍杭州' -tokens 64
+./scripts/perch serve qwen4-35b-a3b
+```
+
+交互模式用 `/clear` 清空历史、`/exit` 退出。服务默认地址为 `http://127.0.0.1:8080/v1`，支持模型列表和文本聊天。要在任意目录使用 `perch`，可在项目根目录执行 `ln -s "$PWD/scripts/perch" ~/.local/bin/perch`，确保该目录已在 PATH 中。
+
 ## 推理引擎目标
 
 首个小模型目标选用 [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/blob/main/config.json)。Perch 已能读取真实 BF16 权重，运行全部 24 层并连续预测 token ID。已接入纯 Go 分词器，支持中文单轮问答。
@@ -190,3 +202,5 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 42. [让 Down 直接读半精度激活，缩小循环层的线程分组](docs/learn_42.md)
 43. [融合残差升维与混合，将专家块扩至 64 槽并常驻归一化权重](docs/learn_43.md)
 44. [独立复测第 43 步的预填充优化与跨版本词表分数](docs/learn_44.md)
+45. [用 Qwen4 进行多轮对话与本地 HTTP 流式推理](docs/learn_45.md)
+46. [区分首字等待与持续出字速度](docs/learn_46.md)
