@@ -253,7 +253,7 @@ func (m *Model) Prepare(gpu Accelerator) error {
 		if t.experts != 1 || t.kind == iq4 || strings.HasPrefix(name, "blk.40.") || strings.Contains(name, "indexer.") {
 			continue
 		}
-		if t.kind == q8 || t.kind == q6k || t.kind == bf16 || t.kind == f32 && (strings.Contains(name, "ffn_gate_inp") || strings.HasSuffix(name, ".ssm_conv1d.weight") || strings.HasSuffix(name, ".ssm_norm.weight")) {
+		if t.kind == q8 || t.kind == q6k || t.kind == bf16 || t.kind == f32 && (strings.Contains(name, "ffn_gate_inp") || strings.HasSuffix(name, ".ssm_conv1d.weight") || strings.HasSuffix(name, ".ssm_norm.weight") || strings.HasSuffix(name, ".hc_attn_norm.weight") || strings.HasSuffix(name, ".hc_ffn_norm.weight") || strings.HasSuffix(name, ".ssm_a") || strings.HasSuffix(name, ".ssm_dt.bias")) {
 			if err := gpu.PreparePacked(t.data); err != nil {
 				return fmt.Errorf("%s: %w", name, err)
 			}

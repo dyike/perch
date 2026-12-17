@@ -23,14 +23,16 @@ type RecurrentWeights struct {
 	QKV, Out   PackedMatrix
 	Conv, Norm []byte
 	// DeviceGates 为真时，由后端用这两组参数计算衰减和写入比例。
-	A, DT []float32
-	Next  *ResidualBatch
+	A, DT           []float32
+	ABytes, DTBytes []byte
+	Next            *ResidualBatch
 }
 
 // ResidualBatch 由首层传入初值，后续子层只传增量和四路系数。
 // 最后一次写回仅需最后一个位置的残差。
 type ResidualBatch struct {
 	Initial, Delta, Scale, Norm, Last []float32
+	NormBytes                         []byte
 	// 后端可将增量留在工作区，紧接着的 MixStreams 消费后重置。
 	Source DeltaSource
 	// KeepInput 让 MixStreams 把主向量留给紧接着的 Experts 或 Recurrent。

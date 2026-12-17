@@ -25,30 +25,39 @@ entry:
   %stream = and i32 %row, 3
   %cp = getelementptr float, ptr addrspace(1) %coeff, i32 %row
   %a = load float, ptr addrspace(1) %cp
-  %base = shl i32 %row, 11
-  %db = shl i32 %token, 11
-  %wb = shl i32 %stream, 11
+  %av0 = insertelement <4 x float> poison, float %a, i32 0
+  %av = shufflevector <4 x float> %av0, <4 x float> poison, <4 x i32> zeroinitializer
+  %base = shl i32 %row, 9
+  %db = shl i32 %token, 9
+  %wb = shl i32 %stream, 9
   br label %combine
 combine:
   %i = phi i32 [%lane,%entry],[%next,%combine]
-  %sum = phi double [0.0,%entry],[%acc,%combine]
+  %sum = phi <4 x double> [zeroinitializer,%entry],[%acc,%combine]
   %r = add i32 %base, %i
   %d = add i32 %db, %i
-  %rp = getelementptr float, ptr addrspace(1) %res, i32 %r
-  %dp = getelementptr float, ptr addrspace(1) %delta, i32 %d
-  %old = load float, ptr addrspace(1) %rp
-  %update = load float, ptr addrspace(1) %dp
-  %mul = fmul float %update, %a
-  %val = fadd float %old, %mul
-  store float %val, ptr addrspace(1) %rp
-  %x = fpext float %val to double
-  %sq = fmul double %x, %x
-  %acc = fadd double %sum, %sq
+  %rp = getelementptr <4 x float>, ptr addrspace(1) %res, i32 %r
+  %dp = getelementptr <4 x float>, ptr addrspace(1) %delta, i32 %d
+  %old = load <4 x float>, ptr addrspace(1) %rp, align 16
+  %update = load <4 x float>, ptr addrspace(1) %dp, align 16
+  %mul = fmul <4 x float> %update, %av
+  %val = fadd <4 x float> %old, %mul
+  store <4 x float> %val, ptr addrspace(1) %rp, align 16
+  %xd = fpext <4 x float> %val to <4 x double>
+  %sq = fmul <4 x double> %xd, %xd
+  %acc = fadd <4 x double> %sum, %sq
   %next = add i32 %i, 32
-  %more = icmp ult i32 %next, 2048
-  br i1 %more, label %combine, label %reduce, !llvm.loop !62
+  %more = icmp ult i32 %next, 512
+  br i1 %more, label %combine, label %reduce, !llvm.loop !64
 reduce:
-  %v16 = call double @peer64(double %acc, i32 %lane, i32 16)
+  %e0 = extractelement <4 x double> %acc, i32 0
+  %e1 = extractelement <4 x double> %acc, i32 1
+  %e2 = extractelement <4 x double> %acc, i32 2
+  %e3 = extractelement <4 x double> %acc, i32 3
+  %s01 = fadd double %e0, %e1
+  %s23 = fadd double %e2, %e3
+  %s0 = fadd double %s01, %s23
+  %v16 = call double @peer64(double %s0, i32 %lane, i32 16)
   %v8 = call double @peer64(double %v16, i32 %lane, i32 8)
   %v4 = call double @peer64(double %v8, i32 %lane, i32 4)
   %v2 = call double @peer64(double %v4, i32 %lane, i32 2)
@@ -60,28 +69,30 @@ reduce:
   %root = call double @llvm.sqrt.f64(double %fp)
   %inv = fdiv double 1.0, %root
   %scale = fptrunc double %inv to float
+  %sv0 = insertelement <4 x float> poison, float %scale, i32 0
+  %sv = shufflevector <4 x float> %sv0, <4 x float> poison, <4 x i32> zeroinitializer
   br label %normalize
 normalize:
   %j = phi i32 [%lane,%reduce],[%inc,%normalize]
   %ri = add i32 %base, %j
   %wi = add i32 %wb, %j
-  %src = getelementptr float, ptr addrspace(1) %res, i32 %ri
-  %wp = getelementptr float, ptr addrspace(1) %weight, i32 %wi
-  %dst = getelementptr float, ptr addrspace(1) %out, i32 %ri
-  %rv = load float, ptr addrspace(1) %src
-  %w = load float, ptr addrspace(1) %wp
-  %scaled = fmul float %rv, %scale
-  %y = fmul float %scaled, %w
-  store float %y, ptr addrspace(1) %dst
+  %src = getelementptr <4 x float>, ptr addrspace(1) %res, i32 %ri
+  %wp = getelementptr <4 x float>, ptr addrspace(1) %weight, i32 %wi
+  %dst = getelementptr <4 x float>, ptr addrspace(1) %out, i32 %ri
+  %rv = load <4 x float>, ptr addrspace(1) %src, align 16
+  %w = load <4 x float>, ptr addrspace(1) %wp, align 16
+  %scaled = fmul <4 x float> %rv, %sv
+  %y = fmul <4 x float> %scaled, %w
+  store <4 x float> %y, ptr addrspace(1) %dst, align 16
   %inc = add i32 %j, 32
-  %again = icmp ult i32 %inc, 2048
-  br i1 %again, label %normalize, label %done, !llvm.loop !62
+  %again = icmp ult i32 %inc, 512
+  br i1 %again, label %normalize, label %done, !llvm.loop !64
 done:
   ret void
 }
 
-!62 = distinct !{!62, !63}
-!63 = !{!"llvm.loop.unroll.count", i32 32}
+!64 = distinct !{!64, !65}
+!65 = !{!"llvm.loop.unroll.count", i32 8}
 
 ; Apply the first expert output before PLE consumes all four residual streams.
 define amdgpu_kernel void @add_delta(ptr addrspace(1) %res, ptr addrspace(1) %delta, ptr addrspace(1) %coeff) #0 {

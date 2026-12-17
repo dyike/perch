@@ -536,3 +536,61 @@ func TestRouterBlock(t *testing.T) {
 		}
 	}
 }
+
+// 对比分离的 hc_up + hc_mix 与融合的 wmma_hc_mix，验证逐项一致。
+func TestFusedHCMix(t *testing.T) {
+	if os.Getenv("PERCH_QWEN4_DIR") == "" {
+		t.Skip("enable HIP integration tests")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	p.WMMA = true
+	const width, bottleneck, wide = 2048, 256, 8192
+	downData := make([]byte, 260*(wide/32*34))
+	upData := make([]byte, wide*(bottleneck/32*34))
+	for _, buf := range [][]byte{downData, upData} {
+		for block := 0; block < len(buf); block += 34 {
+			binary.LittleEndian.PutUint16(buf[block:], 0x3800) // 0.5
+			for j := 2; j < 34; j++ {
+				buf[block+j] = byte((block/34*13+j*7)%251 - 125)
+			}
+		}
+	}
+	for _, buf := range [][]byte{downData, upData} {
+		if err := p.PreparePacked(buf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	down := compute.PackedMatrix{Data: downData, Kind: 8, Cols: wide, Rows: 260}
+	up := compute.PackedMatrix{Data: upData, Kind: 8, Cols: bottleneck, Rows: wide}
+	x := make([]float32, maxTokens*wide)
+	for i := range x {
+		x[i] = float32(i%97-48) / 97
+	}
+	if _, err := p.PrepareTiles([]compute.PackedMatrix{down, up}); err != nil {
+		t.Fatal(err)
+	}
+	fusedFn := p.wmmaHCMix
+	for _, n := range []int{9, 17, 32, 64, 256} {
+		want := make([]float32, n*(width+4))
+		p.wmmaHCMix = 0
+		if err := p.MixStreams(down, up, compute.PackedMatrix{}, x[:n*wide], want, nil); err != nil {
+			t.Fatal(err)
+		}
+		got := make([]float32, n*(width+4))
+		p.wmmaHCMix = fusedFn
+		if err := p.MixStreams(down, up, compute.PackedMatrix{}, x[:n*wide], got, nil); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(want, got) {
+			for i := range want {
+				if want[i] != got[i] {
+					t.Fatalf("n=%d index=%d got=%g want=%g", n, i, got[i], want[i])
+				}
+			}
+		}
+	}
+}

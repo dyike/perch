@@ -66,6 +66,7 @@ type Packed struct {
 	rotateHeads              uintptr
 	packHalf, packQ8         uintptr
 	tileMM                   [3]uintptr
+	wmmaHCMix                uintptr
 	tiles                    q8Tiles
 	wmmaQ8, causalHeads      uintptr
 	mmQ8, mmF32, mmBF16      uintptr
@@ -147,7 +148,7 @@ func OpenPacked(path string) (*Packed, error) {
 		"mmq_12": &p.mmq[12], "mmq_13": &p.mmq[13],
 		"router_block": &p.routerBlock, "route_top8": &p.routeTop8, "pack_x8": &p.packX8, "pack_swiglu": &p.packSwiGLU, "dot_13_down": &p.dotDown, "dot_12": &p.dotRoute[12], "dot_13": &p.dotRoute[13], "dot_14": &p.dotRoute[14],
 		"route_12": &p.routed[12], "route_13": &p.routed[13], "route_14": &p.routed[14],
-		"rotate_heads": &p.rotateHeads, "causal_heads": &p.causalHeads, "wmma_tile1": &p.tileMM[0], "wmma_tile2": &p.tileMM[1], "wmma_tile4": &p.tileMM[2],
+		"rotate_heads": &p.rotateHeads, "causal_heads": &p.causalHeads, "wmma_tile1": &p.tileMM[0], "wmma_tile2": &p.tileMM[1], "wmma_tile4": &p.tileMM[2], "wmma_hc_mix": &p.wmmaHCMix,
 		"pack_q8": &p.packQ8, "pack_half": &p.packHalf, "wmma_q8": &p.wmmaQ8, "mm_q8": &p.mmQ8, "mm_f32": &p.mmF32, "mm_bf16": &p.mmBF16,
 		"argmax":      &p.argmax,
 		"causal_conv": &p.conv, "normalize_head": &p.normalize,
@@ -502,7 +503,7 @@ func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []flo
 		packed := false
 		proj := func(m compute.PackedMatrix, x, y uintptr, nx, ny int) error {
 			if len(ids) == 0 {
-				return p.dense(m, x, y, tokens, nx/tokens, ny/tokens)
+				return p.denseWith(m, x, y, tokens, nx/tokens, ny/tokens, &packed)
 			}
 			return p.projectInput(m, ids, x, y, nx, ny, &packed)
 		}
@@ -709,14 +710,32 @@ func (p *Packed) MixStreams(down, up, router compute.PackedMatrix, x, out []floa
 		if err := p.check("hc_activate", status); err != nil {
 			return err
 		}
-		if err := p.dense(up, z, gate, tokens, down.Rows, 4*width); err != nil {
-			return err
-		}
-		args := [3]unsafe.Pointer{unsafe.Pointer(&normalized), unsafe.Pointer(&gate), unsafe.Pointer(&mixed)}
-		status = p.launch(p.mixHC, width/32, uint32(tokens), 1, 32, 1, 1, 0, p.stream, &args[0], 0)
-		runtime.KeepAlive(args)
-		if err := p.check("hc_mix", status); err != nil {
-			return err
+		if upPanel := p.tiles.weights[tileKey{p.cache[&up.Data[0]], 4 * width, bottleneck}]; p.WMMA && p.wmmaHCMix != 0 && up.Kind == 8 && tokens > 8 && upPanel != 0 && down.Rows%4 == 0 && z%16 == 0 {
+			tmp := p.history + 30*historyBytes
+			cols, pitch, n := uint32(bottleneck), uint32(down.Rows), uint32(tokens)
+			gy := uint32((tokens + 31) / 32)
+			pack := [5]unsafe.Pointer{unsafe.Pointer(&z), unsafe.Pointer(&tmp), unsafe.Pointer(&cols), unsafe.Pointer(&pitch), unsafe.Pointer(&n)}
+			status = p.launch(p.packHalf, cols/32, gy*2, 1, 32, 1, 1, 0, p.stream, &pack[0], 0)
+			runtime.KeepAlive(pack)
+			if err := p.check("pack HC up input", status); err != nil {
+				return err
+			}
+			args := [5]unsafe.Pointer{unsafe.Pointer(&upPanel), unsafe.Pointer(&tmp), unsafe.Pointer(&normalized), unsafe.Pointer(&mixed), unsafe.Pointer(&n)}
+			status = p.launch(p.wmmaHCMix, width/16, gy, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+			runtime.KeepAlive(args)
+			if err := p.check("wmma_hc_mix", status); err != nil {
+				return err
+			}
+		} else {
+			if err := p.dense(up, z, gate, tokens, down.Rows, 4*width); err != nil {
+				return err
+			}
+			args := [3]unsafe.Pointer{unsafe.Pointer(&normalized), unsafe.Pointer(&gate), unsafe.Pointer(&mixed)}
+			status = p.launch(p.mixHC, width/32, uint32(tokens), 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+			runtime.KeepAlive(args)
+			if err := p.check("hc_mix", status); err != nil {
+				return err
+			}
 		}
 		// 路由分数复用已消费的降维区域。
 		if keep && router.Rows == 256 {
@@ -783,7 +802,11 @@ func (p *Packed) Recurrent(layer int, reset bool, w compute.RecurrentWeights, x,
 		return err
 	}
 	if w.Next != nil && w.Next.DeviceGates {
-		if x != nil || p.deltaGates == 0 || len(w.A) != 32 || len(w.DT) != 32 {
+		var a, dt uintptr
+		if len(w.ABytes) == 32*4 && len(w.DTBytes) == 32*4 {
+			a, dt = p.cache[&w.ABytes[0]], p.cache[&w.DTBytes[0]]
+		}
+		if x != nil || p.deltaGates == 0 || ((a == 0 || dt == 0) && (len(w.A) != 32 || len(w.DT) != 32)) {
 			return errors.New("invalid device gate weights")
 		}
 		// MixStreams 的输出按主向量、四个系数、原始门控投影排列。
@@ -791,13 +814,15 @@ func (p *Packed) Recurrent(layer int, reset bool, w compute.RecurrentWeights, x,
 		// 放在主向量与持久残差之间的空闲尾部，避开队列中仍在使用的归一化输入。
 		inject := p.y + uintptr(tokens*2048*4)
 		coeff := p.deviceCoefficients()
-		a := coeff - 64*4
-		dt := a + 32*4
-		if err := p.writeInput(a, w.A); err != nil {
-			return err
-		}
-		if err := p.writeInput(dt, w.DT); err != nil {
-			return err
+		if a == 0 || dt == 0 {
+			a = coeff - 64*4
+			dt = a + 32*4
+			if err := p.writeInput(a, w.A); err != nil {
+				return err
+			}
+			if err := p.writeInput(dt, w.DT); err != nil {
+				return err
+			}
 		}
 		args := [6]unsafe.Pointer{unsafe.Pointer(&raw), unsafe.Pointer(&a), unsafe.Pointer(&dt), unsafe.Pointer(&params), unsafe.Pointer(&inject), unsafe.Pointer(&coeff)}
 		status := p.launch(p.deltaGates, uint32(tokens), 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
@@ -824,6 +849,7 @@ func (p *Packed) Recurrent(layer int, reset bool, w compute.RecurrentWeights, x,
 			step = 1
 		}
 		count := uint32(step)
+		// 保留原始 normalize_head + pack_half 路径，避免干扰基线对比。
 		for t := 0; t < tokens; t += step {
 			qkv := p.y + uintptr(t*12288*4)
 			first := reset && t == 0

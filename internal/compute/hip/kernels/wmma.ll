@@ -305,3 +305,113 @@ define amdgpu_kernel void @wmma_tile2(ptr addrspace(1) %w, ptr addrspace(1) %x, 
   call void @wmma_packed(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 2)
   ret void
 }
+
+define internal <8 x float> @hc_mix_accum(ptr addrspace(1) %norm, i32 %mb, i32 %parity, i32 %t, i32 %n, i32 %s, <8 x float> %gate, <8 x float> %acc) alwaysinline {
+entry:
+  %valid = icmp ult i32 %t, %n
+  br i1 %valid, label %body, label %done
+body:
+  %tbase = shl i32 %t, 13
+  %sbase = shl i32 %s, 11
+  %ts = add i32 %tbase, %sbase
+  %first = add i32 %mb, %parity
+  %base = add i32 %ts, %first
+  br label %loop
+loop:
+  %j = phi i32 [0,%body],[%inc,%loop]
+  %cur = phi <8 x float> [%acc,%body],[%next,%loop]
+  %off = shl i32 %j, 1
+  %idx = add i32 %base, %off
+  %np = getelementptr float, ptr addrspace(1) %norm, i32 %idx
+  %v = load float, ptr addrspace(1) %np
+  %g = extractelement <8 x float> %gate, i32 %j
+  %sig = call float @sigmoid(float %g)
+  %w = fmul float %v, %sig
+  %part = fmul float %w, 0.25
+  %old = extractelement <8 x float> %cur, i32 %j
+  %sum = fadd float %old, %part
+  %next = insertelement <8 x float> %cur, float %sum, i32 %j
+  %inc = add i32 %j, 1
+  %more = icmp ult i32 %inc, 8
+  br i1 %more, label %loop, label %done, !llvm.loop !0
+done:
+  %res = phi <8 x float> [%acc,%entry],[%next,%loop]
+  ret <8 x float> %res
+}
+
+; Fused HC up projection (8192 x 256, Q8_0 tiled) and 4-stream sigmoid mix.
+; Eliminates writing and re-reading the 8192-wide intermediate gate tensor.
+define amdgpu_kernel void @wmma_hc_mix(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %norm, ptr addrspace(1) %mixed, i32 %n) #0 {
+entry:
+  %m = call i32 @llvm.amdgcn.workgroup.id.x()
+  %b = call i32 @llvm.amdgcn.workgroup.id.y()
+  %l = call i32 @llvm.amdgcn.workitem.id.x()
+  %lane = and i32 %l, 15
+  %parity = lshr i32 %l, 4
+  %mb = shl i32 %m, 4
+  %sd = shl i32 %lane, 1
+  %data = shl i32 %lane, 5
+  %code = add i32 %data, 32
+  %bid = shl i32 %b, 1
+  %tb = shl i32 %bid, 4
+  %t0 = add i32 %tb, %lane
+  %t1 = add i32 %t0, 16
+  %panel = shl i32 %bid, 8
+  %xi = add i32 %panel, %lane
+  %xp0 = getelementptr <16 x half>, ptr addrspace(1) %x, i32 %xi
+  %xp1 = getelementptr <16 x half>, ptr addrspace(1) %xp0, i32 256
+  br label %stream
+stream:
+  %s = phi i32 [0,%entry],[%snext,%stream_end]
+  %out0 = phi <8 x float> [zeroinitializer,%entry],[%mix0,%stream_end]
+  %out1 = phi <8 x float> [zeroinitializer,%entry],[%mix1,%stream_end]
+  %soff = shl i32 %s, 7
+  %tile = add i32 %m, %soff
+  %wi = mul i32 %tile, 4352
+  %wp = getelementptr i8, ptr addrspace(1) %w, i32 %wi
+  br label %kloop
+kloop:
+  %i = phi i32 [0,%stream],[%inext,%kloop]
+  %g0 = phi <8 x float> [zeroinitializer,%stream],[%a0_next,%kloop]
+  %g1 = phi <8 x float> [zeroinitializer,%stream],[%a1_next,%kloop]
+  %offset = mul i32 %i, 544
+  %block = getelementptr i8, ptr addrspace(1) %wp, i32 %offset
+  %sp = getelementptr i8, ptr addrspace(1) %block, i32 %sd
+  %d = load half, ptr addrspace(1) %sp, align 2
+  %f = insertelement <16 x half> poison, half %d, i32 0
+  %scale = shufflevector <16 x half> %f, <16 x half> poison, <16 x i32> zeroinitializer
+  %p0 = getelementptr i8, ptr addrspace(1) %block, i32 %code
+  %p1 = getelementptr i8, ptr addrspace(1) %p0, i32 16
+  %q0 = load <16 x i8>, ptr addrspace(1) %p0, align 16
+  %q1 = load <16 x i8>, ptr addrspace(1) %p1, align 16
+  %h0 = call <16 x half> @unpack_q8(<16 x i8> %q0)
+  %h1 = call <16 x half> @unpack_q8(<16 x i8> %q1)
+  %a0 = fmul <16 x half> %scale, %h0
+  %a1 = fmul <16 x half> %scale, %h1
+  %k = shl i32 %i, 5
+  %x00 = getelementptr <16 x half>, ptr addrspace(1) %xp0, i32 %k
+  %x10 = getelementptr <16 x half>, ptr addrspace(1) %x00, i32 16
+  %b00 = load <16 x half>, ptr addrspace(1) %x00, align 16
+  %b10 = load <16 x half>, ptr addrspace(1) %x10, align 16
+  %p0_0 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a0, <16 x half> %b00, <8 x float> %g0)
+  %a0_next = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a1, <16 x half> %b10, <8 x float> %p0_0)
+  %x01 = getelementptr <16 x half>, ptr addrspace(1) %xp1, i32 %k
+  %x11 = getelementptr <16 x half>, ptr addrspace(1) %x01, i32 16
+  %b01 = load <16 x half>, ptr addrspace(1) %x01, align 16
+  %b11 = load <16 x half>, ptr addrspace(1) %x11, align 16
+  %p0_1 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a0, <16 x half> %b01, <8 x float> %g1)
+  %a1_next = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a1, <16 x half> %b11, <8 x float> %p0_1)
+  %inext = add i32 %i, 1
+  %kmore = icmp ult i32 %inext, 8
+  br i1 %kmore, label %kloop, label %stream_end, !llvm.loop !4
+stream_end:
+  %mix0 = call <8 x float> @hc_mix_accum(ptr addrspace(1) %norm, i32 %mb, i32 %parity, i32 %t0, i32 %n, i32 %s, <8 x float> %a0_next, <8 x float> %out0)
+  %mix1 = call <8 x float> @hc_mix_accum(ptr addrspace(1) %norm, i32 %mb, i32 %parity, i32 %t1, i32 %n, i32 %s, <8 x float> %a1_next, <8 x float> %out1)
+  %snext = add i32 %s, 1
+  %smore = icmp ult i32 %snext, 4
+  br i1 %smore, label %stream, label %finish
+finish:
+  call void @save_tile(ptr addrspace(1) %mixed, i32 %mb, i32 %parity, i32 2048, i32 %n, i32 %t0, <8 x float> %mix0)
+  call void @save_tile(ptr addrspace(1) %mixed, i32 %mb, i32 %parity, i32 2048, i32 %n, i32 %t1, <8 x float> %mix1)
+  ret void
+}

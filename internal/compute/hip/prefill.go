@@ -33,6 +33,10 @@ func (p *Packed) Dense(m compute.PackedMatrix, x, y []float32) error {
 
 // pitch 是输入相邻两行的间距。残差降维的 260 项中，升维只读前 256 项。
 func (p *Packed) dense(m compute.PackedMatrix, x, y uintptr, n, pitch, rows int) error {
+	return p.denseWith(m, x, y, n, pitch, rows, nil)
+}
+
+func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows int, reuseHalf *bool) error {
 	if n < 1 || n > maxTokens || m.Rows != rows || rows <= 0 || rows > workspace/n || m.Cols <= 0 || m.Cols > 8192 || m.Cols%32 != 0 || pitch < m.Cols || pitch > 8192 {
 		return errors.New("invalid dense projection")
 	}
@@ -92,11 +96,16 @@ func (p *Packed) dense(m compute.PackedMatrix, x, y uintptr, n, pitch, rows int)
 			if p.stream != 0 && p.stream == p.side.stream {
 				tmp += workspace + workspace/2
 			}
-			pack := [5]unsafe.Pointer{unsafe.Pointer(&x), unsafe.Pointer(&tmp), unsafe.Pointer(&dims[0]), unsafe.Pointer(&dims[3]), unsafe.Pointer(&dims[4])}
-			result := p.launch(p.packHalf, uint32(m.Cols/32), uint32(gy*tiles), 1, 32, 1, 1, 0, p.stream, &pack[0], 0)
-			runtime.KeepAlive(pack)
-			if err := p.check("pack WMMA input", result); err != nil {
-				return err
+			if reuseHalf == nil || !*reuseHalf {
+				pack := [5]unsafe.Pointer{unsafe.Pointer(&x), unsafe.Pointer(&tmp), unsafe.Pointer(&dims[0]), unsafe.Pointer(&dims[3]), unsafe.Pointer(&dims[4])}
+				result := p.launch(p.packHalf, uint32(m.Cols/32), uint32(gy*tiles), 1, 32, 1, 1, 0, p.stream, &pack[0], 0)
+				runtime.KeepAlive(pack)
+				if err := p.check("pack WMMA input", result); err != nil {
+					return err
+				}
+				if reuseHalf != nil {
+					*reuseHalf = true
+				}
 			}
 			addr, x, fn = panel, tmp, p.tileMM[tiles/2]
 		}
@@ -260,14 +269,20 @@ func (p *Packed) deviceCoefficients() uintptr {
 // 输入区后半段保留四条残差流；前半段按顺序存归一化输出、增量、系数和权重。
 // 其他层只使用前半段，中间结果在各次 MixStreams 之间保持有效。
 func (p *Packed) residual(b *compute.ResidualBatch, n int, normalized uintptr) error {
-	if len(b.Delta) != n*2048 || len(b.Scale) != n*4 || len(b.Norm) != 8192 ||
+	var weight uintptr
+	if len(b.NormBytes) == 8192*4 {
+		weight = p.cache[&b.NormBytes[0]]
+	}
+	if len(b.Delta) != n*2048 || len(b.Scale) != n*4 || (weight == 0 && len(b.Norm) != 8192) ||
 		(len(b.Initial) != 0 && len(b.Initial) != n*8192) || (len(b.Last) != 0 && len(b.Last) != 8192) {
 		return errors.New("invalid residual batch")
 	}
 	res := p.x + 2*workspace
 	delta := normalized + uintptr(4*8192*n)
 	coeff := delta + uintptr(4*len(b.Delta))
-	weight := coeff + uintptr(4*len(b.Scale))
+	if weight == 0 {
+		weight = coeff + uintptr(4*len(b.Scale))
+	}
 	// 同一默认流里，前一项只读输入区开头，系数和归一化权重位于其后。
 	if b.Source == compute.HostDelta || !p.mapped.pending || len(b.Initial) > 0 {
 		if err := p.beginInput(); err != nil {
@@ -295,13 +310,17 @@ func (p *Packed) residual(b *compute.ResidualBatch, n int, normalized uintptr) e
 	if b.DeviceScale {
 		coeff = p.deviceCoefficients()
 		// 上一次归一化可能还在执行，使用第二份权重缓冲区。
-		weight = coeff - (64+8192)*4
+		if len(b.NormBytes) != 8192*4 || p.cache[&b.NormBytes[0]] == 0 {
+			weight = coeff - (64+8192)*4
+		}
 		b.DeviceScale = false
 	} else if err := p.writeInput(coeff, b.Scale); err != nil {
 		return err
 	}
-	if err := p.writeInput(weight, b.Norm); err != nil {
-		return err
+	if len(b.NormBytes) != 8192*4 || p.cache[&b.NormBytes[0]] == 0 {
+		if err := p.writeInput(weight, b.Norm); err != nil {
+			return err
+		}
 	}
 	args := [5]unsafe.Pointer{unsafe.Pointer(&res), unsafe.Pointer(&delta), unsafe.Pointer(&coeff), unsafe.Pointer(&weight), unsafe.Pointer(&normalized)}
 	status := p.launch(p.residualNorm, uint32(n*4), 1, 1, 32, 1, 1, 0, 0, &args[0], 0)
@@ -388,13 +407,14 @@ func (p *Packed) Attention(b compute.AttentionBatch, x, out []float32) (bool, er
 			}
 		}
 	}
-	if err := p.dense(b.Query, p.x, p.y, n, 2048, 8192); err != nil {
+	var packedHalf bool
+	if err := p.denseWith(b.Query, p.x, p.y, n, 2048, 8192, &packedHalf); err != nil {
 		return false, err
 	}
-	if err := p.dense(b.Key, p.x, kp, n, 2048, 512); err != nil {
+	if err := p.denseWith(b.Key, p.x, kp, n, 2048, 512, &packedHalf); err != nil {
 		return false, err
 	}
-	if err := p.dense(b.Value, p.x, vp, n, 2048, 512); err != nil {
+	if err := p.denseWith(b.Value, p.x, vp, n, 2048, 512, &packedHalf); err != nil {
 		return false, err
 	}
 	args := [4]unsafe.Pointer{unsafe.Pointer(&p.y), unsafe.Pointer(&kp), unsafe.Pointer(&w), unsafe.Pointer(&angles)}

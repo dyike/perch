@@ -97,11 +97,17 @@ func (s *session) mix(name string, res vector) (vector, vector) {
 // 主向量留在设备时只取回写回系数和门控参数或路由分数。
 func (s *session) mixRoute(name string, res vector, router compute.PackedMatrix, state *compute.ResidualBatch, attention bool) (vector, vector, vector) {
 	x := res
-	w := s.values(name + "_norm")
 	if state == nil {
-		x = grouped(res, w)
+		x = grouped(res, s.values(name+"_norm"))
 	} else {
-		state.Norm = w
+		t := s.tensors[name+"_norm.weight"]
+		if t.kind == f32 {
+			state.NormBytes = t.data
+			state.Norm = nil
+		} else {
+			state.NormBytes = nil
+			state.Norm = t.values()
+		}
 		state.KeepInput = !s.HostMix && (router.Rows != 0 || attention)
 	}
 	down := name + "_down"
@@ -246,9 +252,9 @@ func (s *session) recurrent(layer int, p string, b *state, x, ab vector, next *c
 		ab = s.mat(p+"ssm_beta_alpha", x)
 	}
 	tokens := len(ab) / 64
-	a, dt := s.tensors[p+"ssm_a"].values(), s.tensors[p+"ssm_dt.bias"].values()
 	deviceGates := next != nil && next.DeviceGates
 	if !deviceGates {
+		a, dt := s.tensors[p+"ssm_a"].values(), s.tensors[p+"ssm_dt.bias"].values()
 		for t := range tokens {
 			ab := ab[t*64 : (t+1)*64]
 			for h := range 32 {
@@ -261,7 +267,12 @@ func (s *session) recurrent(layer int, p string, b *state, x, ab vector, next *c
 	if !s.SplitDelta {
 		weights := compute.RecurrentWeights{Next: next, QKV: s.matrix(p + "attn_qkv_gate"), Out: s.matrix(p + "ssm_out"), Conv: s.tensors[p+"ssm_conv1d.weight"].data, Norm: s.tensors[p+"ssm_norm.weight"].data}
 		if deviceGates {
-			weights.A, weights.DT = a, dt
+			at, dtt := s.tensors[p+"ssm_a"], s.tensors[p+"ssm_dt.bias"]
+			if at.kind == f32 && dtt.kind == f32 {
+				weights.ABytes, weights.DTBytes = at.data, dtt.data
+			} else {
+				weights.A, weights.DT = at.values(), dtt.values()
+			}
 		}
 		out := batchBuffer(&s.deltaBuf, tokens*width)
 		if s.err == nil {

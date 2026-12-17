@@ -10,11 +10,11 @@ import (
 	"github.com/dyike/perch/internal/compute"
 )
 
-const pairRows = 32
+const pairRows = 64
 const pairWords = 3 + pairRows/4
 
-// 每块依次保存 Gate 和 Up 地址、32 个原始槽号、Down 地址。尾块的 0xffff 不写回。
-// 每个专家最多浪费 31 个表项。最多 312 块，仍能放进一张地址表。
+// 每块依次保存 Gate 和 Up 地址、64 个原始槽号、Down 地址。尾块的 0xffff 不写回。
+// 最多 256 个专家、2048 个槽，最多 284 块，仍能放进一张地址表。
 func pairTable(ids []int, gate, up, size uintptr, table []uintptr) (int, error) {
 	var heads [256]uint16
 	var prev [8 * maxTokens]uint16
@@ -107,11 +107,13 @@ func (p *Packed) pairedGate(f compute.ExpertFFN, ids []int, x, dst uintptr, plan
 	}
 	if p.Projections != nil {
 		p.Projections.PairSlots += len(ids)
-		// 第 6 个字（从 0 开始）的低 16 位是第二组的首个槽号。
-		for i := 6; i < words; i += pairWords {
+		// 第 6、10、14 个字（从 0 开始）的低 16 位分别是第 2、3、4 组的首个槽号。
+		for i := 0; i < words; i += pairWords {
 			p.Projections.PairPadded += 16
-			if uint16(table[i]) != 0xffff {
-				p.Projections.PairPadded += 16
+			for _, off := range [3]int{6, 10, 14} {
+				if uint16(table[i+off]) != 0xffff {
+					p.Projections.PairPadded += 16
+				}
 			}
 		}
 	}

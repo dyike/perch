@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# 同一个 Go 测试分别加载两个版本的 HIP 内核，不切换分支。需要完整预载。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+ref=$(git rev-parse --verify --end-of-options "${1:?usage: scripts/compare-prefill-scores <baseline-commit>}^{commit}")
+mkdir -p build/bench
+out=$(mktemp -d "$PWD/build/bench/scores-XXXXXX")
+echo "Results: $out"
+mkdir "$out/baseline"
+git archive "$ref" | tar -x -C "$out/baseline"
+source scripts/prefill-prompts
+export PERCH_SCORE_PROMPT="${prompts[3]}"
+PERCH_QWEN4_DIR=$(realpath "${PERCH_QWEN4_DIR:-$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL}")
+export PERCH_QWEN4_DIR
+probe="$PWD/scripts/testdata/prefill_scores_test.go"
+for version in baseline current; do
+    (
+        if [[ $version == baseline ]]; then cd "$out/baseline"; fi
+        python3 - "$probe" >"$out/$version.json" <<'PY'
+import json, os, sys
+print(json.dumps({"Replace": {os.path.abspath("internal/model/qwen4/revision_scores_test.go"): sys.argv[1]}}))
+PY
+        ./scripts/build-quant
+        ./scripts/hip-go test -overlay="$out/$version.json" -count=1 -v ./internal/model/qwen4 -run '^TestRevisionScores$'
+    ) | tee "$out/$version.log"
+    {
+        echo 'mode,tokens,step,token_id,vocab,sha256'
+        sed -n 's/^SCORE,//p' "$out/$version.log"
+    } >"$out/$version.csv"
+    [[ $(wc -l <"$out/$version.csv") -eq 21 ]]
+done
+diff -u "$out/baseline.csv" "$out/current.csv"
+echo 'All 20 score vectors match.'

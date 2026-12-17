@@ -188,3 +188,5 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 40. [沿 Gufo 的预填充调用链找专家内核](docs/learn_40.md)
 41. [用半精度矩阵指令融合专家 Gate、Up 和激活](docs/learn_41.md)
 42. [让 Down 直接读半精度激活，缩小循环层的线程分组](docs/learn_42.md)
+43. [融合残差升维与混合，将专家块扩至 64 槽并常驻归一化权重](docs/learn_43.md)
+44. [独立复测第 43 步的预填充优化与跨版本词表分数](docs/learn_44.md)

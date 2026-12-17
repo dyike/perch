@@ -19,7 +19,7 @@ func TestPairTable(t *testing.T) {
 	}
 	var table [tableBytes / 8]uintptr
 	words, err := pairTable(ids, 1024, 2048, 16, table[:])
-	if err != nil || words != 312*pairWords {
+	if err != nil || words != 284*pairWords {
 		t.Fatalf("words=%d err=%v", words, err)
 	}
 	seen := make([]bool, len(ids))
@@ -63,7 +63,7 @@ func TestPairKernel(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer p.Close()
-			const n = 33
+			const n = 65
 			ids := make([]int, n*8)
 			for i := range ids {
 				ids[i] = i % 8
@@ -72,6 +72,9 @@ func TestPairKernel(t *testing.T) {
 			ids[1] = 9
 			for i := 2; i < 18; i++ {
 				ids[i*8+1] = 9
+			}
+			for i := 18; i < 58; i++ {
+				ids[i*8+2] = 9
 			}
 			makeWeight := func(seed, format int) compute.PackedMatrix {
 				block := map[int]int{12: 144, 13: 176, 14: 210}[format]
