@@ -54,6 +54,39 @@ func (g *profileGPU) row(path, phase string, run, n int, total time.Duration, tr
 	return fmt.Sprintf("%s,%s,%d,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%.3f,%d,%.3f,%d,%d", path, phase, run, n, ms(total), ms(d["experts"]), ms(d["recurrent"]), ms(d["residual mix"]), ms(d["projection"]), ms(d["output + argmax"]), ms(other), ms(tr.ExpertCopy), tr.Copies, ms(tr.Wait), tr.Syncs, float64(bytes)/(1<<20), hits, requests)
 }
 
+// 只在预热时记录各层的选择分布，避免输出 CSV 的时间混入计时轮。
+type routeProbe struct {
+	Accelerator
+	layer int
+}
+
+func (g *routeProbe) Experts(w compute.ExpertWeights, ids []int, weights, x, y []float32) error {
+	var counts [256]int
+	for _, id := range ids {
+		counts[id]++
+	}
+	var distinct, hot, peak, gate, down, groups int
+	for id, c := range counts {
+		if c == 0 {
+			continue
+		}
+		distinct++
+		if c >= 16 {
+			hot += c
+		}
+		if c > counts[peak] {
+			peak = id
+		}
+		// 第 34 步的两种分组方式与当前统一的八槽分组。
+		gate += (c + 3) / 4
+		down += c/8 + (c%8+3)/4
+		groups += (c + 7) / 8
+	}
+	fmt.Printf("ROUTE,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n", len(ids)/8, g.layer, distinct, len(ids), hot, peak, counts[peak], gate, down, groups)
+	g.layer++
+	return g.Accelerator.Experts(w, ids, weights, x, y)
+}
+
 func TestProfileStages(t *testing.T) {
 	if os.Getenv("PERCH_STAGE_PROFILE") != "1" {
 		t.Skip("use scripts/profile-stages")
@@ -94,7 +127,7 @@ func TestProfileStages(t *testing.T) {
 		if mode == "projections" {
 			paths = []string{"dot"}
 			p.DotExperts = true
-			fmt.Println("MOE,positions,run,gate_ms,up_ms,activation_ms,down_ms,shared_mix_ms,distinct_experts,slots,gate_groups,down_groups")
+			fmt.Println("MOE,positions,run,gate_ms,up_ms,activation_ms,down_ms,shared_mix_ms,distinct_experts,slots,groups_per_projection,slots_in_experts_with_16_or_more")
 		}
 		if mode == "tiles" {
 			paths = []string{"untiled", "tiled"}
@@ -150,6 +183,10 @@ func TestProfileStages(t *testing.T) {
 		}
 		p.SerialState = path == "cached-step"
 		m.gpu = p
+		if mode == "projections" {
+			fmt.Println("ROUTE,positions,layer,distinct,slots,slots_in_experts_with_16_or_more,most_selected_id,max_slots,old_gate_groups,old_down_groups,new_groups")
+			m.gpu = &routeProbe{Accelerator: p}
+		}
 		warm, err := m.RunIDs(ids, n)
 		if err != nil {
 			t.Fatal(err)
@@ -181,7 +218,7 @@ func TestProfileStages(t *testing.T) {
 			}
 			if t := p.Projections; t != nil {
 				ms := func(d time.Duration) float64 { return float64(d) / 1e6 }
-				fmt.Printf("MOE,%d,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%d,%d\n", len(ids), run, ms(t.Gate), ms(t.Up), ms(t.Activation), ms(t.Down), ms(t.Shared), t.Distinct, t.Slots, t.Groups, t.DownGroups)
+				fmt.Printf("MOE,%d,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%d,%d\n", len(ids), run, ms(t.Gate), ms(t.Up), ms(t.Activation), ms(t.Down), ms(t.Shared), t.Distinct, t.Slots, t.Groups, t.HotSlots)
 				p.Projections = nil
 			}
 			p.Timing = nil

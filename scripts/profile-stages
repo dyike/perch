@@ -14,3 +14,4 @@ printf 'Results: %s\n' "$out"
 } | tee "$out/run.log"
 sed -n 's/^STAGE,//p' "$out/run.log" > "$out/stages.csv"
 if grep -q "^MOE," "$out/run.log"; then sed -n "s/^MOE,//p" "$out/run.log" > "$out/projections.csv"; fi
+if grep -q "^ROUTE," "$out/run.log"; then sed -n "s/^ROUTE,//p" "$out/run.log" > "$out/routes.csv"; fi

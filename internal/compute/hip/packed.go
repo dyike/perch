@@ -16,8 +16,8 @@ import (
 
 // ProjectionTiming 强制在每个投影后同步，只在拆分耗时时启用。
 type ProjectionTiming struct {
-	Gate, Up, Activation, Down, Shared  time.Duration
-	Groups, DownGroups, Slots, Distinct int
+	Gate, Up, Activation, Down, Shared time.Duration
+	Groups, Slots, Distinct, HotSlots  int
 }
 
 func (p *Packed) markProjection(d *time.Duration, start time.Time) error {
@@ -497,8 +497,9 @@ func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []flo
 			for _, c := range counts {
 				if c > 0 {
 					p.Projections.Distinct++
-					p.Projections.Groups += (c + 3) / 4
-					p.Projections.DownGroups += c/8 + (c%8+3)/4
+					if c >= 16 {
+						p.Projections.HotSlots += c
+					}
 				}
 			}
 			p.Projections.Slots += len(ids)

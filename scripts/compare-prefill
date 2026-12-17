@@ -24,7 +24,7 @@ current=$(awk '/^Results:/ {print $2;exit}' "$out/current.log")
     sed 's/,mixed,/,baseline,/' "$base/medians.csv"
     tail -n +2 "$current/medians.csv"
 } >"$out/medians.csv"
-for name in stages projections; do
+for name in stages projections routes; do
     if [[ -f $current/$name.csv ]]; then cp "$current/$name.csv" "$out/"; fi
 done
 awk -F, '

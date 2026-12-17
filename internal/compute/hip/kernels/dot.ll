@@ -82,7 +82,17 @@ define internal float @intdot(ptr addrspace(1) %x, ptr addrspace(1) %stats, i32 
   ret float %result
 }
 
-define internal void @route_dot(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %shift, i32 %n, ptr addrspace(1) %stats, i32 %kind, i32 %width, i32 %r) alwaysinline {
+; For each XOR pair, the lower lane sums a, the upper lane sums b.
+; This halves the number of independent partials at each exchange.
+define internal float @pair_sum(float %a, float %b, i1 %upper, i32 %mask) alwaysinline {
+  %keep = select i1 %upper, float %b, float %a
+  %send = select i1 %upper, float %a, float %b
+  %recv = call float @xor_peer(float %send, i32 %mask)
+  %sum = fadd float %keep, %recv
+  ret float %sum
+}
+
+define internal float @route_dot(ptr addrspace(1) %table, ptr addrspace(1) %x, i32 %cols, i32 %stride, i32 %shift, ptr addrspace(1) %stats, i32 %kind, i32 %width, i32 %r) alwaysinline {
 entry:
   %tile = call i32 @llvm.amdgcn.workgroup.id.y()
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
@@ -94,7 +104,6 @@ entry:
   %slots = load <4 x i16>, ptr addrspace(1) %pp
   %u0 = extractelement <4 x i16> %slots, i32 0
   %t0 = zext i16 %u0 to i32
-  %k0 = call i32 @llvm.umin.i32(i32 %t0, i32 %t0)
   %u1 = extractelement <4 x i16> %slots, i32 1
   %t1 = zext i16 %u1 to i32
   %k1 = call i32 @llvm.umin.i32(i32 %t1, i32 %t0)
@@ -118,7 +127,7 @@ entry:
   %u7 = extractelement <4 x i16> %extra, i32 3
   %t7 = zext i16 %u7 to i32
   %k7 = call i32 @llvm.umin.i32(i32 %t7, i32 %t0)
-  %slot0 = lshr i32 %k0, %shift
+  %slot0 = lshr i32 %t0, %shift
   %o0 = mul i32 %slot0, %cols
   %slot1 = lshr i32 %k1, %shift
   %o1 = mul i32 %slot1, %cols
@@ -284,52 +293,96 @@ compute:
   %more = icmp ult i32 %next, %loops
   br i1 %more, label %loop, label %finish, !llvm.loop !40
 finish:
-  br label %save0
-save0:
-  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %t0, i32 %n, i32 %lane, float %sum0)
-  %stop0 = icmp eq i32 %width, 1
-  br i1 %stop0, label %done, label %save1
-save1:
-  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %t1, i32 %n, i32 %lane, float %sum1)
-  %stop1 = icmp eq i32 %width, 2
-  br i1 %stop1, label %done, label %save2
-save2:
-  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %t2, i32 %n, i32 %lane, float %sum2)
-  %stop2 = icmp eq i32 %width, 3
-  br i1 %stop2, label %done, label %save3
-save3:
-  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %t3, i32 %n, i32 %lane, float %sum3)
-  %stop3 = icmp eq i32 %width, 4
-  br i1 %stop3, label %done, label %save4
-save4:
-  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %t4, i32 %n, i32 %lane, float %sum4)
-  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %t5, i32 %n, i32 %lane, float %sum5)
-  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %t6, i32 %n, i32 %lane, float %sum6)
-  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %t7, i32 %n, i32 %lane, float %sum7)
-  br label %done
-done:
-  ret void
+  %full = icmp eq i32 %width, 8
+  %mask16 = and i32 %lane, 16
+  %hi16 = icmp ne i32 %mask16, 0
+  %mask8 = and i32 %lane, 8
+  %hi8 = icmp ne i32 %mask8, 0
+  %mask4 = and i32 %lane, 4
+  %hi4 = icmp ne i32 %mask4, 0
+  br i1 %full, label %eight, label %smaller
+eight:
+  %a0 = call float @pair_sum(float %sum0, float %sum4, i1 %hi16, i32 16)
+  %a1 = call float @pair_sum(float %sum1, float %sum5, i1 %hi16, i32 16)
+  %a2 = call float @pair_sum(float %sum2, float %sum6, i1 %hi16, i32 16)
+  %a3 = call float @pair_sum(float %sum3, float %sum7, i1 %hi16, i32 16)
+  %b0 = call float @pair_sum(float %a0, float %a2, i1 %hi8, i32 8)
+  %b1 = call float @pair_sum(float %a1, float %a3, i1 %hi8, i32 8)
+  %eightSum = call float @pair_sum(float %b0, float %b1, i1 %hi4, i32 4)
+  br label %last
+smaller:
+  %four = icmp eq i32 %width, 4
+  br i1 %four, label %quad, label %short
+quad:
+  %c0 = call float @pair_sum(float %sum0, float %sum2, i1 %hi16, i32 16)
+  %c1 = call float @pair_sum(float %sum1, float %sum3, i1 %hi16, i32 16)
+  %fourSum = call float @pair_sum(float %c0, float %c1, i1 %hi8, i32 8)
+  br label %fourLeft
+short:
+  %two = icmp eq i32 %width, 2
+  %other = select i1 %two, float %sum1, float %sum0
+  %d0 = call float @pair_sum(float %sum0, float %other, i1 %hi16, i32 16)
+  %shortSum = call float @add_peer(float %d0, i32 %lane, i32 8)
+  br label %fourLeft
+fourLeft:
+  %partial = phi float [%fourSum,%quad],[%shortSum,%short]
+  %smallSum = call float @add_peer(float %partial, i32 %lane, i32 4)
+  br label %last
+last:
+  %result = phi float [%smallSum,%fourLeft],[%eightSum,%eight]
+  %reduce2 = call float @add_peer(float %result, i32 %lane, i32 2)
+  ret float %reduce2
 }
+
 !40 = distinct !{!40, !50}
-!50 = !{!"llvm.loop.unroll.count", i32 2}
+!50 = !{!"llvm.loop.unroll.count", i32 1}
 
 ; Each wave keeps the same input slots for multiple output rows.
-; Gate and Up span four stripes of 64 waves. Down uses one stripe.
+; Gate and Up span two stripes of 128 waves. Down uses one stripe.
+; The high bits of the lane select the slot. The last XOR exchange
+; leaves an adjacent pair of lanes to store two consecutive output rows.
 define internal void @route_rows(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %shift, i32 %n, ptr addrspace(1) %stats, i32 %kind, i32 %width) alwaysinline {
 entry:
   %xgroup = call i32 @llvm.amdgcn.workgroup.id.x()
   %stripe = call i32 @llvm.amdgcn.workgroup.id.z()
-  %offset = shl i32 %stripe, 6
+  %offset = shl i32 %stripe, 7
   %group = add i32 %offset, %xgroup
   %down = icmp eq i32 %cols, 512
   %batch = select i1 %down, i32 8, i32 2
   %base = mul i32 %group, %batch
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %tile = call i32 @llvm.amdgcn.workgroup.id.y()
+  %desc = getelementptr <4 x i64>, ptr addrspace(1) %table, i32 %tile
+  %stepOut = udiv i32 32, %width
+  %index = udiv i32 %lane, %stepOut
+  %offOut = urem i32 %lane, %stepOut
+  %leader = icmp ult i32 %offOut, 2
+  %slots = getelementptr i64, ptr addrspace(1) %desc, i32 1
+  %ptr = getelementptr i16, ptr addrspace(1) %slots, i32 %index
+  %id = load i16, ptr addrspace(1) %ptr
+  %slot = zext i16 %id to i32
+  %valid = icmp ult i32 %slot, %n
+  %write = and i1 %valid, %leader
+  %yo = mul i32 %slot, %rows
+  %b1 = and i32 %lane, 1
+  %hi1 = icmp ne i32 %b1, 0
   br label %loop
 loop:
-  %i = phi i32 [0,%entry],[%next,%loop]
+  %i = phi i32 [0,%entry],[%next,%advance]
   %r = add i32 %base, %i
-  call void @route_dot(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %shift, i32 %n, ptr addrspace(1) %stats, i32 %kind, i32 %width, i32 %r)
-  %next = add i32 %i, 1
+  %s0 = call float @route_dot(ptr addrspace(1) %table, ptr addrspace(1) %x, i32 %cols, i32 %stride, i32 %shift, ptr addrspace(1) %stats, i32 %kind, i32 %width, i32 %r)
+  %r1 = add i32 %r, 1
+  %s1 = call float @route_dot(ptr addrspace(1) %table, ptr addrspace(1) %x, i32 %cols, i32 %stride, i32 %shift, ptr addrspace(1) %stats, i32 %kind, i32 %width, i32 %r1)
+  %value = call float @pair_sum(float %s0, float %s1, i1 %hi1, i32 1)
+  br i1 %write, label %store, label %advance
+store:
+  %dst = add i32 %yo, %r
+  %row = add i32 %dst, %offOut
+  %yp = getelementptr float, ptr addrspace(1) %y, i32 %row
+  store float %value, ptr addrspace(1) %yp
+  br label %advance
+advance:
+  %next = add i32 %i, 2
   %more = icmp ult i32 %next, %batch
   br i1 %more, label %loop, label %done, !llvm.loop !60
 done:
@@ -360,9 +413,7 @@ multi:
   %pp = getelementptr i64, ptr addrspace(1) %desc, i32 2
   %s4 = load i16, ptr addrspace(1) %pp
   %short = icmp eq i16 %s4, -1
-  %gateup = icmp eq i32 %cols, 2048
-  %four = or i1 %short, %gateup
-  br i1 %four, label %small, label %wide
+  br i1 %short, label %small, label %wide
 small:
   call void @route_rows(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %shift, i32 %n, ptr addrspace(1) %stats, i32 %kind, i32 4)
   ret void

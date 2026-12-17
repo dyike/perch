@@ -174,3 +174,4 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 32. [把 PLE 门控和卷积移到 GPU，按专家复用 Down 权重](docs/learn_32.md)
 33. [跨层复用 GPU 输入，一次计算多行专家投影](docs/learn_33.md)
 34. [GPU 选专家与 Q8 权重快速还原](docs/learn_34.md)
+35. [让同一个波前同时写回多个专家结果](docs/learn_35.md)

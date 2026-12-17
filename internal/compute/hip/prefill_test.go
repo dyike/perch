@@ -90,11 +90,11 @@ func TestRouteTiles(t *testing.T) {
 		ptrs = append(ptrs, uintptr(e+1))
 	}
 	table := make([]uintptr, 2*len(ids))
-	for _, mode := range [][2]bool{{false, false}, {true, false}, {true, true}} {
-		count, words := routeTiles(ids, ptrs, table, mode[0], mode[1])
+	for _, dot := range []bool{false, true} {
+		count, words := routeTiles(ids, ptrs, table, dot)
 		stride := words / count
 		limit := 4
-		if mode[1] {
+		if dot {
 			limit = 8
 		}
 		seen := make([]bool, len(ids))
@@ -301,6 +301,86 @@ func TestRouteTop8(t *testing.T) {
 					}
 					row[id] = float32(math.Inf(-1))
 				}
+			}
+		}
+	}
+}
+
+// 同一份权重和输入，先逐槽算，再让 1 到 16 个槽共用权重。
+// 覆盖所有尾组长度。逆序槽号和输入行都不能因分组而改变。
+func TestDotGroupParity(t *testing.T) {
+	if os.Getenv("PERCH_QWEN4_DIR") == "" {
+		t.Skip("enable HIP integration tests")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	p.DotExperts = true
+	var grouped, single []int
+	for e := range 16 {
+		for range e + 1 {
+			grouped = append(grouped, e)
+			single = append(single, len(single))
+		}
+	}
+	for _, shape := range []struct{ kind, block, cols, rows int }{
+		{12, 144, 2048, 512}, {13, 176, 2048, 512}, {13, 176, 512, 2048}, {14, 210, 512, 2048},
+	} {
+		stride := shape.cols / 256 * shape.block
+		data := make([]byte, stride*shape.rows)
+		for i := range data {
+			data[i] = byte(i*37 + i/113)
+		}
+		for i := 0; i < len(data); i += shape.block {
+			if shape.kind == 14 {
+				binary.LittleEndian.PutUint16(data[i+208:], 0x1400)
+			} else {
+				binary.LittleEndian.PutUint16(data[i:], 0x1800)
+				binary.LittleEndian.PutUint16(data[i+2:], 0x1700)
+			}
+		}
+		if err := p.PreparePacked(data); err != nil {
+			t.Fatal(err)
+		}
+		m := compute.PackedMatrix{Data: data, Kind: shape.kind, Cols: shape.cols, Rows: shape.rows}
+		ptrs := make([]uintptr, len(single))
+		for i := range ptrs {
+			ptrs[i] = p.cache[&data[0]]
+		}
+		shared := shape.cols == 2048
+		n := len(single)
+		if shared {
+			n /= 8
+		}
+		x := make([]float32, n*shape.cols)
+		for i := range x {
+			x[i] = float32(i*71%257-128) / 128
+		}
+		run := func(ids []int) []float32 {
+			y := make([]float32, len(ids)*shape.rows)
+			for i := range y {
+				y[i] = float32(math.NaN())
+			}
+			if err := p.writeInput(p.x, x); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.writeInput(p.y, y); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.groupedProject(m, ids, ptrs, p.x, p.y, stride, shared, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.readOutput(p.y, y); err != nil {
+				t.Fatal(err)
+			}
+			return y
+		}
+		want, got := run(single), run(grouped)
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("shape=%+v slot=%d row=%d got %g want %g", shape, i/shape.rows, i%shape.rows, got[i], want[i])
 			}
 		}
 	}

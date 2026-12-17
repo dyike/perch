@@ -73,5 +73,8 @@ if [[ -n $profile ]]; then
         PERCH_PROFILE_EXPERTS="$profile" ./scripts/profile-stages "${prompts[i]}" | tee "$out/$i-profile.log"
     done
     sed -n 's/^STAGE,//p' "$out/"*-profile.log | awk 'NR==1 || !/^path,/' >"$out/stages.csv"
-    if [[ $profile == projections ]]; then sed -n 's/^MOE,//p' "$out/"*-profile.log | awk 'NR==1 || !/^positions,/' >"$out/projections.csv"; fi
+    if [[ $profile == projections ]]; then
+        sed -n 's/^MOE,//p' "$out/"*-profile.log | awk 'NR==1 || !/^positions,/' >"$out/projections.csv"
+        sed -n 's/^ROUTE,//p' "$out/"*-profile.log | awk 'NR==1 || !/^positions,/' >"$out/routes.csv"
+    fi
 fi

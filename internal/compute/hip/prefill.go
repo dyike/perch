@@ -90,24 +90,23 @@ func (p *Packed) dense(m compute.PackedMatrix, x, y uintptr, n, pitch, rows int)
 	return p.check("packed GEMM", status)
 }
 
-// 按专家把路由槽串成逆序链表，Down 满 8 个槽时共享一次权重读取。
+// 按专家把路由槽串成逆序链表，整数点积一次最多共享 8 个槽的权重读取。
 // 每个结果写回原槽，最后的加权求和仍按选中专家的顺序执行。
-func routeTiles(ids []int, ptrs, table []uintptr, dot, down bool) (int, int) {
-	var heads, counts [256]uint16
+func routeTiles(ids []int, ptrs, table []uintptr, dot bool) (int, int) {
+	var heads [256]uint16
 	var prev [8 * maxTokens]uint16
 	for slot, e := range ids {
 		prev[slot] = heads[e]
 		heads[e] = uint16(slot + 1)
-		counts[e]++
 	}
 	// 通用描述符占两个字，整数点积使用四个字，最后一字用于对齐。
-	// 1024 个槽分给最多 256 个专家，至多 (1024+3*256)/4=448 组。
+	// 最多 256 个专家、1024 个槽，整数点积至多 (1024+7*256)/8=352 组。
 	stride := 2
 	if dot {
 		stride = 4
 	}
 	words := 0
-	for e, head := range heads {
+	for _, head := range heads {
 		for head != 0 {
 			tile := table[words : words+stride]
 			tile[0] = ptrs[head-1]
@@ -115,9 +114,7 @@ func routeTiles(ids []int, ptrs, table []uintptr, dot, down bool) (int, int) {
 			limit := 4
 			if dot {
 				tile[2] = ^uintptr(0)
-				if down && counts[e] >= 8 {
-					limit = 8
-				}
+				limit = 8
 			}
 			for i := 0; i < limit && head != 0; i++ {
 				slot := head - 1
@@ -125,7 +122,6 @@ func routeTiles(ids []int, ptrs, table []uintptr, dot, down bool) (int, int) {
 				tile[1+i/4] &^= uintptr(0xffff) << shift
 				tile[1+i/4] |= uintptr(slot) << shift
 				head = prev[slot]
-				counts[e]--
 			}
 			words += stride
 		}
@@ -139,7 +135,11 @@ func (p *Packed) groupedProject(m compute.PackedMatrix, ids []int, ptrs []uintpt
 	down := !shared && m.Rows == 2048 && m.Cols == 512 && (m.Kind == 13 || m.Kind == 14)
 	useDot := p.DotExperts && (gateUp || down)
 	var tiles [maxTokens * 8 * 2]uintptr
-	count, words := routeTiles(ids, ptrs, tiles[:], useDot, down)
+	count, words := routeTiles(ids, ptrs, tiles[:], useDot)
+	// 三个投影使用相同的路由分组，仅在 Down 统计一次。
+	if p.Projections != nil && down {
+		p.Projections.Groups += count
+	}
 	addr, err := p.expertTable(tiles[:words])
 	if err != nil {
 		return err
@@ -185,7 +185,7 @@ func (p *Packed) groupedProject(m compute.PackedMatrix, ids []int, ptrs []uintpt
 		if down {
 			gx = m.Rows / 8
 		} else {
-			gx, gz = 64, m.Rows/(2*64)
+			gx, gz = 128, m.Rows/(2*128)
 		}
 	}
 	status := p.launch(fn, uint32(gx), uint32(count), uint32(gz), 32, 1, 1, 0, p.stream, &args[0], 0)

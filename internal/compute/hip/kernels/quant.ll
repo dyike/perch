@@ -22,7 +22,7 @@ define internal i32 @byte(ptr addrspace(1) %p, i32 %i) alwaysinline {
 ; quad permutations [2,3,0,1] and [1,0,3,2]. All masks are constants.
 declare i32 @llvm.amdgcn.mov.dpp.i32(i32, i32 immarg, i32 immarg, i32 immarg, i1 immarg)
 declare i32 @llvm.amdgcn.permlanex16(i32, i32, i32, i32, i1 immarg, i1 immarg)
-define internal float @add_peer(float %s, i32 %lane, i32 %mask) alwaysinline {
+define internal float @xor_peer(float %s, i32 %mask) alwaysinline {
   %bits = bitcast float %s to i32
   switch i32 %mask, label %cross [
     i32 8, label %m8
@@ -48,6 +48,10 @@ m1:
 join:
   %other = phi i32 [%x16,%cross],[%x8,%m8],[%x4,%m4],[%x2,%m2],[%x1,%m1]
   %val = bitcast i32 %other to float
+  ret float %val
+}
+define internal float @add_peer(float %s, i32 %lane, i32 %mask) alwaysinline {
+  %val = call float @xor_peer(float %s, i32 %mask)
   %sum = fadd float %s, %val
   ret float %sum
 }

@@ -17,7 +17,7 @@ define internal double @peer64(double %v, i32 %lane, i32 %mask) alwaysinline {
   ret double %sum
 }
 
-define amdgpu_kernel void @residual_norm(ptr addrspace(1) %res, ptr addrspace(1) %delta, ptr addrspace(1) %coeff, ptr addrspace(1) %weight, ptr addrspace(1) %out) #0 {
+define amdgpu_kernel void @residual_norm(ptr addrspace(1) noalias %res, ptr addrspace(1) noalias %delta, ptr addrspace(1) %coeff, ptr addrspace(1) %weight, ptr addrspace(1) noalias %out) #0 {
 entry:
   %row = call i32 @llvm.amdgcn.workgroup.id.x()
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
@@ -46,7 +46,7 @@ combine:
   %acc = fadd double %sum, %sq
   %next = add i32 %i, 32
   %more = icmp ult i32 %next, 2048
-  br i1 %more, label %combine, label %reduce, !llvm.loop !0
+  br i1 %more, label %combine, label %reduce, !llvm.loop !62
 reduce:
   %v16 = call double @peer64(double %acc, i32 %lane, i32 16)
   %v8 = call double @peer64(double %v16, i32 %lane, i32 8)
@@ -75,7 +75,10 @@ normalize:
   store float %y, ptr addrspace(1) %dst
   %inc = add i32 %j, 32
   %again = icmp ult i32 %inc, 2048
-  br i1 %again, label %normalize, label %done, !llvm.loop !0
+  br i1 %again, label %normalize, label %done, !llvm.loop !62
 done:
   ret void
 }
+
+!62 = distinct !{!62, !63}
+!63 = !{!"llvm.loop.unroll.count", i32 32}
