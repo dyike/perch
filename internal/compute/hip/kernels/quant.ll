@@ -17,11 +17,36 @@ define internal i32 @byte(ptr addrspace(1) %p, i32 %i) alwaysinline {
   %v = zext i8 %b to i32
   ret i32 %v
 }
+; Wave32 XOR butterfly. Exchange 16-lane halves with identity selectors
+; 0x76543210 and 0xfedcba98. Within a half, use row_xmask 8/4 then
+; quad permutations [2,3,0,1] and [1,0,3,2]. All masks are constants.
+declare i32 @llvm.amdgcn.mov.dpp.i32(i32, i32 immarg, i32 immarg, i32 immarg, i1 immarg)
+declare i32 @llvm.amdgcn.permlanex16(i32, i32, i32, i32, i1 immarg, i1 immarg)
 define internal float @add_peer(float %s, i32 %lane, i32 %mask) alwaysinline {
-  %peer = xor i32 %lane, %mask
-  %addr = shl i32 %peer, 2
   %bits = bitcast float %s to i32
-  %other = call i32 @llvm.amdgcn.ds.bpermute(i32 %addr, i32 %bits)
+  switch i32 %mask, label %cross [
+    i32 8, label %m8
+    i32 4, label %m4
+    i32 2, label %m2
+    i32 1, label %m1
+  ]
+cross:
+  %x16 = call i32 @llvm.amdgcn.permlanex16(i32 %bits, i32 %bits, i32 1985229328, i32 -19088744, i1 false, i1 false)
+  br label %join
+m8:
+  %x8 = call i32 @llvm.amdgcn.mov.dpp.i32(i32 %bits, i32 360, i32 15, i32 15, i1 true)
+  br label %join
+m4:
+  %x4 = call i32 @llvm.amdgcn.mov.dpp.i32(i32 %bits, i32 356, i32 15, i32 15, i1 true)
+  br label %join
+m2:
+  %x2 = call i32 @llvm.amdgcn.mov.dpp.i32(i32 %bits, i32 78, i32 15, i32 15, i1 true)
+  br label %join
+m1:
+  %x1 = call i32 @llvm.amdgcn.mov.dpp.i32(i32 %bits, i32 177, i32 15, i32 15, i1 true)
+  br label %join
+join:
+  %other = phi i32 [%x16,%cross],[%x8,%m8],[%x4,%m4],[%x2,%m2],[%x1,%m1]
   %val = bitcast i32 %other to float
   %sum = fadd float %s, %val
   ret float %sum

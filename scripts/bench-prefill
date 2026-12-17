@@ -25,10 +25,11 @@ if (($#)); then prompts=("$@"); fi
     for i in "${!prompts[@]}"; do
         gufo=${GUFO:-false}
         for mode in ${MODES:-$modes}; do
-            batch=${BATCH:-128} mixed=false hostple=false tiles=${Q8_TILES:-true}
+            batch=${BATCH:-128} mixed=false hostmix=false hostple=false tiles=${Q8_TILES:-true}
             case "$mode" in
               batch8) batch=8 ;;
               wide) ;;
+              hostmix) mixed=true; hostmix=true ;;
               hostple) mixed=true; hostple=true ;;
               mixed) mixed=true ;;
               untiled) mixed=true; tiles=false ;;
@@ -37,7 +38,7 @@ if (($#)); then prompts=("$@"); fi
             file="$out/$i-$mode.csv"
             "$out/qwen4bench" -dir "$PERCH_QWEN4_DIR" -prompt "${prompts[i]}" \
                 -cache-mib "${CACHE_MIB:--1}" -register-mib "${REGISTER_MIB:-0}" -resident-only -tokens "${TOKENS:-1}" \
-                -q8-tiles="$tiles" -dot-experts="${DOT_EXPERTS:-true}" -prefill-batch "$batch" -host-ple="$hostple" -wmma="$mixed" -runs "${RUNS:-5}" -gufo="$gufo" -csv "$file" || exit $?
+                -q8-tiles="$tiles" -dot-experts="${DOT_EXPERTS:-true}" -prefill-batch "$batch" -host-mix="$hostmix" -host-ple="$hostple" -wmma="$mixed" -runs "${RUNS:-5}" -gufo="$gufo" -csv "$file" || exit $?
             gufo=false # 每个输入只请求一次 Gufo 对照组。
             if [[ ! -f $out/medians.csv ]]; then
                 { printf 'case,mode,'; head -1 "$file"; } > "$out/medians.csv"

@@ -9,7 +9,7 @@ import (
 
 // 图只保存内核及参数地址。输入值按 token 重写，绑定权重的地址在模型生命周期内固定。
 type graphKey struct {
-	mixed                     bool
+	mixed, keepInput          bool
 	router                    uintptr
 	serial                    bool
 	first, second, conv, norm uintptr

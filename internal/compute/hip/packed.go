@@ -46,6 +46,7 @@ type Packed struct {
 	packX8                   uintptr
 	dotDown                  uintptr
 	pleGate, pleConv         uintptr
+	mixedTokens, mixedRows   int  // 上一次 MixStreams 留在输入区的批大小和附加投影行数。
 	HostPLE                  bool // 对照实验保留原有的主机门控与卷积。
 	dotRoute                 [15]uintptr
 	rotateHeads              uintptr
@@ -416,21 +417,33 @@ func (p *Packed) runDelta(layer int, reset bool, x, y, params uintptr, tokens ui
 	return nil
 }
 
+// nil 表示前一个 MixStreams 已经将主向量写在输入区。
+func (p *Packed) mixInput(x []float32, tokens, rows int) error {
+	if x == nil {
+		if p.mixedTokens != tokens || p.mixedRows != rows {
+			return errors.New("missing device mix input")
+		}
+		p.mixedTokens, p.mixedRows = 0, 0
+		return p.beginInput()
+	}
+	return p.writeInput(p.x, x)
+}
+
 // Experts 串联路由专家和共享专家。复用当前流的执行顺序，中途无需读回激活值。
 func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []float32) error {
 	const width = 2048
 	const count = 8
-	tokens := len(x) / width
-	if p.mod == 0 || tokens < 1 || tokens > maxTokens || len(x) != width*tokens || len(ids) != count*tokens || len(weights) != len(ids) || len(y) != len(x) {
+	tokens := len(y) / width
+	if p.mod == 0 || tokens < 1 || tokens > maxTokens || len(y) != width*tokens || len(ids) != count*tokens || len(weights) != len(ids) || (x != nil && len(y) != len(x)) {
 		return errors.New("invalid expert inputs")
 	}
 	// x 区存输入和路由权重。y 区依次存 8 份输出、共享输出、共享门和两份中间值。
-	coeff := p.x + uintptr(4*len(x))
+	coeff := p.x + uintptr(4*len(y))
 	parts := p.y
-	shared := parts + uintptr(4*len(x)*count)
-	scalar := shared + uintptr(4*len(x))
+	shared := parts + uintptr(4*len(y)*count)
+	scalar := shared + uintptr(4*len(y))
 	gate := scalar + uintptr(4*tokens)
-	if err := p.writeInput(p.x, x); err != nil {
+	if err := p.mixInput(x, tokens, 256); err != nil {
 		return err
 	}
 	if err := p.writeInput(coeff, weights); err != nil {
@@ -478,7 +491,7 @@ func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []flo
 			p.Projections.Slots += len(ids)
 			start = time.Now()
 		}
-		if err := proj(f.Gate, p.x, gate, len(x), n); err != nil {
+		if err := proj(f.Gate, p.x, gate, len(y), n); err != nil {
 			return err
 		}
 		if measure {
@@ -487,7 +500,7 @@ func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []flo
 			}
 			start = time.Now()
 		}
-		if err := proj(f.Up, p.x, up, len(x), n); err != nil {
+		if err := proj(f.Up, p.x, up, len(y), n); err != nil {
 			return err
 		}
 		if measure {
@@ -555,9 +568,20 @@ func (p *Packed) MixStreams(down, up, router compute.PackedMatrix, x, out []floa
 	if p.mod == 0 || tokens < 1 || tokens > maxTokens || len(x) != 4*width*tokens || down.Cols != 4*width || up.Cols != bottleneck || (tokens > 1 && down.Rows != 260) || (down.Rows != bottleneck && down.Rows != bottleneck+4) || len(out) != (width+down.Rows-bottleneck+router.Rows)*tokens {
 		return errors.New("invalid residual mix dimensions")
 	}
+	p.mixedTokens, p.mixedRows = 0, 0
+	keep := state != nil && state.KeepInput
+	if keep && router.Rows == 0 {
+		return errors.New("missing projection for device mix input")
+	}
+	normalized, mixed := p.x, p.y
+	if keep {
+		// 预留输入区开头给下一层。归一化、增量、系数、权重共用前半个工作区。
+		normalized += uintptr(4 * tokens * width)
+		mixed = p.x
+	}
 	var routeAddr uintptr
 	if router.Rows != 0 {
-		if down.Rows != 260 || router.Rows != 256 || router.Cols != width || len(router.Data) == 0 {
+		if down.Rows != 260 || (router.Rows != 256 && router.Rows != 64) || router.Cols != width || len(router.Data) == 0 {
 			return errors.New("invalid residual router")
 		}
 		routeAddr = p.cache[&router.Data[0]]
@@ -566,7 +590,7 @@ func (p *Packed) MixStreams(down, up, router compute.PackedMatrix, x, out []floa
 		}
 	}
 	if state != nil {
-		if err := p.residual(state, tokens); err != nil {
+		if err := p.residual(state, tokens, normalized); err != nil {
 			return err
 		}
 	} else if err := p.writeInput(p.x, x); err != nil {
@@ -575,11 +599,11 @@ func (p *Packed) MixStreams(down, up, router compute.PackedMatrix, x, out []floa
 	if len(down.Data) == 0 || len(up.Data) == 0 {
 		return errors.New("empty mix weight")
 	}
-	if err := p.replay(graphKey{router: routeAddr, tokens: tokens, first: p.cache[&down.Data[0]], second: p.cache[&up.Data[0]]}, func() error {
+	if err := p.replay(graphKey{keepInput: keep, router: routeAddr, tokens: tokens, first: p.cache[&down.Data[0]], second: p.cache[&up.Data[0]]}, func() error {
 		// 工作区按批次分成输出、降维和门控三个互不重叠的区域。
 		z := p.y + uintptr(4*(len(out)-tokens*router.Rows))
 		gate := z + uintptr(4*tokens*down.Rows)
-		if err := p.dense(down, p.x, z, tokens, 4*width, down.Rows); err != nil {
+		if err := p.dense(down, normalized, z, tokens, 4*width, down.Rows); err != nil {
 			return err
 		}
 		rows := uint32(down.Rows)
@@ -594,7 +618,7 @@ func (p *Packed) MixStreams(down, up, router compute.PackedMatrix, x, out []floa
 		if err := p.dense(up, z, gate, tokens, down.Rows, 4*width); err != nil {
 			return err
 		}
-		args := [3]unsafe.Pointer{unsafe.Pointer(&p.x), unsafe.Pointer(&gate), unsafe.Pointer(&p.y)}
+		args := [3]unsafe.Pointer{unsafe.Pointer(&normalized), unsafe.Pointer(&gate), unsafe.Pointer(&mixed)}
 		status = p.launch(p.mixHC, width/32, uint32(tokens), 1, 32, 1, 1, 0, p.stream, &args[0], 0)
 		runtime.KeepAlive(args)
 		if err := p.check("hc_mix", status); err != nil {
@@ -602,7 +626,7 @@ func (p *Packed) MixStreams(down, up, router compute.PackedMatrix, x, out []floa
 		}
 		// 路由分数复用已消费的降维区域。
 		if routeAddr != 0 {
-			return p.dense(router, p.y, z, tokens, width, 256)
+			return p.dense(router, mixed, z, tokens, width, router.Rows)
 		}
 		return nil
 	}); err != nil {
@@ -612,6 +636,13 @@ func (p *Packed) MixStreams(down, up, router compute.PackedMatrix, x, out []floa
 		if err := p.readOutput(p.x+2*workspace+uintptr((tokens-1)*8192*4), state.Last); err != nil {
 			return err
 		}
+	}
+	if keep {
+		if err := p.readOutput(p.y+uintptr(4*tokens*width), out[tokens*width:]); err != nil {
+			return err
+		}
+		p.mixedTokens, p.mixedRows = tokens, router.Rows
+		return nil
 	}
 	return p.readOutput(p.y, out)
 }
@@ -627,16 +658,16 @@ func (p *Packed) normalizeHeads(x, gate, w uintptr, tokens uint32) error {
 
 // Recurrent 保留门控向量直到最后一次归一化。卷积只覆盖投影结果的前 8192 项。
 func (p *Packed) Recurrent(layer int, reset bool, w compute.RecurrentWeights, x, ab, out []float32) error {
-	tokens := len(x) / 2048
-	if p.mod == 0 || tokens < 1 || tokens > maxTokens || w.QKV.Cols != 2048 || w.Out.Cols != 4096 || layer < 0 || layer >= 30 || len(x) != tokens*2048 || len(ab) != tokens*64 || len(out) != len(x) || len(w.Conv) != 4*8192*4 || len(w.Norm) != 128*4 {
+	tokens := len(out) / 2048
+	if p.mod == 0 || tokens < 1 || tokens > maxTokens || w.QKV.Cols != 2048 || w.Out.Cols != 4096 || layer < 0 || layer >= 30 || len(out) != tokens*2048 || len(ab) != tokens*64 || (x != nil && len(out) != len(x)) || len(w.Conv) != 4*8192*4 || len(w.Norm) != 128*4 {
 		return errors.New("invalid recurrent arguments")
 	}
 	conv, norm := p.cache[&w.Conv[0]], p.cache[&w.Norm[0]]
 	if conv == 0 || norm == 0 {
 		return errors.New("missing recurrent weights")
 	}
-	params := p.x + uintptr(len(x)*4)
-	if err := p.writeInput(p.x, x); err != nil {
+	params := p.x + uintptr(len(out)*4)
+	if err := p.mixInput(x, tokens, 64); err != nil {
 		return err
 	}
 	if err := p.writeInput(params, ab); err != nil {

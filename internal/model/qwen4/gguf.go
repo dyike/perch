@@ -49,6 +49,7 @@ type Accelerator interface {
 type Model struct {
 	tokenizer     *qwen.Qwen4Text
 	merges        []string
+	HostMix       bool // 对照实验，逐层回传主向量。
 	SplitRouter   bool // 单独提交路由投影，作为同步次数和数值的对照。
 	PrefillBatch  int  // 0 使用后端支持的最大批次。
 	SerialPrefill bool // 逐位置执行，作为批处理的数值和性能基准。

@@ -135,8 +135,8 @@ func routeTiles(ids []int, ptrs, table []uintptr, dot, down bool) (int, int) {
 
 func (p *Packed) groupedProject(m compute.PackedMatrix, ids []int, ptrs []uintptr, x, y uintptr, stride int, shared bool, reuse *bool) error {
 	// 与 dot.ll 的固定列数和输入索引一一对应。其他形状沿用通用路径。
-	gateUp := shared && m.Cols == 2048 && (m.Kind == 12 || m.Kind == 13)
-	down := !shared && m.Cols == 512 && (m.Kind == 13 || m.Kind == 14)
+	gateUp := shared && m.Rows == 512 && m.Cols == 2048 && (m.Kind == 12 || m.Kind == 13)
+	down := !shared && m.Rows == 2048 && m.Cols == 512 && (m.Kind == 13 || m.Kind == 14)
 	useDot := p.DotExperts && (gateUp || down)
 	var tiles [maxTokens * 8 * 2]uintptr
 	count, words := routeTiles(ids, ptrs, tiles[:], useDot, down)
@@ -179,20 +179,29 @@ func (p *Packed) groupedProject(m compute.PackedMatrix, ids []int, ptrs []uintpt
 	for i := range dims {
 		args[i+3] = unsafe.Pointer(&dims[i])
 	}
-	status := p.launch(fn, uint32(m.Rows), uint32(count), 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+	// 与 dot.ll 的 route_rows 配套。Down 每个波前算 8 行，Gate 和 Up 各算 2 行。
+	gx, gz := m.Rows, 1
+	if useDot {
+		if down {
+			gx = m.Rows / 8
+		} else {
+			gx, gz = 64, m.Rows/(2*64)
+		}
+	}
+	status := p.launch(fn, uint32(gx), uint32(count), uint32(gz), 32, 1, 1, 0, p.stream, &args[0], 0)
 	runtime.KeepAlive(args)
 	return p.check("grouped expert projection", status)
 }
 
 // 输入区后半段保留四条残差流；前半段按顺序存归一化输出、增量、系数和权重。
 // 其他层只使用前半段，中间结果在各次 MixStreams 之间保持有效。
-func (p *Packed) residual(b *compute.ResidualBatch, n int) error {
+func (p *Packed) residual(b *compute.ResidualBatch, n int, normalized uintptr) error {
 	if len(b.Delta) != n*2048 || len(b.Scale) != n*4 || len(b.Norm) != 8192 ||
 		(len(b.Initial) != 0 && len(b.Initial) != n*8192) || (len(b.Last) != 0 && len(b.Last) != 8192) {
 		return errors.New("invalid residual batch")
 	}
 	res := p.x + 2*workspace
-	delta := p.x + uintptr(4*8192*n)
+	delta := normalized + uintptr(4*8192*n)
 	coeff := delta + uintptr(4*len(b.Delta))
 	weight := coeff + uintptr(4*len(b.Scale))
 	// 同一默认流里，前一项只读输入区开头，系数和归一化权重位于其后。
@@ -225,7 +234,7 @@ func (p *Packed) residual(b *compute.ResidualBatch, n int) error {
 	if err := p.writeInput(weight, b.Norm); err != nil {
 		return err
 	}
-	args := [5]unsafe.Pointer{unsafe.Pointer(&res), unsafe.Pointer(&delta), unsafe.Pointer(&coeff), unsafe.Pointer(&weight), unsafe.Pointer(&p.x)}
+	args := [5]unsafe.Pointer{unsafe.Pointer(&res), unsafe.Pointer(&delta), unsafe.Pointer(&coeff), unsafe.Pointer(&weight), unsafe.Pointer(&normalized)}
 	status := p.launch(p.residualNorm, uint32(n*4), 1, 1, 32, 1, 1, 0, 0, &args[0], 0)
 	runtime.KeepAlive(args)
 	return p.check("residual normalization", status)

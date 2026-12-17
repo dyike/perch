@@ -31,6 +31,9 @@ type ResidualBatch struct {
 	Initial, Delta, Scale, Norm, Last []float32
 	// 后端可将增量留在工作区，紧接着的 MixStreams 消费后重置。
 	Source DeltaSource
+	// KeepInput 让 MixStreams 把主向量留给紧接着的 Experts 或 Recurrent。
+	// 调用方传 nil 输入，仅取回写回系数和小矩阵的投影结果。
+	KeepInput bool
 }
 
 // AttentionBatch 的 K、V 包含历史前缀，并给这批新位置预留了尾部。

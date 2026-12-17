@@ -167,7 +167,7 @@ func TestGPUDecode(t *testing.T) {
 					for j := range x {
 						x[j] = float32((j+pos)%23-11) / 16
 					}
-					results = append(results, s.recurrent(layer, prefix, &history, x, nil))
+					results = append(results, s.recurrent(layer, prefix, &history, x, nil, nil))
 					if s.err != nil {
 						t.Fatal(s.err)
 					}
@@ -509,6 +509,12 @@ func TestWidePrefillScores(t *testing.T) {
 			return v
 		}
 		ref, got := scores(false), scores(true)
+		m.HostMix = true
+		viaHost := scores(true)
+		m.HostMix = false
+		if !slices.Equal(got, viaHost) {
+			t.Fatalf("device mix changed logits for %d tokens", len(ids))
+		}
 		a, err := bestToken(ref)
 		if err != nil {
 			t.Fatal(err)

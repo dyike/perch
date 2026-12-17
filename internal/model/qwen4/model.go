@@ -94,7 +94,7 @@ func (s *session) mix(name string, res vector) (vector, vector) {
 	return x, inject
 }
 
-// 让路由器直接读取四路混合的输出。主机一次取回混合值、写回系数和专家分数。
+// 主向量留在设备时只取回写回系数和门控参数或路由分数。
 func (s *session) mixRoute(name string, res vector, router compute.PackedMatrix, state *compute.ResidualBatch) (vector, vector, vector) {
 	x := res
 	w := s.values(name + "_norm")
@@ -102,6 +102,7 @@ func (s *session) mixRoute(name string, res vector, router compute.PackedMatrix,
 		x = grouped(res, w)
 	} else {
 		state.Norm = w
+		state.KeepInput = !s.HostMix && router.Rows != 0
 	}
 	down := name + "_down"
 	if name != "output_hc" {
@@ -123,6 +124,9 @@ func (s *session) mixRoute(name string, res vector, router compute.PackedMatrix,
 			s.err = s.gpu.MixStreams(s.matrix(down), s.matrix(name+"_up"), router, x, out, state)
 		}
 		cut := len(out) - n*router.Rows
+		if state != nil && state.KeepInput {
+			return nil, out[n*width : cut], out[cut:]
+		}
 		return out[:n*width], out[n*width : cut], out[cut:]
 	}
 	z := s.mat(down, x)
@@ -228,10 +232,13 @@ func convolve(history *vector, x, w vector, dilation int) vector {
 }
 
 // 每四层中的前三层用门控 DeltaNet。历史压缩成每个值头一个 128×128 的状态。
-func (s *session) recurrent(layer int, p string, b *state, x vector, next *compute.ResidualBatch) vector {
-	ab := s.mat(p+"ssm_beta_alpha", x)
+func (s *session) recurrent(layer int, p string, b *state, x, ab vector, next *compute.ResidualBatch) vector {
+	if len(ab) == 0 {
+		ab = s.mat(p+"ssm_beta_alpha", x)
+	}
+	tokens := len(ab) / 64
 	a, dt := s.tensors[p+"ssm_a"].values(), s.tensors[p+"ssm_dt.bias"].values()
-	for t := range len(x) / width {
+	for t := range tokens {
 		ab := ab[t*64 : (t+1)*64]
 		for h := range 32 {
 			alpha := float64(ab[32+h] + dt[h])
@@ -241,7 +248,7 @@ func (s *session) recurrent(layer int, p string, b *state, x vector, next *compu
 	}
 	if !s.SplitDelta {
 		weights := compute.RecurrentWeights{Next: next, QKV: s.matrix(p + "attn_qkv_gate"), Out: s.matrix(p + "ssm_out"), Conv: s.tensors[p+"ssm_conv1d.weight"].data, Norm: s.tensors[p+"ssm_norm.weight"].data}
-		out := batchBuffer(&s.deltaBuf, len(x))
+		out := batchBuffer(&s.deltaBuf, tokens*width)
 		if s.err == nil {
 			s.err = s.gpu.Recurrent(layer, s.pos == 0, weights, x, ab, out)
 		}
@@ -382,7 +389,7 @@ func (s *session) moe(p string, x, scores vector, next *compute.ResidualBatch) v
 	if len(scores) == 0 {
 		scores = s.mat(p+"ffn_gate_inp", x)
 	}
-	n := len(x) / width
+	n := len(scores) / 256
 	ids := make([]int, n*8)
 	weight := make(vector, n*8)
 	// 每个位置从自己的 256 个分数里选出 8 个专家，分别归一化。
@@ -404,7 +411,7 @@ func (s *session) moe(p string, x, scores vector, next *compute.ResidualBatch) v
 		softmax(weight)
 	}
 	if !s.SplitMoE {
-		y := batchBuffer(&s.deltaBuf, len(x))
+		y := batchBuffer(&s.deltaBuf, n*width)
 		if s.err == nil {
 			w := s.expertWeights(p)
 			w.Next = next
@@ -491,12 +498,17 @@ func (s *session) trunk(ids ...int) vector {
 				state = &compute.ResidualBatch{Initial: res, Delta: make(vector, len(ids)*width), Scale: make(vector, len(ids)*streams)}
 			}
 		}
-		x, inject, _ := s.mixRoute(p+"hc_attn", res, compute.PackedMatrix{}, state)
+		// 循环层只需在主机上变换每个位置的 64 个门控参数。
+		var params compute.PackedMatrix
+		if i%4 != 3 && state != nil && !s.HostMix && !s.SplitDelta {
+			params = s.matrix(p + "ssm_beta_alpha")
+		}
+		x, inject, ab := s.mixRoute(p+"hc_attn", res, params, state)
 		var y vector
 		if i%4 == 3 {
 			y = s.attention(p, &s.blocks[i], x)
 		} else {
-			y = s.recurrent(i-i/4, p, &s.blocks[i], x, state)
+			y = s.recurrent(i-i/4, p, &s.blocks[i], x, ab, state)
 		}
 		update(y, inject, false)
 		if state != nil && i == layers-1 {

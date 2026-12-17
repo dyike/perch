@@ -31,6 +31,7 @@ const tableCount = 3
 
 // SetMapped 只能在同步操作之间切换。保留传统拷贝路径，方便同一次运行内对照。
 func (p *Packed) SetMapped(enable bool) error {
+	p.mixedTokens, p.mixedRows = 0, 0
 	if p.mod == 0 {
 		return errors.New("closed module")
 	}
@@ -70,6 +71,9 @@ func (p *Packed) beginInput() error {
 }
 
 func (p *Packed) writeInput(addr uintptr, v []float32) error {
+	if addr == p.x {
+		p.mixedTokens, p.mixedRows = 0, 0
+	}
 	if !p.mapped.active {
 		return p.check("upload input", p.upload(addr, &v[0], uintptr(len(v))*4, hostToDevice))
 	}
