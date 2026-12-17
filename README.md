@@ -22,7 +22,7 @@ Perch 是用 Go 学习文本推理引擎构建的项目，目前在 AMD Strix Ha
 
 普通 `run` 和 `serve` 默认启用 GPU 解码、前缀复用和自动 MTP 推测解码。追问时可查看复用的 token 数。引擎会根据草稿命中情况和文本重复程度选择每轮候选数。最多验证 3 个候选，全部正确时一次生成 4 个 token。首词需要额外准备草稿历史。
 
-对照测试可加 `-mtp=false` 关闭推测，或用 `-mtp-depth 1`、`-mtp-depth 2`、`-mtp-depth 3` 限制候选数。加 `-reuse=false` 可对照完整重算。`./scripts/test-mtp-depth` 一次对比关闭、自动和三档手动设置，`./scripts/test-decode` 检查中文聊天、取消请求和前缀复用。见[第 51 步](docs/learn_51.md)。
+对照测试可加 `-mtp=false` 关闭推测，或用 `-mtp-depth 1`、`-mtp-depth 2`、`-mtp-depth 3` 限制候选数。加 `-reuse=false` 可对照完整重算。`./scripts/test-mtp-depth` 一次对比关闭、自动和三档手动设置，`./scripts/test-decode` 检查中文聊天、取消请求和前缀复用。见[第 51 步](docs/learn_51.md)。运行 `./scripts/test-draft` 可对比[第 52 步](docs/learn_52.md)优化前后的首词时间、草稿和主干验证耗时。
 
 实验性整步 HIP Graph 可通过 `./scripts/perch run qwen4-35b-a3b -decode-graph` 启用，服务入口也支持这个参数。需要额外约 11 GiB 的统一内存，不能与 `-mtp` 同开。对照测试见[第 48 步](docs/learn_48.md)。
 
@@ -217,3 +217,4 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 49. [合并 Decode 的八个路由专家和共享专家](docs/learn_49.md)
 50. [MTP 推测解码提速与草稿置信度](docs/learn_50.md)
 51. [自动选择 MTP 候选数和部分回滚](docs/learn_51.md)
+52. [减少草稿重复计算，按语言缩小词表并控制验证成本](docs/learn_52.md)

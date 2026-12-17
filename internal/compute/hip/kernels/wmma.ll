@@ -3,6 +3,16 @@
 declare <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half>, <16 x half>, <8 x float>)
 
 define amdgpu_kernel void @wmma_q8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @wmma_dense(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 false)
+  ret void
+}
+
+define amdgpu_kernel void @wmma_draft(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @wmma_dense(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 true)
+  ret void
+}
+
+define internal void @wmma_dense(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 %halfWeights) alwaysinline {
 entry:
   %m = call i32 @llvm.amdgcn.workgroup.id.x()
   %b = call i32 @llvm.amdgcn.workgroup.id.y()
@@ -24,8 +34,17 @@ entry:
   %groups = lshr i32 %cols, 5
   br label %loop
 loop:
-  %i = phi i32 [0,%entry],[%next,%loop]
-  %sum = phi <8 x float> [zeroinitializer,%entry],[%acc,%loop]
+  %i = phi i32 [0,%entry],[%next,%compute]
+  %sum = phi <8 x float> [zeroinitializer,%entry],[%acc,%compute]
+  br i1 %halfWeights, label %half, label %q8
+half:
+  %halfPair = shl i32 %i, 1
+  %hp0 = getelementptr <16 x half>, ptr addrspace(1) %wp, i32 %halfPair
+  %hp1 = getelementptr <16 x half>, ptr addrspace(1) %hp0, i32 1
+  %f0 = load <16 x half>, ptr addrspace(1) %hp0, align 16
+  %f1 = load <16 x half>, ptr addrspace(1) %hp1, align 16
+  br label %compute
+q8:
   %offset = mul i32 %i, 34
   %block = getelementptr i8, ptr addrspace(1) %wp, i32 %offset
   %d = load half, ptr addrspace(1) %block, align 2
@@ -37,8 +56,12 @@ loop:
   %q1 = load <16 x i8>, ptr addrspace(1) %p1, align 2
   %h0 = sitofp <16 x i8> %q0 to <16 x half>
   %h1 = sitofp <16 x i8> %q1 to <16 x half>
-  %a0 = fmul <16 x half> %scale, %h0
-  %a1 = fmul <16 x half> %scale, %h1
+  %qv0 = fmul <16 x half> %scale, %h0
+  %qv1 = fmul <16 x half> %scale, %h1
+  br label %compute
+compute:
+  %a0 = phi <16 x half> [%f0,%half],[%qv0,%q8]
+  %a1 = phi <16 x half> [%f1,%half],[%qv1,%q8]
   %k = shl i32 %i, 5
   %x0 = getelementptr float, ptr addrspace(1) %xp, i32 %k
   %x1 = getelementptr float, ptr addrspace(1) %x0, i32 16

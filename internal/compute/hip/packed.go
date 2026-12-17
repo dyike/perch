@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"time"
 	"unsafe"
 
@@ -41,15 +42,18 @@ const kvBytes = 2048 * 512 * 4
 
 // Packed 直接使用量化权重。单线程同步调用，模型的稠密矩阵常驻，专家按需上传。
 type Packed struct {
-	SplitDecodeExperts bool // 单位置解码及多位置验证时保留分开投影，用于数值与性能对照。
-	mvGate, mvDown     [2]uintptr
-	fusedExpertCalls   uint64
-	step               decodeGraph
-	decodeRoutes       uintptr
-	checkpoint         uintptr
-	verifyRows         uint32
-	copyDevice         func(uintptr, uintptr, uintptr, int32) int32
-	kv, draftKV        uintptr
+	draftHan                                              []float32
+	SplitDraft                                            bool // 数值、耗时对照时使用原来的主机拼接路径。
+	draftNorm, draftExtra, draftHalf, draftAdd, draftWMMA uintptr
+	SplitDecodeExperts                                    bool // 单位置解码及多位置验证时保留分开投影，用于数值与性能对照。
+	mvGate, mvDown                                        [2]uintptr
+	fusedExpertCalls                                      uint64
+	step                                                  decodeGraph
+	decodeRoutes                                          uintptr
+	checkpoint                                            uintptr
+	verifyRows                                            uint32
+	copyDevice                                            func(uintptr, uintptr, uintptr, int32) int32
+	kv, draftKV                                           uintptr
 	*api
 	side                                sideQueue
 	registered                          registeredExperts
@@ -173,6 +177,7 @@ func OpenPacked(path string) (*Packed, error) {
 		"mv_gate_up_12": &p.mvGate[0], "mv_gate_up_13": &p.mvGate[1], "mv_down_13": &p.mvDown[0], "mv_down_14": &p.mvDown[1],
 		"decode_advance": &p.step.advanceFn, "decode_embedding": &p.step.embedFn, "decode_ple": &p.step.pleFn, "decode_shift": &p.step.shiftFn, "decode_append": &p.step.appendFn, "decode_rotate_heads": &p.step.rotateFn, "decode_causal_heads": &p.step.causalFn,
 		"rotate_heads": &p.rotateHeads, "causal_heads": &p.causalHeads, "wmma_tile1": &p.tileMM[0], "wmma_tile2": &p.tileMM[1], "wmma_tile4": &p.tileMM[2], "wmma_hc_mix": &p.wmmaHCMix,
+		"draft_norm": &p.draftNorm, "draft_extra": &p.draftExtra, "draft_half": &p.draftHalf, "draft_add": &p.draftAdd, "wmma_draft": &p.draftWMMA,
 		"mm_q6k_pair": &p.mmQ6Pair, "mm_q4k": &p.mmK[0], "mm_q5k": &p.mmK[1], "mm_q6k": &p.mmK[2],
 		"pack_q8": &p.packQ8, "pack_half": &p.packHalf, "wmma_q8": &p.wmmaQ8, "mm_q8_pair": &p.mmQ8Pair, "mm_q8": &p.mmQ8, "mm_f32": &p.mmF32, "mm_bf16": &p.mmBF16,
 		"argmax": &p.argmax, "draft_mass": &p.draftMass, "draft_probability": &p.draftProbability,
@@ -753,6 +758,14 @@ func (p *Packed) finishExperts(w compute.ExpertWeights, y []float32, sharedStart
 
 // MixStreams 把四路归一化后的残差合成一条。输出层不需要额外的四个写回系数。
 func (p *Packed) MixStreams(down, up, router compute.PackedMatrix, x, out []float32, state *compute.ResidualBatch) error {
+	return p.mixStreams(down, up, router, x, out, state, false)
+}
+
+func (p *Packed) mixStreams(down, up, router compute.PackedMatrix, x, out []float32, state *compute.ResidualBatch, draft bool) error {
+	dense := p.dense
+	if draft {
+		dense = p.draftDense
+	}
 	const width = 2048
 	const bottleneck = 256
 	tokens := len(x) / (4 * width)
@@ -785,8 +798,10 @@ func (p *Packed) MixStreams(down, up, router compute.PackedMatrix, x, out []floa
 		if err := p.residual(state, tokens, normalized); err != nil {
 			return err
 		}
-	} else if err := p.writeInput(p.x, x); err != nil {
-		return err
+	} else if !draft {
+		if err := p.writeInput(p.x, x); err != nil {
+			return err
+		}
 	}
 	if len(down.Data) == 0 || len(up.Data) == 0 {
 		return errors.New("empty mix weight")
@@ -795,7 +810,7 @@ func (p *Packed) MixStreams(down, up, router compute.PackedMatrix, x, out []floa
 		// 工作区按批次分成输出、降维和门控三个互不重叠的区域。
 		z := p.y + uintptr(4*(len(out)-tokens*projected))
 		gate := z + uintptr(4*tokens*down.Rows)
-		if err := p.dense(down, normalized, z, tokens, 4*width, down.Rows); err != nil {
+		if err := dense(down, normalized, z, tokens, 4*width, down.Rows); err != nil {
 			return err
 		}
 		rows := uint32(down.Rows)
@@ -824,7 +839,7 @@ func (p *Packed) MixStreams(down, up, router compute.PackedMatrix, x, out []floa
 				return err
 			}
 		} else {
-			if err := p.dense(up, z, gate, tokens, down.Rows, 4*width); err != nil {
+			if err := dense(up, z, gate, tokens, down.Rows, 4*width); err != nil {
 				return err
 			}
 			args := [3]unsafe.Pointer{unsafe.Pointer(&normalized), unsafe.Pointer(&gate), unsafe.Pointer(&mixed)}
@@ -1021,21 +1036,50 @@ func (p *Packed) Greedy(w compute.PackedMatrix, x []float32) (int, error) {
 func (p *Packed) selectToken() (int, error) { return p.selectRows(maxFloats, nil) }
 
 // DraftToken 计算草稿词表内的最大概率。主干仍用完整词表确认结果。
-func (p *Packed) DraftToken(w compute.PackedMatrix, x []float32, compact bool) (int, float32, error) {
+func (p *Packed) DraftToken(w compute.PackedMatrix, x []float32, anchor int, recent []int) (int, float32, error) {
 	if w.Rows != maxFloats || len(x) != w.Cols || w.Cols != 2048 || p.mod == 0 {
 		return 0, 0, errors.New("invalid draft projection")
 	}
 	if err := p.writeInput(p.x, x); err != nil {
 		return 0, 0, err
 	}
-	if compact {
-		w.Rows = 32768
+	const prefix = 32768
+	var extra []float32
+	if !p.SplitDraft && w.Kind == 14 && len(w.Data) == maxFloats*1680 {
+		if _, ok := slices.BinarySearch(p.draftHan, float32(anchor)); ok {
+			extra = p.draftHan
+		} else if anchor < prefix {
+			// 标点或空格之后仍可能接汉字。其他语言的高编号词仍使用完整词表。
+			for _, id := range recent {
+				if _, ok := slices.BinarySearch(p.draftHan, float32(id)); ok {
+					extra = p.draftHan
+					break
+				}
+			}
+		}
+	}
+	table := p.x + 8192*4
+	if len(extra) > 0 {
+		if err := p.writeInput(table, extra); err != nil {
+			return 0, 0, err
+		}
+	}
+	if anchor < prefix || len(extra) > 0 {
+		w.Rows = prefix
 	}
 	if err := p.project(w, nil, p.x, p.scratch, len(x), w.Rows); err != nil {
 		return 0, 0, err
 	}
+	if len(extra) > 0 {
+		if err := p.decodeKernel(p.draftExtra, uint32(len(extra)), p.cache[&w.Data[0]], p.x, table, p.scratch+prefix*4); err != nil {
+			return 0, 0, err
+		}
+	}
 	var prob float32
-	id, err := p.selectRows(uint32(w.Rows), &prob)
+	id, err := p.selectRows(uint32(w.Rows+len(extra)), &prob)
+	if err == nil && id >= w.Rows {
+		id = int(extra[id-w.Rows])
+	}
 	return id, prob, err
 }
 

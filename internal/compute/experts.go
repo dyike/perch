@@ -81,3 +81,9 @@ func MixProjectionSize(rows int, keep bool) int {
 	}
 	return rows
 }
+
+// DraftBatch 是 MTP 预测层在注意力之前使用的投影和归一化权重。
+type DraftBatch struct {
+	EH, Down, Up          PackedMatrix
+	ENorm, HNorm, MixNorm []float32
+}

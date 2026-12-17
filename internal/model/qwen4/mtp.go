@@ -10,30 +10,15 @@ import (
 
 // MTP 的第 i 行由主干第 i 行残差与第 i+1 个 token 组成。
 // 两者先分别归一化，四条流共用同一个词嵌入，隐藏向量按整行归一化。
-func (s *session) predict(hidden vector, ids []int, kvOnly bool) (int, error) {
+func (s *session) predict(hidden vector, ids []int, kvOnly bool, recent ...int) (int, error) {
 	const p = "blk.40."
 	n := len(ids)
 	if n < 1 || n > compute.MaxPrefillBatch/streams || len(hidden) != n*wide || !kvOnly && n != 1 {
 		return 0, fmt.Errorf("invalid draft batch %d", n)
 	}
-	ew, hw := s.values(p+"nextn.enorm"), s.values(p+"nextn.hnorm")
-	input := make(vector, n*wide*2)
-	h := make(vector, wide)
-	for t, id := range ids {
-		emb := s.tensors["token_embd.weight"].row(id)
-		norm(emb, ew)
-		copy(h, hidden[t*wide:(t+1)*wide])
-		norm(h, hw)
-		for i := range streams {
-			offset := (t*streams + i) * 2 * width
-			copy(input[offset:], emb)
-			copy(input[offset+width:], h[i*width:(i+1)*width])
-		}
-	}
-	res := s.mat(p+"nextn.eh_proj", input)
-	x, g := s.mix(p+"hc_attn", res)
-	if s.err != nil {
-		return 0, s.err
+	res, x, g, err := s.draftInput(hidden, ids, kvOnly)
+	if err != nil {
+		return 0, err
 	}
 	// 草稿有自己的注意力历史。补齐历史时不投影查询，也不运行专家。
 	batch := compute.AttentionBatch{Draft: true, Past: s.pos,
@@ -68,11 +53,11 @@ func (s *session) predict(hidden vector, ids []int, kvOnly bool) (int, error) {
 	if s.err != nil {
 		return 0, s.err
 	}
-	// 常用低编号 token 使用词表前缀，罕见字和高编号语言保留完整投影。
+	// 常用低编号 token 使用词表前缀，汉字可追加专用词表，其余高编号词保留完整投影。
 	if gpu, ok := s.gpu.(interface {
-		DraftToken(compute.PackedMatrix, []float32, bool) (int, float32, error)
+		DraftToken(compute.PackedMatrix, []float32, int, []int) (int, float32, error)
 	}); ok {
-		id, prob, err := gpu.DraftToken(s.matrix("output"), x, ids[0] < 32768)
+		id, prob, err := gpu.DraftToken(s.matrix("output"), x, ids[0], recent)
 		s.confidence = prob
 		if err == nil && prob < 0.20 {
 			return -1, nil
@@ -142,8 +127,13 @@ func (s *session) step(id, remaining int, history []int, streak int, r *Result) 
 	if s.MTPDepth > 0 {
 		limit = min(limit, s.MTPDepth)
 	}
-	if copied := lookupDraft(history, limit); len(copied) > 0 {
+	// 命中率低时验证多行的代价难以摊平。只在长片段复现时继续批量复制。
+	conservative := !s.legacyDraftPolicy && s.MTPDepth == 0 && r.Draft >= 4 && 3*r.Accepted < 2*r.Draft
+	if copied, matched := lookupDraft(history, limit); len(copied) > 0 {
 		// 从本次请求中找到重复片段，只需为已确认的 id 追加草稿 KV。
+		if conservative && matched < 8 {
+			copied = copied[:1]
+		}
 		if _, err := s.draft.predict(hidden, chain, true); err != nil {
 			return nil, err
 		}
@@ -157,10 +147,14 @@ func (s *session) step(id, remaining int, history []int, streak int, r *Result) 
 	gate := float32(0.90)
 	if s.MTPDepth == 0 {
 		gate = 0.95
-		limit = min(limit, 1+streak/2)
+		if conservative {
+			limit = 1
+		} else {
+			limit = min(limit, 1+streak/2)
+		}
 	}
 	for len(chain) <= limit {
-		candidate, err := s.draft.predict(hidden, chain[len(chain)-1:], false)
+		candidate, err := s.draft.predict(hidden, chain[len(chain)-1:], false, history[max(0, len(history)-4):]...)
 		if err != nil {
 			return nil, err
 		}
@@ -248,10 +242,10 @@ func (s *session) verify(chain []int, r *Result) (vector, error) {
 
 // lookupDraft 在本次请求的已确认 token 中查找最长相同后缀，同长取最近一处。
 // 至少四个词连续匹配才尝试复制，周期短于候选数时允许循环。主干仍逐词确认。
-func lookupDraft(history []int, limit int) []int {
+func lookupDraft(history []int, limit int) ([]int, int) {
 	n := len(history)
 	if n < 5 || limit <= 0 {
-		return nil
+		return nil, 0
 	}
 	longest, end := 3, 0
 	for j := n - 1; j > longest; j-- {
@@ -267,7 +261,7 @@ func lookupDraft(history []int, limit int) []int {
 		}
 	}
 	if end == 0 {
-		return nil
+		return nil, 0
 	}
 	var out []int
 	for i := 0; i < limit; i++ {
@@ -277,5 +271,50 @@ func lookupDraft(history []int, limit int) []int {
 		}
 		out = append(out, token)
 	}
-	return out
+	return out, longest
+}
+
+func (s *session) draftInput(hidden vector, ids []int, kvOnly bool) (vector, vector, vector, error) {
+	const p = "blk.40."
+	n := len(ids)
+	if gpu, ok := s.gpu.(interface {
+		UseDraftMix() bool
+		DraftMix(compute.DraftBatch, []float32, []float32, []float32) error
+	}); kvOnly && n >= 8 && ok && gpu.UseDraftMix() && s.tensors[p+"nextn.eh_proj.weight"].kind == q5k {
+		b := compute.DraftBatch{
+			EH:    s.matrix(p + "nextn.eh_proj"),
+			Down:  s.matrix(p + "hc_attn_down_inject"),
+			Up:    s.matrix(p + "hc_attn_up"),
+			ENorm: s.values(p + "nextn.enorm"), HNorm: s.values(p + "nextn.hnorm"),
+			MixNorm: s.values(p + "hc_attn_norm"),
+		}
+		embeddings := make(vector, n*width)
+		t := s.tensors["token_embd.weight"]
+		for i, id := range ids {
+			unpack(t.kind, t.data[id*t.stride:(id+1)*t.stride], embeddings[i*width:(i+1)*width])
+		}
+		out := make(vector, n*(width+streams))
+		err := gpu.DraftMix(b, hidden, embeddings, out)
+		return nil, out[:n*width], out[n*width:], err
+	}
+	ew, hw := s.values(p+"nextn.enorm"), s.values(p+"nextn.hnorm")
+	input := make(vector, n*wide*2)
+	h := make(vector, wide)
+	for t, id := range ids {
+		emb := s.tensors["token_embd.weight"].row(id)
+		norm(emb, ew)
+		copy(h, hidden[t*wide:(t+1)*wide])
+		norm(h, hw)
+		for i := range streams {
+			offset := (t*streams + i) * 2 * width
+			copy(input[offset:], emb)
+			copy(input[offset+width:], h[i*width:(i+1)*width])
+		}
+	}
+	res := s.mat(p+"nextn.eh_proj", input)
+	x, g := s.mix(p+"hc_attn", res)
+	if s.err != nil {
+		return nil, nil, nil, s.err
+	}
+	return res, x, g, nil
 }

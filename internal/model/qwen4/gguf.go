@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode"
 
 	"github.com/dyike/perch/internal/compute"
 	"github.com/dyike/perch/internal/tokenizer/qwen"
@@ -48,12 +49,13 @@ type Accelerator interface {
 }
 
 type Model struct {
-	decoder     stepDecoder
-	MTP         bool // 加载第 41 层并启用推测解码。
-	MTPDepth    int  // 一轮最多提出 1 到 3 个候选，零值按命中情况和历史匹配自动选择。
-	ReusePrefix bool // 单个活跃对话。只有输入完整包含已计算的 token 序列才命中。
-	cached      *session
-	prefix      []int
+	legacyDraftPolicy bool // 对照测试时仅按连续命中次数扩展候选。
+	decoder           stepDecoder
+	MTP               bool // 加载第 41 层并启用推测解码。
+	MTPDepth          int  // 一轮最多提出 1 到 3 个候选，零值按命中情况和历史匹配自动选择。
+	ReusePrefix       bool // 单个活跃对话。只有输入完整包含已计算的 token 序列才命中。
+	cached            *session
+	prefix            []int
 
 	DeviceDecode  bool // 短批也使用设备残差及常驻 KV。
 	tokenizer     *qwen.Qwen4Text
@@ -266,6 +268,17 @@ func (m *Model) Prepare(gpu Accelerator) error {
 			if err := gpu.PreparePacked(t.data); err != nil {
 				return fmt.Errorf("%s: %w", name, err)
 			}
+		}
+	}
+	if g, ok := gpu.(interface{ SetDraftHan([]int) error }); ok && m.MTP {
+		var ids []int
+		for id := 32768; id < len(m.tokens); id++ {
+			if strings.IndexFunc(m.Decode([]int{id}), func(r rune) bool { return unicode.Is(unicode.Han, r) }) >= 0 {
+				ids = append(ids, id)
+			}
+		}
+		if err := g.SetDraftHan(ids); err != nil {
+			return err
 		}
 	}
 	m.gpu = gpu

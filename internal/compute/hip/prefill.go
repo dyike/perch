@@ -478,10 +478,16 @@ func (p *Packed) Attention(b compute.AttentionBatch, x, out []float32) (bool, er
 	} else if err := p.denseWith(b.Query, p.x, p.y, n, 2048, 8192, &packedHalf); err != nil {
 		return false, err
 	}
-	if err := p.denseWith(b.Key, p.x, kp, n, 2048, 512, &packedHalf); err != nil {
+	projectKV := func(m compute.PackedMatrix, dst uintptr) error {
+		if b.Draft && kvOnly && n >= 8 && p.UseDraftMix() {
+			return p.draftDense(m, p.x, dst, n, 2048, 512)
+		}
+		return p.denseWith(m, p.x, dst, n, 2048, 512, &packedHalf)
+	}
+	if err := projectKV(b.Key, kp); err != nil {
 		return false, err
 	}
-	if err := p.denseWith(b.Value, p.x, vp, n, 2048, 512, &packedHalf); err != nil {
+	if err := projectKV(b.Value, vp); err != nil {
 		return false, err
 	}
 	args := [4]unsafe.Pointer{unsafe.Pointer(&query), unsafe.Pointer(&kp), unsafe.Pointer(&w), unsafe.Pointer(&angles)}

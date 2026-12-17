@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source scripts/prefill-prompts
+export PERCH_RIVER="$river" PERCH_BRIDGE="$bridge"
+export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"}
+./scripts/build-quant
+out=$(mktemp -d build/draft-XXXXXX)
+echo "Results: $out"
+PERCH_TEST_MTP=1 ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestDraftPipeline$' | tee "$out/run.log"
+{
+    echo "input_tokens,output_tokens,run,split,first_ms,decode_tok_s,total_ms,drafts,skipped,accepted,draft_ms,verify_ms"
+    sed -n 's/^DRAFT,//p' "$out/run.log"
+} >"$out/compare.csv"
+python3 - "$out/compare.csv" <<'PY'
+import csv
+import statistics
+import sys
+
+with open(sys.argv[1]) as f:
+    rows = list(csv.DictReader(f))
+print("input output split  first_ms  decode_tok_s  total_ms  draft_ms  verify_ms  accepted")
+for pair in dict.fromkeys((r["input_tokens"], r["output_tokens"]) for r in rows):
+    for split in ("true", "false"):
+        group = [r for r in rows if (r["input_tokens"], r["output_tokens"]) == pair and r["split"] == split]
+        def median(key):
+            return statistics.median(float(r[key]) for r in group)
+        print(f"{pair[0]:>5} {pair[1]:>6} {split:>5} {median('first_ms'):9.2f} {median('decode_tok_s'):13.2f} {median('total_ms'):9.2f} {median('draft_ms'):9.2f} {median('verify_ms'):10.2f} {median('accepted'):9.0f}")
+PY
