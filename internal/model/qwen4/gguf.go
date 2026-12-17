@@ -1,0 +1,211 @@
+// Package qwen4 implements a short-context benchmark for the pinned
+// Qwen4-35B-A3B UD-Q4_K_XL checkpoint. See docs/learn_17.md.
+package qwen4
+
+import (
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	mmap "github.com/edsrzf/mmap-go"
+)
+
+// 仅接受已核对过的两个 GGUF 头。形状、类型、偏移、分词表和网络结构均由头固定。
+// 摘要不覆盖权重数据，不能用于检查数据区的磁盘损坏。
+var shards = []struct {
+	size   int64
+	header int
+	digest string
+}{
+	{24719106144, 11006560, "db8a39671d084224d8d1e4228f4d8a6e7854e4ace016ca15304a86b9f7ff20be"},
+	{11520258240, 192, "32f2c96b5a92756a497112459f901baf16d8f3d27729c412b6cbd9b8dfd114ad"},
+}
+
+type tensor struct {
+	data                              []byte
+	cols, rows, experts, kind, stride int
+}
+
+// Accelerator accepts GGUF byte blocks without converting entire matrices.
+type Accelerator interface {
+	Delta(layer int, reset bool, input, output []float32) error
+	PreparePacked([]byte) error
+	Mul([]byte, int, int, int, []int, []float32, []float32) error
+}
+
+type Model struct {
+	gpu               Accelerator
+	files             []mmap.MMap
+	tensors           map[string]*tensor
+	tokens            []string
+	mult, offset, mod []uint64
+}
+
+func Open(dir string) (*Model, error) {
+	m := &Model{tensors: make(map[string]*tensor)}
+	for i, s := range shards {
+		name := fmt.Sprintf("Qwen4-35B-A3B-UD-Q4_K_XL-%05d-of-00002.gguf", i+1)
+		if err := m.mapFile(filepath.Join(dir, name), s.size, s.header, s.digest); err != nil {
+			m.Close()
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+	}
+	return m, nil
+}
+
+func (m *Model) Close() error {
+	var err error
+	for _, file := range m.files {
+		err = errors.Join(err, file.Unmap())
+	}
+	m.files = nil
+	return err
+}
+
+func (m *Model) mapFile(path string, size int64, header int, digest string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if info.Size() != size {
+		return fmt.Errorf("expected %d bytes, got %d", size, info.Size())
+	}
+	data, err := mmap.Map(f, mmap.RDONLY, 0)
+	if err != nil {
+		return err
+	}
+	m.files = append(m.files, data)
+	if fmt.Sprintf("%x", sha256.Sum256(data[:header])) != digest {
+		return errors.New("unsupported GGUF header")
+	}
+	// 从这里开始只解析固定摘要的头，避免把任意文件的偏移当成合法地址。
+	r := cursor(data[8:header])
+	nt, nk := r.u64(), r.u64()
+	for range nk {
+		name, kind := r.str(), r.u32()
+		count := 1
+		if kind == 9 {
+			kind, count = r.u32(), r.u64()
+		}
+		switch name {
+		case "qwen4exp.ple.layer_multipliers":
+			m.mult = r.ints(kind, count)
+		case "qwen4exp.ple.head_offsets":
+			m.offset = r.ints(kind, count)
+		case "qwen4exp.ple.head_vocab_sizes":
+			m.mod = r.ints(kind, count)
+		case "tokenizer.ggml.tokens":
+			m.tokens = make([]string, count)
+			for i := range m.tokens {
+				m.tokens[i] = r.str()
+			}
+		default:
+			if kind == 8 {
+				for range count {
+					r.skip(r.u64())
+				}
+			} else {
+				r.skip(count * widths[kind])
+			}
+		}
+	}
+	for range nt {
+		name, rank := r.str(), r.u32()
+		dims := [3]int{1, 1, 1}
+		for j := range rank {
+			dims[j] = r.u64()
+		}
+		kind, begin := r.u32(), header+r.u64()
+		t := &tensor{cols: dims[0], rows: dims[1], experts: dims[2], kind: kind}
+		t.stride = rowBytes(kind, t.cols)
+		end := begin + t.stride*t.rows*t.experts
+		if t.stride == 0 || end > len(data) {
+			return fmt.Errorf("unsupported tensor %s", name)
+		}
+		t.data = data[begin:end]
+		m.tensors[name] = t
+	}
+	return nil
+}
+
+var widths = [...]int{1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8}
+
+type cursor []byte
+
+func (r *cursor) skip(n int)  { *r = (*r)[n:] }
+func (r *cursor) u64() int    { v := binary.LittleEndian.Uint64(*r); r.skip(8); return int(v) }
+func (r *cursor) u32() int    { v := binary.LittleEndian.Uint32(*r); r.skip(4); return int(v) }
+func (r *cursor) str() string { n := r.u64(); s := string((*r)[:n]); r.skip(n); return s }
+func (r *cursor) ints(kind, n int) []uint64 {
+	out := make([]uint64, n)
+	for i := range out {
+		if widths[kind] == 8 {
+			out[i] = uint64(r.u64())
+		} else {
+			out[i] = uint64(r.u32())
+		}
+	}
+	return out
+}
+
+// 本基准只接受 GGUF 词表中的单个 ASCII 单词，不套用 Qwen2 的分词规则。
+func (m *Model) Prompt(word string) (int, error) {
+	for _, c := range word {
+		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z') {
+			return 0, errors.New("expected a single ASCII word")
+		}
+	}
+	for id, v := range m.tokens {
+		if v == word && word != "" {
+			return id, nil
+		}
+	}
+	return 0, fmt.Errorf("%q is not a single token", word)
+}
+
+func (m *Model) Decode(ids []int) string {
+	var out strings.Builder
+	for _, id := range ids {
+		for _, r := range m.tokens[id] {
+			switch {
+			case r >= 256 && r <= 288:
+				r -= 256
+			case r >= 289 && r <= 322:
+				r -= 289 - 127
+			case r == 323:
+				r = 173
+			}
+			if r <= 255 {
+				out.WriteByte(byte(r))
+			} else {
+				out.WriteRune(r)
+			}
+		}
+	}
+	return out.String()
+}
+
+// Prepare 只上传主干使用的稠密矩阵。专家和嵌入表按需读取。
+func (m *Model) Prepare(gpu Accelerator) error {
+	for name, t := range m.tensors {
+		if t.experts != 1 || t.kind == iq4 || strings.HasPrefix(name, "blk.40.") || strings.Contains(name, "indexer.") {
+			continue
+		}
+		if t.kind == q8 || t.kind == q6k || t.kind == bf16 || t.kind == f32 && strings.Contains(name, "ffn_gate_inp") {
+			if err := gpu.PreparePacked(t.data); err != nil {
+				return fmt.Errorf("%s: %w", name, err)
+			}
+		}
+	}
+	m.gpu = gpu
+	return nil
+}

@@ -12,6 +12,17 @@ Perch 是用 Go 学习文本推理引擎构建的项目，目前在 AMD Strix Ha
 
 模型通过 [compute.Backend 和 compute.Device](internal/compute/backend.go) 使用计算与权重准备接口。[device.Open](internal/device/open.go) 选择设备，调用方通过 `Prepare` 和 `Close` 管理只读权重和设备资源。当前可选 CPU 和 AMD HIP。计划为 Mac 和 NVIDIA 分别接入 Metal 和 CUDA，复用同一组[结果对照测试](internal/device/open_test.go)。
 
+## 在 Radeon 8060S 上对比 Qwen4-35B-A3B
+
+专用基准直接读取本地 Gufo 的两片 UD-Q4_K_XL 权重。需要 Linux amd64、ROCm LLVM、HIP 和 rocBLAS。默认访问本机 8732 端口，串行测 Gufo、Perch 和开启 4 GiB 专家缓存的 Perch。只测 Perch 可加 `-gufo=false`。
+
+```sh
+./scripts/build-quant
+./scripts/hip-go run ./cmd/qwen4bench
+```
+
+该实验支持单 token 输入。矩阵投影和循环状态更新在 AMD GPU 上运行，仍有部分算子在主机上执行。结果、限制和术语见[第 17 篇](docs/learn_17.md)。
+
 ## 用 Qwen 进行中文单轮问答
 
 在仓库根目录执行。首次下载约 995 MB，后续只校验已有文件。每次运行 `chat` 都会新建会话。分词器和对话模板见[第 16 篇](docs/learn_16.md)。
@@ -128,3 +139,4 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 14. [用手算理解 SwiGLU，跑通 Qwen 的第一个完整 Transformer 层](docs/learn_14.md)
 15. [从 24 层隐藏状态到下一个 token，核对缓存续算与完整重算](docs/learn_15.md)
 16. [从中文字节到模型回答，手算 BPE 并读懂对话模板](docs/learn_16.md)
+17. [同一份 Qwen4 权重，在 8060S 上测专家缓存和 Gufo 的差距](docs/learn_17.md)
