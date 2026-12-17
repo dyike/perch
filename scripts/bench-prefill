@@ -25,10 +25,11 @@ if (($#)); then prompts=("$@"); fi
     for i in "${!prompts[@]}"; do
         gufo=${GUFO:-false}
         for mode in ${MODES:-$modes}; do
-            batch=${BATCH:-128} mixed=false tiles=${Q8_TILES:-true}
+            batch=${BATCH:-128} mixed=false hostple=false tiles=${Q8_TILES:-true}
             case "$mode" in
               batch8) batch=8 ;;
               wide) ;;
+              hostple) mixed=true; hostple=true ;;
               mixed) mixed=true ;;
               untiled) mixed=true; tiles=false ;;
               *) echo "Unknown mode: $mode" >&2; exit 1 ;;
@@ -36,7 +37,7 @@ if (($#)); then prompts=("$@"); fi
             file="$out/$i-$mode.csv"
             "$out/qwen4bench" -dir "$PERCH_QWEN4_DIR" -prompt "${prompts[i]}" \
                 -cache-mib "${CACHE_MIB:--1}" -register-mib "${REGISTER_MIB:-0}" -resident-only -tokens "${TOKENS:-1}" \
-                -q8-tiles="$tiles" -dot-experts="${DOT_EXPERTS:-true}" -prefill-batch "$batch" -wmma="$mixed" -runs "${RUNS:-5}" -gufo="$gufo" -csv "$file" || exit $?
+                -q8-tiles="$tiles" -dot-experts="${DOT_EXPERTS:-true}" -prefill-batch "$batch" -host-ple="$hostple" -wmma="$mixed" -runs "${RUNS:-5}" -gufo="$gufo" -csv "$file" || exit $?
             gufo=false # 每个输入只请求一次 Gufo 对照组。
             if [[ ! -f $out/medians.csv ]]; then
                 { printf 'case,mode,'; head -1 "$file"; } > "$out/medians.csv"
@@ -65,9 +66,11 @@ fi
 profile=
 if [[ ${PROFILE_DOT:-false} == true ]]; then profile=dot; fi
 if [[ ${PROFILE_TILES:-false} == true ]]; then profile=tiles; fi
+if [[ ${PROFILE_MOE:-false} == true ]]; then profile=projections; fi
 if [[ -n $profile ]]; then
     for i in "${!prompts[@]}"; do
         PERCH_PROFILE_EXPERTS="$profile" ./scripts/profile-stages "${prompts[i]}" | tee "$out/$i-profile.log"
     done
     sed -n 's/^STAGE,//p' "$out/"*-profile.log | awk 'NR==1 || !/^path,/' >"$out/stages.csv"
+    if [[ $profile == projections ]]; then sed -n 's/^MOE,//p' "$out/"*-profile.log | awk 'NR==1 || !/^positions,/' >"$out/projections.csv"; fi
 fi

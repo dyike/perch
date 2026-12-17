@@ -13,3 +13,4 @@ printf 'Results: %s\n' "$out"
  ./scripts/hip-go test -count=1 -v -run '^TestProfileStages$' ./internal/model/qwen4
 } | tee "$out/run.log"
 sed -n 's/^STAGE,//p' "$out/run.log" > "$out/stages.csv"
+if grep -q "^MOE," "$out/run.log"; then sed -n "s/^MOE,//p" "$out/run.log" > "$out/projections.csv"; fi

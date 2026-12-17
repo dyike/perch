@@ -89,13 +89,18 @@ func TestProfileStages(t *testing.T) {
 	paths := []string{"uncached", "uncached-mapped", "cached", "cached-mapped", "cached-step"}
 	mode := os.Getenv("PERCH_PROFILE_EXPERTS")
 	switch mode {
-	case "dot", "tiles":
+	case "dot", "tiles", "projections":
 		paths = []string{"float", "dot"}
+		if mode == "projections" {
+			paths = []string{"dot"}
+			p.DotExperts = true
+			fmt.Println("MOE,positions,run,gate_ms,up_ms,activation_ms,down_ms,shared_mix_ms,distinct_experts,slots,gate_groups,down_groups")
+		}
 		if mode == "tiles" {
 			paths = []string{"untiled", "tiled"}
 			p.DotExperts = true
 		}
-		if mode == "dot" && os.Getenv("Q8_TILES") != "false" {
+		if mode != "tiles" && os.Getenv("Q8_TILES") != "false" {
 			if _, err := p.PrepareTiles(m.DenseQ8()); err != nil {
 				t.Fatal(err)
 			}
@@ -116,7 +121,7 @@ func TestProfileStages(t *testing.T) {
 		paths = []string{"cached", "cached-split-router", "registered", "registered-split-router"}
 	case "":
 	default:
-		t.Fatal("PERCH_PROFILE_EXPERTS must be tiles, dot, parallel or router")
+		t.Fatal("PERCH_PROFILE_EXPERTS must be projections, tiles, dot, parallel or router")
 	}
 	for _, path := range paths {
 		if path == "tiled" {
@@ -157,6 +162,9 @@ func TestProfileStages(t *testing.T) {
 		}
 		t.Logf("%s input=%d output IDs=%v", path, len(ids), ref)
 		for run := 1; run <= 3; run++ {
+			if mode == "projections" {
+				p.Projections = &hip.ProjectionTiming{}
+			}
 			probe := &phaseProbe{profileGPU: newCounters(p), device: p}
 			m.gpu = probe
 			bytes, hits, requests := p.Uploaded, p.Hits, p.Requests
@@ -170,6 +178,11 @@ func TestProfileStages(t *testing.T) {
 			fmt.Println("STAGE," + probe.first.row(path, "prefill", run, len(ids), r.Prefill, probe.pre, probe.bytes-bytes, probe.hits-hits, probe.requests-requests))
 			if n > 1 {
 				fmt.Println("STAGE," + probe.row(path, "decode", run, n-1, r.Decode, *p.Timing, p.Uploaded-probe.bytes, p.Hits-probe.hits, p.Requests-probe.requests))
+			}
+			if t := p.Projections; t != nil {
+				ms := func(d time.Duration) float64 { return float64(d) / 1e6 }
+				fmt.Printf("MOE,%d,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%d,%d\n", len(ids), run, ms(t.Gate), ms(t.Up), ms(t.Activation), ms(t.Down), ms(t.Shared), t.Distinct, t.Slots, t.Groups, t.DownGroups)
+				p.Projections = nil
 			}
 			p.Timing = nil
 		}

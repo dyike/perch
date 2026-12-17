@@ -86,7 +86,7 @@ entry:
   %r = call i32 @llvm.amdgcn.workgroup.id.x()
   %tile = call i32 @llvm.amdgcn.workgroup.id.y()
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
-  %desc = getelementptr <2 x i64>, ptr addrspace(1) %table, i32 %tile
+  %desc = getelementptr <4 x i64>, ptr addrspace(1) %table, i32 %tile
   %w = load ptr addrspace(1), ptr addrspace(1) %desc
   %offset = mul i32 %r, %stride
   %base = getelementptr i8, ptr addrspace(1) %w, i32 %offset
@@ -104,6 +104,20 @@ entry:
   %u3 = extractelement <4 x i16> %slots, i32 3
   %t3 = zext i16 %u3 to i32
   %k3 = call i32 @llvm.umin.i32(i32 %t3, i32 %t0)
+  %pp2 = getelementptr i64, ptr addrspace(1) %desc, i32 2
+  %extra = load <4 x i16>, ptr addrspace(1) %pp2
+  %u4 = extractelement <4 x i16> %extra, i32 0
+  %t4 = zext i16 %u4 to i32
+  %k4 = call i32 @llvm.umin.i32(i32 %t4, i32 %t0)
+  %u5 = extractelement <4 x i16> %extra, i32 1
+  %t5 = zext i16 %u5 to i32
+  %k5 = call i32 @llvm.umin.i32(i32 %t5, i32 %t0)
+  %u6 = extractelement <4 x i16> %extra, i32 2
+  %t6 = zext i16 %u6 to i32
+  %k6 = call i32 @llvm.umin.i32(i32 %t6, i32 %t0)
+  %u7 = extractelement <4 x i16> %extra, i32 3
+  %t7 = zext i16 %u7 to i32
+  %k7 = call i32 @llvm.umin.i32(i32 %t7, i32 %t0)
   %slot0 = lshr i32 %k0, %shift
   %o0 = mul i32 %slot0, %cols
   %slot1 = lshr i32 %k1, %shift
@@ -113,6 +127,14 @@ entry:
   %slot3 = lshr i32 %k3, %shift
   %o3 = mul i32 %slot3, %cols
 
+  %slot4 = lshr i32 %k4, %shift
+  %o4 = mul i32 %slot4, %cols
+  %slot5 = lshr i32 %k5, %shift
+  %o5 = mul i32 %slot5, %cols
+  %slot6 = lshr i32 %k6, %shift
+  %o6 = mul i32 %slot6, %cols
+  %slot7 = lshr i32 %k7, %shift
+  %o7 = mul i32 %slot7, %cols
   %g0 = lshr i32 %lane, 1
   %g = and i32 %g0, 7
   %half = and i32 %lane, 1
@@ -133,6 +155,10 @@ loop:
   %acc1 = phi float [0.0,%entry],[%sum1,%compute]
   %acc2 = phi float [0.0,%entry],[%sum2,%compute]
   %acc3 = phi float [0.0,%entry],[%sum3,%compute]
+  %acc4 = phi float [0.0,%entry],[%sum4,%compute]
+  %acc5 = phi float [0.0,%entry],[%sum5,%compute]
+  %acc6 = phi float [0.0,%entry],[%sum6,%compute]
+  %acc7 = phi float [0.0,%entry],[%sum7,%compute]
   %off = mul i32 %i, %step
   %p = getelementptr i8, ptr addrspace(1) %start, i32 %off
   br i1 %six, label %q6, label %q45
@@ -242,6 +268,18 @@ compute:
   %off3 = lshr i32 %o3, 4
   %idx3x = add i32 %off3, %col
   %sum3 = call float @intdot(ptr addrspace(1) %x, ptr addrspace(1) %stats, i32 %idx3x, <4 x i32> %codes, float %factor, float %adj, float %acc3)
+  %off4 = lshr i32 %o4, 4
+  %idx4x = add i32 %off4, %col
+  %sum4 = call float @intdot(ptr addrspace(1) %x, ptr addrspace(1) %stats, i32 %idx4x, <4 x i32> %codes, float %factor, float %adj, float %acc4)
+  %off5 = lshr i32 %o5, 4
+  %idx5x = add i32 %off5, %col
+  %sum5 = call float @intdot(ptr addrspace(1) %x, ptr addrspace(1) %stats, i32 %idx5x, <4 x i32> %codes, float %factor, float %adj, float %acc5)
+  %off6 = lshr i32 %o6, 4
+  %idx6x = add i32 %off6, %col
+  %sum6 = call float @intdot(ptr addrspace(1) %x, ptr addrspace(1) %stats, i32 %idx6x, <4 x i32> %codes, float %factor, float %adj, float %acc6)
+  %off7 = lshr i32 %o7, 4
+  %idx7x = add i32 %off7, %col
+  %sum7 = call float @intdot(ptr addrspace(1) %x, ptr addrspace(1) %stats, i32 %idx7x, <4 x i32> %codes, float %factor, float %adj, float %acc7)
   %next = add i32 %i, 1
   %more = icmp ult i32 %next, %loops
   br i1 %more, label %loop, label %finish, !llvm.loop !40
@@ -261,6 +299,13 @@ save2:
   br i1 %stop2, label %done, label %save3
 save3:
   call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %t3, i32 %n, i32 %lane, float %sum3)
+  %stop3 = icmp eq i32 %width, 4
+  br i1 %stop3, label %done, label %save4
+save4:
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %t4, i32 %n, i32 %lane, float %sum4)
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %t5, i32 %n, i32 %lane, float %sum5)
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %t6, i32 %n, i32 %lane, float %sum6)
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %t7, i32 %n, i32 %lane, float %sum7)
   br label %done
 done:
   ret void
@@ -270,7 +315,7 @@ done:
 
 define internal void @dot_width(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %shift, i32 %n, ptr addrspace(1) %stats, i32 %kind) alwaysinline {
   %tile = call i32 @llvm.amdgcn.workgroup.id.y()
-  %desc = getelementptr <2 x i64>, ptr addrspace(1) %table, i32 %tile
+  %desc = getelementptr <4 x i64>, ptr addrspace(1) %table, i32 %tile
   %p = getelementptr i16, ptr addrspace(1) %desc, i32 5
   %s = load i16, ptr addrspace(1) %p
   %one = icmp eq i16 %s, -1
@@ -287,7 +332,17 @@ pair:
   call void @route_dot(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %shift, i32 %n, ptr addrspace(1) %stats, i32 %kind, i32 2)
   ret void
 multi:
+  %pp = getelementptr i64, ptr addrspace(1) %desc, i32 2
+  %s4 = load i16, ptr addrspace(1) %pp
+  %short = icmp eq i16 %s4, -1
+  %gateup = icmp eq i32 %cols, 2048
+  %four = or i1 %short, %gateup
+  br i1 %four, label %small, label %wide
+small:
   call void @route_dot(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %shift, i32 %n, ptr addrspace(1) %stats, i32 %kind, i32 4)
+  ret void
+wide:
+  call void @route_dot(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %shift, i32 %n, ptr addrspace(1) %stats, i32 %kind, i32 8)
   ret void
 }
 

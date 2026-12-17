@@ -8,6 +8,6 @@ fi
 export LD_LIBRARY_PATH="$root/lib:$root/lib/llvm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 mkdir -p build
 llvm="$root/lib/llvm/bin"
-cat internal/compute/hip/kernels/{quant,residual,wmma,attention,dot}.ll >build/packed.ll
+cat internal/compute/hip/kernels/{quant,residual,wmma,attention,dot,ple}.ll >build/packed.ll
 "$llvm/clang" -target amdgcn-amd-amdhsa -mcpu=gfx1151 -Wno-override-module -nogpulib -x ir -O3 -c build/packed.ll -o build/quant.o
 "$llvm/ld.lld" -shared build/quant.o -o build/quant.hsaco

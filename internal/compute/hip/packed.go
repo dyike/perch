@@ -14,6 +14,20 @@ import (
 	"github.com/dyike/perch/internal/compute"
 )
 
+// ProjectionTiming 强制在每个投影后同步，只在拆分耗时时启用。
+type ProjectionTiming struct {
+	Gate, Up, Activation, Down, Shared  time.Duration
+	Groups, DownGroups, Slots, Distinct int
+}
+
+func (p *Packed) markProjection(d *time.Duration, start time.Time) error {
+	if err := p.check("profile projection", p.mapped.sync(p.stream)); err != nil {
+		return err
+	}
+	*d += time.Since(start)
+	return nil
+}
+
 // TransferTiming 只统计主机调用耗时。同步等待可能包含队列中已有的 GPU 工作。
 type TransferTiming struct {
 	ExpertCopy, Wait time.Duration
@@ -26,10 +40,13 @@ type Packed struct {
 	registered               registeredExperts
 	ParallelCopies           bool            // 在映射区并行搬运未命中专家。
 	Timing                   *TransferTiming // 仅在分项测量时设置。
-	WMMA                     bool            // 仅预填充，使用半精度操作数和单精度累加。
-	DotExperts               bool            // 将路由专家输入按 16 个数一组量化，用整数点积。
+	Projections              *ProjectionTiming
+	WMMA                     bool // 仅预填充，使用半精度操作数和单精度累加。
+	DotExperts               bool // 将路由专家输入按 16 个数一组量化，用整数点积。
 	packX8                   uintptr
 	dotDown                  uintptr
+	pleGate, pleConv         uintptr
+	HostPLE                  bool // 对照实验保留原有的主机门控与卷积。
 	dotRoute                 [15]uintptr
 	rotateHeads              uintptr
 	packHalf, packQ8         uintptr
@@ -103,6 +120,7 @@ func OpenPacked(path string) (*Packed, error) {
 		return nil, err
 	}
 	for name, fn := range map[string]*uintptr{
+		"ple_gate": &p.pleGate, "ple_conv": &p.pleConv,
 		"pack_x8": &p.packX8, "dot_13_down": &p.dotDown, "dot_12": &p.dotRoute[12], "dot_13": &p.dotRoute[13], "dot_14": &p.dotRoute[14],
 		"route_12": &p.routed[12], "route_13": &p.routed[13], "route_14": &p.routed[14],
 		"rotate_heads": &p.rotateHeads, "causal_heads": &p.causalHeads, "wmma_tile1": &p.tileMM[0], "wmma_tile2": &p.tileMM[1],
@@ -440,11 +458,43 @@ func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []flo
 		if up+uintptr(4*n) > p.y+4*workspace {
 			return errors.New("expert workspace too small")
 		}
+		measure := p.Projections != nil && len(ids) > 0
+		var start time.Time
+		if measure {
+			var counts [256]int
+			for _, id := range ids {
+				if id < 0 || id >= len(counts) {
+					return errors.New("invalid expert")
+				}
+				counts[id]++
+			}
+			for _, c := range counts {
+				if c > 0 {
+					p.Projections.Distinct++
+					p.Projections.Groups += (c + 3) / 4
+					p.Projections.DownGroups += c/8 + (c%8+3)/4
+				}
+			}
+			p.Projections.Slots += len(ids)
+			start = time.Now()
+		}
 		if err := proj(f.Gate, p.x, gate, len(x), n); err != nil {
 			return err
 		}
+		if measure {
+			if err := p.markProjection(&p.Projections.Gate, start); err != nil {
+				return err
+			}
+			start = time.Now()
+		}
 		if err := proj(f.Up, p.x, up, len(x), n); err != nil {
 			return err
+		}
+		if measure {
+			if err := p.markProjection(&p.Projections.Up, start); err != nil {
+				return err
+			}
+			start = time.Now()
 		}
 		args := [2]unsafe.Pointer{unsafe.Pointer(&gate), unsafe.Pointer(&up)}
 		status := p.launch(p.swiglu, uint32(n/32), 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
@@ -452,10 +502,26 @@ func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []flo
 		if err := p.check("swiglu", status); err != nil {
 			return err
 		}
-		return proj(f.Down, gate, out, n, width*batch)
+		if measure {
+			if err := p.markProjection(&p.Projections.Activation, start); err != nil {
+				return err
+			}
+			start = time.Now()
+		}
+		if err := proj(f.Down, gate, out, n, width*batch); err != nil {
+			return err
+		}
+		if measure {
+			return p.markProjection(&p.Projections.Down, start)
+		}
+		return nil
 	}
 	if err := ffn(w.Routed, ids, parts); err != nil {
 		return err
+	}
+	var sharedStart time.Time
+	if p.Projections != nil {
+		sharedStart = time.Now()
 	}
 	if err := ffn(w.Shared, nil, shared); err != nil {
 		return err
@@ -468,6 +534,11 @@ func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []flo
 	runtime.KeepAlive(args)
 	if err := p.check("mix_experts", status); err != nil {
 		return err
+	}
+	if p.Projections != nil {
+		if err := p.markProjection(&p.Projections.Shared, sharedStart); err != nil {
+			return err
+		}
 	}
 	if w.Next != nil {
 		w.Next.Source = compute.ExpertDelta
@@ -512,7 +583,9 @@ func (p *Packed) MixStreams(down, up, router compute.PackedMatrix, x, out []floa
 			return err
 		}
 		rows := uint32(down.Rows)
-		act := [3]unsafe.Pointer{unsafe.Pointer(&z), unsafe.Pointer(&p.y), unsafe.Pointer(&rows)}
+		// 先排所有位置的主向量，再排所有系数，Go 侧只需切片。
+		inject := p.y + uintptr(4*tokens*width)
+		act := [3]unsafe.Pointer{unsafe.Pointer(&z), unsafe.Pointer(&inject), unsafe.Pointer(&rows)}
 		status := p.launch(p.activateHC, bottleneck/32, uint32(tokens), 1, 32, 1, 1, 0, p.stream, &act[0], 0)
 		runtime.KeepAlive(act)
 		if err := p.check("hc_activate", status); err != nil {
@@ -527,9 +600,9 @@ func (p *Packed) MixStreams(down, up, router compute.PackedMatrix, x, out []floa
 		if err := p.check("hc_mix", status); err != nil {
 			return err
 		}
-		// 降维结果已用完。每个位置的 2048 个特征后还有 4 个系数，路由时跨过它们。
+		// 路由分数复用已消费的降维区域。
 		if routeAddr != 0 {
-			return p.dense(router, p.y, z, tokens, width+4, 256)
+			return p.dense(router, p.y, z, tokens, width, 256)
 		}
 		return nil
 	}); err != nil {

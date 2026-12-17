@@ -163,6 +163,7 @@ func bench() (resultErr error) {
 	only := flag.Bool("resident-only", false, "measure only the final requested expert cache configuration")
 	tiles := flag.Bool("q8-tiles", true, "prepare tiled Q8 matrices for mixed prefill")
 	dot := flag.Bool("dot-experts", true, "use int8 activation dot products for wide mixed prefill")
+	hostPLE := flag.Bool("host-ple", false, "use the original host PLE gate and convolution")
 	wmma := flag.Bool("wmma", true, "use mixed precision for wide Q8 prefill (may change token IDs)")
 	batch := flag.Int("prefill-batch", 0, "prefill positions per pass, 0 uses maximum")
 	router := flag.Bool("compare-router", false, "also measure a separate expert routing projection")
@@ -221,6 +222,7 @@ func bench() (resultErr error) {
 	}
 	defer func() { resultErr = errors.Join(resultErr, p.Close()) }()
 	p.WMMA = *wmma
+	p.HostPLE = *hostPLE
 	p.DotExperts = *dot && *wmma
 	fmt.Printf("dot_experts=%t\n", p.DotExperts)
 	if err := m.Prepare(p); err != nil {

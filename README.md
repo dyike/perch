@@ -171,3 +171,4 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 29. [单独运行 Perch，验证全部 40 层专家预载](docs/learn_29.md)
 30. [用整数点积计算专家投影，测量剩下的差距](docs/learn_30.md)
 31. [按 16 行重排 Q8 权重，复用预填充输入](docs/learn_31.md)
+32. [把 PLE 门控和卷积移到 GPU，按专家复用 Down 权重](docs/learn_32.md)

@@ -123,19 +123,7 @@ func (s *session) mixRoute(name string, res vector, router compute.PackedMatrix,
 			s.err = s.gpu.MixStreams(s.matrix(down), s.matrix(name+"_up"), router, x, out, state)
 		}
 		cut := len(out) - n*router.Rows
-		scores := out[cut:]
-		out = out[:cut]
-		if n == 1 {
-			return out[:width], out[width:], scores
-		}
-		inject := make(vector, n*streams)
-		// 每行的四个写回系数移出后，原地压紧主向量。
-		for t := range n {
-			row := out[t*(width+streams):]
-			copy(inject[t*streams:], row[width:width+streams])
-			copy(out[t*width:], row[:width])
-		}
-		return out[:n*width], inject, scores
+		return out[:n*width], out[n*width : cut], out[cut:]
 	}
 	z := s.mat(down, x)
 	for i := range 256 {
@@ -176,6 +164,21 @@ func (s *session) ple(ids []int, res vector) {
 		s.prev = [2]uint64{uint64(id), s.prev[0]}
 		if id == eos {
 			s.prev[1] = eos
+		}
+	}
+	if len(ids) > 8 && s.err == nil {
+		if s.pleHistory == nil {
+			s.pleHistory = make(vector, 9*wide)
+		}
+		w := compute.PLEBatch{
+			Key: s.matrix(prefix + "key"), Value: s.matrix(prefix + "value"),
+			KeyNorm: s.values(prefix + "norm_key"), QueryNorm: s.values(prefix + "norm_query"),
+			ConvNorm: s.values(prefix + "norm_conv"), Conv: s.values(prefix + "conv1d"),
+		}
+		used, err := s.gpu.PLE(w, x, res, s.pleHistory)
+		if err != nil || used {
+			s.err = err
+			return
 		}
 	}
 	key := grouped(s.mat(prefix+"key", x), s.values(prefix+"norm_key"))

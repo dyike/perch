@@ -90,24 +90,31 @@ func TestRouteTiles(t *testing.T) {
 		ptrs = append(ptrs, uintptr(e+1))
 	}
 	table := make([]uintptr, 2*len(ids))
-	count := routeTiles(ids, ptrs, table)
-	seen := make([]bool, len(ids))
-	for i := range count {
-		last := len(ids)
-		for j := range 4 {
-			slot := int(uint16(table[i*2+1] >> (16 * j)))
-			if slot == 65535 {
-				break
-			}
-			if slot >= last || seen[slot] || ptrs[slot] != table[2*i] {
-				t.Fatalf("bad tile=%d slot=%d", i, slot)
-			}
-			seen[slot] = true
-			last = slot
+	for _, mode := range [][2]bool{{false, false}, {true, false}, {true, true}} {
+		count, words := routeTiles(ids, ptrs, table, mode[0], mode[1])
+		stride := words / count
+		limit := 4
+		if mode[1] {
+			limit = 8
 		}
-	}
-	if slices.Contains(seen, false) {
-		t.Fatal("missing route")
+		seen := make([]bool, len(ids))
+		for i := range count {
+			last := len(ids)
+			for j := range limit {
+				slot := int(uint16(table[i*stride+1+j/4] >> (16 * (j % 4))))
+				if slot == 65535 {
+					break
+				}
+				if slot >= last || seen[slot] || ptrs[slot] != table[stride*i] {
+					t.Fatalf("bad tile=%d slot=%d", i, slot)
+				}
+				seen[slot] = true
+				last = slot
+			}
+		}
+		if slices.Contains(seen, false) {
+			t.Fatal("missing route")
+		}
 	}
 }
 

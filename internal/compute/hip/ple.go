@@ -1,0 +1,71 @@
+//go:build hip && linux && amd64
+
+package hip
+
+import (
+	"errors"
+	"runtime"
+	"unsafe"
+
+	"github.com/dyike/perch/internal/compute"
+)
+
+// PLE 将四路残差的门控、归一化和因果卷积放在同一条 GPU 队列。
+func (p *Packed) PLE(w compute.PLEBatch, x, res, history []float32) (bool, error) {
+	const width, wide = 2048, 8192
+	n := len(x) / width
+	if !p.WMMA || p.HostPLE || n <= 8 {
+		return false, nil
+	}
+	if p.mod == 0 || n > maxTokens || len(x) != n*width || len(res) != n*wide || len(history) != 9*wide ||
+		w.Key.Cols != width || w.Value.Cols != width || w.Key.Rows != wide || w.Value.Rows != width ||
+		len(w.KeyNorm) != wide || len(w.QueryNorm) != wide || len(w.ConvNorm) != wide || len(w.Conv) != 4*wide {
+		return false, errors.New("invalid PLE shape")
+	}
+	weights := p.x + uintptr(4*len(x))
+	residual := p.x + 2*workspace
+	keys := p.y
+	values := keys + uintptr(4*len(res))
+	// 九行历史与本批归一化结果相邻，卷积只读这段连续内存。
+	past := values + uintptr(4*len(x))
+	norm := past + uintptr(4*len(history))
+	if err := p.writeInput(p.x, x); err != nil {
+		return false, err
+	}
+	for i, v := range [][]float32{w.KeyNorm, w.QueryNorm, w.ConvNorm, w.Conv} {
+		if err := p.writeInput(weights+uintptr(i*4*wide), v); err != nil {
+			return false, err
+		}
+	}
+	if err := p.writeInput(residual, res); err != nil {
+		return false, err
+	}
+	if err := p.writeInput(past, history); err != nil {
+		return false, err
+	}
+	if err := p.dense(w.Key, p.x, keys, n, width, wide); err != nil {
+		return false, err
+	}
+	if err := p.dense(w.Value, p.x, values, n, width, width); err != nil {
+		return false, err
+	}
+	launch := func(fn uintptr, groups int, values ...uintptr) error {
+		var args [5]unsafe.Pointer
+		for i := range values {
+			args[i] = unsafe.Pointer(&values[i])
+		}
+		status := p.launch(fn, uint32(groups), 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+		runtime.KeepAlive(args)
+		return p.check("PLE", status)
+	}
+	if err := launch(p.pleGate, n*4, keys, values, residual, weights, norm); err != nil {
+		return false, err
+	}
+	if err := launch(p.pleConv, len(res)/32, past, weights+3*4*wide, keys, residual); err != nil {
+		return false, err
+	}
+	if err := p.readOutput(past+uintptr(4*len(res)), history); err != nil {
+		return false, err
+	}
+	return true, p.readOutput(residual, res)
+}

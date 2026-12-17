@@ -34,6 +34,7 @@ type tensor struct {
 
 // Accelerator accepts GGUF byte blocks without converting entire matrices.
 type Accelerator interface {
+	PLE(w compute.PLEBatch, x, res, history []float32) (bool, error)
 	Attention(b compute.AttentionBatch, x, out []float32) (bool, error)
 	Dense(compute.PackedMatrix, []float32, []float32) error
 	Greedy(compute.PackedMatrix, []float32) (int, error)

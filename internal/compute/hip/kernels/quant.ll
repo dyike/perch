@@ -430,9 +430,8 @@ define amdgpu_kernel void @hc_activate(ptr addrspace(1) %input, ptr addrspace(1)
 inject:
   %src = getelementptr float, ptr addrspace(1) %z, i32 %h
   %coeff = load float, ptr addrspace(1) %src
-  %off = mul i32 %t, 2052
-  %idx = add i32 %off, %i
-  %pos = add i32 %idx, 2048
+  %off = mul i32 %t, 4
+  %pos = add i32 %off, %i
   %dst = getelementptr float, ptr addrspace(1) %outbuf, i32 %pos
   store float %coeff, ptr addrspace(1) %dst
   br label %done
@@ -445,7 +444,7 @@ define amdgpu_kernel void @hc_mix(ptr addrspace(1) %inputs, ptr addrspace(1) %ga
 entry:
   %t = call i32 @llvm.amdgcn.workgroup.id.y()
   %start = mul i32 %t, 8192
-  %end = mul i32 %t, 2052
+  %end = mul i32 %t, 2048
   %x = getelementptr float, ptr addrspace(1) %inputs, i32 %start
   %gate = getelementptr float, ptr addrspace(1) %gates, i32 %start
   %out = getelementptr float, ptr addrspace(1) %outputs, i32 %end

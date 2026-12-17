@@ -90,36 +90,57 @@ func (p *Packed) dense(m compute.PackedMatrix, x, y uintptr, n, pitch, rows int)
 	return p.check("packed GEMM", status)
 }
 
-// 按专家把路由槽串成逆序链表，单个描述符最多共用 4 次权重读取。
+// 按专家把路由槽串成逆序链表，Down 满 8 个槽时共享一次权重读取。
 // 每个结果写回原槽，最后的加权求和仍按选中专家的顺序执行。
-func routeTiles(ids []int, ptrs, table []uintptr) int {
-	var heads [256]uint16
+func routeTiles(ids []int, ptrs, table []uintptr, dot, down bool) (int, int) {
+	var heads, counts [256]uint16
 	var prev [8 * maxTokens]uint16
 	for slot, e := range ids {
 		prev[slot] = heads[e]
 		heads[e] = uint16(slot + 1)
+		counts[e]++
 	}
-	n := 0
-	for _, head := range heads {
+	// 通用描述符占两个字，整数点积使用四个字，最后一字用于对齐。
+	// 1024 个槽分给最多 256 个专家，至多 (1024+3*256)/4=448 组。
+	stride := 2
+	if dot {
+		stride = 4
+	}
+	words := 0
+	for e, head := range heads {
 		for head != 0 {
-			table[2*n] = ptrs[head-1]
-			slots := ^uintptr(0)
-			for i := 0; i < 4 && head != 0; i++ {
-				slot := head - 1
-				slots = (slots &^ (uintptr(0xffff) << (16 * i))) | uintptr(slot)<<(16*i)
-				head = prev[slot]
+			tile := table[words : words+stride]
+			tile[0] = ptrs[head-1]
+			tile[1] = ^uintptr(0)
+			limit := 4
+			if dot {
+				tile[2] = ^uintptr(0)
+				if down && counts[e] >= 8 {
+					limit = 8
+				}
 			}
-			table[2*n+1] = slots
-			n++
+			for i := 0; i < limit && head != 0; i++ {
+				slot := head - 1
+				shift := 16 * (i % 4)
+				tile[1+i/4] &^= uintptr(0xffff) << shift
+				tile[1+i/4] |= uintptr(slot) << shift
+				head = prev[slot]
+				counts[e]--
+			}
+			words += stride
 		}
 	}
-	return n
+	return words / stride, words
 }
 
 func (p *Packed) groupedProject(m compute.PackedMatrix, ids []int, ptrs []uintptr, x, y uintptr, stride int, shared bool, reuse *bool) error {
+	// 与 dot.ll 的固定列数和输入索引一一对应。其他形状沿用通用路径。
+	gateUp := shared && m.Cols == 2048 && (m.Kind == 12 || m.Kind == 13)
+	down := !shared && m.Cols == 512 && (m.Kind == 13 || m.Kind == 14)
+	useDot := p.DotExperts && (gateUp || down)
 	var tiles [maxTokens * 8 * 2]uintptr
-	count := routeTiles(ids, ptrs, tiles[:])
-	addr, err := p.expertTable(tiles[:count*2])
+	count, words := routeTiles(ids, ptrs, tiles[:], useDot, down)
+	addr, err := p.expertTable(tiles[:words])
 	if err != nil {
 		return err
 	}
@@ -129,10 +150,7 @@ func (p *Packed) groupedProject(m compute.PackedMatrix, ids []int, ptrs []uintpt
 	}
 	fn := p.routed[m.Kind]
 	var stats uintptr
-	// 与 dot.ll 的固定列数和输入索引一一对应。其他形状沿用通用路径。
-	gateUp := shared && m.Cols == 2048 && (m.Kind == 12 || m.Kind == 13)
-	down := !shared && m.Cols == 512 && (m.Kind == 13 || m.Kind == 14)
-	if p.DotExperts && (gateUp || down) {
+	if useDot {
 		// 两个连续的独立区域分别存 int8 向量、每 16 个数的缩放系数与整数和。
 		packed := p.history + 30*historyBytes
 		stats = packed + workspace

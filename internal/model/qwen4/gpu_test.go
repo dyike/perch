@@ -549,7 +549,7 @@ func TestExpertDot(t *testing.T) {
 	}
 	ids := make([]int, 17*8)
 	for i := range ids {
-		ids[i] = i % 33
+		ids[i] = i % 13
 	}
 	ids[0] = 255
 	for _, name := range []string{"blk.0.ffn_gate_exps", "blk.0.ffn_down_exps", "blk.30.ffn_down_exps"} {
@@ -652,6 +652,63 @@ func TestAttentionWithPast(t *testing.T) {
 		}
 		if !slices.Equal(keys, b.k) || !slices.Equal(values, b.v) || !slices.Equal(want, got) {
 			t.Fatalf("mapped=%t attention or history mismatch", mapped)
+		}
+	}
+}
+
+func TestPLEHistory(t *testing.T) {
+	dir := os.Getenv("PERCH_QWEN4_DIR")
+	if dir == "" {
+		t.Skip("set PERCH_QWEN4_DIR for real checkpoint tests")
+	}
+	m, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	p, err := hip.OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	p.WMMA = true
+	if err := m.Prepare(p); err != nil {
+		t.Fatal(err)
+	}
+	for _, mapped := range []bool{false, true} {
+		if err := p.SetMapped(mapped); err != nil {
+			t.Fatal(err)
+		}
+		ref, fast := m.newSession(), m.newSession()
+		for _, n := range []int{17, 128} {
+			ids := make([]int, n)
+			for i := range ids {
+				ids[i] = 100 + i
+			}
+			x := make(vector, n*wide)
+			for i := range x {
+				x[i] = float32(i%113-56) / 128
+			}
+			y := slices.Clone(x)
+			p.HostPLE = true
+			ref.ple(ids, x)
+			p.HostPLE = false
+			fast.ple(ids, y)
+			if ref.err != nil || fast.err != nil {
+				t.Fatalf("reference=%v gpu=%v", ref.err, fast.err)
+			}
+			check := func(name string, a, b vector) {
+				var worst float64
+				for i, v := range a {
+					worst = max(worst, math.Abs(float64(v-b[i])))
+				}
+				t.Logf("mapped=%t n=%d %s max abs=%g", mapped, n, name, worst)
+				if !(worst < 1e-5) {
+					t.Fail()
+				}
+			}
+			check("residual", x, y)
+			check("history", ref.pleHistory, fast.pleHistory)
 		}
 	}
 }

@@ -47,3 +47,9 @@ const (
 	RecurrentDelta
 	ExpertDelta
 )
+
+// PLEBatch 是首层按 token 引入额外信息时使用的投影、归一化和卷积权重。
+type PLEBatch struct {
+	Key, Value                         PackedMatrix
+	KeyNorm, QueryNorm, ConvNorm, Conv []float32
+}
