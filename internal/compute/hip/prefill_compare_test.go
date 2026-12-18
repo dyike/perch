@@ -128,6 +128,10 @@ func TestPrefillComparison(t *testing.T) {
 		} else {
 			m.PrefillBatch = 1024
 		}
+		if os.Getenv("PERCH_COMPARE_QKV") == "1" {
+			compareQKV(t, p, m, base)
+			return
+		}
 		if os.Getenv("PERCH_VERIFY_COMPARE") == "1" {
 			compareVerifyAttention(t, p, m, base)
 			return
@@ -318,6 +322,44 @@ func compareVerifyAttention(t *testing.T, p *Packed, m *qwen4.Model, base []int)
 				}
 				if run != 0 {
 					fmt.Printf("VERIFY,%d,%d,%d,%.3f,%.3f,%.3f,%.3f,%d,%d,%d\n", n, path, run, r.Prefill.Seconds()*1000, r.VerifyTime.Seconds()*1000, r.Decode.Seconds()*1000, float64(count-1)/r.Decode.Seconds(), r.Accepted, r.Draft-r.Skipped, r.VerifyBatches)
+				}
+			}
+		}
+	}
+}
+
+// 保持模型常驻，仅切换大矩阵的预填充内核。每组先预热两个路径。
+func compareQKV(t *testing.T, p *Packed, m *qwen4.Model, base []int) {
+	wide := p.wideQKV
+	if wide == 0 || p.group4 == 0 || !p.GufoPrefill || p.tiles.pool == 0 {
+		t.Fatal("rebuild QKV kernels and enable Gufo prefill")
+	}
+	ids := slices.Repeat(base, 64)
+	for _, n := range []int{512, 1024, 4096, 8192, 16376} {
+		count := 1
+		if n == 16376 {
+			count = 8
+		}
+		var ref []int
+		for run := 0; run <= 3; run++ {
+			for _, path := range []int{run % 2, 1 - run%2} {
+				p.wideQKV = 0
+				if path == 1 {
+					p.wideQKV = wide
+				}
+				m.ClearPrefix()
+				r, err := m.RunIDs(ids[:n], count)
+				if err != nil || r.Cached != 0 || len(r.IDs) != count {
+					t.Fatal(n, path, r.IDs, err)
+				}
+				if ref == nil {
+					ref = r.IDs
+				}
+				if !slices.Equal(r.IDs, ref) {
+					t.Fatal("QKV prediction changed", n, ref, r.IDs)
+				}
+				if run > 0 {
+					fmt.Printf("QKV,%d,%d,%d,%.3f,%d\n", n, path, run, r.Prefill.Seconds()*1000, r.IDs[0])
 				}
 			}
 		}

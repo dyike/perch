@@ -48,7 +48,7 @@ type Packed struct {
 	valueTiles, maskSet, maskClear, flashPrefill, flashGate uintptr
 	maskLong, flashLong                                     uintptr
 	bf16Block                                               uintptr
-	group4                                                  uintptr
+	group4, wideQKV                                         uintptr
 	DisableAsyncAttention                                   bool // 对照测试时每层读回注意力写入系数。
 	DisableLongAttention                                    bool // 用于对照 4K 后的 FP32 路径。
 	DisablePairedHeads                                      bool // 对照测试时每个波前只计算一个查询头。
@@ -241,6 +241,9 @@ func OpenPacked(path string) (*Packed, error) {
 	}
 	if getFunction(&p.bf16Block, p.mod, "bf16_block") != 0 {
 		p.bf16Block = 0
+	}
+	if getFunction(&p.wideQKV, p.mod, "wmma_qkv") != 0 {
+		p.wideQKV = 0
 	}
 	if getFunction(&p.group4, p.mod, "wmma_group4") != 0 {
 		p.group4 = 0

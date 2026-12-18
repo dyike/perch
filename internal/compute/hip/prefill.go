@@ -170,7 +170,11 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 				*packing = packedFP16
 			}
 			addr, x, fn = panel, tmp, p.tileMM[tiles/2]
-			if tiles == 4 && gx%4 == 0 && p.group4 != 0 {
+			// 复用原有 64 词元分块的输入。两块拼成 128，奇数块仍走原内核，
+			// 避免额外填充和跨投影复用时读到未初始化的行。
+			if p.wideQKV != 0 && tiles == 4 && n >= 512 && m.Cols == 2048 && rows%512 == 0 && gy%2 == 0 {
+				gx, gy, threads, fn = gx/16, gy/2, 256, p.wideQKV
+			} else if tiles == 4 && gx%4 == 0 && p.group4 != 0 {
 				gx, threads, fn = gx/4, 128, p.group4
 			}
 		}

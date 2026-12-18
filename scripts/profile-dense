@@ -5,5 +5,13 @@ cd "$(dirname "$0")/.."
 mkdir -p build/bench
 out=$(mktemp -d build/bench/dense-XXXXXX)
 echo "Results: $out"
+if [[ ${1:-} == --qkv ]]; then
+    PERCH_WIDE_DENSE=1 ./scripts/hip-go test -count=1 -v -run '^TestWideDense$' ./internal/compute/hip | tee "$out/run.log"
+    {
+        echo 'rows,tokens,optimized,run,us'
+        sed -n 's/^WIDE,//p' "$out/run.log"
+    } >"$out/qkv.csv"
+    exit
+fi
 PERCH_DENSE_PROFILE=1 ./scripts/hip-go test -count=1 -v -run '^TestDenseProfile$' ./internal/compute/hip |tee "$out/run.log"
 sed -n 's/^DENSE,//p' "$out/run.log" >"$out/dense.csv"

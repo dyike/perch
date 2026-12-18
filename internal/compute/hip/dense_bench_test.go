@@ -4,6 +4,7 @@ package hip
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"slices"
 	"testing"
@@ -105,6 +106,87 @@ func TestDenseProfile(t *testing.T) {
 				}
 				slices.Sort(timings)
 				fmt.Printf("DENSE,%s,%s,%d,%.2f,%d,%.3f\n", layout, shape.name, n, timings[2], shape.calls, timings[2]*float64(shape.calls)/1000)
+			}
+		}
+	}
+}
+
+func TestWideDense(t *testing.T) {
+	if os.Getenv("PERCH_WIDE_DENSE") != "1" {
+		t.Skip("run scripts/profile-dense --qkv")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	p.WMMA = true
+	wide := p.wideQKV
+	if wide == 0 || p.group4 == 0 {
+		t.Fatal("rebuild QKV kernels")
+	}
+	var ms []compute.PackedMatrix
+	for _, rows := range []int{12288, 8192} {
+		data := make([]byte, rows*2176)
+		for j := range data {
+			data[j] = byte(j*137 + j/401)
+			if j%34 == 1 {
+				data[j] = byte(j%23 + 26)
+			}
+		}
+		check(p.PreparePacked(data))
+		ms = append(ms, compute.PackedMatrix{Data: data, Kind: 8, Rows: rows, Cols: 2048})
+	}
+	size, err := p.PrepareTiles(ms)
+	check(err)
+	if size == 0 {
+		t.Fatal("QKV comparison needs tiled weights")
+	}
+	for _, m := range ms {
+		for _, n := range []int{512, 513, 1024, 4088, 4096} {
+			x := make([]float32, n*2048)
+			for j := range x {
+				x[j] = float32(j%251-100) / 79
+			}
+			check(p.writeInput(p.x, x))
+			var ref []float32
+			loops := max(1, 8192/n)
+			for run := 0; run <= 5; run++ {
+				for _, path := range []int{run % 2, 1 - run%2} {
+					p.wideQKV = 0
+					if path == 1 {
+						p.wideQKV = wide
+					}
+					mul := func() { check(p.dense(m, p.x, p.y, n, 2048, m.Rows)) }
+					if run == 0 {
+						// 清除上一路的结果，暴露边缘分块漏写的输出。
+						got := make([]float32, n*m.Rows)
+						for i := range got {
+							got[i] = float32(math.NaN())
+						}
+						check(p.writeInput(p.y, got))
+						mul()
+						check(p.readOutput(p.y, got))
+						if ref == nil {
+							ref = got
+						} else if !slices.Equal(ref, got) {
+							t.Fatal(m.Rows, n, path, "different output")
+						}
+						continue
+					}
+					start := time.Now()
+					for range loops {
+						mul()
+					}
+					check(p.check("sync", p.mapped.sync(0)))
+					fmt.Printf("WIDE,%d,%d,%d,%d,%.3f\n", m.Rows, n, path, run, float64(time.Since(start))/1000/float64(loops))
+				}
 			}
 		}
 	}
