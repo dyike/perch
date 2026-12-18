@@ -26,7 +26,8 @@ func runQwen4(command string, args []string) error {
 	warmup := flags.Bool("warmup", true, "warm interactive and server inference before reporting readiness")
 	whole := flags.Bool("decode-graph", false, "replay the full ordinary decode step as a HIP graph")
 	mtp := flags.Bool("mtp", true, "adaptive MTP on ordinary device decode")
-	policy := flags.String("mtp-policy", "auto", "MTP policy: auto or gufo (single-request greedy, up to 7 candidates)")
+	profile := flags.String("profile", "mixed", "GPU inference profile: mixed or legacy")
+	policy := flags.String("mtp-policy", "default", "MTP policy: default (gufo on mixed, auto on legacy), auto or gufo")
 	depth := flags.Int("mtp-depth", 0, "MTP candidate limit (0 automatic, 1-3 manual)")
 	device := flags.Bool("device-decode", true, "keep decode residuals and KV on GPU")
 	reuse := flags.Bool("reuse", true, "reuse exact token prefixes")
@@ -55,11 +56,9 @@ func runQwen4(command string, args []string) error {
 			*mtp = false
 		}
 	}
-	if *policy != "auto" && *policy != "gufo" {
-		return fmt.Errorf("-mtp-policy must be auto or gufo")
-	}
-	if *policy == "gufo" && (!*mtp || *depth != 0) {
-		return fmt.Errorf("-mtp-policy gufo requires -mtp and -mtp-depth 0")
+	mixed, gufo, err := inferenceOptions(*profile, *policy, *device, *whole, *mtp, *depth)
+	if err != nil {
+		return err
 	}
 	if *depth < 0 || *depth > 3 || !*mtp && *depth != 0 {
 		return fmt.Errorf("-mtp-depth requires MTP and a value from 0 to 3")
@@ -77,7 +76,7 @@ func runQwen4(command string, args []string) error {
 		return err
 	}
 	defer m.Close()
-	m.MTP, m.MTPDepth, m.GufoMTP = *mtp, *depth, *policy == "gufo"
+	m.MTP, m.MTPDepth, m.GufoMTP = *mtp, *depth, gufo
 	if m.MTP {
 		if m.GufoMTP {
 			fmt.Fprintln(os.Stderr, "MTP Gufo · 每轮最多 7 个候选")
@@ -97,6 +96,17 @@ func runQwen4(command string, args []string) error {
 	p.PairExperts, p.HalfDown = true, true
 	if err = m.Prepare(p); err != nil {
 		return err
+	}
+	if mixed {
+		if err = m.PrepareMixed(); err != nil {
+			return err
+		}
+		fmt.Fprintln(os.Stderr, "混合精度预填充 · FP16 / INT8 · 四行共享权重")
+		if m.MTP {
+			fmt.Fprintln(os.Stderr, "Q4_K 草稿 · 32768 词元前缀 + 汉字补查")
+		}
+	} else {
+		fmt.Fprintln(os.Stderr, "传统精度配置 · legacy")
 	}
 	if _, err = p.PrepareTiles(m.DenseQ8()); err != nil {
 		return err
@@ -141,4 +151,25 @@ func runQwen4(command string, args []string) error {
 		return serve(addr, m, *limit)
 	}
 	return interact(os.Stdin, os.Stdout, os.Stderr, m, prompt, *limit)
+}
+
+// 整步图和主机解码保持原来的精度。手动深度继续使用支持 1–3 个候选的策略。
+func inferenceOptions(profile, policy string, device, whole, mtp bool, depth int) (mixed, gufo bool, err error) {
+	if profile != "mixed" && profile != "legacy" {
+		return false, false, fmt.Errorf("-profile must be mixed or legacy")
+	}
+	mixed = profile == "mixed" && device && !whole
+	switch policy {
+	case "default":
+		gufo = mixed && mtp && depth == 0
+	case "gufo":
+		if !mtp || depth != 0 {
+			return false, false, fmt.Errorf("-mtp-policy gufo requires -mtp and -mtp-depth 0")
+		}
+		gufo = true
+	case "auto":
+	default:
+		return false, false, fmt.Errorf("-mtp-policy must be default, auto or gufo")
+	}
+	return mixed, gufo, nil
 }

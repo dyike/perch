@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source scripts/prefill-prompts
+export PERCH_BRIDGE="$bridge"
+export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"}
+./scripts/build-quant
+out=$(mktemp -d build/mixed-XXXXXX)
+echo "Results: $out"
+PERCH_TEST_MTP=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestIntegerProjection$'
+PERCH_TEST_MTP=1 ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestMixedGeneration$' | tee "$out/run.log"
+{
+    echo 'input,run,prefill_ms,first_ms,decode_tps,verified,accepted,restores'
+    sed -n 's/^MIXED,//p' "$out/run.log"
+} > "$out/mixed.csv"

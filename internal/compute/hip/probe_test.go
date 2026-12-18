@@ -52,8 +52,8 @@ func TestIntegerProjection(t *testing.T) {
 			if err := p.Dense(w, x, out); err != nil {
 				t.Fatal(err)
 			}
-			if kind == 8 && n == 8 {
-				if p.probeFour == 0 {
+			if kind == 8 && n >= 4 {
+				if p.fourInt8 == 0 {
 					t.Fatal("missing four-row kernel")
 				}
 				single := make([]float32, len(out))

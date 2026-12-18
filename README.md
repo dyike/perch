@@ -20,13 +20,14 @@ Perch 是用 Go 学习文本推理引擎构建的项目，目前在 AMD Strix Ha
 
 交互和服务启动时会先预热，再显示就绪，时间计入启动总耗时。用 `-warmup=false` 跳过。单次 `-prompt` 直接处理你的问题。
 
-普通 `run` 和 `serve` 默认启用 GPU 解码、前缀复用和自动 MTP 推测解码。追问时可查看复用的 token 数。引擎会根据草稿命中情况和文本重复程度选择每轮候选数。最多验证 3 个候选，全部正确时一次生成 4 个 token。首词需要额外准备草稿历史。
+普通 `run` 和 `serve` 默认使用 `-profile mixed`，启用 GPU 解码、前缀复用和 Gufo 风格的 MTP 推测解码，每轮最多提出 7 个候选。预填充按矩阵形状选择 FP16 或 INT8，整数投影每四行共享权重。草稿使用 Q4_K 常用词表并补查汉字，主干验证仍使用完整词表。混合精度可能改变输出。用 `-profile legacy` 恢复上一版精度和自动策略。运行 `./scripts/test-mixed` 可复现[第 57 步](docs/learn_57.md)的默认路径验证。
 
 对照测试可加 `-mtp=false` 关闭推测，或用 `-mtp-depth 1`、`-mtp-depth 2`、`-mtp-depth 3` 限制候选数。加 `-reuse=false` 可对照完整重算。`./scripts/test-mtp-depth` 一次对比关闭、自动和三档手动设置，`./scripts/test-decode` 检查中文聊天、取消请求和前缀复用。见[第 51 步](docs/learn_51.md)。运行 `./scripts/test-draft` 可对比[第 52 步](docs/learn_52.md)优化前后的首词时间、草稿和主干验证耗时。
 
 用 `./scripts/test-verify` 可固定相同的 token 序列，对照单行和双行计算成本，查看每个候选的置信度及回滚次数。详见[第 53 步](docs/learn_53.md)。
 
-在 `run` 或 `serve` 命令末尾加 `-mtp-policy gufo`，可试用 Gufo 单请求贪心策略，最多提出 7 个候选。该选项需要开启 MTP 并保持 `-mtp-depth 0`。默认仍为 `-mtp-policy auto`。运行 `./scripts/test-trajectory` 可对照固定文本回放和真实生成，见[第 54 步](docs/learn_54.md)。
+`-mtp-policy default` 随配置选择策略。可用 `-mtp-policy auto` 单独切换至最多 3 个候选的自动策略，指定手动深度也会自动选择它。显式指定 `-mtp-policy gufo` 需要开启 MTP 并保持 `-mtp-depth 0`。运行 `./scripts/test-trajectory` 可对照固定文本回放和真实生成，见[第 54 步](docs/learn_54.md)。
+
 运行 `./scripts/test-precision --bench` 可在 AMD GPU 上对照预填充精度、Q4_K 草稿和四行共用权重的真实生成结果，见[第 56 步](docs/learn_56.md)。
 
 实验性整步 HIP Graph 可通过 `./scripts/perch run qwen4-35b-a3b -decode-graph` 启用，服务入口也支持这个参数。需要额外约 11 GiB 的统一内存，不能与 `-mtp` 同开。对照测试见[第 48 步](docs/learn_48.md)。
@@ -227,3 +228,4 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 54. [Gufo 八次命中分析、历史文本回放与七候选验证](docs/learn_54.md)
 55. [分离草稿词表、权重量化与主干舍入对 MTP 命中的影响](docs/learn_55.md)
 56. [用 AMD GPU 整数点积检查主干选词](docs/learn_56.md)
+57. [把混合精度预填充和 Q4_K 草稿接入默认聊天与服务](docs/learn_57.md)

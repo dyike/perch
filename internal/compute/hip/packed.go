@@ -42,9 +42,11 @@ const kvBytes = 2048 * 512 * 4
 
 // Packed 直接使用量化权重。单线程同步调用，模型的稠密矩阵常驻，专家按需上传。
 type Packed struct {
-	Probe                          ActivationProbe
-	probeQ8, probeBuffer           uintptr
-	probePack, probeDot, probeFour uintptr
+	mixed                       bool
+	draftQ4                     compute.PackedMatrix
+	Probe                       ActivationProbe
+	probeQ8, projectionBuffer   uintptr
+	packInt8, dotInt8, fourInt8 uintptr
 
 	draftHan                                              []float32
 	SplitDraft                                            bool // 数值、耗时对照时使用原来的主机拼接路径。
@@ -158,15 +160,15 @@ func OpenPacked(path string) (*Packed, error) {
 	if err := p.check("hipModuleLoad", loadModule(&p.mod, path)); err != nil {
 		return nil, err
 	}
-	// 旧版内核包也能正常推理，只有精度实验需要 probe_q8。
+	// 兼容旧版内核包。混合精度加载时检查三个整数内核，probe_q8 只供浮点对照测试。
 	if getFunction(&p.probeQ8, p.mod, "probe_q8") != 0 {
 		p.probeQ8 = 0
 	}
-	if getFunction(&p.probePack, p.mod, "probe_pack8") != 0 || getFunction(&p.probeDot, p.mod, "probe_dot") != 0 {
-		p.probePack = 0
+	if getFunction(&p.packInt8, p.mod, "probe_pack8") != 0 || getFunction(&p.dotInt8, p.mod, "probe_dot") != 0 {
+		p.packInt8 = 0
 	}
-	if getFunction(&p.probeFour, p.mod, "probe_four") != 0 {
-		p.probeFour = 0
+	if getFunction(&p.fourInt8, p.mod, "probe_four") != 0 {
+		p.fourInt8 = 0
 	}
 	// 精简版 ROCm 可能不带双精度数学库，保留原有的主机计算路径。
 	if getFunction(&p.decodeRoutes, p.mod, "decode_routes") != 0 {
@@ -239,9 +241,11 @@ func (p *Packed) Close() error {
 		err = errors.Join(err, p.check("hipFree", p.free(addr)))
 	}
 	p.cache = nil
-	if p.probeBuffer != 0 {
-		err = errors.Join(err, p.check("free probe", p.free(p.probeBuffer)))
-		p.probeBuffer = 0
+	p.draftQ4 = compute.PackedMatrix{}
+	p.mixed = false
+	if p.projectionBuffer != 0 {
+		err = errors.Join(err, p.check("free projection buffer", p.free(p.projectionBuffer)))
+		p.projectionBuffer = 0
 	}
 	if p.checkpoint != 0 {
 		err = errors.Join(err, p.check("free checkpoint", p.free(p.checkpoint)))
@@ -1086,14 +1090,19 @@ func (p *Packed) DraftToken(w compute.PackedMatrix, x []float32, anchor int, rec
 			return 0, 0, err
 		}
 	}
+	// 追加汉字时仍从原始 Q6_K 表读取，高编号的非汉字仍查全表。
+	full := w
 	if anchor < prefix || len(extra) > 0 {
 		w.Rows = prefix
+		if p.draftQ4.Rows != 0 && !p.SplitDraft {
+			w = p.draftQ4
+		}
 	}
 	if err := p.project(w, nil, p.x, p.scratch, len(x), w.Rows); err != nil {
 		return 0, 0, err
 	}
 	if len(extra) > 0 {
-		if err := p.decodeKernel(p.draftExtra, uint32(len(extra)), p.cache[&w.Data[0]], p.x, table, p.scratch+prefix*4); err != nil {
+		if err := p.decodeKernel(p.draftExtra, uint32(len(extra)), p.cache[&full.Data[0]], p.x, table, p.scratch+prefix*4); err != nil {
 			return 0, 0, err
 		}
 	}
