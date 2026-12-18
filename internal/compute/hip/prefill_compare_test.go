@@ -128,8 +128,8 @@ func TestPrefillComparison(t *testing.T) {
 		} else {
 			m.PrefillBatch = 1024
 		}
-		if os.Getenv("PERCH_COMPARE_QKV") == "1" {
-			compareQKV(t, p, m, base)
+		if os.Getenv("PERCH_COMPARE_QKV") == "1" || os.Getenv("PERCH_COMPARE_RECURRENT") == "1" {
+			compareProjection(t, p, m, base)
 			return
 		}
 		if os.Getenv("PERCH_VERIFY_COMPARE") == "1" {
@@ -328,11 +328,16 @@ func compareVerifyAttention(t *testing.T, p *Packed, m *qwen4.Model, base []int)
 	}
 }
 
-// 保持模型常驻，仅切换大矩阵的预填充内核。每组先预热两个路径。
-func compareQKV(t *testing.T, p *Packed, m *qwen4.Model, base []int) {
-	wide := p.wideQKV
-	if wide == 0 || p.group4 == 0 || !p.GufoPrefill || p.tiles.pool == 0 {
-		t.Fatal("rebuild QKV kernels and enable Gufo prefill")
+// 保持模型常驻，仅切换待测的预填充内核。每组先预热两个路径。
+func compareProjection(t *testing.T, p *Packed, m *qwen4.Model, base []int) {
+	name := "QKV"
+	wide, conv, head := p.wideQKV, p.convHeads, p.headW8A8
+	recurrent := os.Getenv("PERCH_COMPARE_RECURRENT") == "1"
+	if recurrent {
+		name = "RECURRENT"
+	}
+	if !p.GufoPrefill || p.tiles.pool == 0 || (recurrent && (conv == 0 || head == 0)) || (!recurrent && (wide == 0 || p.group4 == 0)) {
+		t.Fatal("rebuild projection kernels and enable Gufo prefill")
 	}
 	ids := slices.Repeat(base, 64)
 	for _, n := range []int{512, 1024, 4096, 8192, 16376} {
@@ -343,9 +348,13 @@ func compareQKV(t *testing.T, p *Packed, m *qwen4.Model, base []int) {
 		var ref []int
 		for run := 0; run <= 3; run++ {
 			for _, path := range []int{run % 2, 1 - run%2} {
-				p.wideQKV = 0
-				if path == 1 {
-					p.wideQKV = wide
+				p.wideQKV, p.convHeads, p.headW8A8 = wide, conv, head
+				if path == 0 {
+					if recurrent {
+						p.convHeads, p.headW8A8 = 0, 0
+					} else {
+						p.wideQKV = 0
+					}
 				}
 				m.ClearPrefix()
 				r, err := m.RunIDs(ids[:n], count)
@@ -356,10 +365,10 @@ func compareQKV(t *testing.T, p *Packed, m *qwen4.Model, base []int) {
 					ref = r.IDs
 				}
 				if !slices.Equal(r.IDs, ref) {
-					t.Fatal("QKV prediction changed", n, ref, r.IDs)
+					t.Fatal(name, "prediction changed", n, ref, r.IDs)
 				}
 				if run > 0 {
-					fmt.Printf("QKV,%d,%d,%d,%.3f,%d\n", n, path, run, r.Prefill.Seconds()*1000, r.IDs[0])
+					fmt.Printf("%s,%d,%d,%d,%.3f,%d\n", name, n, path, run, r.Prefill.Seconds()*1000, r.IDs[0])
 				}
 			}
 		}

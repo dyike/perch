@@ -259,7 +259,7 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 71. [两个查询头共享一次 KV 读取](docs/learn_71.md)
 72. [消除十次注意力层的主机等待](docs/learn_72.md)
 73. [让矩阵结果连续写回显存](docs/learn_73.md)
-74. [QKV 投影的输入复用与宽批内核对照](docs/learn_74.md)
+74. [QKV 投影、循环层卷积和 W8A8 输入复用](docs/learn_74.md)
 75. [按需计算末层路由专家与 Prefill 复测](docs/learn_75.md)
 76. [同机复测 Gufo 0.43.0 的短输入与 4K Prefill](docs/learn_76.md)
 77. [预填充分块扩到 512，修复专家槽号上限](docs/learn_77.md)

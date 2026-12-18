@@ -145,6 +145,7 @@ type Packed struct {
 	routed                              [15]uintptr
 	argmax, draftMass, draftProbability uintptr
 	Generic                             bool // 仅用于对照通用投影内核。
+	convHeads, headW8A8                 uintptr
 	conv, normalize, halfWorkspace      uintptr
 	residualNorm, addDelta              uintptr
 	activateHC, mixHC                   uintptr
@@ -271,6 +272,12 @@ func OpenPacked(path string) (*Packed, error) {
 	}
 	if getFunction(&p.residualFactors, p.mod, "residual_factors") != 0 || getFunction(&p.hcFactors, p.mod, "wmma_hc_factors") != 0 {
 		p.residualFactors, p.hcFactors = 0, 0
+	}
+	if getFunction(&p.convHeads, p.mod, "conv_heads") != 0 {
+		p.convHeads = 0
+	}
+	if getFunction(&p.headW8A8, p.mod, "head_w8a8") != 0 {
+		p.headW8A8 = 0
 	}
 	if getFunction(&p.w8a8Partial, p.mod, "w8a8_partial") != 0 {
 		p.w8a8Partial = 0
@@ -1217,6 +1224,31 @@ func (p *Packed) mixStreams(down, up, router compute.PackedMatrix, x, out []floa
 
 const historyBytes = 3 * 8192 * 4
 
+// 卷积读取相邻块的原始输入，因此结果写在 y 后半区。前半区恰好容纳
+// 每个位置 12288 个投影值和 4096 个 DeltaNet 输出。
+func (p *Packed) convPrefill(qkv, conv, history, dst uintptr, reset, count uint32) error {
+	args := [6]unsafe.Pointer{unsafe.Pointer(&qkv), unsafe.Pointer(&conv), unsafe.Pointer(&history), unsafe.Pointer(&reset), unsafe.Pointer(&count), unsafe.Pointer(&dst)}
+	status := p.launch(p.convHeads, 64, (count+7)/8, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+	runtime.KeepAlive(args)
+	return p.check("conv_heads", status)
+}
+
+func (p *Packed) canPackHeads(out compute.PackedMatrix, tokens int) bool {
+	if p.headW8A8 == 0 || !p.useWideInt8(tokens) || p.disableInputReuse || p.stream != 0 || p.projectionBuffer == 0 || out.Kind != 8 {
+		return false
+	}
+	return p.tiles.weights[tileKey{p.cache[&out.Data[0]], 2048, 4096}] != 0
+}
+
+// 直接生成投影所需的 32 词元分块。尾块复制末行，和 pack_w8a8 一致。
+func (p *Packed) packHeads(delta, gate, norm uintptr, count uint32) error {
+	packed := p.projectionBuffer
+	head := [5]unsafe.Pointer{unsafe.Pointer(&delta), unsafe.Pointer(&gate), unsafe.Pointer(&norm), unsafe.Pointer(&packed), unsafe.Pointer(&count)}
+	status := p.launch(p.headW8A8, 32, (count+31)/32*32, 1, 32, 1, 1, 0, p.stream, &head[0], 0)
+	runtime.KeepAlive(head)
+	return p.check("head_w8a8", status)
+}
+
 func (p *Packed) normalizeHeads(x, gate, w uintptr, tokens uint32) error {
 	args := [3]unsafe.Pointer{unsafe.Pointer(&x), unsafe.Pointer(&gate), unsafe.Pointer(&w)}
 	status := p.launch(p.normalize, 32, tokens, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
@@ -1289,7 +1321,7 @@ func (p *Packed) Recurrent(layer int, reset bool, w compute.RecurrentWeights, x,
 			step = 1
 		}
 		count := uint32(step)
-		// 保留原始 normalize_head + pack_half 路径，避免干扰基线对比。
+
 		for t := 0; t < tokens; t += step {
 			qkv := p.y + uintptr(t*12288*4)
 			first := reset && t == 0
@@ -1301,24 +1333,40 @@ func (p *Packed) Recurrent(layer int, reset bool, w compute.RecurrentWeights, x,
 			if first {
 				clearState = 1
 			}
-			backup := p.snapshotRows(count, 30*stateBytes+uintptr(layer)*historyBytes)
-			args := [5 + 7]unsafe.Pointer{unsafe.Pointer(&qkv), unsafe.Pointer(&conv), unsafe.Pointer(&history), unsafe.Pointer(&clearState), unsafe.Pointer(&count)}
-			for i := range backup {
-				args[len(args)-len(backup)+i] = unsafe.Pointer(&backup[i])
-			}
-			status := p.launch(p.conv, 8192/32, 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
-			runtime.KeepAlive(args)
-			if err := p.check("causal_conv", status); err != nil {
-				return err
-			}
-			if err := p.normalizeHeads(qkv, 0, 0, count); err != nil {
-				return err
+			input := qkv
+			if p.convHeads != 0 && count >= 96 {
+				input = p.y + 2*workspace
+				if err := p.convPrefill(qkv, conv, history, input, clearState, count); err != nil {
+					return err
+				}
+			} else {
+				backup := p.snapshotRows(count, 30*stateBytes+uintptr(layer)*historyBytes)
+				args := [5 + 7]unsafe.Pointer{unsafe.Pointer(&qkv), unsafe.Pointer(&conv), unsafe.Pointer(&history), unsafe.Pointer(&clearState), unsafe.Pointer(&count)}
+				for i := range backup {
+					args[len(args)-len(backup)+i] = unsafe.Pointer(&backup[i])
+				}
+				status := p.launch(p.conv, 8192/32, 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+				runtime.KeepAlive(args)
+				if err := p.check("causal_conv", status); err != nil {
+					return err
+				}
+				if err := p.normalizeHeads(qkv, 0, 0, count); err != nil {
+					return err
+				}
 			}
 			deltaOut := deltaBatch + uintptr(t*4096*4)
-			if err := p.runDelta(layer, first, qkv, deltaOut, params+uintptr(t*64*4), count); err != nil {
+			if err := p.runDelta(layer, first, input, deltaOut, params+uintptr(t*64*4), count); err != nil {
 				return err
 			}
-			if err := p.normalizeHeads(deltaOut, qkv+8192*4, norm, count); err != nil {
+			gate := qkv + 8192*4
+			if count >= 96 && p.canPackHeads(w.Out, tokens) {
+				if err := p.packHeads(deltaOut, gate, norm, count); err != nil {
+					return err
+				}
+				packing := packedW8A8
+				return p.denseWith(w.Out, deltaOut, p.y, tokens, 4096, 2048, &packing)
+			}
+			if err := p.normalizeHeads(deltaOut, gate, norm, count); err != nil {
 				return err
 			}
 		}

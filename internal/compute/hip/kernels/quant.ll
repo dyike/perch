@@ -646,18 +646,7 @@ finish:
 ; One wave per 128-wide head. Q/K use L2, DeltaNet output uses gated RMSNorm.
 declare float @llvm.sqrt.f32(float)
 declare <4 x float> @llvm.exp2.v4f32(<4 x float>)
-define amdgpu_kernel void @normalize_head(ptr addrspace(1) %x, ptr addrspace(1) %gate, ptr addrspace(1) %weight) #0 {
-entry:
-  %i = call i32 @feature()
-  %lane = call i32 @llvm.amdgcn.workitem.id.x()
-  ; Pitch in float4 units: 12288 QKV/gate inputs or 4096 output floats.
-  %gated = icmp ne ptr addrspace(1) %gate, null
-  %t = call i32 @llvm.amdgcn.workgroup.id.y()
-  %pitch = select i1 %gated, i32 1024, i32 3072
-  %base = mul i32 %t, %pitch
-  %index = add i32 %base, %i
-  %xp = getelementptr <4 x float>, ptr addrspace(1) %x, i32 %index
-  %v = load <4 x float>, ptr addrspace(1) %xp
+define internal <4 x float> @head_norm(<4 x float> %v, i32 %lane, i1 %gated) alwaysinline {
   %sum = call float @dot128(<4 x float> %v, <4 x float> %v, i32 %lane)
   ; RMSNorm(v / sqrt(128)) = v / sqrt(sum(v*v)/128 + 128*eps)
   %mean = fmul float %sum, 0.0078125
@@ -669,6 +658,35 @@ entry:
   %first = insertelement <4 x float> poison, float %scale, i32 0
   %scales = shufflevector <4 x float> %first, <4 x float> poison, <4 x i32> zeroinitializer
   %normalized = fmul <4 x float> %v, %scales
+  ret <4 x float> %normalized
+}
+
+define amdgpu_kernel void @normalize_head(ptr addrspace(1) %x, ptr addrspace(1) %gate, ptr addrspace(1) %weight) #0 {
+  call void @head_body(ptr addrspace(1) %x, ptr addrspace(1) %gate, ptr addrspace(1) %weight, ptr addrspace(1) null, i32 0)
+  ret void
+}
+
+define amdgpu_kernel void @head_w8a8(ptr addrspace(1) %x, ptr addrspace(1) %gate, ptr addrspace(1) %weight, ptr addrspace(1) %dst, i32 %n) #0 {
+  call void @head_body(ptr addrspace(1) %x, ptr addrspace(1) %gate, ptr addrspace(1) %weight, ptr addrspace(1) %dst, i32 %n)
+  ret void
+}
+
+define internal void @head_body(ptr addrspace(1) %x, ptr addrspace(1) %gate, ptr addrspace(1) %weight, ptr addrspace(1) %dst, i32 %n) alwaysinline {
+entry:
+  %i = call i32 @feature()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  ; Pitch in float4 units: 12288 QKV/gate inputs or 4096 output floats.
+  %gated = icmp ne ptr addrspace(1) %gate, null
+  %token = call i32 @llvm.amdgcn.workgroup.id.y()
+  %pack = icmp ne ptr addrspace(1) %dst, null
+  %last = sub i32 %n, 1
+  %t = call i32 @llvm.umin.i32(i32 %token, i32 %last)
+  %pitch = select i1 %gated, i32 1024, i32 3072
+  %base = mul i32 %t, %pitch
+  %index = add i32 %base, %i
+  %xp = getelementptr <4 x float>, ptr addrspace(1) %x, i32 %index
+  %v = load <4 x float>, ptr addrspace(1) %xp
+  %normalized = call <4 x float> @head_norm(<4 x float> %v, i32 %lane, i1 %gated)
   br i1 %gated, label %apply, label %write
 apply:
   %wp = getelementptr <4 x float>, ptr addrspace(1) %weight, i32 %lane
@@ -686,7 +704,104 @@ apply:
   br label %write
 write:
   %value = phi <4 x float> [%normalized,%entry],[%out,%apply]
+  br i1 %pack, label %quantize, label %plain
+quantize:
+  %k = shl i32 %i, 2
+  call void @w8a8_quant(ptr addrspace(1) %dst, <4 x float> %value, i32 %lane, i32 %token, i32 4096, i32 %k)
+  ret void
+plain:
   store <4 x float> %value, ptr addrspace(1) %xp
+  ret void
+}
+
+; One wave owns a 128-channel head for eight tokens. Only tile zero
+; consumes and replaces history. Other tiles read immutable raw QKV.
+define amdgpu_kernel void @conv_heads(ptr addrspace(1) %x, ptr addrspace(1) %w, ptr addrspace(1) %history, i32 %reset, i32 %n, ptr addrspace(1) %dst) #0 {
+entry:
+  %i = call i32 @feature()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %tile = call i32 @llvm.amdgcn.workgroup.id.y()
+  %start = shl i32 %tile, 3
+  %base = mul i32 %start, 3072
+  %offset = add i32 %base, %i
+  %xp = getelementptr <4 x float>, ptr addrspace(1) %x, i32 %offset
+  %dp = getelementptr <4 x float>, ptr addrspace(1) %dst, i32 %offset
+  %hp = getelementptr <4 x float>, ptr addrspace(1) %history, i32 %i
+  %first = icmp eq i32 %tile, 0
+  %clear = icmp ne i32 %reset, 0
+  %zero = and i1 %first, %clear
+  %qk = icmp ult i32 %i, 1024
+  %wp = getelementptr <16 x float>, ptr addrspace(1) %w, i32 %i
+  %weights = load <16 x float>, ptr addrspace(1) %wp, align 4
+  %w0 = shufflevector <16 x float> %weights, <16 x float> poison, <4 x i32> <i32 0, i32 4, i32 8, i32 12>
+  %w1 = shufflevector <16 x float> %weights, <16 x float> poison, <4 x i32> <i32 1, i32 5, i32 9, i32 13>
+  %w2 = shufflevector <16 x float> %weights, <16 x float> poison, <4 x i32> <i32 2, i32 6, i32 10, i32 14>
+  %w3 = shufflevector <16 x float> %weights, <16 x float> poison, <4 x i32> <i32 3, i32 7, i32 11, i32 15>
+  %h0 = getelementptr <4 x float>, ptr addrspace(1) %hp, i32 0
+  %prev0 = getelementptr <4 x float>, ptr addrspace(1) %xp, i32 -9216
+  %src0 = select i1 %first, ptr addrspace(1) %h0, ptr addrspace(1) %prev0
+  %v0 = load <4 x float>, ptr addrspace(1) %src0, align 16
+  %init0 = select i1 %zero, <4 x float> zeroinitializer, <4 x float> %v0
+  %h1 = getelementptr <4 x float>, ptr addrspace(1) %hp, i32 2048
+  %prev1 = getelementptr <4 x float>, ptr addrspace(1) %xp, i32 -6144
+  %src1 = select i1 %first, ptr addrspace(1) %h1, ptr addrspace(1) %prev1
+  %v1 = load <4 x float>, ptr addrspace(1) %src1, align 16
+  %init1 = select i1 %zero, <4 x float> zeroinitializer, <4 x float> %v1
+  %h2 = getelementptr <4 x float>, ptr addrspace(1) %hp, i32 4096
+  %prev2 = getelementptr <4 x float>, ptr addrspace(1) %xp, i32 -3072
+  %src2 = select i1 %first, ptr addrspace(1) %h2, ptr addrspace(1) %prev2
+  %v2 = load <4 x float>, ptr addrspace(1) %src2, align 16
+  %init2 = select i1 %zero, <4 x float> zeroinitializer, <4 x float> %v2
+  br i1 %first, label %save, label %begin
+save:
+  %end = mul i32 %n, 3072
+  %tail = getelementptr <4 x float>, ptr addrspace(1) %xp, i32 %end
+  %last0 = getelementptr <4 x float>, ptr addrspace(1) %tail, i32 -9216
+  %next0 = load <4 x float>, ptr addrspace(1) %last0, align 16
+  store <4 x float> %next0, ptr addrspace(1) %h0, align 16
+  %last1 = getelementptr <4 x float>, ptr addrspace(1) %tail, i32 -6144
+  %next1 = load <4 x float>, ptr addrspace(1) %last1, align 16
+  store <4 x float> %next1, ptr addrspace(1) %h1, align 16
+  %last2 = getelementptr <4 x float>, ptr addrspace(1) %tail, i32 -3072
+  %next2 = load <4 x float>, ptr addrspace(1) %last2, align 16
+  store <4 x float> %next2, ptr addrspace(1) %h2, align 16
+  br label %begin
+begin:
+  %left = sub i32 %n, %start
+  %steps = call i32 @llvm.umin.i32(i32 %left, i32 8)
+  br label %loop
+loop:
+  %t = phi i32 [0,%begin],[%next,%store]
+  %u0 = phi <4 x float> [%init0,%begin],[%u1,%store]
+  %u1 = phi <4 x float> [%init1,%begin],[%u2,%store]
+  %u2 = phi <4 x float> [%init2,%begin],[%v,%store]
+  %off = mul i32 %t, 3072
+  %src = getelementptr <4 x float>, ptr addrspace(1) %xp, i32 %off
+  %v = load <4 x float>, ptr addrspace(1) %src, align 16
+  %p0 = fmul <4 x float> %u0, %w0
+  %p1 = fmul <4 x float> %u1, %w1
+  %p2 = fmul <4 x float> %u2, %w2
+  %p3 = fmul <4 x float> %v, %w3
+  %s0 = fadd <4 x float> %p3, %p0
+  %s1 = fadd <4 x float> %s0, %p1
+  %s2 = fadd <4 x float> %s1, %p2
+  %neg = fmul <4 x float> %s2, splat (float 0xBFF7154760000000)
+  %e = call <4 x float> @llvm.exp2.v4f32(<4 x float> %neg)
+  %den = fadd <4 x float> %e, splat (float 1.0)
+  %sig = fdiv <4 x float> splat (float 1.0), %den
+  %out = fmul <4 x float> %s2, %sig
+  br i1 %qk, label %normalize, label %store
+normalize:
+  %norm = call <4 x float> @head_norm(<4 x float> %out, i32 %lane, i1 false)
+  br label %store
+store:
+  %result = phi <4 x float> [%norm,%normalize],[%out,%loop]
+  %target = getelementptr <4 x float>, ptr addrspace(1) %dp, i32 %off
+  store <4 x float> %result, ptr addrspace(1) %target, align 16
+  %next = add i32 %t, 1
+  %more = icmp ult i32 %next, %steps
+  br i1 %more, label %loop, label %done, !llvm.loop !0
+done:
   ret void
 }
 

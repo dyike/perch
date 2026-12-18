@@ -202,3 +202,81 @@ func TestGufoResidual(t *testing.T) {
 		}
 	}
 }
+
+// 除了整模生成结果，还要核对每个位置的输出、卷积历史和下一批要继续使用的状态。
+func TestRecurrentPrefill(t *testing.T) {
+	if os.Getenv("PERCH_TEST_MTP") != "1" {
+		t.Skip("run scripts/test-prefill --recurrent")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(err)
+	defer p.Close()
+	p.WMMA = true
+	check(p.EnableMixed(compute.PackedMatrix{}))
+	matrix := func(rows, cols int) compute.PackedMatrix {
+		data := make([]byte, rows*cols/32*34)
+		for i := 0; i < len(data); i += 34 {
+			binary.LittleEndian.PutUint16(data[i:], uint16(0x1000+i%512))
+			for j := range 32 {
+				data[i+2+j] = byte((i*17 + j*7 + i/453) % 255)
+			}
+		}
+		check(p.PreparePacked(data))
+		return compute.PackedMatrix{Rows: rows, Cols: cols, Data: data, Kind: 8}
+	}
+	weights := func(size int) []byte {
+		data := make([]byte, size*4)
+		for i := range size {
+			binary.LittleEndian.PutUint32(data[4*i:], math.Float32bits(float32(i%19-8)/10))
+		}
+		check(p.PreparePacked(data))
+		return data
+	}
+	w := compute.RecurrentWeights{QKV: matrix(12288, 2048), Out: matrix(2048, 4096), Conv: weights(8192 * 4), Norm: weights(128)}
+	_, err = p.PrepareTiles([]compute.PackedMatrix{w.QKV, w.Out})
+	check(err)
+	conv, head := p.convHeads, p.headW8A8
+	if conv == 0 || !p.canPackHeads(w.Out, 96) {
+		t.Fatal("missing fused prefill kernels")
+	}
+	for i, n := range []int{96, 97, 127, 128, 513, 1} {
+		x := make([]float32, n*2048)
+		ab := make([]float32, n*64)
+		for j := range x {
+			x[j] = float32((j*17+i*51)%131-65) / 71
+		}
+		for j := range ab {
+			ab[j] = 0.5
+		}
+		var ref []float32
+		for layer := range 3 {
+			p.convHeads, p.headW8A8 = conv, head
+			if layer == 0 {
+				p.convHeads = 0
+			}
+			if layer < 2 {
+				p.headW8A8 = 0
+			}
+			got := make([]float32, len(x)+(stateBytes+historyBytes)/4)
+			check(p.Recurrent(layer, i == 0 || i == 3, w, x, ab, got[:len(x)]))
+			split := len(x) + stateBytes/4
+			check(p.readOutput(p.state+uintptr(layer)*stateBytes, got[len(x):split]))
+			check(p.readOutput(p.state+30*stateBytes+uintptr(layer)*historyBytes, got[split:]))
+			if layer == 0 {
+				ref = got
+				continue
+			}
+			for j, v := range got {
+				if v != ref[j] {
+					t.Fatalf("tokens=%d path=%d index=%d got=%g want=%g", n, layer, j, v, ref[j])
+				}
+			}
+		}
+	}
+}
