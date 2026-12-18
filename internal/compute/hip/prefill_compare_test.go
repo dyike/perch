@@ -21,10 +21,11 @@ func TestPrefillComparison(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
+	profile := os.Getenv("PERCH_PROFILE_KERNELS") == "1"
 	batchOnly := os.Getenv("PERCH_COMPARE_BATCH") == "1"
 	kernelsOnly := os.Getenv("PERCH_COMPARE_WMMA") == "1"
 	var old *Packed
-	if !batchOnly && !kernelsOnly {
+	if !batchOnly && !kernelsOnly && !profile {
 		old, err = OpenPacked(os.Getenv("PERCH_BASE_KERNEL"))
 		if err != nil {
 			t.Fatal(err)
@@ -84,6 +85,10 @@ func TestPrefillComparison(t *testing.T) {
 		t.Fatal("expected 256 tokens", len(base), err)
 	}
 	ids := slices.Repeat(base, 16)
+	if profile {
+		profilePrefill(t, p, m, ids)
+		return
+	}
 
 	sizes := []int{64, 128, 256, 4096}
 

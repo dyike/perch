@@ -68,6 +68,8 @@ PERCH_PROFILE=1 ./scripts/test-qwen4 -tokens 7
 
 使用 `./scripts/test-prefill` 在同一份常驻权重上交替测试 e19cb83 和当前 HIP 内核，自动校验生成结果并汇总 64、128、256、4096 输入的耗时中位数。使用 `./scripts/test-prefill --batch` 固定内核，对照 512 与 1024 分块。使用 `./scripts/test-prefill --wmma` 固定分块，对比矩阵注意力和 BF16 分块投影启用前后的性能。请串行运行模型测试，避免显存竞争。见[第 75 步](docs/learn_75.md)。
 
+使用 `./scripts/test-prefill --profile` 查看 4K 输入的 GPU 内核耗时。使用 `./scripts/compare-prefill-scores febbe70 --long` 对照长输入的完整词表分数。见[第 80 步](docs/learn_80.md)。
+
 使用 `./scripts/bench-prefill` 单独比较 32、64、128、256 个输入 token 的首个预测。默认只测 Perch 混合精度路径，不访问 Gufo。加 `REQUIRE_EAGER=true` 可检查是否完成了[全部专家预载](docs/learn_29.md)。使用 `GUFO=true ./scripts/bench-prefill` 可重测 Gufo 和三种 Perch 路径。默认每批最多 512 个位置，使用整数点积计算路由专家。混合精度可能改变选词。指定 `DOT_EXPERTS=false` 可单独关闭整数点积，`PROFILE_DOT=true` 会额外测量两条路径的分项耗时。见[第 30 步](docs/learn_30.md)。
 
 Qwen4 基准默认按全部主干路由专家的大小设置设备缓存目标（20400 MiB）。可用内存充足时预载，否则按需分块增长，保留 4 GiB 余量。查看日志中的 `eager`、`device_experts_mib` 和 `allocated_mib`，区分预载、有效权重和实际分配。用 `GUFO=true CACHE_MIB=4096 REGISTER_MIB=2048 ./scripts/bench-prefill` 复现旧预算。见[第 28 步](docs/learn_28.md)。
@@ -259,3 +261,4 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 77. [预填充分块扩到 512，修复专家槽号上限](docs/learn_77.md)
 78. [用 AMD 矩阵指令加速长输入 Prefill](docs/learn_78.md)
 79. [4K 输入下的专家权重复用与分块上限](docs/learn_79.md)
+80. [4K Prefill 的 GPU 时间花在哪里](docs/learn_80.md)

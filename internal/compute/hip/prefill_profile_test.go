@@ -1,0 +1,135 @@
+//go:build hip && linux && amd64
+
+package hip
+
+import (
+	"cmp"
+	"fmt"
+	"slices"
+	"testing"
+	"unsafe"
+
+	"github.com/dyike/perch/internal/model/qwen4"
+	"github.com/ebitengine/purego"
+)
+
+// 只在测试进程包装 launch。先统计一次请求的提交数量，在计时前分配全部事件。
+// 事件与被测内核走同一条流，等整个请求完成后才读取时间，保留共享专家的并发。
+func profilePrefill(t *testing.T, p *Packed, m *qwen4.Model, ids []int) {
+	t.Helper()
+	lib, err := purego.Dlopen("libamdhip64.so", purego.RTLD_NOW|purego.RTLD_LOCAL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer purego.Dlclose(lib)
+	var elapsed func(*float32, uintptr, uintptr) int32
+	if err := bind(lib, "hipEventElapsedTime", &elapsed); err != nil {
+		t.Fatal(err)
+	}
+	var kernelName func(uintptr) string
+	if err := bind(lib, "hipKernelNameRef", &kernelName); err != nil {
+		t.Fatal(err)
+	}
+	type sample struct{ start, stop, fn, stream uintptr }
+	var events []sample
+	launch := p.launch
+	defer func() {
+		p.launch = launch
+		for _, e := range events {
+			for _, ev := range []uintptr{e.start, e.stop} {
+				if ev != 0 {
+					if err := p.check("destroy profiling event", p.side.destroy(ev)); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+		}
+	}()
+	count := 0
+	p.launch = func(fn uintptr, gx, gy, gz, bx, by, bz, shared uint32, stream uintptr, args *unsafe.Pointer, extra uintptr) int32 {
+		i := count
+		count++
+		if i >= len(events) {
+			return launch(fn, gx, gy, gz, bx, by, bz, shared, stream, args, extra)
+		}
+		e := &events[i]
+		e.fn, e.stream = fn, stream
+		if rc := p.side.record(e.start, stream); rc != 0 {
+			return rc
+		}
+		if rc := launch(fn, gx, gy, gz, bx, by, bz, shared, stream, args, extra); rc != 0 {
+			return rc
+		}
+		return p.side.record(e.stop, stream)
+	}
+	run := func() qwen4.Result {
+		count = 0
+		m.ClearPrefix()
+		r, err := m.RunIDs(ids, 1)
+		if err != nil || r.Cached != 0 || len(r.IDs) != 1 {
+			t.Fatalf("profile run: cached=%d ids=%v err=%v", r.Cached, r.IDs, err)
+		}
+		return r
+	}
+	ref := run()
+	if count == 0 {
+		t.Fatal("no GPU launches")
+	}
+	// 冷启动可能包含额外提交，少量余量留给第一次执行不同的路由。
+	events = make([]sample, count+64)
+	for i := range events {
+		for _, dst := range []*uintptr{&events[i].start, &events[i].stop} {
+			if err := p.check("create timing event", p.side.newEvent(dst, 0)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	names := make(map[uintptr]string)
+	type key struct{ kernel, queue string }
+	type cost struct {
+		key
+		calls int
+		ms    float64
+	}
+	for round := 1; round <= 3; round++ {
+		r := run()
+		if count > len(events) || !slices.Equal(r.IDs, ref.IDs) {
+			t.Fatalf("launches=%d capacity=%d ids=%v ref=%v", count, len(events), r.IDs, ref.IDs)
+		}
+		if err := p.check("finish profile", p.mapped.sync(0)); err != nil {
+			t.Fatal(err)
+		}
+		totals := map[key]cost{}
+		for _, e := range events[:count] {
+			var ms float32
+			if err := p.check("elapsed GPU time", elapsed(&ms, e.start, e.stop)); err != nil {
+				t.Fatal(err)
+			}
+			k := key{names[e.fn], "main"}
+			if k.kernel == "" {
+				k.kernel = kernelName(e.fn)
+				if k.kernel == "" {
+					t.Fatal("missing HIP kernel name")
+				}
+				names[e.fn] = k.kernel
+			}
+			if e.stream != 0 {
+				k.queue = "shared"
+			}
+			c := totals[k]
+			c.key = k
+			c.calls++
+			c.ms += float64(ms)
+			totals[k] = c
+		}
+		fmt.Printf("PROFILE,%d,%d,%d,%.3f,%d\n", len(ids), round, count, r.Prefill.Seconds()*1000, r.IDs[0])
+		var rows []cost
+		for _, v := range totals {
+			rows = append(rows, v)
+		}
+		slices.SortFunc(rows, func(a, b cost) int { return cmp.Compare(b.ms, a.ms) })
+		for _, v := range rows {
+			fmt.Printf("KERNEL,%d,%d,%s,%s,%d,%.3f\n", len(ids), round, v.queue, v.kernel, v.calls, v.ms)
+		}
+	}
+}

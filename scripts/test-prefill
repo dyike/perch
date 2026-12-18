@@ -2,19 +2,22 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/prefill-prompts
-export PERCH_COMPARE_WMMA=0 PERCH_COMPARE_BATCH=0
+export PERCH_PROFILE_KERNELS=0 PERCH_COMPARE_WMMA=0 PERCH_COMPARE_BATCH=0
 case ${1:-} in
+    --profile) export PERCH_PROFILE_KERNELS=1 ;;
     --batch) export PERCH_COMPARE_BATCH=1 ;;
     --wmma) export PERCH_COMPARE_WMMA=1 ;;
     "") ;;
-    *) echo "usage: $0 [--batch|--wmma]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--batch|--wmma|--profile]" >&2; exit 2 ;;
 esac
 export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"}
 ./scripts/build-quant
 out=$(mktemp -d build/prefill-XXXXXX)
 echo "Results: $out"
 sizes=(64 128 256 4096)
-if [[ $PERCH_COMPARE_WMMA == 1 ]]; then
+if [[ $PERCH_PROFILE_KERNELS == 1 ]]; then
+    echo "4K HIP event profile, concurrent queues may overlap"
+elif [[ $PERCH_COMPARE_WMMA == 1 ]]; then
     sizes=(256 512 1024 2048 4096)
     echo "Same batch size, paired heads vs WMMA attention and tiled BF16"
 elif [[ $PERCH_COMPARE_BATCH == 1 ]]; then
@@ -28,6 +31,37 @@ else
     export PERCH_BASE_KERNEL="$PWD/$out/base/build/quant.hsaco"
 fi
 PERCH_PREFILL_COMPARE=1 PERCH_CONTEXT_PROMPT="${prompts[3]}" ./scripts/hip-go test -timeout 20m -v -count=1 ./internal/compute/hip -run '^TestPrefillComparison$' | tee "$out/run.log"
+if [[ $PERCH_PROFILE_KERNELS == 1 ]]; then
+    {
+        echo 'input,run,launches,instrumented_ms,token'
+        sed -n 's/^PROFILE,//p' "$out/run.log"
+    } > "$out/requests.csv"
+    {
+        echo 'input,run,stream,kernel,calls,elapsed_ms'
+        sed -n 's/^KERNEL,//p' "$out/run.log"
+    } > "$out/kernels.csv"
+    python3 - "$out" <<'PY'
+import csv, statistics, sys
+from collections import defaultdict
+from pathlib import Path
+
+out = Path(sys.argv[1])
+times = defaultdict(list)
+with (out / "kernels.csv").open() as f:
+    for row in csv.DictReader(f):
+        times[row["stream"], row["kernel"]].append(float(row["elapsed_ms"]))
+rows = [(stream, kernel, statistics.median(ms)) for (stream, kernel), ms in times.items()]
+rows.sort(key=lambda r: -r[2])
+with (out / "medians.csv").open("w", newline="") as f:
+    writer = csv.writer(f)
+    writer.writerow(["stream", "kernel", "median_ms"])
+    writer.writerows(rows)
+print("stream  kernel                       median_ms")
+for stream, kernel, ms in rows[:15]:
+    print(f"{stream:7} {kernel:28} {ms:9.3f}")
+PY
+    exit 0
+fi
 {
     echo 'input,optimized,run,prefill_ms,prefill_tps,token,mapped_syncs'
     sed -n 's/^PREFILL,//p' "$out/run.log"
