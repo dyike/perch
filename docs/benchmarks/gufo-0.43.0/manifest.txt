@@ -1,0 +1,16 @@
+2026-12-18T20:49:43+08:00
+64c13d3-dirty
+b4ffa663343bc76d565d554a91a4985e8fe005e7
+c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8  Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
+419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4  Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf
+a03cca1d7211e663fd032689fe8c128c7d7e8cb47f19632747875fa75cee0cac  Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf
+off ghcr.io/gufo-org/toolboxes/gufo-runtime:0.43.0 cabf878485ba97fcd047f32bdacb47df4ef5ea478f41b5cd2afe23690daf248e
+2026-12-18 12:49:24 [INFO] [loader] event=load_completed kind=text elapsed_ms=5188 monotonic_us=681988619567 model=qwen4-35b-a3b sessions=1 context_tokens=16384 speculative=off draft_limit=7 disk_cache=off rss_mib=2759 host_available_mib=44269 gpu_device_used_mib=37607 gpu_device_total_mib=104106 state_reserved_mib=340 state_mapped_mib=20 state_pooled_mib=320 state_outstanding_mib=0
+mtp ghcr.io/gufo-org/toolboxes/gufo-runtime:0.43.0 cabf878485ba97fcd047f32bdacb47df4ef5ea478f41b5cd2afe23690daf248e
+2026-12-18 12:49:37 [INFO] [loader] event=load_completed kind=text elapsed_ms=5461 monotonic_us=682001342440 model=qwen4-35b-a3b sessions=1 context_tokens=16384 speculative=mtp draft_limit=7 disk_cache=off rss_mib=2765 host_available_mib=43608 gpu_device_used_mib=38598 gpu_device_total_mib=104106 state_reserved_mib=374 state_mapped_mib=22 state_pooled_mib=352 state_outstanding_mib=0
+batch ghcr.io/gufo-org/toolboxes/gufo-runtime:0.43.0 cabf878485ba97fcd047f32bdacb47df4ef5ea478f41b5cd2afe23690daf248e
+2026-12-18 12:48:59 [INFO] [loader] event=load_completed kind=text elapsed_ms=5244 monotonic_us=681963724697 model=qwen4-35b-a3b sessions=8 context_tokens=16384 speculative=off draft_limit=7 disk_cache=off rss_mib=2761 host_available_mib=42225 gpu_device_used_mib=41023 gpu_device_total_mib=104106 state_reserved_mib=2720 state_mapped_mib=160 state_pooled_mib=2560 state_outstanding_mib=0
+dflash2 ghcr.io/gufo-org/toolboxes/gufo-runtime:0.43.0 cabf878485ba97fcd047f32bdacb47df4ef5ea478f41b5cd2afe23690daf248e
+2026-12-18 12:48:41 [INFO] [loader] event=load_completed kind=text elapsed_ms=9237 monotonic_us=681945621390 model=qwen4-35b-a3b sessions=1 context_tokens=16384 speculative=dflash2 draft_limit=7 disk_cache=off rss_mib=2764 host_available_mib=45546 gpu_device_used_mib=38381 gpu_device_total_mib=104106 state_reserved_mib=374 state_mapped_mib=22 state_pooled_mib=352 state_outstanding_mib=0
+1257cd69a04db1108f18c9a84eca701b30a1baa730cb432983988aae79c2791c cases.json.gz
+914b59690fadc4a2b00d2826f4e137b040c46c907383f81158af3948c2df6533 requests.jsonl.gz

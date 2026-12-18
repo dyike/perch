@@ -87,6 +87,16 @@ define internal <8 x float> @w8a8_step(ptr addrspace(1) %x, i32 %lane, i32 %code
 
 ; Two adjacent 16-token tiles share one panel of 16 weight rows.
 define amdgpu_kernel void @w8a8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %rows, i32 %n) #0 {
+  call void @w8a8_body(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %rows, i32 %n, i1 false)
+  ret void
+}
+
+define amdgpu_kernel void @w8a8_partial(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %rows, i32 %n) #0 {
+  call void @w8a8_body(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %rows, i32 %n, i1 true)
+  ret void
+}
+
+define internal void @w8a8_body(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %rows, i32 %n, i1 %partial) alwaysinline {
 entry:
   %id = call i32 @llvm.amdgcn.workgroup.id.x()
   %l = call i32 @llvm.amdgcn.workitem.id.x()
@@ -108,7 +118,20 @@ entry:
   %xoff = mul i32 %bt, %xs
   %lo = shl i32 %lane, 5
   %wc = add i32 %lo, 32
-  %xc = add i32 %lo, 64
+  ; Residual fusion writes only real tokens. Map missing columns to the
+  ; first token of this tile, including a completely absent upper half.
+  ; save_tile masks their outputs. Full tiles keep their original indexing.
+  %outside0 = icmp uge i32 %t0, %n
+  %outside1 = icmp uge i32 %t1, %n
+  %pad0 = and i1 %partial, %outside0
+  %pad1 = and i1 %partial, %outside1
+  %lane0 = select i1 %pad0, i32 0, i32 %lane
+  %lane1 = select i1 %pad1, i32 0, i32 %lane
+  %offset1 = select i1 %pad1, i32 0, i32 %xs
+  %lo0 = shl i32 %lane0, 5
+  %lo1 = shl i32 %lane1, 5
+  %xc0 = add i32 %lo0, 64
+  %xc1 = add i32 %lo1, 64
   %odd = icmp ne i32 %parity, 0
   br label %loop
 loop:
@@ -132,9 +155,9 @@ loop:
   %xo = mul i32 %i, 576
   %xi = add i32 %xoff, %xo
   %x0 = getelementptr i8, ptr addrspace(1) %x, i32 %xi
-  %x1 = getelementptr i8, ptr addrspace(1) %x0, i32 %xs
-  %a0 = call <8 x float> @w8a8_step(ptr addrspace(1) %x0, i32 %lane, i32 %xc, <4 x i32> %w0, <4 x i32> %w1, <8 x float> %dw, <8 x float> %s0)
-  %a1 = call <8 x float> @w8a8_step(ptr addrspace(1) %x1, i32 %lane, i32 %xc, <4 x i32> %w0, <4 x i32> %w1, <8 x float> %dw, <8 x float> %s1)
+  %x1 = getelementptr i8, ptr addrspace(1) %x0, i32 %offset1
+  %a0 = call <8 x float> @w8a8_step(ptr addrspace(1) %x0, i32 %lane0, i32 %xc0, <4 x i32> %w0, <4 x i32> %w1, <8 x float> %dw, <8 x float> %s0)
+  %a1 = call <8 x float> @w8a8_step(ptr addrspace(1) %x1, i32 %lane1, i32 %xc1, <4 x i32> %w0, <4 x i32> %w1, <8 x float> %dw, <8 x float> %s1)
   %next = add i32 %i, 1
   %more = icmp ult i32 %next, %count
   br i1 %more, label %loop, label %done, !llvm.loop !115

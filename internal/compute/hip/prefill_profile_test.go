@@ -5,6 +5,8 @@ package hip
 import (
 	"cmp"
 	"fmt"
+	"os"
+	"runtime"
 	"slices"
 	"testing"
 	"unsafe"
@@ -30,7 +32,10 @@ func profilePrefill(t *testing.T, p *Packed, m *qwen4.Model, ids []int) {
 	if err := bind(lib, "hipKernelNameRef", &kernelName); err != nil {
 		t.Fatal(err)
 	}
-	type sample struct{ start, stop, fn, stream uintptr }
+	type sample struct {
+		start, stop, fn, stream uintptr
+		label                   string
+	}
 	var events []sample
 	launch := p.launch
 	defer func() {
@@ -46,6 +51,7 @@ func profilePrefill(t *testing.T, p *Packed, m *qwen4.Model, ids []int) {
 		}
 	}()
 	count := 0
+	var label string
 	p.launch = func(fn uintptr, gx, gy, gz, bx, by, bz, shared uint32, stream uintptr, args *unsafe.Pointer, extra uintptr) int32 {
 		i := count
 		count++
@@ -53,7 +59,7 @@ func profilePrefill(t *testing.T, p *Packed, m *qwen4.Model, ids []int) {
 			return launch(fn, gx, gy, gz, bx, by, bz, shared, stream, args, extra)
 		}
 		e := &events[i]
-		e.fn, e.stream = fn, stream
+		e.fn, e.stream, e.label = fn, stream, label
 		if rc := p.side.record(e.start, stream); rc != 0 {
 			return rc
 		}
@@ -71,7 +77,60 @@ func profilePrefill(t *testing.T, p *Packed, m *qwen4.Model, ids []int) {
 		}
 		return r
 	}
+	rounds := 3
 	ref := run()
+	if os.Getenv("PERCH_PROFILE_SLOTS") == "1" {
+		if !p.GufoPrefill || p.wideGate[0] == 0 || p.wideGate[1] == 0 {
+			t.Fatal("slot profiling requires wide expert projections")
+		}
+		var lookup func(*uintptr, uintptr, string) int32
+		if err := bind(lib, "hipModuleGetFunction", &lookup); err != nil {
+			t.Fatal(err)
+		}
+		probes := map[uintptr]uintptr{}
+		for i, gate := range p.wideGate {
+			var probe uintptr
+			name := fmt.Sprintf("profile_gate_%d", 12+i)
+			if err := p.check(name, lookup(&probe, p.mod, name)); err != nil {
+				t.Fatal(err)
+			}
+			probes[gate] = probe
+		}
+		// 每档共用原始路由表，过滤后仍调用同一段投影代码。先与正常提交的首词元对照。
+		// 分档计时会增加提交次数。轮换每层的起始档，五轮覆盖每种提交顺序的起点。
+		bounds := [...]uint32{0, 16, 32, 64, 96, 128}
+		rounds = len(bounds) - 1
+		labels := make([]string, rounds)
+		for i := range labels {
+			labels[i] = fmt.Sprintf("slots_%03d-%03d", bounds[i]+1, bounds[i+1])
+		}
+		first := 0
+		timed := p.launch
+		p.launch = func(fn uintptr, gx, gy, gz, bx, by, bz, shared uint32, stream uintptr, args *unsafe.Pointer, extra uintptr) int32 {
+			probe, ok := probes[fn]
+			if !ok {
+				return timed(fn, gx, gy, gz, bx, by, bz, shared, stream, args, extra)
+			}
+			for i := range labels {
+				k := (first + i) % len(labels)
+				var params [5]unsafe.Pointer
+				copy(params[:3], unsafe.Slice(args, 3))
+				params[3], params[4] = unsafe.Pointer(&bounds[k]), unsafe.Pointer(&bounds[k+1])
+				label = labels[k]
+				rc := timed(probe, gx, gy, gz, bx, by, bz, shared, stream, &params[0], extra)
+				runtime.KeepAlive(params)
+				label = ""
+				if rc != 0 {
+					return rc
+				}
+			}
+			first = (first + 1) % len(labels)
+			return 0
+		}
+		if r := run(); !slices.Equal(r.IDs, ref.IDs) {
+			t.Fatalf("slot filters changed first token: %v vs %v", r.IDs, ref.IDs)
+		}
+	}
 	if count == 0 {
 		t.Fatal("no GPU launches")
 	}
@@ -91,7 +150,21 @@ func profilePrefill(t *testing.T, p *Packed, m *qwen4.Model, ids []int) {
 		calls int
 		ms    float64
 	}
-	for round := 1; round <= 3; round++ {
+	compareRouter := os.Getenv("PERCH_COMPARE_ROUTER") == "1"
+	router, bf := p.router8, p.bf16Block8
+	if compareRouter {
+		if !p.GufoPrefill || router == 0 || bf == 0 {
+			t.Fatal("router profile requires Gufo settings and 8x8 projections")
+		}
+		rounds = 10
+	}
+	for round := 1; round <= rounds; round++ {
+		if compareRouter {
+			p.router8, p.bf16Block8 = router, bf
+			if round%2 == 1 {
+				p.router8, p.bf16Block8 = 0, 0
+			}
+		}
 		r := run()
 		if count > len(events) || !slices.Equal(r.IDs, ref.IDs) {
 			t.Fatalf("launches=%d capacity=%d ids=%v ref=%v", count, len(events), r.IDs, ref.IDs)
@@ -106,6 +179,9 @@ func profilePrefill(t *testing.T, p *Packed, m *qwen4.Model, ids []int) {
 				t.Fatal(err)
 			}
 			k := key{names[e.fn], "main"}
+			if e.label != "" {
+				k.kernel = e.label
+			}
 			if k.kernel == "" {
 				k.kernel = kernelName(e.fn)
 				if k.kernel == "" {

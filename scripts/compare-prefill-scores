@@ -2,11 +2,13 @@
 # 同一个 Go 测试分别加载两个版本的 HIP 内核，不切换分支。需要完整预载。
 set -euo pipefail
 cd "$(dirname "$0")/.."
-ref=$(git rev-parse --verify --end-of-options "${1:?usage: scripts/compare-prefill-scores <baseline-commit> [--long]}^{commit}")
+ref=$(git rev-parse --verify --end-of-options "${1:?usage: scripts/compare-prefill-scores <baseline-commit> [--long|--gufo]}^{commit}")
+export PERCH_SCORE_GUFO=0
 case ${2:-} in
     "") test_name=TestRevisionScores ;;
+    --gufo) test_name=TestLongRevisionScores; export PERCH_SCORE_GUFO=1 ;;
     --long) test_name=TestLongRevisionScores ;;
-    *) echo "usage: scripts/compare-prefill-scores <baseline-commit> [--long]" >&2; exit 2 ;;
+    *) echo "usage: scripts/compare-prefill-scores <baseline-commit> [--long|--gufo]" >&2; exit 2 ;;
 esac
 mkdir -p build/bench
 out=$(mktemp -d "$PWD/build/bench/scores-XXXXXX")

@@ -494,7 +494,7 @@ func TestPackSwiGLU(t *testing.T) {
 	}
 }
 
-// 多放一行权重走通用 FP32 内核，逐项检查路由分数，包括末尾不足四个位置的情况。
+// 多放一行权重走通用 FP32 内核，逐项检查路由分数，包括末尾不足八个位置的情况。
 func TestRouterBlock(t *testing.T) {
 	if os.Getenv("PERCH_QWEN4_DIR") == "" {
 		t.Skip("build quant.hsaco and enable HIP integration tests")
@@ -508,8 +508,8 @@ func TestRouterBlock(t *testing.T) {
 		t.Fatal(err)
 	}
 	const cols, rows = 2048, 256
-	if p.bf16Block == 0 {
-		t.Fatal("missing bf16 kernel")
+	if p.bf16Block == 0 || p.router8 == 0 || p.bf16Block8 == 0 {
+		t.Fatal("missing blocked projection kernels")
 	}
 	for _, kind := range []int{0, 30} {
 		size := 4
@@ -532,7 +532,7 @@ func TestRouterBlock(t *testing.T) {
 		for i := range x {
 			x[i] = float32(i%73-36) / 73
 		}
-		for _, n := range []int{32, 33, 128, 255, 256, 257, 511, maxTokens} {
+		for _, n := range []int{32, 33, 35, 36, 39, 40, 128, 255, 256, 257, 511, maxTokens} {
 			run := func(r int) []float32 {
 				y := make([]float32, n*r)
 				m := compute.PackedMatrix{Kind: kind, Data: data[:r*cols*size], Rows: r, Cols: cols}

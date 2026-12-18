@@ -2,8 +2,16 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/prefill-prompts
-export PERCH_GUFO_ALIGNED=0 PERCH_COMPARE_HALF=0 PERCH_COMPARE_FACTORS=0 PERCH_PROFILE_KERNELS=0 PERCH_COMPARE_WMMA=0 PERCH_COMPARE_BATCH=0
+export PERCH_COMPARE_TAILS=0 PERCH_COMPARE_ROUTER=0 PERCH_COMPARE_INPUT_REUSE=0 PERCH_SERIAL_PROFILE=0
+export PERCH_PROFILE_SLOTS=0 PERCH_COMPARE_EXPERTS=0 PERCH_GUFO_ALIGNED=0 PERCH_COMPARE_HALF=0 PERCH_COMPARE_FACTORS=0 PERCH_PROFILE_KERNELS=0 PERCH_COMPARE_WMMA=0 PERCH_COMPARE_BATCH=0
 case ${1:-} in
+    --serial-profile) export PERCH_SERIAL_PROFILE=1 PERCH_GUFO_ALIGNED=1 PERCH_PROFILE_KERNELS=1 ;;
+    --router-profile) export PERCH_COMPARE_ROUTER=1 PERCH_GUFO_ALIGNED=1 PERCH_PROFILE_KERNELS=1 ;;
+    --tails) export PERCH_COMPARE_TAILS=1 ;;
+    --router) export PERCH_COMPARE_ROUTER=1 ;;
+    --reuse) export PERCH_COMPARE_INPUT_REUSE=1 ;;
+    --slots) export PERCH_PROFILE_SLOTS=1 PERCH_GUFO_ALIGNED=1 PERCH_PROFILE_KERNELS=1 ;;
+    --experts) export PERCH_COMPARE_EXPERTS=1 ;;
     --gufo) export PERCH_GUFO_ALIGNED=1 PERCH_COMPARE_HALF=1 ;;
     --gufo-profile) export PERCH_GUFO_ALIGNED=1 PERCH_PROFILE_KERNELS=1 ;;
     --half-output) export PERCH_COMPARE_HALF=1 ;;
@@ -12,7 +20,7 @@ case ${1:-} in
     --batch) export PERCH_COMPARE_BATCH=1 ;;
     --wmma) export PERCH_COMPARE_WMMA=1 ;;
     "") ;;
-    *) echo "usage: $0 [--batch|--wmma|--profile|--factors|--half-output|--gufo|--gufo-profile]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--serial-profile|--router-profile|--tails|--router|--reuse|--slots|--experts|--batch|--wmma|--profile|--factors|--half-output|--gufo|--gufo-profile]" >&2; exit 2 ;;
 esac
 export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"}
 ./scripts/build-quant
@@ -20,7 +28,23 @@ out=$(mktemp -d build/prefill-XXXXXX)
 echo "Results: $out"
 sizes=(64 128 256 4096)
 if [[ $PERCH_PROFILE_KERNELS == 1 ]]; then
-    echo "4K HIP event profile, concurrent queues may overlap"
+    if [[ $PERCH_PROFILE_SLOTS == 1 ]]; then
+        echo "Diagnostic only. Five filtered Gate + Up launches per wide layer include launch and filter overhead."
+    fi
+    if [[ $PERCH_SERIAL_PROFILE == 1 ]]; then
+        echo "4K HIP event profile, shared and routed experts on the same stream"
+    else
+        echo "4K HIP event profile, concurrent queues may overlap"
+    fi
+elif [[ $PERCH_COMPARE_TAILS == 1 ]]; then
+    sizes=(511 513 527 528 529 1023 1024 1025)
+    echo "Gufo profile, separate packing vs fused residual on incomplete tiles"
+elif [[ $PERCH_COMPARE_ROUTER == 1 ]]; then
+    sizes=(128 256 512 1024 4096)
+    echo "Gufo profile, 4x4 vs 8x8 FP32 router and BF16 projections"
+elif [[ $PERCH_COMPARE_INPUT_REUSE == 1 ]]; then
+    sizes=(128 256 512 1024 4096)
+    echo "Gufo profile, separate vs reused input packing and fused shared gate"
 elif [[ $PERCH_COMPARE_HALF == 1 ]]; then
     sizes=(128 256 512 1024 4096)
     if [[ $PERCH_GUFO_ALIGNED == 1 ]]; then
@@ -36,7 +60,11 @@ elif [[ $PERCH_COMPARE_BATCH == 1 ]]; then
     echo "Same kernels, baseline batch 512 vs current default"
 else
     base=e19cb83bb37afc6ad4f714ce4f2e171e6199bdb8
-    if [[ $PERCH_COMPARE_FACTORS == 1 ]]; then
+    if [[ $PERCH_COMPARE_EXPERTS == 1 ]]; then
+        base=64c13d3d58d5e5ea34eb28aff23a27938c51e2da
+        sizes=(128 256 512 1024 4096)
+        echo "Gufo profile, swapping only 128-slot expert projections"
+    elif [[ $PERCH_COMPARE_FACTORS == 1 ]]; then
         base=50edee894aeb62fbb52624a1343bb03dfd4bdc5b
         sizes=(128 256 512 1024 4096)
         echo "Same batch size, full normalized vectors vs per-row RMS factors"
@@ -56,16 +84,57 @@ if [[ $PERCH_PROFILE_KERNELS == 1 ]]; then
         echo 'input,run,stream,kernel,calls,elapsed_ms'
         sed -n 's/^KERNEL,//p' "$out/run.log"
     } > "$out/kernels.csv"
-    python3 - "$out" <<'PY'
-import csv, statistics, sys
+    python3 - "$out" "$PERCH_PROFILE_SLOTS" <<'PY'
+import csv, os, statistics, sys
 from collections import defaultdict
 from pathlib import Path
 
 out = Path(sys.argv[1])
 times = defaultdict(list)
+slots = defaultdict(dict)
+experts = defaultdict(lambda: [0, 0, 0., 0.])
 with (out / "kernels.csv").open() as f:
     for row in csv.DictReader(f):
         times[row["stream"], row["kernel"]].append(float(row["elapsed_ms"]))
+        if row["kernel"].startswith("slots_"):
+            slots[int(row["run"])][row["kernel"][6:]] = int(row["calls"]), float(row["elapsed_ms"])
+        if row["stream"] == "main":
+            for i, names in enumerate([("wide_gate_", "gate128_"), ("wide_down_", "device_down_")]):
+                if row["kernel"].startswith(names):
+                    totals = experts[int(row["run"])]
+                    totals[i] += int(row["calls"])
+                    totals[i + 2] += float(row["elapsed_ms"])
+if os.environ["PERCH_COMPARE_ROUTER"] == "1":
+    for kernel in ("router_block", "bf16_block"):
+        old, new = times["main", kernel], times["main", kernel + "8"]
+        if len(old) != 5 or len(new) != 5:
+            sys.exit("Incomplete projection profile")
+        a, b = statistics.median(old), statistics.median(new)
+        print(f"{kernel} 4x4 {a:.3f} ms, 8x8 {b:.3f} ms, reduction {100*(a-b)/a:.2f}%")
+    sys.exit(0)
+if sys.argv[2] == "1":
+    labels = {"001-016", "017-032", "033-064", "065-096", "097-128"}
+    if set(slots) != set(range(1, 6)) or any(
+        set(r) != labels or any(calls != 39 for calls, _ in r.values()) for r in slots.values()
+    ):
+        sys.exit("Incomplete 4K expert slot profile")
+    print("Gate + Up by active slots (39 layers, median ms)")
+    for label in sorted(slots[1]):
+        print(f"{label:10} {statistics.median(r[label][1] for r in slots.values()):9.3f}")
+    with (out / "slots.csv").open("w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["run", "slots", "calls", "gate_up_ms"])
+        for run, ranges in sorted(slots.items()):
+            for label, (calls, ms) in sorted(ranges.items()):
+                writer.writerow([run, label, calls, ms])
+# Include the final layer's single-row fallback. Sum each run before taking medians.
+if experts and all(values[:2] == [40, 40] for values in experts.values()):
+    with (out / "experts.csv").open("w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["run", "gate_up_ms", "down_ms", "total_ms"])
+        for run, (_, _, gate, down) in sorted(experts.items()):
+            writer.writerow([run, f"{gate:.3f}", f"{down:.3f}", f"{gate+down:.3f}"])
+    print(f"40-layer expert projections (median ms) {statistics.median(v[2]+v[3] for v in experts.values()):.3f}")
 rows = [(stream, kernel, statistics.median(ms)) for (stream, kernel), ms in times.items()]
 rows.sort(key=lambda r: -r[2])
 with (out / "medians.csv").open("w", newline="") as f:

@@ -36,9 +36,22 @@ func (p *Packed) dense(m compute.PackedMatrix, x, y uintptr, n, pitch, rows int)
 	return p.denseWith(m, x, y, n, pitch, rows, nil)
 }
 
-func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows int, reuseHalf *bool) error {
+// 只在同一条流、同一份输入的连续投影之间传递。FP16 和 W8A8 使用不同布局。
+type densePacking uint8
+
+const (
+	unpackedInput densePacking = iota
+	packedFP16
+	packedW8A8
+)
+
+func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows int, packing *densePacking) error {
 	if n < 1 || n > maxTokens || m.Rows != rows || rows <= 0 || rows > workspace/n || m.Cols <= 0 || m.Cols > 10240 || m.Cols%32 != 0 || pitch < m.Cols || pitch > 10240 {
 		return errors.New("invalid dense projection")
+	}
+	previous := unpackedInput
+	if packing != nil {
+		previous, *packing = *packing, unpackedInput
 	}
 	if n == 1 {
 		return p.project(m, nil, x, y, m.Cols, rows)
@@ -77,7 +90,13 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 	}
 	if p.mixed && n > 8 && m.Kind == 8 && !useHalfProjection(rows, m.Cols) {
 		if panel := p.tiles.weights[tileKey{addr, rows, m.Cols}]; panel != 0 && p.useWideInt8(n) && m.Cols%128 == 0 {
-			return p.wideInt8(panel, x, y, n, m.Cols, pitch, rows)
+			if err := p.wideInt8(panel, x, y, n, m.Cols, pitch, rows, previous == packedW8A8 && !p.disableInputReuse); err != nil {
+				return err
+			}
+			if packing != nil {
+				*packing = packedW8A8
+			}
+			return nil
 		}
 		return p.integerProjection(addr, x, y, n, m.Cols, pitch, rows, m.Kind, true)
 	}
@@ -98,10 +117,16 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 		fn = p.shortProjection(fn, m.Kind, m.Cols, rows, n)
 	}
 	if m.Kind == 0 && rows == 256 && m.Cols == 2048 && n >= 32 {
-		// 每个 wave 同时算 4 个专家和 4 个位置，复用输入与权重。
+		// 一个 wave 复用 8 行权重和 8 个位置的输入，旧模块仍按 4×4 启动。
 		fn, gx, gy = p.routerBlock, rows/4, (n+3)/4
+		if p.router8 != 0 {
+			fn, gx, gy = p.router8, rows/8, (n+7)/8
+		}
 	} else if m.Kind == 30 && m.Cols == 2048 && rows%4 == 0 && n >= 32 && p.bf16Block != 0 {
 		fn, gx = p.bf16Block, rows/4
+		if p.bf16Block8 != 0 && rows%8 == 0 {
+			fn, gx, gy = p.bf16Block8, rows/8, (n+7)/8
+		}
 	}
 	if p.WMMA && m.Kind == 8 && n > 8 && rows >= 256 && pitch%4 == 0 && x%16 == 0 {
 		fn = p.wmmaQ8
@@ -126,16 +151,16 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 			if p.stream != 0 && p.stream == p.side.stream {
 				tmp += workspace + workspace/2
 			}
-			if reuseHalf == nil || !*reuseHalf {
+			if previous != packedFP16 {
 				pack := [5]unsafe.Pointer{unsafe.Pointer(&x), unsafe.Pointer(&tmp), unsafe.Pointer(&dims[0]), unsafe.Pointer(&dims[3]), unsafe.Pointer(&dims[4])}
 				result := p.launch(p.packHalf, uint32(m.Cols/32), uint32(gy*tiles), 1, 32, 1, 1, 0, p.stream, &pack[0], 0)
 				runtime.KeepAlive(pack)
 				if err := p.check("pack WMMA input", result); err != nil {
 					return err
 				}
-				if reuseHalf != nil {
-					*reuseHalf = true
-				}
+			}
+			if packing != nil {
+				*packing = packedFP16
 			}
 			addr, x, fn = panel, tmp, p.tileMM[tiles/2]
 			if tiles == 4 && gx%4 == 0 && p.group4 != 0 {
@@ -520,18 +545,18 @@ func (p *Packed) Attention(b compute.AttentionBatch, x, out []float32) (bool, er
 			return false, err
 		}
 	}
-	var packedHalf bool
+	var packing densePacking
 	query := p.y
 	if kvOnly {
 		query = 0
-	} else if err := p.denseWith(b.Query, p.x, p.y, n, 2048, 8192, &packedHalf); err != nil {
+	} else if err := p.denseWith(b.Query, p.x, p.y, n, 2048, 8192, &packing); err != nil {
 		return false, err
 	}
 	projectKV := func(m compute.PackedMatrix, dst uintptr) error {
 		if b.Draft && kvOnly && n >= 8 && p.UseDraftMix() {
 			return p.draftDense(m, p.x, dst, n, 2048, 512)
 		}
-		return p.denseWith(m, p.x, dst, n, 2048, 512, &packedHalf)
+		return p.denseWith(m, p.x, dst, n, 2048, 512, &packing)
 	}
 	if err := projectKV(b.Key, kp); err != nil {
 		return false, err

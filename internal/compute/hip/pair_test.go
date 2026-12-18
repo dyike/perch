@@ -76,14 +76,21 @@ func TestPairKernel(t *testing.T) {
 			for i := 18; i < 58; i++ {
 				ids[i*8+2] = 9
 			}
+			// 64 槽以内直接读，65 槽开始共享输入。129 槽还会产生单槽尾块。
+			const experts = 14
+			for j, count := range []int{63, 64, 65, 129} {
+				for token := range count {
+					ids[token*8+3+j] = 10 + j
+				}
+			}
 			makeWeight := func(seed, format int) compute.PackedMatrix {
 				block := map[int]int{12: 144, 13: 176, 14: 210}[format]
 				size := 512 * 8 * block
 				data := make([]byte, 256*size)
-				for i := 0; i < 10*size; i++ {
+				for i := 0; i < experts*size; i++ {
 					data[i] = byte((i*37 + i/113 + seed) % 256)
 				}
-				for i := 0; i < 10*size; i += block {
+				for i := 0; i < experts*size; i += block {
 					if format == 14 {
 						binary.LittleEndian.PutUint16(data[i+208:], 0x0800)
 						continue
@@ -189,7 +196,7 @@ func TestPairKernel(t *testing.T) {
 				t.Fatal(err)
 			}
 			p.mixedTokens, p.mixedRows = n, 256
-			if err := p.devicePairs(f, n, p.x+n*2048*4, p.y, dst, false, p.deviceDown); err != nil {
+			if err := p.devicePairs(f, n, p.x+n*2048*4, p.y, dst, false, p.deviceDown, 0, 0); err != nil {
 				t.Fatal(err)
 			}
 			if err := p.readOutput(dst, ref); err != nil {
@@ -209,7 +216,7 @@ func TestPairKernel(t *testing.T) {
 			}
 			p.mixedTokens, p.mixedRows = n, 256
 			coeff := p.x + n*2048*4
-			if err := p.devicePairs(f, n, coeff, p.y, dst, false, p.wideDown); err != nil {
+			if err := p.devicePairs(f, n, coeff, p.y, dst, false, p.wideDown, 0, 0); err != nil {
 				t.Fatal(err)
 			}
 			weights := make([]float32, len(ids))
@@ -257,7 +264,7 @@ func TestPairKernel(t *testing.T) {
 				t.Fatal(err)
 			}
 			p.mixedTokens, p.mixedRows = n, 256
-			if err := p.devicePairs(f, n, p.x+n*2048*4, p.y, dst, true, p.deviceDown); err != nil {
+			if err := p.devicePairs(f, n, p.x+n*2048*4, p.y, dst, true, p.deviceDown, 0, 0); err != nil {
 				t.Fatal(err)
 			}
 			if err := p.readOutput(dst, ref); err != nil {
@@ -273,5 +280,61 @@ func TestPairKernel(t *testing.T) {
 			}
 
 		})
+	}
+}
+
+// 两个半精度元素作为一个原始 32 位字读回，同时检查共享门的 FP32 累加顺序。
+func TestPairKernelInputGate(t *testing.T) {
+	if os.Getenv("PERCH_TEST_MTP") != "1" {
+		t.Skip("run scripts/test-mixed")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if p.pairInputGate == 0 {
+		t.Fatal("missing pair_input_gate")
+	}
+	const n, cols = 129, 2048
+	w := compute.PackedMatrix{Kind: 0, Rows: 1, Cols: cols, Data: make([]byte, cols*4)}
+	for k := range cols {
+		binary.LittleEndian.PutUint32(w.Data[k*4:], math.Float32bits(float32(k%73-36)/37))
+	}
+	if err := p.PreparePacked(w.Data); err != nil {
+		t.Fatal(err)
+	}
+	x := make([]float32, n*cols)
+	for i := range x {
+		x[i] = float32((i*17+i/389)%211-105) / 103
+	}
+	if err := p.writeInput(p.x, x); err != nil {
+		t.Fatal(err)
+	}
+	const words = n*cols/2 + n
+	scalar := p.y + n*cols*2
+	if err := p.decodeKernel(p.pairInput, n*16, p.x, p.y); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.dense(w, p.x, scalar, n, cols, 1); err != nil {
+		t.Fatal(err)
+	}
+	want, got := make([]float32, words), make([]float32, words)
+	if err := p.readOutput(p.y, want); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.writeInput(p.y, got); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.decodeKernel(p.pairInputGate, n, p.x, p.y, p.cache[&w.Data[0]], scalar); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.readOutput(p.y, got); err != nil {
+		t.Fatal(err)
+	}
+	for i, v := range got {
+		if math.Float32bits(v) != math.Float32bits(want[i]) {
+			t.Fatalf("word %d: got %08x want %08x", i, math.Float32bits(v), math.Float32bits(want[i]))
+		}
 	}
 }

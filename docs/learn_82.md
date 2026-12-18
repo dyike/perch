@@ -1,6 +1,6 @@
-# 82. Gufo 0.43.0 与 Perch 的 4K 专家投影对照
+# 82. 对照 Gufo 优化 Prefill 专家矩阵内核
 
-同一台 Radeon 8060S、同一份 Qwen4-35B-A3B UD-Q4_K_XL。把批次、专家槽数和中间精度调到 Gufo 的设置后，Perch 能否用同样的时间算完一层？
+在 Radeon 8060S 上用 Qwen4-35B-A3B UD-Q4_K_XL 对照 Gufo 0.43.0。对齐参数后，Perch 又通过共享输入和预取权重，将 4K 专家投影从 505.156 ms 降至 372.704 ms，整段 Prefill 耗时缩短 6.49%。主要差距仍在门控和升维。
 
 ## 参数如何对应
 
@@ -23,22 +23,78 @@ Gufo 的 [投影实现](https://github.com/gufo-org/gufo/blob/v0.43.0/src/famili
 
 [草稿策略](../internal/model/qwen4/gufo.go)参照 Gufo 的 [单请求阈值](https://github.com/gufo-org/gufo/blob/v0.43.0/src/families/qwen/qwen4exp_engine/mtp_policy.hpp)、[模型配置](https://github.com/gufo-org/gufo/blob/v0.43.0/src/models/qwen4_35b_a3b/traits.cpp)和[历史匹配](https://github.com/gufo-org/gufo/blob/v0.43.0/src/runtime/speculative/prompt_lookup.hpp)。匹配 3 个词元的键，最多检查最近 16 个候选，通常匹配 12 至 64 个词元，恢复复制时最少 5 个。已接受至少一半复制词元时，下一次可在上次结束位置向前 8、向后 512 的窗口内恢复。这里只对照单请求贪心模式，未实现 Gufo 的结构化字段拼接、采样和多会话推测策略。
 
-## 相同参数下的时间差
+## 对齐参数后，瓶颈在哪里
 
-[三轮 GPU 事件数据](learn_82_kernels.csv)为热身后每轮主队列的分组耗时。每轮分别求和后再取中位数。Perch 的专家时间包含末层只取最后位置的调用。
+在提交 `64c13d3` 上，Perch 的专家投影比 Gufo 多用 210.377 ms，注意力主体多用 54.124 ms。优先处理门控、升维和降维。下表对照共享输入内核启用前后，两边均采用 gufo 配置，尚未合并共享门计算。
 
-| 4096 Token | Gufo ms | Perch gufo ms | 差值 ms |
+[本次 HIP 事件](learn_82_experts.csv)按每轮主队列求和再取中位数，包括末层单行回退。旧版和 Gufo 使用[此前同口径的记录](learn_82_kernels.csv)，没有重跑 Gufo。下表每项独立取中位数，合计可能与分项相加略有差别。
+
+| 40 层投影 | 旧版 ms | 新版 ms | Gufo 0.43.0 ms |
 |---|---:|---:|---:|
-| 门控和升维 | 178.435 | 339.569 | 161.134 |
-| 降维 | 116.344 | 165.587 | 49.243 |
-| 两项合计 | 294.779 | 505.156 | 210.377 |
-| 注意力主体 | 66.235 | 120.359 | 54.124 |
+| 门控和升维 | 339.569 | 250.589 | 178.435 |
+| 降维 | 165.587 | 121.904 | 116.344 |
+| 合计 | 505.156 | 372.704 | 294.779 |
 
-两边门控和降维各调用 40 次。Gufo 在工作组内用共享内存分阶段装载输入并预取下一个权重块，Perch 的各波前仍直接读入。Gufo 还将专家合并和残差更新融合，Perch 仍分开提交。两边注意力的工作划分也不同。这些数据定位了差距所在，无法把整段差距归因于某一个参数。
+专家投影缩短 26.22%，与 Gufo 的差距从 210.377 ms 缩到 77.925 ms。门控和升维仍多用 72.154 ms。Gufo 在 256 列量化块开始时一次取出四组编码，当前实现按 64 列预取，仍会重复取块头。
 
 [Gufo 探针](../scripts/testdata/gufo_profile.ll)仅加载在临时 Linux x86-64 测试容器里，记录普通 hipLaunchKernel 调用，在已有的流同步点读取时间，跳过图捕获。[统计脚本](../scripts/testdata/gufo_profile.py)筛选包含 40 层专家投影的同步区间。其他库内部的提交、图回放和区间外的操作可能没有计入。主队列和并行队列的耗时不能直接相加。Gufo 带探针的三轮请求为 1299.438、1270.166、1279.073 ms，首个输出均为 When。
 
-## 无计时事件的 Perch 复测
+## 八个波前如何共用输入
+
+一个槽代表一个词元选中的一个专家。同一专家的多个槽共用权重。反过来，组内八个波前负责不同的权重行，却需要相同的输入。波前是这张卡上一起执行指令的 32 个线程。之前每个波前都单独向全局内存取输入，缓存可以减少实际内存流量，但仍要执行这些加载指令。
+
+参考 [Gufo 0.43.0 的专家投影](https://github.com/gufo-org/gufo/blob/v0.43.0/src/families/qwen/qwen4exp_engine/rocm/kernels_gemm.hip.cpp)，[pair.ll](../internal/compute/hip/kernels/pair.ll) 在一个描述符有 65 到 128 个有效槽时改用 LDS，即同一工作组共享的片上内存。64 槽以内仍直接读取。矩阵乘法沿输入维度 K 累加，K64 表示一次搬入 64 列，按原来的两个 K32 顺序计算。
+
+- 每线程搬四个 16 字节向量。八条各有 128 个向量的条带分别多留一个向量，让相邻条带的起点错开。每组共用 16512 字节。
+- 写入前等所有波前读完上一块，写入后等数据可见。只让线程在屏障处会合时，合成测试发现部分输出错误。加入工作组范围的内存栅栏后，生成的机器码在屏障前等待 LDS 写入完成。
+- 计算当前块时预取下一块输入。Q4_K 和 Q5_K 还提前读入量化块头与权重编码，到计算时再调用 [mmq.ll](../internal/compute/hip/kernels/mmq.ll) 的公用解包逻辑。Q6_K 保留独立解码。最后一次预取绕回首块，避免读过行尾。
+- 将循环展开次数从八改为四。gfx1151 编译产物中，四个宽批入口的每线程向量寄存器数由 256 降到 219 至 242，私有段由 56 至 208 字节降到零。展开参数也作用于共用循环的窄批入口。
+
+## 单独切换专家矩阵内核的 Prefill 耗时
+
+Radeon 8060S，Qwen4-35B-A3B UD-Q4_K_XL。两边都使用 gufo 配置，关闭 MTP。以 64c13d3 为基线，在同一进程仅交换四个宽批投影入口，每次清空前缀缓存。热身比较八个输出词元，计时轮比较首词元。下表为[七轮交替测量](learn_82_prefill.csv)的中位数。
+
+| 输入词元 | 旧版 ms | 新版 ms | 耗时减少 |
+|---:|---:|---:|---:|
+| 128 | 92.990 | 93.042 | −0.06% |
+| 256 | 141.528 | 139.685 | 1.30% |
+| 512 | 237.637 | 232.352 | 2.22% |
+| 1024 | 439.208 | 420.517 | 4.26% |
+| 4096 | 1913.377 | 1789.256 | 6.49% |
+
+4K 有两轮新版更慢，最慢一次为 2980.417 ms，保留全部样本。128 词元时每个专家平均只分到 4 个槽，能走共享路径的机会有限。
+
+## 共享专家会影响路由内核的计时
+
+共享专家处理每个词元，路由专家只处理分配给自己的槽。两条队列同时运行时，HIP 事件记录的区间也包含争用 GPU 的时间。下面是复用输入后各三轮的中位数，单位为毫秒。整段请求也开启了事件计时。
+
+| 4K 调度方式 | 路由门控和升维 | 路由降维 | 路由投影合计 | 整段请求 |
+|---|---:|---:|---:|---:|
+| 默认双队列 | 235.363 | 121.506 | 356.869 | 1673.375 |
+| 共享专家也在主队列 | 190.312 | 121.940 | 312.237 | 1698.961 |
+
+串行时路由投影少计了约 45 ms，整段请求反而多用约 26 ms。因此保留双队列。比较两个引擎时，要检查并发工作，不能将全部差距归因于矩阵乘法。
+
+[输入打包](../internal/compute/hip/prefill.go)现在允许同一输入的连续投影复用 W8A8 数据。W8A8 表示权重和输入均用 8 位整数参与矩阵计算。Gate 和 Up 共用一次打包，注意力中的 Key 和 Value 也共用一次。切换到 Down 前清除标记，它的输入已经变成激活结果。[pair_input_gate](../internal/compute/hip/kernels/pair.ll) 在准备路由专家的 FP16 输入时，用原始 FP32 数据同时算出共享门标量。
+
+4K 请求减少了 40 次共享门提交和 50 次重复打包，总提交数从 1653 降至 1563。单独切换这两项时，七轮 Prefill 中位数为 1791.267 和 1781.427 ms，差 0.55%，小于轮间波动。
+
+## 专家路由与 BF16 投影
+
+[路由内核](../internal/compute/hip/kernels/router.ll)计算每个词元对 256 个专家的分数。[调度代码](../internal/compute/hip/prefill.go)在至少 32 个词元、2048 列、输出行数能被 8 整除时，让一个波前同时算 8 行权重和 8 个词元。每份输入和权重都能用 8 次。合并部分和时，线程按编号高三位分工，每次只交换对方需要的一行，保留原有 FP32 求和顺序。旧模块仍可使用 4×4 内核。
+
+同一进程交替执行 4K 输入，各取五轮 HIP 事件中位数。路由是选择专家之前的计算，和上面的门控、升维、降维分别计时。
+
+| 每次请求 | 4×4 ms | 8×8 ms | 耗时下降 |
+|---|---:|---:|---:|
+| FP32 路由，40 次 | 54.375 | 41.535 | 23.61% |
+| BF16 投影，22 次 | 88.913 | 53.702 | 39.60% |
+| 逐轮合计后取中位数 | 143.288 | 95.889 | 33.08% |
+
+用 `--router` 只切换这两个内核，关闭计时探针，每档交替七轮。预填充耗时中位数在 128、256、512、1024、4096 词元上分别缩短 1.63%、2.77%、3.57%、2.66%、4.16%。4K 从 1715.233 ms 降至 1643.937 ms，约 2492 词元/秒。系统有内存压力，整段耗时包含其他算子的波动。用 `--router-profile` 复查上表的分项，用 `TestRouterBlock` 对照通用内核逐项检查完整块和尾块。
+
+<details>
+<summary>优化前的 mixed 和 gufo 参数对照</summary>
 
 在同一进程交替运行两套配置，清空前缀，使用相同的英文输入。每档预热生成 8 个词元，正式测七轮，每轮只生成一个，取中位数。[逐轮数据](learn_82.csv)中 optimized=0 是 mixed，1 是 gufo。两条路径的预热输出在五档上都一致，仍可能因舍入在其他输入上产生不同文本。
 
@@ -52,14 +108,82 @@ Gufo 的 [投影实现](https://github.com/gufo-org/gufo/blob/v0.43.0/src/famili
 
 4K 的映射区同步从 14 次降到 5 次。连续运行时机器存在内存压力，[主干](../internal/model/qwen4/model.go)跨请求复用了部分临时向量，保留给 MTP 和多会话的输出独立分配。复测仍有一轮 2380.392 ms。4096 上限会扩大 GPU 和映射工作区，切回 mixed 会缩小实际分块，但不会缩小已按上限分配的工作区。
 
+</details>
+
+## Gufo 0.43.0 同机基线
+
+[逐场景结果](benchmarks/gufo-0.43.0/comparison.csv)覆盖单请求预填充、解码、MTP、DFlash2、长文检索、缓存追问和并发请求。[批量结果](benchmarks/gufo-0.43.0/batch.csv)用同一批所有请求的输出词元数除以整批耗时。它包含排队与预填充，不能当成单路解码速度。
+
+此次记录在尾块优化前采集，共 92 组、872 条请求，74 组的每轮文本都一致。使用同一台 Radeon 8060S、同一组 GGUF 分片，先运行 Gufo，再运行 Perch。温度为零，上下文为 16384。单请求使用一个会话，并发组预留八个会话，依次测试 1、2、4、8 个请求。第 0 轮预热，其他轮取中位数。递增上下文单独跑一条链，首词换成 Once，防止命中此前长文留下的缓存。测试期间系统有内存压力，原始数据保留慢样本。
+
+- Gufo 记录服务报告的 prompt_ms。Perch 从输入 ID 计到选出首个词元。首字时间分别从本机 HTTP 请求和 Go 调用开始计时。
+- Decode 按首个到末个可见输出之间的时间计算，每秒词元数为输出数量减一再除以秒数。只生成一个词元时留空。Gufo 可能在一个流式片段内返回多个词元。
+- same_text 按同一轮对比输出。输出不同的行只能反映两边实际生成的速度，尤其会影响 MTP 命中率。缓存长度不同的行不计算预填充相对差距。
+
+| 输入词元 | Gufo 预填充 ms | Perch 预填充 ms | Perch 多耗时 |
+|---:|---:|---:|---:|
+| 32 | 71.228 | 52.192 | -26.73% |
+| 64 | 83.76 | 69.032 | -17.58% |
+| 128 | 105.997 | 93.322 | -11.96% |
+| 256 | 143.886 | 151.095 | 5.01% |
+| 512 | 216.289 | 229.823 | 6.26% |
+| 1023 | 373.415 | 552.708 | 48.01% |
+| 1024 | 364.861 | 417.753 | 14.5% |
+| 1025 | 383.492 | 553.326 | 44.29% |
+| 2048 | 700.823 | 800.886 | 14.28% |
+| 4096 | 1343.227 | 1692.348 | 25.99% |
+| 8192 | 3759.807 | 4375.155 | 16.37% |
+| 16376 | 5803.81 | 9770.975 | 68.35% |
+
+上表 16376 词元场景生成 8 个词元，其他各档生成 1 个。
+
+4K 续写 16 个词元时，两边生成相同文本。关闭推测时 Gufo 和 Perch 分别达到 51.7、35.2 词元/秒。开启 MTP 后分别达到 105.7、65.4 词元/秒。英文复读时，Gufo 接受 55/55，Perch 接受 52/56，速度分别为 206.9、107.7 词元/秒。两边在 Orion 追问中都复用了 42 个词元。
+
+[Gufo](benchmarks/gufo-0.43.0/gufo-kernels.csv)和 [Perch](benchmarks/gufo-0.43.0/perch-kernels.csv)的 4K 内核计时另跑，未掺入上表。本次 Gufo 和 Perch 的注意力主内核分别为 68.624、123.514 ms。Perch 的 39 层宽批专家降维为 123.864 ms，Gufo 的 40 层合计为 124.976 ms。两者覆盖层数不同。对照 Gufo 的 [矩阵计算](https://github.com/gufo-org/gufo/blob/v0.43.0/src/families/qwen/qwen4exp_engine/rocm/kernels_gemm.hip.cpp)和[递归计算](https://github.com/gufo-org/gufo/blob/v0.43.0/src/families/qwen/qwen4exp_engine/rocm/kernels_gdn.hip.cpp)，卷积的一部分在投影写回时完成，不能直接用单个内核名称配对。Perch 的 [causalRows](../internal/compute/hip/prefill.go) 在历史超过 4096 时回到 FP32 注意力，属于长上下文需要单独测量的路径。
+
+[可复跑脚本](../scripts/bench-reference)默认刷新两端。使用 `./scripts/bench-reference --reuse-gufo` 校验模型和请求后，只跑 Perch。结果在输出目录的 results 中。[请求集](benchmarks/gufo-0.43.0/cases.json.gz)、[逐轮输出和时间戳](benchmarks/gufo-0.43.0/requests.jsonl.gz)与[版本和校验值](benchmarks/gufo-0.43.0/manifest.txt)一起保存。
+
+### 不足 32 个词元的尾块
+
+1023、1025 的耗时都明显高于 1024。原先只要最后一块不满，整批就会退出残差归一化与量化融合。现在对至少 512 个词元的非整块请求，在 [W8A8 投影](../internal/compute/hip/kernels/w8a8.ll)中让无效列读取块内第一行并禁止写回。保留原来的 FP32 残差和求和顺序。
+
+运行 `./scripts/test-prefill --tails` 在同一进程交替切换。[七轮中位数](benchmarks/gufo-0.43.0/perch-tails.csv)在 1023 词元时从 525.113 降至 509.710 ms，1025 词元时从 532.854 降至 510.458 ms。1024 走同一路径，两组差 0.33%。这组数据单独采集，不能拿上表时间计算优化幅度。非整块长度仍会触发其他回退，例如奇数词元不能直接使用当前的双位置注意力内核。
+
+## 对照基线后的优化清单
+
+按 [92 组实测](benchmarks/gufo-0.43.0/comparison.csv)安排工作。每项先隔离变量，交替测量开关前后的耗时，再用 `./scripts/bench-reference --reuse-gufo` 复核整模。保留原始基线，分别报告预填充、首字和解码。目标是在相同输入和精度要求下追平或超过 Gufo。
+
+| 优先级 | 要做的工作 | 验证场景 |
+|---|---|---|
+| P0 | 在 [注意力调度](../internal/compute/hip/prefill.go) 中扩展 4096 之后的稀疏注意力。核对历史块掩码、尾部、临时区和 KV 缓存边界 | 4K、8K、16376 词元，递增前缀和长文检索。比较 FP32 参考误差、生成结果和延迟 |
+| P0 | 在 [MTP 策略](../internal/model/qwen4/gufo.go) 中拆分草稿、验证、回滚及复制。对照 Gufo 每轮验证宽度与提交次数，减少重复计算 | 英文复读、数字、代码、4K 续写。对照贪心输出，报告接受数、验证耗时和实际吐字速度 |
+| P1 | 对照 Gufo 的 Gated DeltaNet，减少 [卷积和归一化](../internal/compute/hip/kernels/quant.ll) 与 [递归状态更新](../internal/compute/hip/kernels/delta.ll) 之间的读写 | 检查分块衔接、状态回滚和逐层误差，合计关联内核耗时 |
+| P1 | 尾块量化已融合，继续处理奇数位置和不足 16 行的注意力块 | 511、513、1023、1024、1025 交替测量，检查末行输出 |
+| P2 | 调整 [专家 Gate 与 Up](../internal/compute/hip/kernels/pair.ll) 的权重读取和共享专家并行，保留 Down 回归对照 | 按有效槽数统计，核对 40 层与整段请求耗时 |
+
+跨阶段回归覆盖缓存追问、DFlash2 和 1、2、4、8 路并发。记录输出差异和内存压力。单项收益需要在整模复现后再启用。
+
 ## 复现
 
-逐条执行，避免两个基准同时使用 GPU。Gufo 探针额外需要 clang 和 Podman。前两条分别测内核，第三条比较两种 Perch 路径，最后两条验证满批槽号、BF16 舍入、MTP、前缀和长上下文。
+在 gfx1151 机器上使用同一份模型，依次运行以下命令。脚本默认查找本地 Gufo 模型目录，测试基线需要保留 64c13d3 提交。
 
 ```bash
-./scripts/test-gufo-prefill --profile
+export PERCH_TEST_MTP=1
+export PERCH_QWEN4_DIR="$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"
+./scripts/test-prefill --experts
 ./scripts/test-prefill --gufo-profile
-./scripts/test-prefill --gufo
-./scripts/test-mixed --gufo
-./scripts/test-context --gufo
+./scripts/test-prefill --serial-profile
+./scripts/test-prefill --slots
+./scripts/test-prefill --reuse
+./scripts/test-prefill --router-profile
+./scripts/test-prefill --router
+./scripts/hip-go test -count=1 ./internal/compute/hip -run '^TestRouterBlock$'
+./scripts/compare-prefill-scores 64c13d3 --gufo
+./scripts/hip-go test -count=3 ./internal/compute/hip -run '^TestPairKernel(InputGate)?$'
 ```
+
+`--serial-profile` 关闭共享专家与路由专家的并行。`--slots` 对 39 个宽批层按有效槽数分档，五轮轮换起始档，输出 slots.csv。分档需要额外提交与过滤，仅用于定位热点。`--reuse` 在同一进程内切换输入复用和共享门融合。
+
+[交替对照](../internal/compute/hip/prefill_compare_test.go)生成 compare.csv，事件分析生成 experts.csv。[合成测试](../internal/compute/hip/pair_test.go)覆盖 63、64、65、129 个槽，检查直接读取、共享读取与单槽尾块的边界。[完整词表对照](../scripts/compare-prefill-scores)在 512、1023、1024、1025、4096 词元上分别比较预填充和下一步的输出，包含默认与 gufo 两条路径。本次 20 个完整词表向量的 SHA-256 均与基线一致，每个向量包含 248320 个 FP32 分数。
+
+如需刷新 Gufo 参照，使用 `./scripts/test-gufo-prefill --profile`，需要 clang 和 Podman。`./scripts/test-prefill --gufo` 对比 mixed 和 gufo 配置。`./scripts/test-mixed --gufo` 与 `./scripts/test-context --gufo` 验证 MTP、前缀复用和长上下文。

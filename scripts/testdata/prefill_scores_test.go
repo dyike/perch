@@ -57,6 +57,17 @@ func revisionScores(t *testing.T, sizes []int, setup func(*Model) error) {
 	for _, mode := range []string{"default", "combined"} {
 		p.HalfDown = mode == "combined"
 		p.MMQ, p.PairExperts = p.HalfDown, p.HalfDown
+		if p.HalfDown && os.Getenv("PERCH_SCORE_GUFO") == "1" {
+			// 仍允许短输入探针编译到尚无此配置的旧提交。
+			config, ok := any(p).(interface{ EnableGufoPrefill() error })
+			if !ok {
+				t.Fatal("baseline does not support Gufo prefill")
+			}
+			if err := config.EnableGufoPrefill(); err != nil {
+				t.Fatal(err)
+			}
+			mode = "gufo"
+		}
 		for _, n := range sizes {
 			s := m.newSession()
 			h := s.prefill(ids[:n])

@@ -9,6 +9,11 @@ export LD_LIBRARY_PATH="$root/lib:$root/lib/llvm/lib${LD_LIBRARY_PATH:+:$LD_LIBR
 mkdir -p build
 llvm="$root/lib/llvm/bin"
 cat internal/compute/hip/kernels/{quant,delta,residual,wmma,attention,flash_prefill,dot,probe,int8_tile,mmq,w8a8,pair,ple,router,decode,experts_mv,index,draft,dflash}.ll >build/packed.ll
+output=build/quant.hsaco
+if [[ ${PERCH_PROFILE_SLOTS:-0} == 1 ]]; then
+    output=build/quant-slots.hsaco
+    cat scripts/testdata/profile_slots.ll >>build/packed.ll
+fi
 # OCML 提供设备端双精度数学函数。只有编译器时保留原来的 Go 门控计算。
 bc="$root/amdgcn/bitcode"
 if [[ ! -f $bc/ocml.bc ]]; then bc=/opt/rocm/amdgcn/bitcode; fi
@@ -24,4 +29,4 @@ if [[ $gates == true && -x $llvm/llvm-link ]]; then
     input=build/packed.bc
 fi
 "$llvm/clang" -target amdgcn-amd-amdhsa -mcpu=gfx1151 -Wno-override-module -nogpulib -x ir -O3 -c "$input" -o build/quant.o
-"$llvm/ld.lld" -shared build/quant.o -o build/quant.hsaco
+"$llvm/ld.lld" -shared build/quant.o -o "$output"

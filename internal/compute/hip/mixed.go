@@ -97,7 +97,7 @@ func (p *Packed) packProjection(fn uintptr, x *uintptr, n, cols, pitch int) erro
 }
 
 // 每个波前用 WMMA 算 16 行权重和 32 个位置。尾块填充最后一行，写回只取有效范围。
-func (p *Packed) wideInt8(panel, x, y uintptr, n, cols, pitch, rows int) error {
+func (p *Packed) wideInt8(panel, x, y uintptr, n, cols, pitch, rows int, reuse bool) error {
 	if err := p.allocateProjectionBuffer(); err != nil {
 		return err
 	}
@@ -106,8 +106,10 @@ func (p *Packed) wideInt8(panel, x, y uintptr, n, cols, pitch, rows int) error {
 		dst += maxTokens * 8192 * 4
 	}
 	tiles := (n + 31) / 32
-	if err := p.decodeKernel(p.packW8A8, uint32(tiles*32*cols/128), x, dst, uintptr(cols), uintptr(pitch), uintptr(n)); err != nil {
-		return err
+	if !reuse {
+		if err := p.decodeKernel(p.packW8A8, uint32(tiles*32*cols/128), x, dst, uintptr(cols), uintptr(pitch), uintptr(n)); err != nil {
+			return err
+		}
 	}
 	return p.decodeKernel(p.w8a8, uint32(tiles*((rows+15)/16)), panel, dst, y, uintptr(cols), uintptr(rows), uintptr(n))
 }

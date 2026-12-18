@@ -24,10 +24,15 @@ func TestPrefillComparison(t *testing.T) {
 	profile := os.Getenv("PERCH_PROFILE_KERNELS") == "1"
 	batchOnly := os.Getenv("PERCH_COMPARE_BATCH") == "1"
 	kernelsOnly := os.Getenv("PERCH_COMPARE_WMMA") == "1"
+	routerOnly := os.Getenv("PERCH_COMPARE_ROUTER") == "1"
+	reuseOnly := os.Getenv("PERCH_COMPARE_INPUT_REUSE") == "1"
+	tailsOnly := os.Getenv("PERCH_COMPARE_TAILS") == "1"
+	localComparison := reuseOnly || routerOnly || tailsOnly
+	expertsOnly := os.Getenv("PERCH_COMPARE_EXPERTS") == "1"
 	factorsOnly := os.Getenv("PERCH_COMPARE_FACTORS") == "1"
 	halfOnly := os.Getenv("PERCH_COMPARE_HALF") == "1"
 	var old *Packed
-	if !halfOnly && !batchOnly && !kernelsOnly && !profile {
+	if !localComparison && !halfOnly && !batchOnly && !kernelsOnly && !profile {
 		old, err = OpenPacked(os.Getenv("PERCH_BASE_KERNEL"))
 		if err != nil {
 			t.Fatal(err)
@@ -37,7 +42,11 @@ func TestPrefillComparison(t *testing.T) {
 			t.Fatal("missing baseline Down kernels")
 		}
 	}
-	p, err := OpenPacked("../../../build/quant.hsaco")
+	module := "../../../build/quant.hsaco"
+	if os.Getenv("PERCH_PROFILE_SLOTS") == "1" {
+		module = "../../../build/quant-slots.hsaco"
+	}
+	p, err := OpenPacked(module)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,6 +77,12 @@ func TestPrefillComparison(t *testing.T) {
 		if current == path {
 			return
 		}
+		if expertsOnly {
+			p.wideGate, old.wideGate = old.wideGate, p.wideGate
+			p.wideDown, old.wideDown = old.wideDown, p.wideDown
+			current = path
+			return
+		}
 		p.residualFactors, old.residualFactors = old.residualFactors, p.residualFactors
 		p.hcFactors, old.hcFactors = old.hcFactors, p.hcFactors
 		if factorsOnly {
@@ -78,6 +93,8 @@ func TestPrefillComparison(t *testing.T) {
 		}
 		p.flashPrefill, old.flashPrefill = old.flashPrefill, p.flashPrefill
 		p.bf16Block, old.bf16Block = old.bf16Block, p.bf16Block
+		p.bf16Block8, old.bf16Block8 = old.bf16Block8, p.bf16Block8
+		p.router8, old.router8 = old.router8, p.router8
 		p.lastRoutes, old.lastRoutes = old.lastRoutes, p.lastRoutes
 		p.group4, old.group4 = old.group4, p.group4
 		p.tileMM, old.tileMM = old.tileMM, p.tileMM
@@ -97,6 +114,7 @@ func TestPrefillComparison(t *testing.T) {
 	ids := slices.Repeat(base, 16)
 	aligned := os.Getenv("PERCH_GUFO_ALIGNED") == "1"
 	if profile {
+		p.SerialExperts = os.Getenv("PERCH_SERIAL_PROFILE") == "1"
 		if aligned {
 			if err := p.EnableGufoPrefill(); err != nil {
 				t.Fatal(err)
@@ -111,8 +129,32 @@ func TestPrefillComparison(t *testing.T) {
 
 	sizes := []int{64, 128, 256, 4096}
 
+	partial := p.w8a8Partial
+	if tailsOnly && partial == 0 {
+		t.Fatal("missing partial W8A8 projection")
+	}
+	router8, bf8 := p.router8, p.bf16Block8
+	if routerOnly && (router8 == 0 || bf8 == 0) {
+		t.Fatal("missing 8x8 projections")
+	}
 	flash, bf := p.flashPrefill, p.bf16Block
-	if halfOnly {
+	if expertsOnly || localComparison {
+		if err := p.EnableGufoPrefill(); err != nil {
+			t.Fatal(err)
+		}
+		if reuseOnly && p.pairInputGate == 0 {
+			t.Fatal("missing fused shared gate kernel")
+		}
+		for i := range p.wideGate {
+			if (expertsOnly && (old.wideGate[i] == 0 || old.wideDown[i] == 0)) || p.wideGate[i] == 0 || p.wideDown[i] == 0 {
+				t.Fatal("missing wide expert kernels")
+			}
+		}
+		sizes = []int{128, 256, 512, 1024, 4096}
+		if tailsOnly {
+			sizes = []int{511, 513, 527, 528, 529, 1023, 1024, 1025}
+		}
+	} else if halfOnly {
 		if p.mixHalf == 0 {
 			t.Fatal("missing FP16 expert kernels")
 		}
@@ -129,13 +171,25 @@ func TestPrefillComparison(t *testing.T) {
 	}
 	for _, n := range sizes {
 		rounds := 7
-		if n > 256 && !factorsOnly && !halfOnly {
+		if n > 256 && !localComparison && !expertsOnly && !factorsOnly && !halfOnly {
 			rounds = 3
 		}
 		var ref [2]qwen4.Result
 		for run := 0; run <= rounds; run++ {
 			for _, path := range []int{run % 2, 1 - run%2} {
-				if halfOnly {
+				if tailsOnly {
+					p.w8a8Partial = partial
+					if path == 0 {
+						p.w8a8Partial = 0
+					}
+				} else if routerOnly {
+					p.router8, p.bf16Block8 = router8, bf8
+					if path == 0 {
+						p.router8, p.bf16Block8 = 0, 0
+					}
+				} else if reuseOnly {
+					p.disableInputReuse = path == 0
+				} else if halfOnly {
 					p.HalfOutput = path == 1 && !aligned
 					p.GufoPrefill = false
 					if aligned && path == 1 {
@@ -155,7 +209,7 @@ func TestPrefillComparison(t *testing.T) {
 				if p.GufoPrefill {
 					m.PrefillBatch = 4096
 				}
-				if path == 0 && !kernelsOnly && !factorsOnly && !halfOnly {
+				if path == 0 && !localComparison && !kernelsOnly && !expertsOnly && !factorsOnly && !halfOnly {
 					m.PrefillBatch = 256
 					if batchOnly {
 						m.PrefillBatch = 512

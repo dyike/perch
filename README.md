@@ -24,7 +24,9 @@ Perch 是用 Go 学习文本推理引擎构建的项目，目前在 AMD Strix Ha
 
 交互和服务启动时会先预热，再显示就绪，时间计入启动总耗时。用 `-warmup=false` 跳过。单次 `-prompt` 直接处理你的问题。
 
-普通 `run` 和 `serve` 的 HIP 设备解码默认使用 `-profile gufo`。参照 Gufo 0.43.0，预填充最大分块为 4096，每块最多 128 个专家槽，宽批使用 FP16 专家输出和 BF16 残差。单请求贪心 MTP 的继续预测阈值为 0.75。两套实现的性能仍有差距，实测 4K 时此配置比 mixed 多用 3.69% 时间。运行 `./scripts/test-prefill --gufo` 对照两套参数，见[第 82 步](docs/learn_82.md)。
+普通 `run` 和 `serve` 的 HIP 设备解码默认使用 `-profile gufo`。参照 Gufo 0.43.0，预填充最大分块为 4096，每块最多 128 个专家槽，宽批使用 FP16 专家输出和 BF16 残差。单请求贪心 MTP 的继续预测阈值为 0.75。运行 `./scripts/test-prefill --gufo` 对照两套参数，使用 `./scripts/test-prefill --experts` 单独对比专家内核改动，4K Prefill 实测耗时缩短 6.49%，见[第 82 步](docs/learn_82.md)。
+
+[Gufo 0.43.0 性能对照](docs/benchmarks/gufo-0.43.0/comparison.csv)覆盖预填充、解码、MTP、DFlash2、上下文复用和并发。用 `./scripts/bench-reference --reuse-gufo` 读取已保存的 Gufo 结果，只重测 Perch。用 `./scripts/bench-reference` 重新采集两端。
 
 用 `-profile mixed` 切回 1024 分块和原有精度，启用 GPU 解码、前缀复用和 Gufo 风格的 MTP 推测解码，每轮最多提出 7 个候选。预填充按矩阵形状选择 FP16 或 INT8，整数投影在 96 个位置起对适配的矩阵使用 AMD 整数矩阵指令，每块覆盖 32 个位置和 16 行权重。短输入继续使用原有点积路径。草稿使用 Q4_K 常用词表并补查汉字，主干验证仍使用完整词表。混合精度可能改变输出。用 `-profile legacy` 恢复上一版精度和自动策略。运行 `./scripts/test-mixed` 可验证 mixed 路径，追加 `--gufo` 验证默认路径，使用 `--compare` 可复现[第 58 步](docs/learn_58.md)的新旧分块对照。使用 `--wide` 可复现[第 59 步](docs/learn_59.md)的长输入对照。完整预载专家后，默认混合精度路径支持在 GPU 上完成预填充的专家分组。用 `./scripts/test-mixed --moe` 对照耗时和主机同步次数。
 
@@ -265,4 +267,4 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 79. [4K 输入下的专家权重复用与分块上限](docs/learn_79.md)
 80. [4K Prefill 的 GPU 时间花在哪里](docs/learn_80.md)
 81. [让四路混合按需重建归一化向量](docs/learn_81.md)
-82. [Gufo 0.43.0 与 Perch 的 4K 专家投影对照](docs/learn_82.md)
+82. [对照 Gufo 优化 Prefill 专家矩阵、路由与 BF16 投影](docs/learn_82.md)

@@ -1,0 +1,1 @@
+43b6cb9c46a25b97630d417b5f0d44d80b479aea02f61371a364dada8a52e604  build/quant.hsaco

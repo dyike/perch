@@ -35,13 +35,22 @@ func TestW8A8(t *testing.T) {
 	if _, err = p.PrepareTiles([]compute.PackedMatrix{w}); err != nil {
 		t.Fatal(err)
 	}
-	if p.w8a8 == 0 || p.residualWide == 0 || len(p.tiles.weights) != 1 {
+	if p.w8a8 == 0 || p.w8a8Partial == 0 || p.residualWide == 0 || len(p.tiles.weights) != 1 {
 		t.Fatal("W8A8 unavailable")
 	}
 	if err = p.EnableMixed(compute.PackedMatrix{}); err != nil {
 		t.Fatal(err)
 	}
-	for _, n := range []int{128, 129, 159, 256} {
+	full := p.w8a8
+	for _, test := range []struct {
+		fn uintptr
+		n  int
+	}{
+		{full, 128}, {full, 129}, {full, 159}, {full, 256},
+		{p.w8a8Partial, 129}, {p.w8a8Partial, 143}, {p.w8a8Partial, 144}, {p.w8a8Partial, 145}, {p.w8a8Partial, 159},
+	} {
+		p.w8a8 = test.fn
+		n := test.n
 		x := make([]float32, n*cols)
 		for i := 32; i < len(x); i++ {
 			x[i] = float32((i*47+i/11)%507-253) / 256

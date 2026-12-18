@@ -141,7 +141,7 @@ func (p *Packed) projectHalf(plan downPlan, x, y uintptr, slots int) error {
 
 // GPU 按专家收集槽号，工作区中每个专家最多收到每个位置一个槽。
 // 每个非空专家先占一块，此后每满 64 或 128 个槽才可能再占一块。
-func (p *Packed) devicePairs(f compute.ExpertFFN, tokens int, weights, gate, parts uintptr, lastOnly bool, down [2]uintptr) error {
+func (p *Packed) devicePairs(f compute.ExpertFFN, tokens int, weights, gate, parts uintptr, lastOnly bool, down [2]uintptr, gateWeight, scalar uintptr) error {
 	g, u, d := f.Gate, f.Up, f.Down
 	if tokens <= 8 || tokens > maxTokens || p.mixedTokens != tokens || p.mixedRows != 256 ||
 		g.Kind < 12 || g.Kind > 13 || u.Kind != g.Kind || !dotDownShape(d) ||
@@ -180,7 +180,11 @@ func (p *Packed) devicePairs(f compute.ExpertFFN, tokens int, weights, gate, par
 	if err := p.decodeKernel(compact, 256, bins, table, addr[0], addr[1], addr[2], uintptr(len(f.Gate.Data)/256), uintptr(len(f.Down.Data)/256)); err != nil {
 		return err
 	}
-	if err := p.decodeKernel(p.pairInput, uint32(tokens*16), p.x, p.halfWorkspace); err != nil {
+	if gateWeight != 0 {
+		if err := p.decodeKernel(p.pairInputGate, uint32(tokens), p.x, p.halfWorkspace, gateWeight, scalar); err != nil {
+			return err
+		}
+	} else if err := p.decodeKernel(p.pairInput, uint32(tokens*16), p.x, p.halfWorkspace); err != nil {
 		return err
 	}
 	// 多发出的工作组在读取描述符前退出，避免为获得网格大小同步到主机。

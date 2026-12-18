@@ -161,3 +161,220 @@ save:
 }
 !90 = distinct !{!90, !91}
 !91 = !{!"llvm.loop.unroll.count", i32 4}
+
+; At each butterfly step, the two lanes keep different output rows.
+; The partner sends the other row, so each pair needs only one exchange.
+define internal float @fold_rows(float %lo, float %hi, i32 %lane, i32 %mask) alwaysinline {
+  %bit = and i32 %lane, %mask
+  %low = icmp eq i32 %bit, 0
+  %keep = select i1 %low, float %lo, float %hi
+  %send = select i1 %low, float %hi, float %lo
+  %peer = call float @xor_peer(float %send, i32 %mask)
+  %sum = fadd float %keep, %peer
+  ret float %sum
+}
+
+; The high three lane bits select the output row. Reduce columns in
+; exactly the same order as save_row (16, 8, 4, 2, 1).
+define internal void @save_rows8(ptr addrspace(1) %y, i32 %rb, i32 %rows, i32 %t, i32 %n, i32 %lane, <8 x float> %v) alwaysinline {
+  %a0 = extractelement <8 x float> %v, i32 0
+  %a1 = extractelement <8 x float> %v, i32 1
+  %a2 = extractelement <8 x float> %v, i32 2
+  %a3 = extractelement <8 x float> %v, i32 3
+  %a4 = extractelement <8 x float> %v, i32 4
+  %a5 = extractelement <8 x float> %v, i32 5
+  %a6 = extractelement <8 x float> %v, i32 6
+  %a7 = extractelement <8 x float> %v, i32 7
+  %b0 = call float @fold_rows(float %a0, float %a4, i32 %lane, i32 16)
+  %b1 = call float @fold_rows(float %a1, float %a5, i32 %lane, i32 16)
+  %b2 = call float @fold_rows(float %a2, float %a6, i32 %lane, i32 16)
+  %b3 = call float @fold_rows(float %a3, float %a7, i32 %lane, i32 16)
+  %c0 = call float @fold_rows(float %b0, float %b2, i32 %lane, i32 8)
+  %c1 = call float @fold_rows(float %b1, float %b3, i32 %lane, i32 8)
+  %d0 = call float @fold_rows(float %c0, float %c1, i32 %lane, i32 4)
+  %e = call float @add_peer(float %d0, i32 %lane, i32 2)
+  %sum = call float @add_peer(float %e, i32 %lane, i32 1)
+  %rem = and i32 %lane, 3
+  %first = icmp eq i32 %rem, 0
+  %valid = icmp ult i32 %t, %n
+  %write = and i1 %valid, %first
+  br i1 %write, label %store, label %done
+store:
+  %base = mul i32 %t, %rows
+  %offset = add i32 %base, %rb
+  %row = lshr i32 %lane, 2
+  %idx = add i32 %offset, %row
+  %ptr = getelementptr float, ptr addrspace(1) %y, i32 %idx
+  store float %sum, ptr addrspace(1) %ptr
+  br label %done
+done:
+  ret void
+}
+
+; One wave computes eight output rows for eight tokens. The vector
+; holds independent rows, leaving the FP32 dot product order intact.
+define amdgpu_kernel void @router_block8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @block8x8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 0)
+  ret void
+}
+
+define amdgpu_kernel void @bf16_block8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @block8x8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 30)
+  ret void
+}
+
+define internal void @block8x8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 %kind) alwaysinline {
+entry:
+  %rx = call i32 @llvm.amdgcn.workgroup.id.x()
+  %ty = call i32 @llvm.amdgcn.workgroup.id.y()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %last = sub i32 %n, 1
+  %rb = mul i32 %rx, 8
+  %tb = mul i32 %ty, 8
+  %r0 = add i32 %rb, 0
+  %w0 = mul i32 %r0, %stride
+  %base0 = getelementptr i8, ptr addrspace(1) %w, i32 %w0
+  %t0 = add i32 %tb, 0
+  %k0 = call i32 @llvm.umin.i32(i32 %t0, i32 %last)
+  %o0 = mul i32 %k0, %pitch
+  %in0 = getelementptr float, ptr addrspace(1) %x, i32 %o0
+  %r1 = add i32 %rb, 1
+  %w1 = mul i32 %r1, %stride
+  %base1 = getelementptr i8, ptr addrspace(1) %w, i32 %w1
+  %t1 = add i32 %tb, 1
+  %k1 = call i32 @llvm.umin.i32(i32 %t1, i32 %last)
+  %o1 = mul i32 %k1, %pitch
+  %in1 = getelementptr float, ptr addrspace(1) %x, i32 %o1
+  %r2 = add i32 %rb, 2
+  %w2 = mul i32 %r2, %stride
+  %base2 = getelementptr i8, ptr addrspace(1) %w, i32 %w2
+  %t2 = add i32 %tb, 2
+  %k2 = call i32 @llvm.umin.i32(i32 %t2, i32 %last)
+  %o2 = mul i32 %k2, %pitch
+  %in2 = getelementptr float, ptr addrspace(1) %x, i32 %o2
+  %r3 = add i32 %rb, 3
+  %w3 = mul i32 %r3, %stride
+  %base3 = getelementptr i8, ptr addrspace(1) %w, i32 %w3
+  %t3 = add i32 %tb, 3
+  %k3 = call i32 @llvm.umin.i32(i32 %t3, i32 %last)
+  %o3 = mul i32 %k3, %pitch
+  %in3 = getelementptr float, ptr addrspace(1) %x, i32 %o3
+  %r4 = add i32 %rb, 4
+  %w4 = mul i32 %r4, %stride
+  %base4 = getelementptr i8, ptr addrspace(1) %w, i32 %w4
+  %t4 = add i32 %tb, 4
+  %k4 = call i32 @llvm.umin.i32(i32 %t4, i32 %last)
+  %o4 = mul i32 %k4, %pitch
+  %in4 = getelementptr float, ptr addrspace(1) %x, i32 %o4
+  %r5 = add i32 %rb, 5
+  %w5 = mul i32 %r5, %stride
+  %base5 = getelementptr i8, ptr addrspace(1) %w, i32 %w5
+  %t5 = add i32 %tb, 5
+  %k5 = call i32 @llvm.umin.i32(i32 %t5, i32 %last)
+  %o5 = mul i32 %k5, %pitch
+  %in5 = getelementptr float, ptr addrspace(1) %x, i32 %o5
+  %r6 = add i32 %rb, 6
+  %w6 = mul i32 %r6, %stride
+  %base6 = getelementptr i8, ptr addrspace(1) %w, i32 %w6
+  %t6 = add i32 %tb, 6
+  %k6 = call i32 @llvm.umin.i32(i32 %t6, i32 %last)
+  %o6 = mul i32 %k6, %pitch
+  %in6 = getelementptr float, ptr addrspace(1) %x, i32 %o6
+  %r7 = add i32 %rb, 7
+  %w7 = mul i32 %r7, %stride
+  %base7 = getelementptr i8, ptr addrspace(1) %w, i32 %w7
+  %t7 = add i32 %tb, 7
+  %k7 = call i32 @llvm.umin.i32(i32 %t7, i32 %last)
+  %o7 = mul i32 %k7, %pitch
+  %in7 = getelementptr float, ptr addrspace(1) %x, i32 %o7
+  br label %loop
+loop:
+  %col = phi i32 [%lane,%entry],[%next,%loop]
+  %a0 = phi <8 x float> [zeroinitializer,%entry],[%v0,%loop]
+  %a1 = phi <8 x float> [zeroinitializer,%entry],[%v1,%loop]
+  %a2 = phi <8 x float> [zeroinitializer,%entry],[%v2,%loop]
+  %a3 = phi <8 x float> [zeroinitializer,%entry],[%v3,%loop]
+  %a4 = phi <8 x float> [zeroinitializer,%entry],[%v4,%loop]
+  %a5 = phi <8 x float> [zeroinitializer,%entry],[%v5,%loop]
+  %a6 = phi <8 x float> [zeroinitializer,%entry],[%v6,%loop]
+  %a7 = phi <8 x float> [zeroinitializer,%entry],[%v7,%loop]
+  %f0 = call float @unpack(ptr addrspace(1) %base0, i32 %col, i32 %kind, i32 0)
+  %vec0 = insertelement <8 x float> poison, float %f0, i32 0
+  %f1 = call float @unpack(ptr addrspace(1) %base1, i32 %col, i32 %kind, i32 0)
+  %vec1 = insertelement <8 x float> %vec0, float %f1, i32 1
+  %f2 = call float @unpack(ptr addrspace(1) %base2, i32 %col, i32 %kind, i32 0)
+  %vec2 = insertelement <8 x float> %vec1, float %f2, i32 2
+  %f3 = call float @unpack(ptr addrspace(1) %base3, i32 %col, i32 %kind, i32 0)
+  %vec3 = insertelement <8 x float> %vec2, float %f3, i32 3
+  %f4 = call float @unpack(ptr addrspace(1) %base4, i32 %col, i32 %kind, i32 0)
+  %vec4 = insertelement <8 x float> %vec3, float %f4, i32 4
+  %f5 = call float @unpack(ptr addrspace(1) %base5, i32 %col, i32 %kind, i32 0)
+  %vec5 = insertelement <8 x float> %vec4, float %f5, i32 5
+  %f6 = call float @unpack(ptr addrspace(1) %base6, i32 %col, i32 %kind, i32 0)
+  %vec6 = insertelement <8 x float> %vec5, float %f6, i32 6
+  %f7 = call float @unpack(ptr addrspace(1) %base7, i32 %col, i32 %kind, i32 0)
+  %vec7 = insertelement <8 x float> %vec6, float %f7, i32 7
+  %p0 = getelementptr float, ptr addrspace(1) %in0, i32 %col
+  %x0 = load float, ptr addrspace(1) %p0
+  %s0 = insertelement <8 x float> poison, float %x0, i32 0
+  %b0 = shufflevector <8 x float> %s0, <8 x float> poison, <8 x i32> zeroinitializer
+  %prod0 = fmul contract <8 x float> %b0, %vec7
+  %v0 = fadd contract <8 x float> %a0, %prod0
+  %p1 = getelementptr float, ptr addrspace(1) %in1, i32 %col
+  %x1 = load float, ptr addrspace(1) %p1
+  %s1 = insertelement <8 x float> poison, float %x1, i32 0
+  %b1 = shufflevector <8 x float> %s1, <8 x float> poison, <8 x i32> zeroinitializer
+  %prod1 = fmul contract <8 x float> %b1, %vec7
+  %v1 = fadd contract <8 x float> %a1, %prod1
+  %p2 = getelementptr float, ptr addrspace(1) %in2, i32 %col
+  %x2 = load float, ptr addrspace(1) %p2
+  %s2 = insertelement <8 x float> poison, float %x2, i32 0
+  %b2 = shufflevector <8 x float> %s2, <8 x float> poison, <8 x i32> zeroinitializer
+  %prod2 = fmul contract <8 x float> %b2, %vec7
+  %v2 = fadd contract <8 x float> %a2, %prod2
+  %p3 = getelementptr float, ptr addrspace(1) %in3, i32 %col
+  %x3 = load float, ptr addrspace(1) %p3
+  %s3 = insertelement <8 x float> poison, float %x3, i32 0
+  %b3 = shufflevector <8 x float> %s3, <8 x float> poison, <8 x i32> zeroinitializer
+  %prod3 = fmul contract <8 x float> %b3, %vec7
+  %v3 = fadd contract <8 x float> %a3, %prod3
+  %p4 = getelementptr float, ptr addrspace(1) %in4, i32 %col
+  %x4 = load float, ptr addrspace(1) %p4
+  %s4 = insertelement <8 x float> poison, float %x4, i32 0
+  %b4 = shufflevector <8 x float> %s4, <8 x float> poison, <8 x i32> zeroinitializer
+  %prod4 = fmul contract <8 x float> %b4, %vec7
+  %v4 = fadd contract <8 x float> %a4, %prod4
+  %p5 = getelementptr float, ptr addrspace(1) %in5, i32 %col
+  %x5 = load float, ptr addrspace(1) %p5
+  %s5 = insertelement <8 x float> poison, float %x5, i32 0
+  %b5 = shufflevector <8 x float> %s5, <8 x float> poison, <8 x i32> zeroinitializer
+  %prod5 = fmul contract <8 x float> %b5, %vec7
+  %v5 = fadd contract <8 x float> %a5, %prod5
+  %p6 = getelementptr float, ptr addrspace(1) %in6, i32 %col
+  %x6 = load float, ptr addrspace(1) %p6
+  %s6 = insertelement <8 x float> poison, float %x6, i32 0
+  %b6 = shufflevector <8 x float> %s6, <8 x float> poison, <8 x i32> zeroinitializer
+  %prod6 = fmul contract <8 x float> %b6, %vec7
+  %v6 = fadd contract <8 x float> %a6, %prod6
+  %p7 = getelementptr float, ptr addrspace(1) %in7, i32 %col
+  %x7 = load float, ptr addrspace(1) %p7
+  %s7 = insertelement <8 x float> poison, float %x7, i32 0
+  %b7 = shufflevector <8 x float> %s7, <8 x float> poison, <8 x i32> zeroinitializer
+  %prod7 = fmul contract <8 x float> %b7, %vec7
+  %v7 = fadd contract <8 x float> %a7, %prod7
+  %next = add i32 %col, 32
+  %more = icmp ult i32 %next, 2048
+  br i1 %more, label %loop, label %save, !llvm.loop !92
+save:
+  call void @save_rows8(ptr addrspace(1) %y, i32 %rb, i32 %rows, i32 %t0, i32 %n, i32 %lane, <8 x float> %v0)
+  call void @save_rows8(ptr addrspace(1) %y, i32 %rb, i32 %rows, i32 %t1, i32 %n, i32 %lane, <8 x float> %v1)
+  call void @save_rows8(ptr addrspace(1) %y, i32 %rb, i32 %rows, i32 %t2, i32 %n, i32 %lane, <8 x float> %v2)
+  call void @save_rows8(ptr addrspace(1) %y, i32 %rb, i32 %rows, i32 %t3, i32 %n, i32 %lane, <8 x float> %v3)
+  call void @save_rows8(ptr addrspace(1) %y, i32 %rb, i32 %rows, i32 %t4, i32 %n, i32 %lane, <8 x float> %v4)
+  call void @save_rows8(ptr addrspace(1) %y, i32 %rb, i32 %rows, i32 %t5, i32 %n, i32 %lane, <8 x float> %v5)
+  call void @save_rows8(ptr addrspace(1) %y, i32 %rb, i32 %rows, i32 %t6, i32 %n, i32 %lane, <8 x float> %v6)
+  call void @save_rows8(ptr addrspace(1) %y, i32 %rb, i32 %rows, i32 %t7, i32 %n, i32 %lane, <8 x float> %v7)
+  ret void
+}
+!92 = distinct !{!92, !93}
+!93 = !{!"llvm.loop.unroll.count", i32 2}

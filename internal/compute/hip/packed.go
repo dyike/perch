@@ -56,6 +56,7 @@ type Packed struct {
 	copyGPU                                                 func(uintptr, uintptr, uintptr) int32
 	DisableGate128                                          bool   // 对照测试时由每个工作组计算 32 对门控和升维输出。
 	DisableReuse, DisableShortMM                            bool   // 验证阶段对照开关。
+	disableInputReuse                                       bool   // 测试时分别打包 Gate、Up 输入，单独计算共享门。
 	DisableDevicePairs                                      bool   // 对照测试时由 Go 收集预填充的专家槽号。
 	DevicePairCalls                                         uint64 // GPU 构造专家任务表的次数。
 	MappedSyncs                                             uint64 // 主机等待映射缓冲区可读写的次数，不含设备流之间的事件。
@@ -69,6 +70,7 @@ type Packed struct {
 	mixHalf                                            uintptr
 	HalfOutput                                         bool
 	devicePair, deviceDown, gate128                    [2]uintptr
+	w8a8Partial                                        uintptr
 	residualWide, residualFactors, hcFactors           uintptr
 	DisableW8A8                                        bool
 	packW8A8, w8a8                                     uintptr
@@ -109,10 +111,10 @@ type Packed struct {
 	PairExperts                         bool // 试验半精度 Gate、Up 和 SwiGLU 融合。
 	HalfDown                            bool // 融合激活直接写半精度，交给矩阵指令处理 Down。
 	pairHalf, downHalf                  [2]uintptr
-	pairInput                           uintptr
+	pairInput, pairInputGate            uintptr
 	pairKernel                          [2]uintptr
 	packX8, packSwiGLU                  uintptr
-	routerBlock                         uintptr
+	routerBlock, router8, bf16Block8    uintptr
 	dotDown, routeTop8                  uintptr
 	pleGate, pleConv                    uintptr
 	mixedTokens, mixedRows              int  // 上一次 MixStreams 留在输入区的批大小和附加投影行数。
@@ -197,6 +199,9 @@ func OpenPacked(path string) (*Packed, error) {
 		return nil, err
 	}
 	// 兼容旧版内核包。混合精度加载时检查三个整数内核，probe_q8 只供浮点对照测试。
+	if getFunction(&p.pairInputGate, p.mod, "pair_input_gate") != 0 {
+		p.pairInputGate = 0
+	}
 	if getFunction(&p.pairedHeads, p.mod, "paired_heads") != 0 {
 		p.pairedHeads = 0
 	}
@@ -205,6 +210,12 @@ func OpenPacked(path string) (*Packed, error) {
 	}
 	if getFunction(&p.valueTiles, p.mod, "pack_value_tiles") != 0 || getFunction(&p.maskSet, p.mod, "mask_set") != 0 || getFunction(&p.maskClear, p.mod, "mask_clear") != 0 || getFunction(&p.flashGate, p.mod, "flash_gate") != 0 || getFunction(&p.flashPrefill, p.mod, "flash_prefill") != 0 {
 		p.flashPrefill = 0
+	}
+	if getFunction(&p.router8, p.mod, "router_block8") != 0 {
+		p.router8 = 0
+	}
+	if getFunction(&p.bf16Block8, p.mod, "bf16_block8") != 0 {
+		p.bf16Block8 = 0
 	}
 	if getFunction(&p.bf16Block, p.mod, "bf16_block") != 0 {
 		p.bf16Block = 0
@@ -235,6 +246,9 @@ func OpenPacked(path string) (*Packed, error) {
 	}
 	if getFunction(&p.residualFactors, p.mod, "residual_factors") != 0 || getFunction(&p.hcFactors, p.mod, "wmma_hc_factors") != 0 {
 		p.residualFactors, p.hcFactors = 0, 0
+	}
+	if getFunction(&p.w8a8Partial, p.mod, "w8a8_partial") != 0 {
+		p.w8a8Partial = 0
 	}
 	if getFunction(&p.residualWide, p.mod, "residual_w8a8") != 0 {
 		p.residualWide = 0
@@ -725,6 +739,10 @@ func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []flo
 	}
 	// 单请求贪心预填充只消费末层最后一行。MTP 和合批需要全部位置。
 	lastOnly := deviceRoute && tokens > 8 && len(w.Next.Last) == 8192 && p.lastRoutes != 0 && !p.step.recording
+	var gateWeight uintptr
+	if g := w.SharedGate; deviceRoute && tokens >= 96 && p.GufoPrefill && !p.disableInputReuse && p.pairInputGate != 0 && g.Kind == 0 && g.Rows == 1 && g.Cols == width && len(g.Data) >= width*4 {
+		gateWeight = p.cache[&g.Data[0]]
+	}
 	ffn := func(f compute.ExpertFFN, ids []int, out, gate uintptr) error {
 		if deviceRoute && tokens > 8 && len(ids) > 0 {
 			down := p.deviceDown
@@ -734,14 +752,15 @@ func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []flo
 					down = p.wideDown
 				}
 			}
-			return p.devicePairs(f, tokens, coeff, gate, out, lastOnly, down)
+			return p.devicePairs(f, tokens, coeff, gate, out, lastOnly, down, gateWeight, scalar)
 		}
 		batch := max(tokens, len(ids))
 		table := p.table
 		packed := false
+		var sharedInput densePacking
 		proj := func(m compute.PackedMatrix, x, y uintptr, nx, ny int) error {
 			if len(ids) == 0 {
-				return p.denseWith(m, x, y, tokens, nx/tokens, ny/tokens, &packed)
+				return p.denseWith(m, x, y, tokens, nx/tokens, ny/tokens, &sharedInput)
 			}
 			if deviceRoute {
 				addr := table
@@ -837,6 +856,7 @@ func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []flo
 				start = time.Now()
 			}
 		}
+		sharedInput = unpackedInput // Down 读取激活后的新输入。
 		if plan.kernel != 0 {
 			if err := p.projectHalf(plan, gate, out, len(ids)); err != nil {
 				return err
@@ -852,6 +872,9 @@ func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []flo
 	sharedFFN := func(buf uintptr) error {
 		if err := ffn(w.Shared, nil, shared, buf); err != nil {
 			return err
+		}
+		if gateWeight != 0 {
+			return nil
 		}
 		return p.dense(w.SharedGate, p.x, scalar, tokens, width, 1)
 	}
@@ -996,7 +1019,16 @@ func (p *Packed) mixStreams(down, up, router compute.PackedMatrix, x, out []floa
 	upPanel := p.tiles.weights[tileKey{p.cache[&up.Data[0]], 4 * width, bottleneck}]
 	tiledMix := p.WMMA && p.wmmaHCMix != 0 && up.Kind == 8 && tokens > 8 && upPanel != 0 && down.Rows%4 == 0 && z%16 == 0
 	var fusedPanel, normWeight uintptr
-	if state != nil && p.useWideInt8(tokens) && p.residualWide != 0 && tokens%32 == 0 && down.Kind == 8 && p.stream == 0 && !p.Graphs {
+	// 残差内核只写真实行。尾块单独限制读取范围，旧模块仍走分开打包。
+	projection := p.w8a8
+	if tokens%32 != 0 {
+		// 短批复测没有稳定收益，保留原路径。
+		projection = 0
+		if tokens >= 512 {
+			projection = p.w8a8Partial
+		}
+	}
+	if state != nil && p.useWideInt8(tokens) && p.residualWide != 0 && projection != 0 && down.Kind == 8 && p.stream == 0 && !p.Graphs {
 		fusedPanel = p.tiles.weights[tileKey{p.cache[&down.Data[0]], down.Rows, down.Cols}]
 	}
 	// 只有两个内核配套且归一化权重常驻时，才能用每行一个系数代替完整向量。
@@ -1011,7 +1043,8 @@ func (p *Packed) mixStreams(down, up, router compute.PackedMatrix, x, out []floa
 		}
 	}
 	// 在专家输出和下一次混合之间保存 BF16。最后一层及 PLE 仍使用 FP32。
-	halfNorm := p.GufoPrefill && p.mapped.active && fusedPanel != 0 && tiledMix
+	// 保持原有精度边界，非整块继续用 FP32 残差。
+	halfNorm := tokens%32 == 0 && p.GufoPrefill && p.mapped.active && fusedPanel != 0 && tiledMix
 	if halfNorm {
 		normWeight = 0
 		fn = p.norm16
@@ -1038,7 +1071,7 @@ func (p *Packed) mixStreams(down, up, router compute.PackedMatrix, x, out []floa
 		// 工作区按批次分成输出、降维和门控三个互不重叠的区域。
 		gate := z + uintptr(4*tokens*down.Rows)
 		if fusedPanel != 0 {
-			if err := p.decodeKernel(p.w8a8, uint32(tokens/32*((down.Rows+15)/16)), fusedPanel, p.projectionBuffer, z, uintptr(down.Cols), uintptr(down.Rows), uintptr(tokens)); err != nil {
+			if err := p.decodeKernel(projection, uint32((tokens+31)/32*((down.Rows+15)/16)), fusedPanel, p.projectionBuffer, z, uintptr(down.Cols), uintptr(down.Rows), uintptr(tokens)); err != nil {
 				return err
 			}
 		} else if err := dense(down, normalized, z, tokens, 4*width, down.Rows); err != nil {
