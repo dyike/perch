@@ -458,6 +458,16 @@ define amdgpu_kernel void @dot_14(ptr addrspace(1) %table, ptr addrspace(1) %x, 
 ; Diagnostic: apply Q8_1 activation rounding but leave accumulation unchanged.
 declare float @llvm.round.f32(float)
 define amdgpu_kernel void @probe_q8(ptr addrspace(1) %src, ptr addrspace(1) %dst, i64 %cols, i64 %pitch) #0 {
+  call void @probe_quant(ptr addrspace(1) %src, ptr addrspace(1) %dst, i64 %cols, i64 %pitch, i1 false)
+  ret void
+}
+
+define amdgpu_kernel void @probe_pack8(ptr addrspace(1) %src, ptr addrspace(1) %dst, i64 %cols, i64 %pitch) #0 {
+  call void @probe_quant(ptr addrspace(1) %src, ptr addrspace(1) %dst, i64 %cols, i64 %pitch, i1 true)
+  ret void
+}
+
+define internal void @probe_quant(ptr addrspace(1) %src, ptr addrspace(1) %dst, i64 %cols, i64 %pitch, i1 %packed) alwaysinline {
   %i = call i32 @feature()
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
   %c = trunc i64 %cols to i32
@@ -480,6 +490,24 @@ define amdgpu_kernel void @probe_q8(ptr addrspace(1) %src, ptr addrspace(1) %dst
   %unit = fdiv float %x, %safe
   %q = call float @llvm.round.f32(float %unit)
   %h = fptrunc float %scale to half
+  br i1 %packed, label %codes, label %restore
+codes:
+  ; 32 signed bytes and a half scale. Pad to 36 for aligned dword loads.
+  %block = call i32 @llvm.amdgcn.workgroup.id.x()
+  %offset = mul i32 %block, 36
+  %base = getelementptr i8, ptr addrspace(1) %dst, i32 %offset
+  %byte = fptosi float %q to i8
+  %bp = getelementptr i8, ptr addrspace(1) %base, i32 %lane
+  store i8 %byte, ptr addrspace(1) %bp
+  %first = icmp eq i32 %lane, 0
+  br i1 %first, label %factor, label %done
+factor:
+  %sp = getelementptr i8, ptr addrspace(1) %base, i32 32
+  store half %h, ptr addrspace(1) %sp
+  br label %done
+done:
+  ret void
+restore:
   %d = fpext half %h to float
   %y = fmul float %q, %d
   %yp = getelementptr float, ptr addrspace(1) %dst, i32 %j

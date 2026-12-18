@@ -42,8 +42,9 @@ const kvBytes = 2048 * 512 * 4
 
 // Packed 直接使用量化权重。单线程同步调用，模型的稠密矩阵常驻，专家按需上传。
 type Packed struct {
-	Probe                ActivationProbe
-	probeQ8, probeBuffer uintptr
+	Probe                          ActivationProbe
+	probeQ8, probeBuffer           uintptr
+	probePack, probeDot, probeFour uintptr
 
 	draftHan                                              []float32
 	SplitDraft                                            bool // 数值、耗时对照时使用原来的主机拼接路径。
@@ -160,6 +161,12 @@ func OpenPacked(path string) (*Packed, error) {
 	// 旧版内核包也能正常推理，只有精度实验需要 probe_q8。
 	if getFunction(&p.probeQ8, p.mod, "probe_q8") != 0 {
 		p.probeQ8 = 0
+	}
+	if getFunction(&p.probePack, p.mod, "probe_pack8") != 0 || getFunction(&p.probeDot, p.mod, "probe_dot") != 0 {
+		p.probePack = 0
+	}
+	if getFunction(&p.probeFour, p.mod, "probe_four") != 0 {
+		p.probeFour = 0
 	}
 	// 精简版 ROCm 可能不带双精度数学库，保留原有的主机计算路径。
 	if getFunction(&p.decodeRoutes, p.mod, "decode_routes") != 0 {
@@ -447,7 +454,7 @@ func (p *Packed) projectInput(m compute.PackedMatrix, experts []int, x, y uintpt
 		}
 	}
 	if p.Probe != 0 && len(experts) == 0 {
-		if err := p.probeMatrix(&x, 1, cols, cols, rows, kind); err != nil {
+		if done, err := p.probeMatrix(addr, &x, y, 1, cols, cols, rows, kind); done || err != nil {
 			return err
 		}
 	}

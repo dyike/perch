@@ -5,8 +5,17 @@ source scripts/prefill-prompts
 export PERCH_BRIDGE="$bridge"
 export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"}
 ./scripts/build-quant
+PERCH_TEST_MTP=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestIntegerProjection$'
 out=$(mktemp -d build/precision-XXXXXX)
 echo "Results: $out"
+if [[ ${1:-} == --bench ]]; then
+    PERCH_TEST_MTP=1 ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestPrecisionLive$' | tee "$out/run.log"
+    {
+        echo 'mode,run,match_gufo,first_ms,decode_tps,verified,accepted,restores,verify_batches'
+        sed -n 's/^MEASURE,//p' "$out/run.log"
+    } > "$out/live.csv"
+    exit 0
+fi
 PERCH_TEST_MTP=1 ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestPrecision$' | tee "$out/run.log"
 python3 - "$out" <<'PY'
 import csv, json, pathlib, sys

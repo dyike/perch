@@ -76,7 +76,7 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 		return errors.New("GEMM weight not resident")
 	}
 	if p.Probe != 0 {
-		if err := p.probeMatrix(&x, n, m.Cols, pitch, rows, m.Kind); err != nil {
+		if done, err := p.probeMatrix(addr, &x, y, n, m.Cols, pitch, rows, m.Kind); done || err != nil {
 			return err
 		}
 	}

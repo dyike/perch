@@ -54,6 +54,18 @@ func TestPrecision(t *testing.T) {
 		{"q4_short", short},
 		{"q4_decode", short | hip.ProbeHead},
 		{"q4_all", short | hip.ProbeHead | hip.ProbeWide},
+		{"int_head", hip.ProbeInteger | hip.ProbeHead},
+		{"int_dense", hip.ProbeInteger | hip.ProbeDense},
+		{"int_mix", hip.ProbeInteger | hip.ProbeMix},
+		{"int_short", hip.ProbeInteger | short},
+		{"int_decode", hip.ProbeInteger | short | hip.ProbeHead},
+		{"q4_int_short", hip.ProbeInteger | short},
+		{"q4_int_decode", hip.ProbeInteger | short | hip.ProbeHead},
+		{"q4_int_all", hip.ProbeInteger | short | hip.ProbeHead | hip.ProbeWide},
+		{"shape", hip.ProbeWide | hip.ProbeInteger | hip.ProbeShape},
+		{"q4_shape_round", short | hip.ProbeWide | hip.ProbeShape},
+		{"q4_shape_short", hip.ProbeInteger | short | hip.ProbeWide | hip.ProbeShape},
+		{"q4_shape_decode", hip.ProbeInteger | short | hip.ProbeHead | hip.ProbeWide | hip.ProbeShape},
 		{"reset", 0},
 	} {
 		p.Probe = tc.mode
@@ -154,5 +166,71 @@ func TestPrecision(t *testing.T) {
 			t.Errorf("%s greedy %v MTP %v", tc.name, ref.IDs, r.IDs)
 		}
 		fmt.Printf("PRECISION,%s,%d,%.6f,%d,%.6f,%d,%.6f,%d,%.6f,%d,%d,%d,%d,%q\n", tc.name, winner[0], diff[0], winner[1], diff[1], winner[2], diff[2], winner[3], diff[3], forced.Draft-forced.Skipped, forced.Accepted, r.Draft-r.Skipped, r.Accepted, r.Text)
+	}
+}
+
+// 独立计时。真实生成期间没有 teacher，也不向模型传入参考续写。
+func TestPrecisionLive(t *testing.T) {
+	m := openMTP(t)
+	p := m.gpu.(*hip.Packed)
+	prompt, err := m.Encode(os.Getenv("PERCH_BRIDGE"))
+	if err != nil || len(prompt) != 64 {
+		t.Fatal("run scripts/test-precision --bench")
+	}
+	target, err := m.Encode(` said, "No, no, no, you can't go that way.`)
+	if err != nil || len(target) != 16 {
+		t.Fatal("unexpected fixture")
+	}
+	prefix := draftPrefix(m.tensors["output.weight"], 98304)
+	if err := p.PreparePacked(prefix.Data); err != nil {
+		t.Fatal(err)
+	}
+	const shape = hip.ProbeWide | hip.ProbeInteger | hip.ProbeShape
+	const decode = shape | hip.ProbeHead | hip.ProbeMix | hip.ProbeDense | hip.ProbeExperts
+	cases := []struct {
+		name string
+		mode hip.ActivationProbe
+		rows int
+		auto bool
+	}{
+		{"auto", 0, 0, true}, {"base", 0, 0, false}, {"shape", shape, 0, false},
+		{"shape_q4_small", shape, 32768, false}, {"shape_q4", shape, 98304, false},
+		{"shape_q4_decode", decode, 98304, false},
+		{"four_q4_small", shape | hip.ProbeFour, 32768, false},
+	}
+	refs := map[hip.ActivationProbe][]int{}
+	for run := 0; run <= 3; run++ {
+		for i := range cases {
+			c := cases[(i+run)%len(cases)]
+			p.Probe = c.mode
+			if refs[c.mode] == nil {
+				m.gpu = p
+				m.MTP = false
+				m.GufoMTP = false
+				ref, err := m.RunIDs(prompt, 16)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if c.mode&hip.ProbeFour != 0 && !slices.Equal(ref.IDs, refs[shape]) {
+					t.Fatal("four-row path changed greedy IDs")
+				}
+				refs[c.mode] = slices.Clone(ref.IDs)
+			}
+			m.gpu = p
+			if c.rows != 0 {
+				head := prefix
+				head.Rows = c.rows
+				m.gpu = &headProbe{Packed: p, prefix: head}
+			}
+			m.MTP = true
+			m.GufoMTP = !c.auto
+			got, err := m.RunIDs(prompt, 16)
+			if err != nil || !slices.Equal(got.IDs, refs[c.mode]) {
+				t.Fatalf("%s mismatch %v %v %v", c.name, err, got.IDs, refs[c.mode])
+			}
+			if run > 0 {
+				fmt.Printf("MEASURE,%s,%d,%t,%.3f,%.3f,%d,%d,%d,%d\n", c.name, run, slices.Equal(got.IDs, target), got.First.Seconds()*1e3, float64(len(got.IDs)-1)/got.Decode.Seconds(), got.Draft-got.Skipped, got.Accepted, got.Restores, got.VerifyBatches)
+			}
+		}
 	}
 }
