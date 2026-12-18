@@ -18,6 +18,16 @@ define internal double @peer64(double %v, i32 %lane, i32 %mask) alwaysinline {
 }
 
 define amdgpu_kernel void @residual_norm(ptr addrspace(1) noalias %res, ptr addrspace(1) noalias %delta, ptr addrspace(1) %coeff, ptr addrspace(1) %weight, ptr addrspace(1) noalias %out) #0 {
+  call void @residual_body(ptr addrspace(1) %res, ptr addrspace(1) %delta, ptr addrspace(1) %coeff, ptr addrspace(1) %weight, ptr addrspace(1) %out, ptr addrspace(1) null, i1 false)
+  ret void
+}
+
+define amdgpu_kernel void @residual_w8a8(ptr addrspace(1) noalias %res, ptr addrspace(1) noalias %delta, ptr addrspace(1) %coeff, ptr addrspace(1) %weight, ptr addrspace(1) noalias %out, ptr addrspace(1) %tile) #0 {
+  call void @residual_body(ptr addrspace(1) %res, ptr addrspace(1) %delta, ptr addrspace(1) %coeff, ptr addrspace(1) %weight, ptr addrspace(1) %out, ptr addrspace(1) %tile, i1 true)
+  ret void
+}
+
+define internal void @residual_body(ptr addrspace(1) noalias %res, ptr addrspace(1) noalias %delta, ptr addrspace(1) %coeff, ptr addrspace(1) %weight, ptr addrspace(1) noalias %out, ptr addrspace(1) %packed, i1 %quant) alwaysinline {
 entry:
   %row = call i32 @llvm.amdgcn.workgroup.id.x()
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
@@ -73,7 +83,7 @@ reduce:
   %sv = shufflevector <4 x float> %sv0, <4 x float> poison, <4 x i32> zeroinitializer
   br label %normalize
 normalize:
-  %j = phi i32 [%lane,%reduce],[%inc,%normalize]
+  %j = phi i32 [%lane,%reduce],[%inc,%advance]
   %ri = add i32 %base, %j
   %wi = add i32 %wb, %j
   %src = getelementptr <4 x float>, ptr addrspace(1) %res, i32 %ri
@@ -84,9 +94,15 @@ normalize:
   %scaled = fmul <4 x float> %rv, %sv
   %y = fmul <4 x float> %scaled, %w
   store <4 x float> %y, ptr addrspace(1) %dst, align 16
+  br i1 %quant, label %pack, label %advance
+pack:
+  %si = shl i32 %wi, 2
+  call void @w8a8_quant(ptr addrspace(1) %packed, <4 x float> %y, i32 %lane, i32 %token, i32 8192, i32 %si)
+  br label %advance
+advance:
   %inc = add i32 %j, 32
   %again = icmp ult i32 %inc, 512
-  br i1 %again, label %normalize, label %done, !llvm.loop !64
+  br i1 %again, label %normalize, label %done
 done:
   ret void
 }

@@ -95,3 +95,24 @@ func (p *Packed) packProjection(fn uintptr, x *uintptr, n, cols, pitch int) erro
 	*x = dst
 	return nil
 }
+
+// 每个波前用 WMMA 算 16 行权重和 32 个位置。尾块填充最后一行，写回只取有效范围。
+func (p *Packed) wideInt8(panel, x, y uintptr, n, cols, pitch, rows int) error {
+	if err := p.allocateProjectionBuffer(); err != nil {
+		return err
+	}
+	dst := p.projectionBuffer
+	if p.stream != 0 {
+		dst += maxTokens * 8192 * 4
+	}
+	tiles := (n + 31) / 32
+	if err := p.decodeKernel(p.packW8A8, uint32(tiles*32*cols/128), x, dst, uintptr(cols), uintptr(pitch), uintptr(n)); err != nil {
+		return err
+	}
+	return p.decodeKernel(p.w8a8, uint32(tiles*((rows+15)/16)), panel, dst, y, uintptr(cols), uintptr(rows), uintptr(n))
+}
+
+// 短输入沿用原点积顺序，避免矩阵指令改变短提示的草稿命中率。
+func (p *Packed) useWideInt8(n int) bool {
+	return p.mixed && !p.DisableW8A8 && p.w8a8 != 0 && n >= 96
+}

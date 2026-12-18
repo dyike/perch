@@ -57,15 +57,16 @@ func TestDenseProfile(t *testing.T) {
 	}
 	layouts := []string{"untiled", "tiled"}
 	if os.Getenv("PERCH_INT8_PROFILE") == "1" {
-		if p.tileInt8 == 0 {
-			t.Fatal("missing int8_tile")
+		if p.tileInt8 == 0 || p.w8a8 == 0 {
+			t.Fatal("missing int8_tile or w8a8")
 		}
-		layouts = []string{"four", "tile"}
+		layouts = []string{"four", "tile", "wmma"}
 		p.mixed = true
 	}
 	for _, layout := range layouts {
 		p.DisableInt8Tile = layout == "four"
-		if layout == "tiled" {
+		p.DisableW8A8 = layout != "wmma"
+		if layout == "tiled" || layout == "wmma" {
 			if size, err := p.PrepareTiles(matrices); err != nil || size == 0 {
 				t.Fatalf("preparing Q8 tiles: %v", err)
 			}

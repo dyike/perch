@@ -116,6 +116,11 @@ func TestProfileStages(t *testing.T) {
 	if err = m.Prepare(p); err != nil {
 		t.Fatal(err)
 	}
+	if os.Getenv("PERCH_STAGE_MIXED") == "1" {
+		if err = m.PrepareMixed(); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if v := os.Getenv("PERCH_MMQ"); v != "" {
 		p.MMQ, err = strconv.ParseBool(v)
 		if err != nil {

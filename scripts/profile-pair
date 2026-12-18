@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+./scripts/build-quant
+mkdir -p build/bench
+out=$(mktemp -d build/bench/pair-XXXXXX)
+echo "Results: $out"
+PERCH_PROFILE_PAIR=1 ./scripts/hip-go test -count=1 -v -run '^TestPairSpeed$' ./internal/compute/hip |tee "$out/run.log"
+{
+    echo 'tokens,gate_up_us,down_us'
+    sed -n 's/^PAIR,//p' "$out/run.log"
+} > "$out/pair.csv"

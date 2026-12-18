@@ -8,7 +8,7 @@ fi
 export LD_LIBRARY_PATH="$root/lib:$root/lib/llvm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 mkdir -p build
 llvm="$root/lib/llvm/bin"
-cat internal/compute/hip/kernels/{quant,delta,residual,wmma,attention,dot,probe,int8_tile,mmq,pair,ple,router,decode,experts_mv,draft}.ll >build/packed.ll
+cat internal/compute/hip/kernels/{quant,delta,residual,wmma,attention,dot,probe,int8_tile,mmq,w8a8,pair,ple,router,decode,experts_mv,draft}.ll >build/packed.ll
 # OCML 提供设备端双精度数学函数。只有编译器时保留原来的 Go 门控计算。
 bc="$root/amdgcn/bitcode"
 if [[ ! -f $bc/ocml.bc ]]; then bc=/opt/rocm/amdgcn/bitcode; fi

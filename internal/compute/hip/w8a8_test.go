@@ -1,0 +1,123 @@
+//go:build hip && linux && amd64
+
+package hip
+
+import (
+	"encoding/binary"
+	"math"
+	"os"
+	"testing"
+
+	"github.com/dyike/perch/internal/compute"
+)
+
+// 构造缩放系数可精确表示的矩阵，独立检查字节重排、奇偶行、舍入和尾块。
+func TestW8A8(t *testing.T) {
+	if os.Getenv("PERCH_TEST_MTP") != "1" {
+		t.Skip("run scripts/test-mixed")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	const rows, cols = 260, 256
+	w := compute.PackedMatrix{Rows: rows, Cols: cols, Kind: 8, Data: make([]byte, rows*cols/32*34)}
+	for i := 0; i < len(w.Data); i += 34 {
+		binary.LittleEndian.PutUint16(w.Data[i:], uint16(0x2000+(i/34)%1024))
+		for j := range 32 {
+			w.Data[i+2+j] = byte(31*j + 13*i + j*i)
+		}
+	}
+	if err = p.PreparePacked(w.Data); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = p.PrepareTiles([]compute.PackedMatrix{w}); err != nil {
+		t.Fatal(err)
+	}
+	if p.w8a8 == 0 || p.residualWide == 0 || len(p.tiles.weights) != 1 {
+		t.Fatal("W8A8 unavailable")
+	}
+	if err = p.EnableMixed(compute.PackedMatrix{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []int{128, 129, 159, 256} {
+		x := make([]float32, n*cols)
+		for i := 32; i < len(x); i++ {
+			x[i] = float32((i*47+i/11)%507-253) / 256
+			if i%32 == 0 {
+				x[i] = 127.0 / 128
+			}
+		}
+		got := make([]float32, n*rows)
+		if err = p.Dense(w, x, got); err != nil {
+			t.Fatal(err)
+		}
+		for tkn := range n {
+			for r := range rows {
+				var want float32
+				for k := 0; k < cols; k += 32 {
+					b := (r*cols + k) / 32
+					var dot int
+					for j := range 32 {
+						dot += int(math.Round(float64(x[tkn*cols+k+j]*128))) * int(int8(w.Data[b*34+2+j]))
+					}
+					dw := float64(1024+b%1024) / (1024 * 128)
+					want = float32(math.FMA(float64(dot)/128, dw, float64(want)))
+				}
+				if v := got[tkn*rows+r]; v != want {
+					t.Fatalf("n=%d token=%d row=%d got=%g want=%g", n, tkn, r, v, want)
+				}
+			}
+		}
+	}
+}
+
+// 比较融合前后的每个字节。量化码按 float32 读回时可能恰好构成 NaN。
+func TestW8A8Residual(t *testing.T) {
+	if os.Getenv("PERCH_TEST_MTP") != "1" {
+		t.Skip("run scripts/test-mixed")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if err := p.EnableMixed(compute.PackedMatrix{}); err != nil {
+		t.Fatal(err)
+	}
+	const n, cols = 96, 8192
+	if !p.useWideInt8(n) || p.residualWide == 0 {
+		t.Fatal("missing residual_w8a8")
+	}
+	values := func(size int) []float32 {
+		v := make([]float32, size)
+		for i := range v {
+			v[i] = float32(i*31%1237-618) / 512
+		}
+		return v
+	}
+	b := compute.ResidualBatch{Initial: values(n * cols), Norm: values(cols), Scale: values(n * 4), Delta: values(n * 2048)}
+	run := func(fuse bool) []float32 {
+		t.Helper()
+		if err := p.residual(&b, n, p.x, fuse); err != nil {
+			t.Fatal(err)
+		}
+		if !fuse {
+			if err := p.decodeKernel(p.packW8A8, n*cols/128, p.x, p.projectionBuffer, cols, cols, n); err != nil {
+				t.Fatal(err)
+			}
+		}
+		buf := make([]float32, n/16*(cols/32)*576/4)
+		if err := p.readOutput(p.projectionBuffer, buf); err != nil {
+			t.Fatal(err)
+		}
+		return buf
+	}
+	want, got := run(false), run(true)
+	for i, v := range want {
+		if math.Float32bits(v) != math.Float32bits(got[i]) {
+			t.Fatalf("packed data mismatch at byte %d", i*4)
+		}
+	}
+}

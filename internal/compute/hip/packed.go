@@ -42,6 +42,9 @@ const kvBytes = 2048 * 512 * 4
 
 // Packed 直接使用量化权重。单线程同步调用，模型的稠密矩阵常驻，专家按需上传。
 type Packed struct {
+	residualWide                uintptr
+	DisableW8A8                 bool
+	packW8A8, w8a8              uintptr
 	DisableInt8Tile             bool // 性能对照时退回每个波前处理 4 个位置、1 行权重。
 	mixed                       bool
 	draftQ4                     compute.PackedMatrix
@@ -168,6 +171,12 @@ func OpenPacked(path string) (*Packed, error) {
 	}
 	if getFunction(&p.packInt8, p.mod, "probe_pack8") != 0 || getFunction(&p.dotInt8, p.mod, "probe_dot") != 0 {
 		p.packInt8 = 0
+	}
+	if getFunction(&p.residualWide, p.mod, "residual_w8a8") != 0 {
+		p.residualWide = 0
+	}
+	if getFunction(&p.packW8A8, p.mod, "pack_w8a8") != 0 || getFunction(&p.w8a8, p.mod, "w8a8") != 0 {
+		p.w8a8 = 0
 	}
 	if getFunction(&p.tileInt8, p.mod, "int8_tile") != 0 {
 		p.tileInt8 = 0
@@ -770,9 +779,17 @@ func (p *Packed) finishExperts(w compute.ExpertWeights, y []float32, sharedStart
 			return err
 		}
 	}
-	if deviceRoute && len(w.Next.Last) > 0 && !p.step.recording {
+	if w.Next != nil && (deviceRoute || w.Next.DeviceFinal) && len(w.Next.Last) > 0 && !p.step.recording {
 		// 末层无需再回传门控和专家增量，直接取出合并后的残差。
 		residual, scale := p.x+2*workspace, p.deviceCoefficients()
+		if !deviceRoute {
+			if len(w.Next.Scale) != tokens*4 || len(w.Next.Last) != tokens*8192 {
+				return errors.New("invalid final residual buffers")
+			}
+			if err := p.writeInput(scale, w.Next.Scale); err != nil {
+				return err
+			}
+		}
 		args := [3]unsafe.Pointer{unsafe.Pointer(&residual), unsafe.Pointer(&shared), unsafe.Pointer(&scale)}
 		status := p.launch(p.addDelta, uint32(tokens*8192/32), 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
 		runtime.KeepAlive(args)
@@ -826,8 +843,12 @@ func (p *Packed) mixStreams(down, up, router compute.PackedMatrix, x, out []floa
 			return errors.New("router not resident")
 		}
 	}
+	var fusedPanel uintptr
+	if state != nil && p.useWideInt8(tokens) && p.residualWide != 0 && tokens%32 == 0 && down.Kind == 8 && len(down.Data) > 0 && p.stream == 0 && !p.Graphs {
+		fusedPanel = p.tiles.weights[tileKey{p.cache[&down.Data[0]], down.Rows, down.Cols}]
+	}
 	if state != nil {
-		if err := p.residual(state, tokens, normalized); err != nil {
+		if err := p.residual(state, tokens, normalized, fusedPanel != 0); err != nil {
 			return err
 		}
 	} else if !draft {
@@ -842,7 +863,11 @@ func (p *Packed) mixStreams(down, up, router compute.PackedMatrix, x, out []floa
 		// 工作区按批次分成输出、降维和门控三个互不重叠的区域。
 		z := p.y + uintptr(4*(len(out)-tokens*projected))
 		gate := z + uintptr(4*tokens*down.Rows)
-		if err := dense(down, normalized, z, tokens, 4*width, down.Rows); err != nil {
+		if fusedPanel != 0 {
+			if err := p.decodeKernel(p.w8a8, uint32(tokens/32*((down.Rows+15)/16)), fusedPanel, p.projectionBuffer, z, uintptr(down.Cols), uintptr(down.Rows), uintptr(tokens)); err != nil {
+				return err
+			}
+		} else if err := dense(down, normalized, z, tokens, 4*width, down.Rows); err != nil {
 			return err
 		}
 		rows := uint32(down.Rows)
@@ -902,7 +927,8 @@ func (p *Packed) mixStreams(down, up, router compute.PackedMatrix, x, out []floa
 			state.DeviceScale = true
 			return nil
 		}
-		if len(state.Last) > 0 {
+		state.DeviceFinal = p.useWideInt8(tokens) && keep && router.Rows == 256 && len(state.Last) == tokens*8192 && p.mapped.active && !p.Graphs
+		if len(state.Last) > 0 && !state.DeviceFinal {
 			if err := p.readOutput(p.x+2*workspace+uintptr((tokens*8192-len(state.Last))*4), state.Last); err != nil {
 				return err
 			}

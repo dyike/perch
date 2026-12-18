@@ -161,8 +161,10 @@ func combine(res, y, inject vector) {
 	for t := range len(res) / wide {
 		for h, g := range inject[t*streams : (t+1)*streams] {
 			a := 2 * sigmoid(g/streams)
+			start := t*wide + h*width
+			dst := res[start : start+width]
 			for j, v := range y[t*width : (t+1)*width] {
-				res[t*wide+h*width+j] += a * v
+				dst[j] += a * v
 			}
 		}
 	}
@@ -172,17 +174,19 @@ func combine(res, y, inject vector) {
 func (s *session) ple(ids []int, res vector, state *compute.ResidualBatch) {
 	const prefix = "blk.1.ple_"
 	const eos = 248044
-	x := make(vector, 0, len(ids)*width)
-	if s.recording {
-		x = x[:width]
-	} else {
+	x := make(vector, len(ids)*width)
+	if !s.recording {
+		emb := s.tensors["per_layer_token_embd.weight"]
+		dst := x
 		for _, id := range ids {
 			hash := uint64(id) * s.mult[0]
 			for i, t := range s.prev {
 				hash ^= t * s.mult[i+1]
 				for h := i * 8; h < (i+1)*8; h++ {
 					row := hash%s.mod[h] + s.offset[h]
-					x = append(x, s.tensors["per_layer_token_embd.weight"].row(int(row))...)
+					offset := int(row) * emb.stride
+					unpack(emb.kind, emb.data[offset:offset+emb.stride], dst[:emb.cols])
+					dst = dst[emb.cols:]
 				}
 			}
 			s.prev = [2]uint64{uint64(id), s.prev[0]}
@@ -540,9 +544,11 @@ func (s *session) hidden(id int) vector {
 func (s *session) trunk(ids ...int) vector {
 	res := make(vector, len(ids)*wide)
 	if !s.recording {
+		table := s.tensors["token_embd.weight"]
 		for t, id := range ids {
-			emb := s.tensors["token_embd.weight"].row(id)
-			for i := range streams {
+			emb := res[t*wide : t*wide+width]
+			unpack(table.kind, table.data[id*table.stride:(id+1)*table.stride], emb)
+			for i := 1; i < streams; i++ {
 				copy(res[t*wide+i*width:], emb)
 			}
 		}
@@ -561,7 +567,7 @@ func (s *session) trunk(ids ...int) vector {
 			combine(res, y, inject)
 			return
 		}
-		if final && state.DeviceRoute {
+		if final && (state.DeviceRoute || state.DeviceFinal) {
 			return
 		}
 		if final && s.MTP {
@@ -635,7 +641,13 @@ func (s *session) trunk(ids ...int) vector {
 			return nil
 		}
 		next := state
-		if i == layers-1 && (state == nil || !state.DeviceRoute) {
+		if i == layers-1 && state != nil && state.DeviceFinal {
+			// 路由仍由主机选择，最后一次残差相加直接使用 GPU 上的专家结果。
+			for j, v := range inject {
+				inject[j] = 2 * sigmoid(v/streams)
+			}
+			state.Scale = inject
+		} else if i == layers-1 && (state == nil || !state.DeviceRoute) {
 			next = nil
 		}
 		update(s.moe(p, x, scores, next), inject, i == layers-1)

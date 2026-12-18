@@ -31,6 +31,7 @@ type RecurrentWeights struct {
 // ResidualBatch 由首层传入初值，后续子层只传增量和四路系数。
 // 最后一次写回仅需最后一个位置的残差。
 type ResidualBatch struct {
+	DeviceFinal                       bool // Experts 在设备合并末层增量后写回 Last，主机仍提供路由与 Scale。
 	DeviceRoute                       bool // 请求设备生成专家地址和权重，MixStreams 可回退到主机。
 	Initial, Delta, Scale, Norm, Last []float32
 	NormBytes                         []byte

@@ -76,6 +76,9 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 		return errors.New("GEMM weight not resident")
 	}
 	if p.mixed && n > 8 && m.Kind == 8 && !useHalfProjection(rows, m.Cols) {
+		if panel := p.tiles.weights[tileKey{addr, rows, m.Cols}]; panel != 0 && p.useWideInt8(n) && m.Cols%128 == 0 {
+			return p.wideInt8(panel, x, y, n, m.Cols, pitch, rows)
+		}
 		return p.integerProjection(addr, x, y, n, m.Cols, pitch, rows, m.Kind, true)
 	}
 	if p.Probe != 0 {
@@ -289,7 +292,7 @@ func (p *Packed) deviceCoefficients() uintptr {
 
 // 输入区后半段保留四条残差流；前半段按顺序存归一化输出、增量、系数和权重。
 // 其他层只使用前半段，中间结果在各次 MixStreams 之间保持有效。
-func (p *Packed) residual(b *compute.ResidualBatch, n int, normalized uintptr) error {
+func (p *Packed) residual(b *compute.ResidualBatch, n int, normalized uintptr, pack bool) error {
 	var weight uintptr
 	if len(b.NormBytes) == 8192*4 {
 		weight = p.cache[&b.NormBytes[0]]
@@ -360,8 +363,12 @@ func (p *Packed) residual(b *compute.ResidualBatch, n int, normalized uintptr) e
 			}
 		}
 	}
-	args := [5]unsafe.Pointer{unsafe.Pointer(&res), unsafe.Pointer(&delta), unsafe.Pointer(&coeff), unsafe.Pointer(&weight), unsafe.Pointer(&normalized)}
-	status := p.launch(p.residualNorm, uint32(n*4), 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+	fn := p.residualNorm
+	if pack {
+		fn = p.residualWide
+	}
+	args := [6]unsafe.Pointer{unsafe.Pointer(&res), unsafe.Pointer(&delta), unsafe.Pointer(&coeff), unsafe.Pointer(&weight), unsafe.Pointer(&normalized), unsafe.Pointer(&p.projectionBuffer)}
+	status := p.launch(fn, uint32(n*4), 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
 	runtime.KeepAlive(args)
 	return p.check("residual normalization", status)
 }
