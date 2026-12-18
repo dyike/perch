@@ -170,6 +170,33 @@ func TestPairKernel(t *testing.T) {
 			if !(rel < 0.003) {
 				t.Fatal("half down projection mismatch")
 			}
+			// 改由 GPU 收集槽号。原子加不保证处理顺序，输出仍按原始槽号逐位一致。
+			if p.prefillRoutes == 0 {
+				t.Skip("missing device route kernels")
+			}
+			inject := make([]float32, n*(4+16))
+			for slot, id := range ids {
+				inject[4*n+(slot/8)*16+slot%8] = float32(id)
+			}
+			if err := p.writeInput(p.y+n*2048*4, inject); err != nil {
+				t.Fatal(err)
+			}
+			clear(ref)
+			if err := p.writeInput(dst, ref); err != nil {
+				t.Fatal(err)
+			}
+			p.mixedTokens, p.mixedRows = n, 256
+			if err := p.devicePairs(f, n, p.x+n*2048*4, p.y, dst); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.readOutput(dst, ref); err != nil {
+				t.Fatal(err)
+			}
+			for i, v := range out {
+				if math.Float32bits(v) != math.Float32bits(ref[i]) {
+					t.Fatalf("slot=%d col=%d host=%g device=%g", i/2048, i%2048, v, ref[i])
+				}
+			}
 		})
 	}
 }

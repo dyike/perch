@@ -42,16 +42,22 @@ const kvBytes = 2048 * 512 * 4
 
 // Packed 直接使用量化权重。单线程同步调用，模型的稠密矩阵常驻，专家按需上传。
 type Packed struct {
-	residualWide                uintptr
-	DisableW8A8                 bool
-	packW8A8, w8a8              uintptr
-	DisableInt8Tile             bool // 性能对照时退回每个波前处理 4 个位置、1 行权重。
-	mixed                       bool
-	draftQ4                     compute.PackedMatrix
-	Probe                       ActivationProbe
-	probeQ8, projectionBuffer   uintptr
-	packInt8, dotInt8, fourInt8 uintptr
-	tileInt8                    uintptr
+	DisableDevicePairs bool   // 对照测试时由 Go 收集预填充的专家槽号。
+	DevicePairCalls    uint64 // GPU 构造专家任务表的次数。
+	MappedSyncs        uint64 // 主机等待映射缓冲区可读写的次数，不含设备流之间的事件。
+
+	clearBins, prefillRoutes, compactPairs uintptr
+	devicePair, deviceDown                 [2]uintptr
+	residualWide                           uintptr
+	DisableW8A8                            bool
+	packW8A8, w8a8                         uintptr
+	DisableInt8Tile                        bool // 性能对照时退回每个波前处理 4 个位置、1 行权重。
+	mixed                                  bool
+	draftQ4                                compute.PackedMatrix
+	Probe                                  ActivationProbe
+	probeQ8, projectionBuffer              uintptr
+	packInt8, dotInt8, fourInt8            uintptr
+	tileInt8                               uintptr
 
 	draftHan                                              []float32
 	SplitDraft                                            bool // 数值、耗时对照时使用原来的主机拼接路径。
@@ -185,6 +191,16 @@ func OpenPacked(path string) (*Packed, error) {
 		p.fourInt8 = 0
 	}
 	// 精简版 ROCm 可能不带双精度数学库，保留原有的主机计算路径。
+	for name, fn := range map[string]*uintptr{
+		"clear_bins": &p.clearBins, "prefill_routes": &p.prefillRoutes, "compact_pairs": &p.compactPairs,
+		"device_pair_12": &p.devicePair[0], "device_pair_13": &p.devicePair[1],
+		"device_down_13": &p.deviceDown[0], "device_down_14": &p.deviceDown[1],
+	} {
+		if getFunction(fn, p.mod, name) != 0 {
+			p.prefillRoutes = 0
+			break
+		}
+	}
 	if getFunction(&p.decodeRoutes, p.mod, "decode_routes") != 0 {
 		p.decodeRoutes = 0
 	}
@@ -596,11 +612,11 @@ func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []flo
 	scalar := shared + uintptr(4*len(y))
 	gate := scalar + uintptr(4*tokens)
 	deviceRoute := w.Next != nil && w.Next.DeviceRoute
-	if deviceRoute {
+	if deviceRoute && tokens <= 8 {
 		if err := p.routeTables(w.Routed, tokens, coeff); err != nil {
 			return err
 		}
-	} else {
+	} else if !deviceRoute {
 		if err := p.mixInput(x, tokens, 256); err != nil {
 			return err
 		}
@@ -615,6 +631,9 @@ func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []flo
 		return p.finishExperts(w, y, time.Time{})
 	}
 	ffn := func(f compute.ExpertFFN, ids []int, out, gate uintptr) error {
+		if deviceRoute && tokens > 8 && len(ids) > 0 {
+			return p.devicePairs(f, tokens, coeff, gate, out)
+		}
 		batch := max(tokens, len(ids))
 		table := p.table
 		packed := false
@@ -734,10 +753,10 @@ func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []flo
 		}
 		return p.dense(w.SharedGate, p.x, scalar, tokens, width, 1)
 	}
-	// MixStreams 已同步路由结果。共享专家只读主向量，用独立的中间缓冲区。
+	// 共享专家只读主向量，使用独立缓冲区。设备路由时通过事件等待主向量就绪。
 	overlap := !p.SerialExperts && p.DotExperts && p.WMMA && tokens >= 32 && p.mapped.active && p.stream == 0 && !p.Graphs && w.Routed.Gate.Rows == 512 && w.Shared.Gate.Rows == 512
 	if overlap {
-		if err := p.startSide(func() error { return sharedFFN(gate + uintptr(8*512*len(ids))) }); err != nil {
+		if err := p.startSide(deviceRoute, func() error { return sharedFFN(gate + uintptr(8*512*len(ids))) }); err != nil {
 			return err
 		}
 	}
@@ -747,6 +766,7 @@ func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []flo
 		}
 		return err
 	}
+
 	var sharedStart time.Time
 	if p.Projections != nil {
 		sharedStart = time.Now()
@@ -921,7 +941,12 @@ func (p *Packed) mixStreams(down, up, router compute.PackedMatrix, x, out []floa
 		return err
 	}
 	if state != nil {
-		state.DeviceRoute = state.DeviceRoute && keep && router.Rows == 256 && tokens <= 8 && p.decodeRoutes != 0 && p.mapped.active && (p.stream == 0 || p.step.recording) && !p.Graphs && len(p.resident.whole) >= 40*3
+		wideRoute := tokens > 8 && p.mixed && p.WMMA && p.HalfDown && p.DotExperts &&
+			!p.Generic && !p.DisableDevicePairs && p.prefillRoutes != 0 && p.stream == 0 &&
+			!p.step.recording && p.Projections == nil
+		decodeRoute := tokens <= 8 && p.decodeRoutes != 0 && (p.stream == 0 || p.step.recording)
+		state.DeviceRoute = state.DeviceRoute && keep && router.Rows == 256 && (wideRoute || decodeRoute) &&
+			p.mapped.active && !p.Graphs && len(p.resident.whole) >= 40*3
 		if state.DeviceRoute {
 			p.mixedTokens, p.mixedRows = tokens, 256
 			state.DeviceScale = true

@@ -35,21 +35,34 @@ func TestMixedGeneration(t *testing.T) {
 	gpu := m.gpu.(*hip.Packed)
 	compare := os.Getenv("PERCH_COMPARE_TILES") == "1"
 	wide := os.Getenv("PERCH_COMPARE_WIDE") == "1"
+	moe := os.Getenv("PERCH_COMPARE_MOE") == "1"
 	gpu.DisableW8A8 = compare
-	if wide {
+	gpu.DisableDevicePairs = compare || wide
+	if wide || moe {
+		selectPath := func(j int) {
+			if moe {
+				gpu.DisableDevicePairs = j == 0
+			} else {
+				gpu.DisableW8A8 = j == 0
+			}
+		}
 		for _, n := range []int{64, 128, 256} {
 			var ref [2]Result
 			for j := range ref {
 				m.ClearPrefix()
-				gpu.DisableW8A8 = j == 0
+				selectPath(j)
 				ref[j] = run(all[:n], 16, false)
 				t.Logf("n=%d baseline=%t %q", n, j == 0, ref[j].Text)
 			}
 			for i := 0; i <= 7; i++ {
 				for _, j := range []int{i % 2, 1 - i%2} {
-					gpu.DisableW8A8 = j == 0
+					selectPath(j)
 					m.ClearPrefix()
+					before := gpu.DevicePairCalls
 					got := run(all[:n], 16, true)
+					if moe && (gpu.DevicePairCalls-before != uint64(j*layers) || !slices.Equal(got.IDs, ref[0].IDs)) {
+						t.Fatalf("n=%d path=%d device layers=%d output=%v want=%v", n, j, gpu.DevicePairCalls-before, got.IDs, ref[0].IDs)
+					}
 					if got.Cached != 0 || got.Stopped != ref[j].Stopped || !slices.Equal(got.IDs, ref[j].IDs) {
 						t.Fatalf("n=%d path=%d got %v want %v", n, j, got.IDs, ref[j].IDs)
 					}
@@ -59,15 +72,26 @@ func TestMixedGeneration(t *testing.T) {
 				}
 			}
 			// 对齐 Gufo 的单输出历史采样，避免把额外草稿层算进预填充。
-			gpu.DisableW8A8 = false
 			for i := 0; i <= 7; i++ {
-				m.ClearPrefix()
-				got := run(all[:n], 1, false)
-				if got.Cached != 0 || len(got.IDs) != 1 || got.IDs[0] != ref[1].IDs[0] {
-					t.Fatalf("n=%d unexpected first token %v", n, got.IDs)
+				paths := []int{1}
+				if moe {
+					paths = []int{i % 2, 1 - i%2}
 				}
-				if i > 0 {
-					fmt.Printf("PREFILL,%d,%d,%.3f,%.3f,%d\n", n, i, got.Prefill.Seconds()*1e3, got.First.Seconds()*1e3, got.IDs[0])
+				for _, j := range paths {
+					selectPath(j)
+					m.ClearPrefix()
+					before, calls := gpu.MappedSyncs, gpu.DevicePairCalls
+					got := run(all[:n], 1, false)
+					if got.Cached != 0 || len(got.IDs) != 1 || got.IDs[0] != ref[1].IDs[0] {
+						t.Fatalf("n=%d unexpected first token %v", n, got.IDs)
+					}
+					if i > 0 {
+						if moe {
+							fmt.Printf("ROUTING,%d,%d,%d,%.3f,%.3f,%d,%d,%d\n", j, n, i, got.Prefill.Seconds()*1e3, got.First.Seconds()*1e3, got.IDs[0], gpu.MappedSyncs-before, gpu.DevicePairCalls-calls)
+						} else {
+							fmt.Printf("PREFILL,%d,%d,%.3f,%.3f,%d\n", n, i, got.Prefill.Seconds()*1e3, got.First.Seconds()*1e3, got.IDs[0])
+						}
+					}
 				}
 			}
 		}

@@ -137,3 +137,58 @@ func (p *Packed) projectHalf(plan downPlan, x, y uintptr, slots int) error {
 	}
 	return nil
 }
+
+// GPU 按专家收集槽号，工作区中每个专家最多收到每个位置一个槽。
+// 每个非空专家先占一块，此后每满 64 个槽才可能再占一块。
+func (p *Packed) devicePairs(f compute.ExpertFFN, tokens int, weights, gate, parts uintptr) error {
+	g, u, d := f.Gate, f.Up, f.Down
+	if tokens <= 8 || tokens > maxTokens || p.mixedTokens != tokens || p.mixedRows != 256 ||
+		g.Kind < 12 || g.Kind > 13 || u.Kind != g.Kind || !dotDownShape(d) ||
+		g.Rows != 512 || g.Cols != 2048 || u.Rows != g.Rows || u.Cols != g.Cols ||
+		len(g.Data) != 256*512*8*(144+32*(g.Kind-12)) || len(u.Data) != len(g.Data) ||
+		len(d.Data) != 256*2048*2*(176+34*(d.Kind-13)) {
+		return errors.New("invalid device expert batch")
+	}
+	p.mixedTokens, p.mixedRows = 0, 0
+	var addr [3]uintptr
+	for i, m := range []compute.PackedMatrix{f.Gate, f.Up, f.Down} {
+		b, ok := p.resident.whole[&m.Data[0]]
+		if !ok || b.end-b.next != uintptr(len(m.Data)) {
+			return errors.New("missing resident experts")
+		}
+		addr[i] = b.next
+	}
+	// 前 257 KiB 存 256 个计数及 256×256 个槽号。表的前一个字存实际块数。
+	bins, table := p.scratch, p.scratch+512*1024
+	if err := p.decodeKernel(p.clearBins, 8, bins, table); err != nil {
+		return err
+	}
+	inject := p.y + uintptr(tokens*2048*4)
+	if err := p.decodeKernel(p.prefillRoutes, uint32(tokens), inject, weights, p.deviceCoefficients(), bins, uintptr(tokens)); err != nil {
+		return err
+	}
+	if err := p.decodeKernel(p.compactPairs, 256, bins, table, addr[0], addr[1], addr[2], uintptr(len(f.Gate.Data)/256), uintptr(len(f.Down.Data)/256)); err != nil {
+		return err
+	}
+	if err := p.decodeKernel(p.pairInput, uint32(tokens*16), p.x, p.halfWorkspace); err != nil {
+		return err
+	}
+	// 多发出的工作组在读取描述符前退出，避免为获得网格大小同步到主机。
+	tiles := uint32(256 + tokens*8/pairRows)
+	project := func(fn uintptr, groups uint32, x, y uintptr) error {
+		args := [3]unsafe.Pointer{unsafe.Pointer(&table), unsafe.Pointer(&x), unsafe.Pointer(&y)}
+		status := p.launch(fn, groups, tiles, 1, 128, 1, 1, 0, 0, &args[0], 0)
+		runtime.KeepAlive(args)
+		return p.check("device expert pairs", status)
+	}
+	if err := project(p.devicePair[f.Gate.Kind-12], 16, p.halfWorkspace, gate); err != nil {
+		return err
+	}
+	if err := project(p.deviceDown[f.Down.Kind-13], 32, gate, parts); err != nil {
+		return err
+	}
+	p.Hits += uint64(tokens * 24)
+	p.Requests += uint64(tokens * 24)
+	p.DevicePairCalls++
+	return nil
+}

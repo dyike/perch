@@ -20,7 +20,7 @@ Perch 是用 Go 学习文本推理引擎构建的项目，目前在 AMD Strix Ha
 
 交互和服务启动时会先预热，再显示就绪，时间计入启动总耗时。用 `-warmup=false` 跳过。单次 `-prompt` 直接处理你的问题。
 
-普通 `run` 和 `serve` 默认使用 `-profile mixed`，启用 GPU 解码、前缀复用和 Gufo 风格的 MTP 推测解码，每轮最多提出 7 个候选。预填充按矩阵形状选择 FP16 或 INT8，整数投影在 96 个位置起对适配的矩阵使用 AMD 整数矩阵指令，每块覆盖 32 个位置和 16 行权重。短输入继续使用原有点积路径。草稿使用 Q4_K 常用词表并补查汉字，主干验证仍使用完整词表。混合精度可能改变输出。用 `-profile legacy` 恢复上一版精度和自动策略。运行 `./scripts/test-mixed` 可验证当前默认路径，使用 `--compare` 可复现[第 58 步](docs/learn_58.md)的新旧分块对照。使用 `--wide` 可复现[第 59 步](docs/learn_59.md)的长输入对照。
+普通 `run` 和 `serve` 默认使用 `-profile mixed`，启用 GPU 解码、前缀复用和 Gufo 风格的 MTP 推测解码，每轮最多提出 7 个候选。预填充按矩阵形状选择 FP16 或 INT8，整数投影在 96 个位置起对适配的矩阵使用 AMD 整数矩阵指令，每块覆盖 32 个位置和 16 行权重。短输入继续使用原有点积路径。草稿使用 Q4_K 常用词表并补查汉字，主干验证仍使用完整词表。混合精度可能改变输出。用 `-profile legacy` 恢复上一版精度和自动策略。运行 `./scripts/test-mixed` 可验证当前默认路径，使用 `--compare` 可复现[第 58 步](docs/learn_58.md)的新旧分块对照。使用 `--wide` 可复现[第 59 步](docs/learn_59.md)的长输入对照。完整预载专家后，默认混合精度路径支持在 GPU 上完成预填充的专家分组。用 `./scripts/test-mixed --moe` 对照耗时和主机同步次数。
 
 对照测试可加 `-mtp=false` 关闭推测，或用 `-mtp-depth 1`、`-mtp-depth 2`、`-mtp-depth 3` 限制候选数。加 `-reuse=false` 可对照完整重算。`./scripts/test-mtp-depth` 一次对比关闭、自动和三档手动设置，`./scripts/test-decode` 检查中文聊天、取消请求和前缀复用。见[第 51 步](docs/learn_51.md)。运行 `./scripts/test-draft` 可对比[第 52 步](docs/learn_52.md)优化前后的首词时间、草稿和主干验证耗时。
 
@@ -231,3 +231,4 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 57. [把混合精度预填充和 Q4_K 草稿接入默认聊天与服务](docs/learn_57.md)
 58. [预填充同时复用输入和权重，保持整数点积与累加顺序](docs/learn_58.md)
 59. [跟着 Gufo 用 AMD 整数矩阵指令加速长输入预填充](docs/learn_59.md)
+60. [把预填充的专家分组移到 AMD GPU，减少每层的主机等待](docs/learn_60.md)

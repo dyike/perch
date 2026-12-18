@@ -100,6 +100,7 @@ func (p *Packed) finishMapped() error {
 		start = time.Now()
 	}
 	status := p.mapped.sync(p.stream)
+	p.MappedSyncs++
 	if p.Timing != nil {
 		p.Timing.Wait += time.Since(start)
 		p.Timing.Syncs++

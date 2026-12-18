@@ -6,14 +6,14 @@ import "errors"
 
 // 非阻塞流不自动等待默认流。共享专家只在输入就绪后提交，合并前由默认流等待事件。
 type sideQueue struct {
-	stream, done     uintptr
-	create, newEvent func(*uintptr, uint32) int32
-	destroy          func(uintptr) int32
-	record           func(uintptr, uintptr) int32
-	wait             func(uintptr, uintptr, uint32) int32
+	stream, ready, done uintptr
+	create, newEvent    func(*uintptr, uint32) int32
+	destroy             func(uintptr) int32
+	record              func(uintptr, uintptr) int32
+	wait                func(uintptr, uintptr, uint32) int32
 }
 
-func (p *Packed) startSide(body func() error) error {
+func (p *Packed) startSide(waitInput bool, body func() error) error {
 	q := &p.side
 	if q.stream == 0 {
 		if err := p.check("create shared stream", q.create(&q.stream, 1)); err != nil {
@@ -22,6 +22,19 @@ func (p *Packed) startSide(body func() error) error {
 	}
 	if q.done == 0 {
 		if err := p.check("create shared event", q.newEvent(&q.done, 2)); err != nil {
+			return err
+		}
+	}
+	if waitInput {
+		if q.ready == 0 {
+			if err := p.check("create input event", q.newEvent(&q.ready, 2)); err != nil {
+				return err
+			}
+		}
+		if err := p.check("record input event", q.record(q.ready, 0)); err != nil {
+			return err
+		}
+		if err := p.check("wait input event", q.wait(q.stream, q.ready, 0)); err != nil {
 			return err
 		}
 	}
@@ -49,6 +62,10 @@ func (p *Packed) closeSide() error {
 	if p.side.stream != 0 {
 		err = errors.Join(p.check("sync shared stream", p.mapped.sync(p.side.stream)), p.check("destroy shared stream", p.graph.destroy(p.side.stream)))
 		p.side.stream = 0
+	}
+	if p.side.ready != 0 {
+		err = errors.Join(err, p.check("destroy input event", p.side.destroy(p.side.ready)))
+		p.side.ready = 0
 	}
 	if p.side.done != 0 {
 		err = errors.Join(err, p.check("destroy shared event", p.side.destroy(p.side.done)))

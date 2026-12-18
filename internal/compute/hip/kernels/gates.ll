@@ -62,6 +62,16 @@ done:
 ; Decode only. Each of eight lanes builds one expert pointer per projection.
 ; Keep the host softmax's accumulation order and its FP32 rounding points.
 define amdgpu_kernel void @decode_routes(ptr addrspace(1) %inject, ptr addrspace(1) %weights, ptr addrspace(1) %scale, ptr addrspace(1) %tables, i64 %gate, i64 %up, i64 %down, i64 %gs, i64 %us, i64 %ds, i32 %n) #0 {
+  call void @route_weights(ptr addrspace(1) %inject, ptr addrspace(1) %weights, ptr addrspace(1) %scale, ptr addrspace(1) %tables, i64 %gate, i64 %up, i64 %down, i64 %gs, i64 %us, i64 %ds, i32 %n, i1 false)
+  ret void
+}
+
+define amdgpu_kernel void @prefill_routes(ptr addrspace(1) %inject, ptr addrspace(1) %weights, ptr addrspace(1) %scale, ptr addrspace(1) %bins, i32 %n) #0 {
+  call void @route_weights(ptr addrspace(1) %inject, ptr addrspace(1) %weights, ptr addrspace(1) %scale, ptr addrspace(1) %bins, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, i32 %n, i1 true)
+  ret void
+}
+
+define internal void @route_weights(ptr addrspace(1) %inject, ptr addrspace(1) %weights, ptr addrspace(1) %scale, ptr addrspace(1) %tables, i64 %gate, i64 %up, i64 %down, i64 %gs, i64 %us, i64 %ds, i32 %n, i1 %prefill) alwaysinline {
 entry:
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
   %t = call i32 @llvm.amdgcn.workgroup.id.x()
@@ -75,14 +85,27 @@ route:
   %ip = getelementptr float, ptr addrspace(1) %row, i32 %lane
   %id = load float, ptr addrspace(1) %ip
   %index = fptoui float %id to i64
+  %at = shl i32 %t, 3
+  %i = add i32 %at, %lane
+  br i1 %prefill, label %bucket, label %addresses
+bucket:
+  ; Top-8 contains no repeated expert. At most 256 slots per expert.
+  %expert = trunc i64 %index to i32
+  %counter = getelementptr i32, ptr addrspace(1) %tables, i32 %expert
+  %rank = atomicrmw add ptr addrspace(1) %counter, i32 1 monotonic
+  %bin = shl i32 %expert, 8
+  %pos = add i32 %bin, %rank
+  %slots = getelementptr i32, ptr addrspace(1) %tables, i32 256
+  %slot = getelementptr i32, ptr addrspace(1) %slots, i32 %pos
+  store i32 %i, ptr addrspace(1) %slot, align 4
+  br label %normalize
+addresses:
   %go = mul i64 %index, %gs
   %uo = mul i64 %index, %us
   %do = mul i64 %index, %ds
   %ga = add i64 %gate, %go
   %ua = add i64 %up, %uo
   %da = add i64 %down, %do
-  %at = shl i32 %t, 3
-  %i = add i32 %at, %lane
   %size = shl i32 %n, 3
   %gp = getelementptr i64, ptr addrspace(1) %tables, i32 %i
   %uptr = getelementptr i64, ptr addrspace(1) %gp, i32 %size
@@ -90,13 +113,15 @@ route:
   store i64 %ga, ptr addrspace(1) %gp
   store i64 %ua, ptr addrspace(1) %uptr
   store i64 %da, ptr addrspace(1) %dp
+  br label %normalize
+normalize:
   %scores = getelementptr float, ptr addrspace(1) %row, i32 8
   %peak = load float, ptr addrspace(1) %scores
   br label %loop
 loop:
-  %j = phi i32 [0,%route],[%next,%loop]
-  %total = phi double [0.0,%route],[%sum,%loop]
-  %mine = phi float [0.0,%route],[%value,%loop]
+  %j = phi i32 [0,%normalize],[%next,%loop]
+  %total = phi double [0.0,%normalize],[%sum,%loop]
+  %mine = phi float [0.0,%normalize],[%value,%loop]
   %p = getelementptr float, ptr addrspace(1) %scores, i32 %j
   %score = load float, ptr addrspace(1) %p
   %diff = fsub float %score, %peak

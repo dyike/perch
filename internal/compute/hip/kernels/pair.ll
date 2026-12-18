@@ -80,11 +80,15 @@ define internal <16 x half> @down_q6(ptr addrspace(1) %base, i32 %i, i32 %chunk)
 
 ; Each descriptor holds Gate and Up pointers, 64 slot IDs and a Down pointer.
 ; Down reads per-slot SwiGLU values instead of the shared token input.
-define internal void @pair_tile(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 %five, i32 %ntiles, i1 %down, i1 %halfout) alwaysinline {
+define internal void @pair_tile(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 %five, i32 %ntiles, i1 %down, i1 %halfout, i32 %waves) alwaysinline {
 entry:
   %tile = call i32 @llvm.amdgcn.workgroup.id.y()
-  %wave = call i32 @llvm.amdgcn.workgroup.id.x()
-  %l = call i32 @llvm.amdgcn.workitem.id.x()
+  %bid = call i32 @llvm.amdgcn.workgroup.id.x()
+  %tid = call i32 @llvm.amdgcn.workitem.id.x()
+  %l = and i32 %tid, 31
+  %wid = lshr i32 %tid, 5
+  %woff = mul i32 %bid, %waves
+  %wave = add i32 %woff, %wid
   %lane = and i32 %l, 15
   %parity = lshr i32 %l, 4
   %desc = getelementptr [19 x i64], ptr addrspace(1) %table, i32 %tile
@@ -351,8 +355,18 @@ done:
 
 ; Slots 16, 32, 48 start at i16 indices 24, 40, 56 of each descriptor.
 ; Uniform branches let short tiles omit unused accumulators and loads.
-define internal void @dispatch_pair(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 %five, i1 %down, i1 %halfout) alwaysinline {
+define internal void @dispatch_pair(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 %five, i1 %down, i1 %halfout, i32 %waves) alwaysinline {
   %tile = call i32 @llvm.amdgcn.workgroup.id.y()
+  %host = icmp eq i32 %waves, 1
+  br i1 %host, label %start, label %bounds
+bounds:
+  %cp = getelementptr i32, ptr addrspace(1) %table, i32 -1
+  %count = load i32, ptr addrspace(1) %cp
+  %valid = icmp ult i32 %tile, %count
+  br i1 %valid, label %start, label %skip
+skip:
+  ret void
+start:
   %desc = getelementptr [19 x i64], ptr addrspace(1) %table, i32 %tile
   %p1 = getelementptr i16, ptr addrspace(1) %desc, i32 24
   %s1 = load i16, ptr addrspace(1) %p1
@@ -369,48 +383,153 @@ check4:
   %w4 = icmp ne i16 %s3, -1
   br i1 %w4, label %four, label %three
 four:
-  call void @pair_tile(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 %five, i32 4, i1 %down, i1 %halfout)
+  call void @pair_tile(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 %five, i32 4, i1 %down, i1 %halfout, i32 %waves)
   ret void
 three:
-  call void @pair_tile(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 %five, i32 3, i1 %down, i1 %halfout)
+  call void @pair_tile(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 %five, i32 3, i1 %down, i1 %halfout, i32 %waves)
   ret void
 two:
-  call void @pair_tile(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 %five, i32 2, i1 %down, i1 %halfout)
+  call void @pair_tile(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 %five, i32 2, i1 %down, i1 %halfout, i32 %waves)
   ret void
 one:
-  call void @pair_tile(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 %five, i32 1, i1 %down, i1 %halfout)
+  call void @pair_tile(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 %five, i32 1, i1 %down, i1 %halfout, i32 %waves)
   ret void
 }
 
 define amdgpu_kernel void @pair_12(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y) #0 {
-  call void @dispatch_pair(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 false, i1 false, i1 false)
+  call void @dispatch_pair(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 false, i1 false, i1 false, i32 1)
   ret void
 }
 
 define amdgpu_kernel void @pair_13(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y) #0 {
-  call void @dispatch_pair(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 true, i1 false, i1 false)
+  call void @dispatch_pair(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 true, i1 false, i1 false, i32 1)
   ret void
 }
 
 define amdgpu_kernel void @pair_half_12(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y) #0 {
-  call void @dispatch_pair(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 false, i1 false, i1 true)
+  call void @dispatch_pair(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 false, i1 false, i1 true, i32 1)
   ret void
 }
 
 define amdgpu_kernel void @pair_half_13(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y) #0 {
-  call void @dispatch_pair(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 true, i1 false, i1 true)
+  call void @dispatch_pair(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 true, i1 false, i1 true, i32 1)
   ret void
 }
 
 define amdgpu_kernel void @down_13(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y) #0 {
-  call void @dispatch_pair(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 true, i1 true, i1 false)
+  call void @dispatch_pair(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 true, i1 true, i1 false, i32 1)
   ret void
 }
 
 define amdgpu_kernel void @down_14(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y) #0 {
-  call void @dispatch_pair(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 false, i1 true, i1 false)
+  call void @dispatch_pair(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 false, i1 true, i1 false, i32 1)
   ret void
 }
 
+define amdgpu_kernel void @device_pair_12(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y) #60 {
+  call void @dispatch_pair(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 false, i1 false, i1 true, i32 4)
+  ret void
+}
+
+define amdgpu_kernel void @device_pair_13(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y) #60 {
+  call void @dispatch_pair(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 true, i1 false, i1 true, i32 4)
+  ret void
+}
+
+define amdgpu_kernel void @device_down_13(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y) #60 {
+  call void @dispatch_pair(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 true, i1 true, i1 false, i32 4)
+  ret void
+}
+
+define amdgpu_kernel void @device_down_14(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y) #60 {
+  call void @dispatch_pair(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 false, i1 true, i1 false, i32 4)
+  ret void
+}
+
+attributes #60 = { "amdgpu-flat-work-group-size"="128,128" }
 !82 = distinct !{!82, !83}
 !83 = !{!"llvm.loop.unroll.count", i32 8}
+
+; 256 counters followed by 256 slots per expert. The tile count sits
+; immediately before the table, outside the descriptor payload.
+define amdgpu_kernel void @clear_bins(ptr addrspace(1) %bins, ptr addrspace(1) %table) #0 {
+  %i = call i32 @feature()
+  %p = getelementptr i32, ptr addrspace(1) %bins, i32 %i
+  store i32 0, ptr addrspace(1) %p
+  %first = icmp eq i32 %i, 0
+  br i1 %first, label %reset, label %done
+reset:
+  %counter = getelementptr i32, ptr addrspace(1) %table, i32 -1
+  store i32 0, ptr addrspace(1) %counter
+  br label %done
+done:
+  ret void
+}
+
+declare i32 @llvm.amdgcn.readlane(i32, i32)
+define amdgpu_kernel void @compact_pairs(ptr addrspace(1) %bins, ptr addrspace(1) %table, i64 %gate, i64 %up, i64 %down, i64 %gs, i64 %ds) #0 {
+entry:
+  %e = call i32 @llvm.amdgcn.workgroup.id.x()
+  %l = call i32 @llvm.amdgcn.workitem.id.x()
+  %cp = getelementptr i32, ptr addrspace(1) %bins, i32 %e
+  %n = load i32, ptr addrspace(1) %cp
+  %empty = icmp eq i32 %n, 0
+  br i1 %empty, label %done, label %live
+live:
+  %last = add i32 %n, 63
+  %count = lshr i32 %last, 6
+  %leader = icmp eq i32 %l, 0
+  br i1 %leader, label %reserve, label %broadcast
+reserve:
+  %counter = getelementptr i32, ptr addrspace(1) %table, i32 -1
+  %at = atomicrmw add ptr addrspace(1) %counter, i32 %count monotonic
+  br label %broadcast
+broadcast:
+  %first = phi i32 [%at,%reserve],[0,%live]
+  %base = call i32 @llvm.amdgcn.readlane(i32 %first, i32 0)
+  %expert = zext i32 %e to i64
+  %go = mul i64 %expert, %gs
+  %do = mul i64 %expert, %ds
+  %ga = add i64 %gate, %go
+  %ua = add i64 %up, %go
+  %da = add i64 %down, %do
+  %bo = shl i32 %e, 8
+  %offset = add i32 %bo, 256
+  %src = getelementptr i32, ptr addrspace(1) %bins, i32 %offset
+  %pair = shl i32 %l, 1
+  br label %loop
+loop:
+  %i = phi i32 [0,%broadcast],[%next,%write]
+  %tile = add i32 %base, %i
+  %desc = getelementptr [19 x i64], ptr addrspace(1) %table, i32 %tile
+  br i1 %leader, label %header, label %write
+header:
+  %u = getelementptr i64, ptr addrspace(1) %desc, i32 1
+  %d = getelementptr i64, ptr addrspace(1) %desc, i32 18
+  store i64 %ga, ptr addrspace(1) %desc
+  store i64 %ua, ptr addrspace(1) %u
+  store i64 %da, ptr addrspace(1) %d
+  br label %write
+write:
+  %start = shl i32 %i, 6
+  %j = add i32 %start, %pair
+  %k = add i32 %j, 1
+  %p = getelementptr i32, ptr addrspace(1) %src, i32 %j
+  %q = getelementptr i32, ptr addrspace(1) %src, i32 %k
+  %x = load i32, ptr addrspace(1) %p
+  %y = load i32, ptr addrspace(1) %q
+  %a = icmp ult i32 %j, %n
+  %b = icmp ult i32 %k, %n
+  %lo = select i1 %a, i32 %x, i32 65535
+  %hi = select i1 %b, i32 %y, i32 65535
+  %upper = shl i32 %hi, 16
+  %word = or i32 %lo, %upper
+  %idx = add i32 %l, 4
+  %dst = getelementptr i32, ptr addrspace(1) %desc, i32 %idx
+  store i32 %word, ptr addrspace(1) %dst
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, %count
+  br i1 %more, label %loop, label %done
+done:
+  ret void
+}

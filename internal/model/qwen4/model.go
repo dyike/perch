@@ -634,7 +634,7 @@ func (s *session) trunk(ids ...int) vector {
 			router = s.matrix(p + "ffn_gate_inp")
 		}
 		if state != nil {
-			state.DeviceRoute = s.DeviceDecode && len(ids) <= 8 && router.Rows == 256
+			state.DeviceRoute = s.DeviceDecode && router.Rows == 256
 		}
 		x, inject, scores := s.mixRoute(p+"hc_ffn", res, router, state, false)
 		if s.err != nil {
