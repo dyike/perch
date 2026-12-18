@@ -1,4 +1,4 @@
-; Online causal attention. Each wave owns one (position, query head).
+; Online causal attention. Each wave handles one or two heads at one position.
 ; Keep eight value channels per lane. No attention matrix is materialized.
 declare float @llvm.maxnum.f32(float, float)
 declare float @llvm.vector.reduce.fadd.v8f32(float, <8 x float>)
@@ -11,26 +11,83 @@ define internal <8 x float> @broadcast8(float %v) alwaysinline {
 }
 
 define amdgpu_kernel void @causal_heads(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past) #0 {
-  call void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) null)
+  call void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) null, i1 false)
   ret void
 }
 
 define amdgpu_kernel void @decode_causal_heads(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, ptr addrspace(1) %control) #0 {
   %pp = getelementptr i32, ptr addrspace(1) %control, i32 3
   %past = load i32, ptr addrspace(1) %pp
-  call void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) null)
+  call void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) null, i1 false)
   ret void
 }
 
 define amdgpu_kernel void @sparse_heads(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %list) #0 {
-  call void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %list)
+  call void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %list, i1 false)
   ret void
 }
 
-define internal void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %list) alwaysinline {
+define amdgpu_kernel void @paired_heads(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %list) #60 {
+  call void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %list, i1 true)
+  ret void
+}
+
+; The two heads share K and V, but each keeps its own online softmax.
+define internal {float, float, <8 x float>} @attention_step(<8 x float> %q, <8 x float> %k, <8 x float> %v, i32 %lane, float %peak, float %z, <8 x float> %acc) alwaysinline {
+  %products = fmul <8 x float> %q, %k
+  %part = call reassoc float @llvm.vector.reduce.fadd.v8f32(float 0.0, <8 x float> %products)
+  %s16 = call float @add_peer(float %part, i32 %lane, i32 16)
+  %s8 = call float @add_peer(float %s16, i32 %lane, i32 8)
+  %s4 = call float @add_peer(float %s8, i32 %lane, i32 4)
+  %s2 = call float @add_peer(float %s4, i32 %lane, i32 2)
+  %score = call float @add_peer(float %s2, i32 %lane, i32 1)
+  ; Scale by log2(e) / sqrt(256), keeping the running maximum in base 2.
+  %logit = fmul float %score, 0x3FB7154760000000
+  %high = call float @llvm.maxnum.f32(float %peak, float %logit)
+  %old = fsub float %peak, %high
+  %new = fsub float %logit, %high
+  %a = call float @llvm.exp2.f32(float %old)
+  %b = call float @llvm.exp2.f32(float %new)
+  %za = fmul contract float %z, %a
+  %den = fadd contract float %za, %b
+  %aa = call <8 x float> @broadcast8(float %a)
+  %bb = call <8 x float> @broadcast8(float %b)
+  %prev = fmul <8 x float> %acc, %aa
+  %term = fmul contract <8 x float> %v, %bb
+  %sum = fadd contract <8 x float> %prev, %term
+  %r0 = insertvalue {float, float, <8 x float>} poison, float %high, 0
+  %r1 = insertvalue {float, float, <8 x float>} %r0, float %den, 1
+  %r2 = insertvalue {float, float, <8 x float>} %r1, <8 x float> %sum, 2
+  ret {float, float, <8 x float>} %r2
+}
+
+define internal void @attention_store(ptr addrspace(1) %out, i32 %r, i32 %lane, <8 x float> %gate, float %den, <8 x float> %sum) alwaysinline {
+  %neg = fmul <8 x float> %gate, splat (float 0xBFF7154760000000)
+  %e = call <8 x float> @llvm.exp2.v8f32(<8 x float> %neg)
+  %div = fadd <8 x float> %e, splat (float 1.0)
+  %inv = fdiv float 1.0, %den
+  %norm = call <8 x float> @broadcast8(float %inv)
+  %y = fmul <8 x float> %sum, %norm
+  %result = fdiv <8 x float> %y, %div
+  %ob = shl i32 %r, 5
+  %oi = add i32 %ob, %lane
+  %dst = getelementptr <8 x float>, ptr addrspace(1) %out, i32 %oi
+  store <8 x float> %result, ptr addrspace(1) %dst, align 16
+  ret void
+}
+
+define internal void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %list, i1 %pair) alwaysinline {
 entry:
-  %r = call i32 @llvm.amdgcn.workgroup.id.x()
-  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %group = call i32 @llvm.amdgcn.workgroup.id.x()
+  %tid = call i32 @llvm.amdgcn.workitem.id.x()
+  %lane = and i32 %tid, 31
+  %wave = lshr i32 %tid, 5
+  %basehead = shl i32 %group, 3
+  %offsethead = shl i32 %wave, 1
+  %paired = add i32 %basehead, %offsethead
+  %r = select i1 %pair, i32 %paired, i32 %group
+  %neighbor = add i32 %r, 1
+  %other = select i1 %pair, i32 %neighbor, i32 %r
   %t = lshr i32 %r, 4
   %last = add i32 %past, %t
   %indexed = icmp ne ptr addrspace(1) %list, null
@@ -53,12 +110,21 @@ entry:
   %gp = getelementptr <8 x float>, ptr addrspace(1) %qp, i32 32
   %q = load <8 x float>, ptr addrspace(1) %qp, align 16
   %gate = load <8 x float>, ptr addrspace(1) %gp, align 16
+  %qbB = shl i32 %other, 6
+  %qiB = add i32 %qbB, %lane
+  %qpB = getelementptr <8 x float>, ptr addrspace(1) %queries, i32 %qiB
+  %gpB = getelementptr <8 x float>, ptr addrspace(1) %qpB, i32 32
+  %qB = load <8 x float>, ptr addrspace(1) %qpB, align 16
+  %gateB = load <8 x float>, ptr addrspace(1) %gpB, align 16
   br label %step
 step:
   %j = phi i32 [0,%entry],[%next,%attend]
   %peak = phi float [0xFFF0000000000000,%entry],[%high,%attend]
   %z = phi float [0.0,%entry],[%den,%attend]
   %acc = phi <8 x float> [zeroinitializer,%entry],[%sum,%attend]
+  %peakB = phi float [0xFFF0000000000000,%entry],[%highB,%attend]
+  %zB = phi float [0.0,%entry],[%denB,%attend]
+  %accB = phi <8 x float> [zeroinitializer,%entry],[%sumB,%attend]
   br i1 %compact, label %lookup, label %attend
 lookup:
   %block = lshr i32 %j, 2
@@ -76,42 +142,24 @@ attend:
   %vp = getelementptr <8 x float>, ptr addrspace(1) %values, i32 %ki
   %k = load <8 x float>, ptr addrspace(1) %kp, align 16
   %v = load <8 x float>, ptr addrspace(1) %vp, align 16
-  %products = fmul <8 x float> %q, %k
-  %part = call reassoc float @llvm.vector.reduce.fadd.v8f32(float 0.0, <8 x float> %products)
-  %s16 = call float @add_peer(float %part, i32 %lane, i32 16)
-  %s8 = call float @add_peer(float %s16, i32 %lane, i32 8)
-  %s4 = call float @add_peer(float %s8, i32 %lane, i32 4)
-  %s2 = call float @add_peer(float %s4, i32 %lane, i32 2)
-  %score = call float @add_peer(float %s2, i32 %lane, i32 1)
-  ; Scale by log2(e) / sqrt(256), keeping the running maximum in base 2.
-  %logit = fmul float %score, 0x3FB7154760000000
-  %high = call float @llvm.maxnum.f32(float %peak, float %logit)
-  %old = fsub float %peak, %high
-  %new = fsub float %logit, %high
-  %a = call float @llvm.exp2.f32(float %old)
-  %b = call float @llvm.exp2.f32(float %new)
-  %za = fmul contract float %z, %a
-  %den = fadd contract float %za, %b
-  %aa = call <8 x float> @broadcast8(float %a)
-  %bb = call <8 x float> @broadcast8(float %b)
-  %prev = fmul <8 x float> %acc, %aa
-  %term = fmul contract <8 x float> %v, %bb
-  %sum = fadd contract <8 x float> %prev, %term
+  %result = call {float, float, <8 x float>} @attention_step(<8 x float> %q, <8 x float> %k, <8 x float> %v, i32 %lane, float %peak, float %z, <8 x float> %acc)
+  %high = extractvalue {float, float, <8 x float>} %result, 0
+  %den = extractvalue {float, float, <8 x float>} %result, 1
+  %sum = extractvalue {float, float, <8 x float>} %result, 2
+  %resultB = call {float, float, <8 x float>} @attention_step(<8 x float> %qB, <8 x float> %k, <8 x float> %v, i32 %lane, float %peakB, float %zB, <8 x float> %accB)
+  %highB = extractvalue {float, float, <8 x float>} %resultB, 0
+  %denB = extractvalue {float, float, <8 x float>} %resultB, 1
+  %sumB = extractvalue {float, float, <8 x float>} %resultB, 2
   %next = add i32 %j, 1
   %more = icmp ult i32 %j, %limit
   br i1 %more, label %step, label %write
 write:
-  %neg = fmul <8 x float> %gate, splat (float 0xBFF7154760000000)
-  %e = call <8 x float> @llvm.exp2.v8f32(<8 x float> %neg)
-  %div = fadd <8 x float> %e, splat (float 1.0)
-  %inv = fdiv float 1.0, %den
-  %norm = call <8 x float> @broadcast8(float %inv)
-  %y = fmul <8 x float> %sum, %norm
-  %result = fdiv <8 x float> %y, %div
-  %ob = shl i32 %r, 5
-  %oi = add i32 %ob, %lane
-  %dst = getelementptr <8 x float>, ptr addrspace(1) %out, i32 %oi
-  store <8 x float> %result, ptr addrspace(1) %dst, align 16
+  call void @attention_store(ptr addrspace(1) %out, i32 %r, i32 %lane, <8 x float> %gate, float %den, <8 x float> %sum)
+  br i1 %pair, label %write_other, label %done
+write_other:
+  call void @attention_store(ptr addrspace(1) %out, i32 %other, i32 %lane, <8 x float> %gateB, float %denB, <8 x float> %sumB)
+  br label %done
+done:
   ret void
 }
 

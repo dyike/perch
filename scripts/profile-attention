@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+./scripts/build-quant
+out=$(mktemp -d build/attention-XXXXXX)
+echo "Results: $out"
+PERCH_ATTN_PROFILE=1 ./scripts/hip-go test -v -count=1 ./internal/compute/hip -run '^TestAttentionProfile$' | tee "$out/run.log"
+{
+    echo 'past,input,optimized,ten_layers_ms'
+    sed -n 's/^ATTN,//p' "$out/run.log"
+} > "$out/compare.csv"

@@ -119,14 +119,18 @@ define internal <16 x half> @unpack_q8(<16 x i8> %codes) alwaysinline {
 }
 ; Each K32 block contains sixteen FP16 scales followed by sixteen
 ; rows of 32 biased bytes. Each wave reads one, two or four activation tiles.
-define internal void @wmma_packed(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 %tiles) alwaysinline {
+define internal void @wmma_packed(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 %tiles, i32 %waves) alwaysinline {
 entry:
-  %mx = call i32 @llvm.amdgcn.workgroup.id.x()
+  %group = call i32 @llvm.amdgcn.workgroup.id.x()
+  %tid = call i32 @llvm.amdgcn.workitem.id.x()
+  %l = and i32 %tid, 31
+  %wave = lshr i32 %tid, 5
+  %start = mul i32 %group, %waves
+  %mx = add i32 %start, %wave
   %mz = call i32 @llvm.amdgcn.workgroup.id.z()
   %strip = mul i32 %mz, 32
   %m = add i32 %mx, %strip
   %b = call i32 @llvm.amdgcn.workgroup.id.y()
-  %l = call i32 @llvm.amdgcn.workitem.id.x()
   %lane = and i32 %l, 15
   %parity = lshr i32 %l, 4
   %mb = shl i32 %m, 4
@@ -199,7 +203,7 @@ loop:
   %acc_3 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a1, <16 x half> %b1_3, <8 x float> %partial_3)
   %next = add i32 %i, 1
   %more = icmp ult i32 %next, %groups
-  br i1 %more, label %loop, label %output, !llvm.loop !4
+  br i1 %more, label %loop, label %output, !llvm.loop !702
 output:
   call void @save_tile(ptr addrspace(1) %y, i32 %mb, i32 %parity, i32 %rows, i32 %n, i32 %t_0, <8 x float> %acc_0)
   br i1 %pair, label %second, label %done
@@ -214,14 +218,52 @@ done:
   ret void
 }
 
+define internal <4 x float> @exchange4(<4 x float> %exchange) alwaysinline {
+  %send0 = extractelement <4 x float> %exchange, i32 0
+  %recv0 = call float @xor_peer(float %send0, i32 16)
+  %other0 = insertelement <4 x float> poison, float %recv0, i32 0
+  %send1 = extractelement <4 x float> %exchange, i32 1
+  %recv1 = call float @xor_peer(float %send1, i32 16)
+  %other1 = insertelement <4 x float> %other0, float %recv1, i32 1
+  %send2 = extractelement <4 x float> %exchange, i32 2
+  %recv2 = call float @xor_peer(float %send2, i32 16)
+  %other2 = insertelement <4 x float> %other1, float %recv2, i32 2
+  %send3 = extractelement <4 x float> %exchange, i32 3
+  %recv3 = call float @xor_peer(float %send3, i32 16)
+  %other3 = insertelement <4 x float> %other2, float %recv3, i32 3
+  ret <4 x float> %other3
+}
+
 define internal void @save_tile(ptr addrspace(1) %y, i32 %mb, i32 %parity, i32 %rows, i32 %n, i32 %t, <8 x float> %acc) alwaysinline {
 output:
   %valid = icmp ult i32 %t, %n
   %yi = mul i32 %t, %rows
+  %end = add i32 %mb, 16
+  %full = icmp ule i32 %end, %rows
+  %write = and i1 %valid, %full
+  br i1 %write, label %pack, label %partial
+pack:
+  ; Exchange the middle halves of a 16-channel row. Each lane then
+  ; writes eight contiguous channels instead of eight strided words.
+  %upper = icmp ne i32 %parity, 0
+  %lo = shufflevector <8 x float> %acc, <8 x float> poison, <4 x i32> <i32 0,i32 1,i32 2,i32 3>
+  %hi = shufflevector <8 x float> %acc, <8 x float> poison, <4 x i32> <i32 4,i32 5,i32 6,i32 7>
+  %exchange = select i1 %upper, <4 x float> %lo, <4 x float> %hi
+  %other3 = call <4 x float> @exchange4(<4 x float> %exchange)
+  %even = select i1 %upper, <4 x float> %other3, <4 x float> %lo
+  %odd = select i1 %upper, <4 x float> %hi, <4 x float> %other3
+  %merged = shufflevector <4 x float> %even, <4 x float> %odd, <8 x i32> <i32 0,i32 4,i32 1,i32 5,i32 2,i32 6,i32 3,i32 7>
+  %offset = shl i32 %parity, 3
+  %base = add i32 %yi, %mb
+  %pos = add i32 %base, %offset
+  %ptr = getelementptr float, ptr addrspace(1) %y, i32 %pos
+  store <8 x float> %merged, ptr addrspace(1) %ptr, align 4
+  ret void
+partial:
   %first = add i32 %mb, %parity
   br label %save
 save:
-  %j = phi i32 [0,%output],[%inc,%advance]
+  %j = phi i32 [0,%partial],[%inc,%advance]
   %pair = mul i32 %j, 2
   %row = add i32 %first, %pair
   %inside = icmp ult i32 %row, %rows
@@ -315,17 +357,17 @@ done:
 }
 
 define amdgpu_kernel void @wmma_tile1(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
-  call void @wmma_packed(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 1)
+  call void @wmma_packed(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 1, i32 1)
   ret void
 }
 
 define amdgpu_kernel void @wmma_tile4(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
-  call void @wmma_packed(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 4)
+  call void @wmma_packed(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 4, i32 1)
   ret void
 }
 
 define amdgpu_kernel void @wmma_tile2(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
-  call void @wmma_packed(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 2)
+  call void @wmma_packed(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 2, i32 1)
   ret void
 }
 
@@ -337,16 +379,25 @@ body:
   %tbase = shl i32 %t, 13
   %sbase = shl i32 %s, 11
   %ts = add i32 %tbase, %sbase
-  %first = add i32 %mb, %parity
-  %base = add i32 %ts, %first
+  ; Load contiguous halves of a row, then restore WMMA's even/odd lanes.
+  %upper = icmp ne i32 %parity, 0
+  %half = shl i32 %parity, 3
+  %col = add i32 %mb, %half
+  %base = add i32 %ts, %col
+  %ptr = getelementptr float, ptr addrspace(1) %norm, i32 %base
+  %data = load <8 x float>, ptr addrspace(1) %ptr, align 16
+  %even = shufflevector <8 x float> %data, <8 x float> poison, <4 x i32> <i32 0,i32 2,i32 4,i32 6>
+  %odd = shufflevector <8 x float> %data, <8 x float> poison, <4 x i32> <i32 1,i32 3,i32 5,i32 7>
+  %exchange = select i1 %upper, <4 x float> %even, <4 x float> %odd
+  %other3 = call <4 x float> @exchange4(<4 x float> %exchange)
+  %lo = select i1 %upper, <4 x float> %other3, <4 x float> %even
+  %hi = select i1 %upper, <4 x float> %odd, <4 x float> %other3
+  %values = shufflevector <4 x float> %lo, <4 x float> %hi, <8 x i32> <i32 0,i32 1,i32 2,i32 3,i32 4,i32 5,i32 6,i32 7>
   br label %loop
 loop:
   %j = phi i32 [0,%body],[%inc,%loop]
   %cur = phi <8 x float> [%acc,%body],[%next,%loop]
-  %off = shl i32 %j, 1
-  %idx = add i32 %base, %off
-  %np = getelementptr float, ptr addrspace(1) %norm, i32 %idx
-  %v = load float, ptr addrspace(1) %np
+  %v = extractelement <8 x float> %values, i32 %j
   %g = extractelement <8 x float> %gate, i32 %j
   %sig = call float @sigmoid(float %g)
   %w = fmul float %v, %sig
@@ -438,3 +489,12 @@ finish:
   call void @save_tile(ptr addrspace(1) %mixed, i32 %mb, i32 %parity, i32 2048, i32 %n, i32 %t1, <8 x float> %mix1)
   ret void
 }
+
+; Four adjacent 16-row panels share one workgroup and the activation cache.
+define amdgpu_kernel void @wmma_group4(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #60 {
+  call void @wmma_packed(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 4, i32 4)
+  ret void
+}
+
+!702 = distinct !{!702, !703}
+!703 = !{!"llvm.loop.unroll.count", i32 4}

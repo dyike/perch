@@ -42,6 +42,10 @@ const kvBytes = 2048 * 512 * 4
 
 // Packed 直接使用量化权重。单线程同步调用，模型的稠密矩阵常驻，专家按需上传。
 type Packed struct {
+	group4                                          uintptr
+	DisableAsyncAttention                           bool // 对照测试时每层读回注意力写入系数。
+	DisablePairedHeads                              bool // 对照测试时每个波前只计算一个查询头。
+	pairedHeads                                     uintptr
 	sequences                                       [8]sequence
 	active                                          []*sequence
 	flash                                           flashState
@@ -54,18 +58,18 @@ type Packed struct {
 	DevicePairCalls                                 uint64 // GPU 构造专家任务表的次数。
 	MappedSyncs                                     uint64 // 主机等待映射缓冲区可读写的次数，不含设备流之间的事件。
 
-	clearBins, prefillRoutes, compactPairs uintptr
-	devicePair, deviceDown, gate128        [2]uintptr
-	residualWide                           uintptr
-	DisableW8A8                            bool
-	packW8A8, w8a8                         uintptr
-	DisableInt8Tile                        bool // 性能对照时退回每个波前处理 4 个位置、1 行权重。
-	mixed                                  bool
-	draftQ4                                compute.PackedMatrix
-	Probe                                  ActivationProbe
-	probeQ8, projectionBuffer              uintptr
-	packInt8, dotInt8, fourInt8            uintptr
-	tileInt8                               uintptr
+	clearBins, prefillRoutes, lastRoutes, compactPairs uintptr
+	devicePair, deviceDown, gate128                    [2]uintptr
+	residualWide                                       uintptr
+	DisableW8A8                                        bool
+	packW8A8, w8a8                                     uintptr
+	DisableInt8Tile                                    bool // 性能对照时退回每个波前处理 4 个位置、1 行权重。
+	mixed                                              bool
+	draftQ4                                            compute.PackedMatrix
+	Probe                                              ActivationProbe
+	probeQ8, projectionBuffer                          uintptr
+	packInt8, dotInt8, fourInt8                        uintptr
+	tileInt8                                           uintptr
 
 	draftHan                                              []float32
 	SplitDraft                                            bool // 数值、耗时对照时使用原来的主机拼接路径。
@@ -184,6 +188,15 @@ func OpenPacked(path string) (*Packed, error) {
 		return nil, err
 	}
 	// 兼容旧版内核包。混合精度加载时检查三个整数内核，probe_q8 只供浮点对照测试。
+	if getFunction(&p.pairedHeads, p.mod, "paired_heads") != 0 {
+		p.pairedHeads = 0
+	}
+	if getFunction(&p.lastRoutes, p.mod, "last_routes") != 0 {
+		p.lastRoutes = 0
+	}
+	if getFunction(&p.group4, p.mod, "wmma_group4") != 0 {
+		p.group4 = 0
+	}
 	if getFunction(&p.probeQ8, p.mod, "probe_q8") != 0 {
 		p.probeQ8 = 0
 	}
@@ -222,7 +235,7 @@ func OpenPacked(path string) (*Packed, error) {
 	if getFunction(&p.decodeRoutes, p.mod, "decode_routes") != 0 {
 		p.decodeRoutes = 0
 	}
-	if getFunction(&p.step.scaleFn, p.mod, "decode_scale") != 0 {
+	if getFunction(&p.step.scaleFn, p.mod, "attention_scale") != 0 {
 		p.step.scaleFn = 0
 	}
 	if getFunction(&p.deltaGates, p.mod, "delta_gates") != 0 {
@@ -670,11 +683,13 @@ func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []flo
 		if err := p.decodeExperts(w, gate, parts, tokens); err != nil {
 			return err
 		}
-		return p.finishExperts(w, y, time.Time{})
+		return p.finishExperts(w, y, time.Time{}, false)
 	}
+	// 单请求贪心预填充只消费末层最后一行。MTP 和合批需要全部位置。
+	lastOnly := deviceRoute && tokens > 8 && len(w.Next.Last) == 8192 && p.lastRoutes != 0 && !p.step.recording
 	ffn := func(f compute.ExpertFFN, ids []int, out, gate uintptr) error {
 		if deviceRoute && tokens > 8 && len(ids) > 0 {
-			return p.devicePairs(f, tokens, coeff, gate, out)
+			return p.devicePairs(f, tokens, coeff, gate, out, lastOnly)
 		}
 		batch := max(tokens, len(ids))
 		table := p.table
@@ -820,16 +835,26 @@ func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []flo
 	} else if err := sharedFFN(gate); err != nil {
 		return err
 	}
-	return p.finishExperts(w, y, sharedStart)
+	return p.finishExperts(w, y, sharedStart, lastOnly)
 }
 
-func (p *Packed) finishExperts(w compute.ExpertWeights, y []float32, sharedStart time.Time) error {
+func (p *Packed) finishExperts(w compute.ExpertWeights, y []float32, sharedStart time.Time, lastOnly bool) error {
 	const width = 2048
 	tokens := len(y) / width
 	deviceRoute := w.Next != nil && w.Next.DeviceRoute
 	parts, coeff := p.y, p.x+uintptr(4*len(y))
 	shared := parts + uintptr(4*len(y)*8)
 	scalar := shared + uintptr(4*len(y))
+	var skip uintptr
+	if lastOnly {
+		// 每行 8 个专家，各自有一个权重和 2048 个输出，另有一份共享输出和门值。
+		skip = uintptr(tokens-1) * 4
+		parts += skip * 8 * width
+		coeff += skip * 8
+		shared += skip * width
+		scalar += skip
+		tokens = 1
+	}
 	args := [4]unsafe.Pointer{unsafe.Pointer(&parts), unsafe.Pointer(&coeff), unsafe.Pointer(&shared), unsafe.Pointer(&scalar)}
 	status := p.launch(p.mix, width/32, uint32(tokens), 1, 32, 1, 1, 0, p.stream, &args[0], 0)
 	runtime.KeepAlive(args)
@@ -843,7 +868,7 @@ func (p *Packed) finishExperts(w compute.ExpertWeights, y []float32, sharedStart
 	}
 	if w.Next != nil && (deviceRoute || w.Next.DeviceFinal) && len(w.Next.Last) > 0 && !p.step.recording {
 		// 末层无需再回传门控和专家增量，直接取出合并后的残差。
-		residual, scale := p.x+2*workspace, p.deviceCoefficients()
+		residual, scale := p.x+2*workspace+skip*8192, p.deviceCoefficients()+skip*4
 		if !deviceRoute {
 			if len(w.Next.Scale) != tokens*4 || len(w.Next.Last) != tokens*8192 {
 				return errors.New("invalid final residual buffers")
@@ -1003,10 +1028,12 @@ func (p *Packed) mixStreams(down, up, router compute.PackedMatrix, x, out []floa
 		state.DeviceGates = keep && router.Rows == 64 && p.deltaGates != 0 && p.WMMA
 	}
 	if keep {
-		if p.step.recording && router.Rows == 0 {
+		asyncAttention := !p.DisableAsyncAttention && tokens > 8 && p.step.scaleFn != 0 &&
+			p.mapped.pending && !p.Graphs && p.stream == 0 && p.deltaGates != 0
+		if router.Rows == 0 && (p.step.recording || asyncAttention) {
 			p.mixedTokens, p.mixedRows = tokens, 0
 			state.DeviceScale = true
-			return p.decodeKernel(p.step.scaleFn, 1, p.y+2048*4, p.deviceCoefficients())
+			return p.decodeKernel(p.step.scaleFn, uint32(tokens), p.y+uintptr(tokens*2048*4), p.deviceCoefficients())
 		}
 		if state.DeviceGates && !p.Graphs && p.mapped.active && (p.stream == 0 || p.step.recording) {
 			p.mixedTokens, p.mixedRows = tokens, router.Rows

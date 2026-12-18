@@ -12,18 +12,19 @@ import (
 // Radeon 8060S 的 CPU 和 GPU 共享物理内存，但两边的地址可能不同。
 // 高频通信区与可选的专家临时区各有一对主机地址和设备地址。
 type mappedBuffers struct {
-	expertHost   unsafe.Pointer
-	expertDevice uintptr
-	stageExperts bool
-	host         unsafe.Pointer
-	device       uintptr
-	active       bool
-	pending      bool
-	tables       int
-	allocate     func(*unsafe.Pointer, uintptr, uint32) int32
-	release      func(unsafe.Pointer) int32
-	address      func(*uintptr, unsafe.Pointer, uint32) int32
-	sync         func(uintptr) int32
+	expertHost      unsafe.Pointer
+	expertDevice    uintptr
+	stageExperts    bool
+	host            unsafe.Pointer
+	device          uintptr
+	active          bool
+	pending         bool
+	tables          int
+	attentionInputs int
+	allocate        func(*unsafe.Pointer, uintptr, uint32) int32
+	release         func(unsafe.Pointer) int32
+	address         func(*uintptr, unsafe.Pointer, uint32) int32
+	sync            func(uintptr) int32
 }
 
 const tableBytes = maxTokens * 8 * 24 // 最多容纳 284 个 64 槽融合描述符或 1024 个整数点积描述符
@@ -111,6 +112,7 @@ func (p *Packed) finishMapped() error {
 	p.stream = 0
 	p.mapped.pending = false
 	p.mapped.tables = 0
+	p.mapped.attentionInputs = 0
 	return nil
 }
 

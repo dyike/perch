@@ -66,6 +66,8 @@ PERCH_PROFILE=1 ./scripts/test-qwen4 -tokens 7
 
 使用 `./scripts/bench-experts` 对照 4 GiB 设备缓存、6 GiB 设备缓存、按需注册 GGUF 文件和混合方案。默认推理合并路由打分与残差混合的读回，额外注册文件页须显式指定 `-register-mib`。见[第 26 步](docs/learn_26.md)。
 
+使用 `./scripts/test-prefill` 在同一份常驻权重上交替测试 e19cb83 和当前 HIP 内核，自动校验生成结果并汇总 64、128、256、4096 输入的耗时中位数。请串行运行模型测试，避免显存竞争。见[第 75 步](docs/learn_75.md)。
+
 使用 `./scripts/bench-prefill` 单独比较 32、64、128、256 个输入 token 的首个预测。默认只测 Perch 混合精度路径，不访问 Gufo。加 `REQUIRE_EAGER=true` 可检查是否完成了[全部专家预载](docs/learn_29.md)。使用 `GUFO=true ./scripts/bench-prefill` 可重测 Gufo 和三种 Perch 路径。默认每批最多 256 个位置，使用整数点积计算路由专家。混合精度可能改变选词。指定 `DOT_EXPERTS=false` 可单独关闭整数点积，`PROFILE_DOT=true` 会额外测量两条路径的分项耗时。见[第 30 步](docs/learn_30.md)。
 
 Qwen4 基准默认按全部主干路由专家的大小设置设备缓存目标（20400 MiB）。可用内存充足时预载，否则按需分块增长，保留 4 GiB 余量。查看日志中的 `eager`、`device_experts_mib` 和 `allocated_mib`，区分预载、有效权重和实际分配。用 `GUFO=true CACHE_MIB=4096 REGISTER_MIB=2048 ./scripts/bench-prefill` 复现旧预算。见[第 28 步](docs/learn_28.md)。
@@ -248,3 +250,8 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 68. [连续合批，比较 1、2、4、8 路 GPU 解码](docs/learn_68.md)
 69. [多会话 KV 缓存、动态扩容和淘汰](docs/learn_69.md)
 70. [16K 下的 MTP 首次验证、预热吞吐和总耗时](docs/learn_70.md)
+71. [两个查询头共享一次 KV 读取](docs/learn_71.md)
+72. [消除十次注意力层的主机等待](docs/learn_72.md)
+73. [让矩阵结果连续写回显存](docs/learn_73.md)
+74. [四个波前共用投影输入和旧内核对照测试](docs/learn_74.md)
+75. [按需计算末层路由专家与 Prefill 复测](docs/learn_75.md)

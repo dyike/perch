@@ -62,6 +62,7 @@ func TestReplayPairs(t *testing.T) {
 		t.Fatal("missing gate128 kernels")
 	}
 	p.WMMA, p.DotExperts, p.MMQ, p.HalfDown = true, true, true, true
+	p.lastRoutes = 0 // 回放完整的 40 层任务表。
 	m.DeviceDecode = true
 	g := &gateCapture{Packed: p}
 	if err := m.Prepare(g); err != nil {

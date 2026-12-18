@@ -189,7 +189,7 @@ func TestPairKernel(t *testing.T) {
 				t.Fatal(err)
 			}
 			p.mixedTokens, p.mixedRows = n, 256
-			if err := p.devicePairs(f, n, p.x+n*2048*4, p.y, dst); err != nil {
+			if err := p.devicePairs(f, n, p.x+n*2048*4, p.y, dst, false); err != nil {
 				t.Fatal(err)
 			}
 			if err := p.readOutput(dst, ref); err != nil {
@@ -200,6 +200,34 @@ func TestPairKernel(t *testing.T) {
 					t.Fatalf("slot=%d col=%d host=%g device=%g", i/2048, i%2048, v, ref[i])
 				}
 			}
+			if p.lastRoutes == 0 {
+				t.Fatal("missing last_routes")
+			}
+			if err := p.writeInput(p.y+n*2048*4, inject); err != nil {
+				t.Fatal(err)
+			}
+			for i := range ref {
+				ref[i] = -1
+			}
+			if err := p.writeInput(dst, ref); err != nil {
+				t.Fatal(err)
+			}
+			p.mixedTokens, p.mixedRows = n, 256
+			if err := p.devicePairs(f, n, p.x+n*2048*4, p.y, dst, true); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.readOutput(dst, ref); err != nil {
+				t.Fatal(err)
+			}
+			for i, v := range out {
+				if i < (n-1)*8*2048 {
+					v = -1
+				}
+				if math.Float32bits(v) != math.Float32bits(ref[i]) {
+					t.Fatalf("last route slot=%d col=%d want=%g got=%g", i/2048, i%2048, v, ref[i])
+				}
+			}
+
 		})
 	}
 }

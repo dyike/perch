@@ -65,7 +65,7 @@ done:
 ; Top-8 IDs are unique per position. Match adjacent positions directly from
 ; the immutable router output, without synchronizing across workgroups.
 define amdgpu_kernel void @paired_routes(ptr addrspace(1) %inject, ptr addrspace(1) %weights, ptr addrspace(1) %scale, ptr addrspace(1) %tables, i64 %gate, i64 %up, i64 %down, i64 %gs, i64 %us, i64 %ds, i32 %n) #0 {
-  call void @route_weights(ptr addrspace(1) %inject, ptr addrspace(1) %weights, ptr addrspace(1) %scale, ptr addrspace(1) %tables, i64 %gate, i64 %up, i64 %down, i64 %gs, i64 %us, i64 %ds, i32 %n, i1 false)
+  call void @route_weights(ptr addrspace(1) %inject, ptr addrspace(1) %weights, ptr addrspace(1) %scale, ptr addrspace(1) %tables, i64 %gate, i64 %up, i64 %down, i64 %gs, i64 %us, i64 %ds, i32 %n, i1 false, i32 0)
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
   %t = call i32 @llvm.amdgcn.workgroup.id.x()
   %active = icmp ult i32 %lane, 8
@@ -106,19 +106,26 @@ end:
 }
 
 define amdgpu_kernel void @decode_routes(ptr addrspace(1) %inject, ptr addrspace(1) %weights, ptr addrspace(1) %scale, ptr addrspace(1) %tables, i64 %gate, i64 %up, i64 %down, i64 %gs, i64 %us, i64 %ds, i32 %n) #0 {
-  call void @route_weights(ptr addrspace(1) %inject, ptr addrspace(1) %weights, ptr addrspace(1) %scale, ptr addrspace(1) %tables, i64 %gate, i64 %up, i64 %down, i64 %gs, i64 %us, i64 %ds, i32 %n, i1 false)
+  call void @route_weights(ptr addrspace(1) %inject, ptr addrspace(1) %weights, ptr addrspace(1) %scale, ptr addrspace(1) %tables, i64 %gate, i64 %up, i64 %down, i64 %gs, i64 %us, i64 %ds, i32 %n, i1 false, i32 0)
   ret void
 }
 
 define amdgpu_kernel void @prefill_routes(ptr addrspace(1) %inject, ptr addrspace(1) %weights, ptr addrspace(1) %scale, ptr addrspace(1) %bins, i32 %n) #0 {
-  call void @route_weights(ptr addrspace(1) %inject, ptr addrspace(1) %weights, ptr addrspace(1) %scale, ptr addrspace(1) %bins, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, i32 %n, i1 true)
+  call void @route_weights(ptr addrspace(1) %inject, ptr addrspace(1) %weights, ptr addrspace(1) %scale, ptr addrspace(1) %bins, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, i32 %n, i1 true, i32 0)
   ret void
 }
 
-define internal void @route_weights(ptr addrspace(1) %inject, ptr addrspace(1) %weights, ptr addrspace(1) %scale, ptr addrspace(1) %tables, i64 %gate, i64 %up, i64 %down, i64 %gs, i64 %us, i64 %ds, i32 %n, i1 %prefill) alwaysinline {
+define amdgpu_kernel void @last_routes(ptr addrspace(1) %inject, ptr addrspace(1) %weights, ptr addrspace(1) %scale, ptr addrspace(1) %bins, i32 %n) #0 {
+  %last = sub i32 %n, 1
+  call void @route_weights(ptr addrspace(1) %inject, ptr addrspace(1) %weights, ptr addrspace(1) %scale, ptr addrspace(1) %bins, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, i32 %n, i1 true, i32 %last)
+  ret void
+}
+
+define internal void @route_weights(ptr addrspace(1) %inject, ptr addrspace(1) %weights, ptr addrspace(1) %scale, ptr addrspace(1) %tables, i64 %gate, i64 %up, i64 %down, i64 %gs, i64 %us, i64 %ds, i32 %n, i1 %prefill, i32 %first) alwaysinline {
 entry:
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
-  %t = call i32 @llvm.amdgcn.workgroup.id.x()
+  %group = call i32 @llvm.amdgcn.workgroup.id.x()
+  %t = add i32 %group, %first
   %active = icmp ult i32 %lane, 8
   br i1 %active, label %route, label %done
 route:
@@ -205,12 +212,15 @@ done:
   ret void
 }
 
-define amdgpu_kernel void @decode_scale(ptr addrspace(1) %inject, ptr addrspace(1) %scale) #0 {
+define amdgpu_kernel void @attention_scale(ptr addrspace(1) %inject, ptr addrspace(1) %scale) #0 {
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
   %active = icmp ult i32 %lane, 4
   br i1 %active, label %write, label %done
 write:
-  %src = getelementptr float, ptr addrspace(1) %inject, i32 %lane
+  %row = call i32 @llvm.amdgcn.workgroup.id.x()
+  %base = shl i32 %row, 2
+  %idx = add i32 %base, %lane
+  %src = getelementptr float, ptr addrspace(1) %inject, i32 %idx
   %raw = load float, ptr addrspace(1) %src
   %q = fmul float %raw, -0.25
   %x = fpext float %q to double
@@ -218,7 +228,7 @@ write:
   %den = fadd double %ex, 1.0
   %sig = fdiv double 2.0, %den
   %a = fptrunc double %sig to float
-  %out = getelementptr float, ptr addrspace(1) %scale, i32 %lane
+  %out = getelementptr float, ptr addrspace(1) %scale, i32 %idx
   store float %a, ptr addrspace(1) %out
   br label %done
 done:

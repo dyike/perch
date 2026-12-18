@@ -92,6 +92,7 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 		args[i+3] = unsafe.Pointer(&dims[i])
 	}
 	gz := 1
+	threads := uint32(32)
 	gx, gy := rows, (n+3)/4
 	if pitch == m.Cols {
 		fn = p.shortProjection(fn, m.Kind, m.Cols, rows, n)
@@ -135,9 +136,12 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 				}
 			}
 			addr, x, fn = panel, tmp, p.tileMM[tiles/2]
+			if tiles == 4 && gx%4 == 0 && p.group4 != 0 {
+				gx, threads, fn = gx/4, 128, p.group4
+			}
 		}
 	}
-	status := p.launch(fn, uint32(gx), uint32(gy), uint32(gz), 32, 1, 1, 0, p.stream, &args[0], 0)
+	status := p.launch(fn, uint32(gx), uint32(gy), uint32(gz), threads, 1, 1, 0, p.stream, &args[0], 0)
 	runtime.KeepAlive(args)
 	return p.check("packed GEMM", status)
 }
@@ -450,13 +454,21 @@ func (p *Packed) Attention(b compute.AttentionBatch, x, out []float32) (bool, er
 	// x 的后半段保存跨层残差。y 开头的查询在输出投影时即可覆盖。
 	w := p.x + uintptr(n*2048*4)
 	if b.Next != nil {
-		if err := p.mixInput(nil, n, 0); err != nil {
+		// 每层使用独立的归一化参数和旋转角度，流同步后才允许主机覆盖。
+		const inputStride = (512 + maxTokens*64) * 4
+		if b.Next.DeviceScale && b.Slot != 0 && n > 8 && p.mapped.pending &&
+			p.mapped.attentionInputs < workspace/inputStride && p.mixedTokens == n &&
+			p.mixedRows == 0 && !p.Graphs && p.stream == 0 && !p.step.recording {
+			p.mixedTokens = 0
+			w = p.x + 3*workspace + uintptr(p.mapped.attentionInputs*inputStride)
+			p.mapped.attentionInputs++
+		} else if err := p.mixInput(nil, n, 0); err != nil {
 			return false, err
 		}
 		out = nil
 	}
 	angles := w + 512*4
-	heads := angles + uintptr(len(b.Angles)*4)
+	heads := p.x + uintptr((n*2048+512+len(b.Angles))*4)
 	keys := p.y + uintptr(n*8192*4)
 	values := keys + uintptr(len(b.K)*4)
 	past := (history - n) * 512
@@ -598,7 +610,12 @@ func (p *Packed) causalRows(q, keys, values, heads uintptr, n, history int, sele
 		fn = p.sparseHeads
 	}
 	args := [6]unsafe.Pointer{unsafe.Pointer(&q), unsafe.Pointer(&keys), unsafe.Pointer(&values), unsafe.Pointer(&heads), unsafe.Pointer(&past), unsafe.Pointer(&selection)}
-	status := p.launch(fn, uint32(n*16), 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+	groups, threads := uint32(n*16), uint32(32)
+	// 每个工作组的四个波前覆盖同一个 KV 头对应的八个查询头。
+	if !p.DisablePairedHeads && p.pairedHeads != 0 && n >= 64 && history >= 256 {
+		fn, groups, threads = p.pairedHeads, uint32(n*2), 128
+	}
+	status := p.launch(fn, groups, 1, 1, threads, 1, 1, 0, p.stream, &args[0], 0)
 	runtime.KeepAlive(args)
 	if err := p.check("causal attention", status); err != nil {
 		return err
