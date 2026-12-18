@@ -96,3 +96,26 @@ func TestLongDraftRejectionKeepsGate(t *testing.T) {
 		t.Fatalf("long rejection changed gate %g/%g, wins=%d", floor, gate, p.wins)
 	}
 }
+
+func TestGufo043Lookup(t *testing.T) {
+	source := []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	p := gufoPolicy{requestStart: len(source)}
+	history := append(slices.Clone(source), source[:12]...)
+	if got := p.lookup043(history, []int{12}, 3, 3); !slices.Equal(got, []int{13, 14, 15}) {
+		t.Fatal(got)
+	}
+	p.observeCopy(3, 2)
+	short := append(slices.Clone(source), source[9:14]...)
+	if got := p.lookup043(short, []int{14}, 2, 1); !slices.Equal(got, []int{15, 16}) {
+		t.Fatal(got)
+	}
+	p.observeCopy(3, 1)
+	if got := p.lookup043(short, []int{14}, 2, 1); len(got) != 0 {
+		t.Fatal(got)
+	}
+	p.requestStart = 0
+	repeat := slices.Repeat([]int{1, 2}, 8)
+	if got := p.lookup043(repeat, []int{2}, 7, 3); !slices.Equal(got, []int{1, 2, 1, 2, 1, 2, 1}) {
+		t.Fatal(got)
+	}
+}

@@ -1,7 +1,7 @@
 package compute
 
 // MaxPrefillBatch 是当前 Qwen4 投影和专家工作区能容纳的最大连续位置数。
-const MaxPrefillBatch = 1024
+const MaxPrefillBatch = 4096
 
 // Qwen4 的历史以四个词元为一组，从完整组中选择 2048 个位置。
 const (
@@ -42,6 +42,7 @@ type RecurrentWeights struct {
 // ResidualBatch 由首层传入初值，后续子层只传增量和四路系数。
 // 最后一次写回仅需最后一个位置的残差。
 type ResidualBatch struct {
+	BF16                              bool // 上次专家增量写到设备 BF16 缓冲区，下一次归一化读回。
 	DeviceFinal                       bool // Experts 在设备合并末层增量后写回 Last，主机仍提供路由与 Scale。
 	DeviceRoute                       bool // 请求设备生成专家地址和权重，MixStreams 可回退到主机。
 	Initial, Delta, Scale, Norm, Last []float32

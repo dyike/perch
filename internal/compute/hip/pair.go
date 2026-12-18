@@ -15,7 +15,7 @@ const pairTableOffset = 256*(maxTokens+1)*4 + 256
 const pairWords = 3 + pairRows/4
 
 // 每块依次保存 Gate 和 Up 地址、64 个原始槽号、Down 地址。尾块的 0xffff 不写回。
-// 最多 256 个专家、8192 个槽，最多 380 块，仍能放进一张地址表。
+// 最多 256 个专家、32768 个槽，最多 764 块，仍能放进一张地址表。
 func pairTable(ids []int, gate, up, size uintptr, table []uintptr) (int, error) {
 	var heads [256]uint16
 	var prev [8 * maxTokens]uint16
@@ -140,8 +140,8 @@ func (p *Packed) projectHalf(plan downPlan, x, y uintptr, slots int) error {
 }
 
 // GPU 按专家收集槽号，工作区中每个专家最多收到每个位置一个槽。
-// 每个非空专家先占一块，此后每满 64 个槽才可能再占一块。
-func (p *Packed) devicePairs(f compute.ExpertFFN, tokens int, weights, gate, parts uintptr, lastOnly bool) error {
+// 每个非空专家先占一块，此后每满 64 或 128 个槽才可能再占一块。
+func (p *Packed) devicePairs(f compute.ExpertFFN, tokens int, weights, gate, parts uintptr, lastOnly bool, down [2]uintptr) error {
 	g, u, d := f.Gate, f.Up, f.Down
 	if tokens <= 8 || tokens > maxTokens || p.mixedTokens != tokens || p.mixedRows != 256 ||
 		g.Kind < 12 || g.Kind > 13 || u.Kind != g.Kind || !dotDownShape(d) ||
@@ -172,7 +172,12 @@ func (p *Packed) devicePairs(f compute.ExpertFFN, tokens int, weights, gate, par
 	if err := p.decodeKernel(route, uint32(rows), inject, weights, p.deviceCoefficients(), bins, uintptr(tokens)); err != nil {
 		return err
 	}
-	if err := p.decodeKernel(p.compactPairs, 256, bins, table, addr[0], addr[1], addr[2], uintptr(len(f.Gate.Data)/256), uintptr(len(f.Down.Data)/256)); err != nil {
+	compact := p.compactPairs
+	wide := down == p.wideDown && p.compactWide != 0
+	if wide {
+		compact = p.compactWide
+	}
+	if err := p.decodeKernel(compact, 256, bins, table, addr[0], addr[1], addr[2], uintptr(len(f.Gate.Data)/256), uintptr(len(f.Down.Data)/256)); err != nil {
 		return err
 	}
 	if err := p.decodeKernel(p.pairInput, uint32(tokens*16), p.x, p.halfWorkspace); err != nil {
@@ -183,10 +188,17 @@ func (p *Packed) devicePairs(f compute.ExpertFFN, tokens int, weights, gate, par
 	if lastOnly {
 		tiles = 8
 	}
-	if err := p.launchPairGate(table, tiles, f.Gate.Kind, p.halfWorkspace, gate); err != nil {
+	groups, threads := uint32(32), uint32(128)
+	if wide {
+		tiles = 256 + uint32(tokens*8/128)
+		groups, threads = 16, 256
+		if err := p.launchPairProjection(p.wideGate[f.Gate.Kind-12], table, p.halfWorkspace, gate, 8, tiles, threads); err != nil {
+			return err
+		}
+	} else if err := p.launchPairGate(table, tiles, f.Gate.Kind, p.halfWorkspace, gate); err != nil {
 		return err
 	}
-	if err := p.launchPairProjection(p.deviceDown[f.Down.Kind-13], table, gate, parts, 32, tiles, 128); err != nil {
+	if err := p.launchPairProjection(down[f.Down.Kind-13], table, gate, parts, groups, tiles, threads); err != nil {
 		return err
 	}
 	p.Hits += uint64(rows * 24)

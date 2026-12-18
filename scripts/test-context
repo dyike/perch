@@ -3,9 +3,11 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/prefill-prompts
 export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"}
+export PERCH_GUFO_ALIGNED=0
 case ${1:-} in
+    --gufo) export PERCH_GUFO_ALIGNED=1 ;;
     ""|--bench) ;;
-    *) echo "usage: $0 [--bench]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--bench|--gufo]" >&2; exit 2 ;;
 esac
 ./scripts/build-quant
 out=$(mktemp -d build/context-XXXXXX)

@@ -48,7 +48,12 @@ type Accelerator interface {
 	Mul([]byte, int, int, int, []int, []float32, []float32) error
 }
 
+type prefillBuffers struct{ embedding, ple, initial, mix, delta vector }
+
 type Model struct {
+	// 同一模型的 GPU 工作区串行使用。只复用单次 trunk 内消费完的临时向量。
+	buffers prefillBuffers
+
 	flash             *flashDraft
 	indexed           bool    // 需要跨 2048 的稀疏注意力或保留能继续增长的前缀。
 	draftThreshold    float32 // 仅供对照测试，零值沿用默认策略。
@@ -56,7 +61,8 @@ type Model struct {
 	legacyDraftPolicy bool    // 对照测试时仅按连续命中次数扩展候选。
 	decoder           stepDecoder
 	MTP               bool // 加载第 41 层并启用推测解码。
-	GufoMTP           bool // 使用 Gufo v0.40.0 单请求贪心候选策略。
+	GufoMTP           bool // 使用 Gufo 单请求贪心候选策略。
+	Gufo043           bool // 固定使用 0.43.0 的单请求阈值。
 	MTPDepth          int  // 一轮最多提出 1 到 3 个候选，零值按命中情况和历史匹配自动选择。
 	ReusePrefix       bool // 单个活跃对话。只有输入完整包含已计算的 token 序列才命中。
 	cached            *session
@@ -99,6 +105,7 @@ func (m *Model) Close() error {
 		err = errors.Join(err, file.Unmap())
 	}
 	m.files = nil
+	m.buffers = prefillBuffers{}
 	return err
 }
 

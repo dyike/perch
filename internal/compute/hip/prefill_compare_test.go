@@ -25,8 +25,9 @@ func TestPrefillComparison(t *testing.T) {
 	batchOnly := os.Getenv("PERCH_COMPARE_BATCH") == "1"
 	kernelsOnly := os.Getenv("PERCH_COMPARE_WMMA") == "1"
 	factorsOnly := os.Getenv("PERCH_COMPARE_FACTORS") == "1"
+	halfOnly := os.Getenv("PERCH_COMPARE_HALF") == "1"
 	var old *Packed
-	if !batchOnly && !kernelsOnly && !profile {
+	if !halfOnly && !batchOnly && !kernelsOnly && !profile {
 		old, err = OpenPacked(os.Getenv("PERCH_BASE_KERNEL"))
 		if err != nil {
 			t.Fatal(err)
@@ -94,7 +95,16 @@ func TestPrefillComparison(t *testing.T) {
 		t.Fatal("expected 256 tokens", len(base), err)
 	}
 	ids := slices.Repeat(base, 16)
+	aligned := os.Getenv("PERCH_GUFO_ALIGNED") == "1"
 	if profile {
+		if aligned {
+			if err := p.EnableGufoPrefill(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !p.GufoPrefill {
+			m.PrefillBatch = 1024
+		}
 		profilePrefill(t, p, m, ids)
 		return
 	}
@@ -102,7 +112,12 @@ func TestPrefillComparison(t *testing.T) {
 	sizes := []int{64, 128, 256, 4096}
 
 	flash, bf := p.flashPrefill, p.bf16Block
-	if factorsOnly {
+	if halfOnly {
+		if p.mixHalf == 0 {
+			t.Fatal("missing FP16 expert kernels")
+		}
+		sizes = []int{128, 256, 512, 1024, 4096}
+	} else if factorsOnly {
 		if p.residualFactors == 0 || p.hcFactors == 0 || old.residualWide == 0 || old.wmmaHCMix == 0 {
 			t.Fatal("missing residual comparison kernels")
 		}
@@ -114,13 +129,21 @@ func TestPrefillComparison(t *testing.T) {
 	}
 	for _, n := range sizes {
 		rounds := 7
-		if n > 256 && !factorsOnly {
+		if n > 256 && !factorsOnly && !halfOnly {
 			rounds = 3
 		}
-		var ref qwen4.Result
+		var ref [2]qwen4.Result
 		for run := 0; run <= rounds; run++ {
 			for _, path := range []int{run % 2, 1 - run%2} {
-				if kernelsOnly {
+				if halfOnly {
+					p.HalfOutput = path == 1 && !aligned
+					p.GufoPrefill = false
+					if aligned && path == 1 {
+						if err := p.EnableGufoPrefill(); err != nil {
+							t.Fatal(err)
+						}
+					}
+				} else if kernelsOnly {
 					p.flashPrefill, p.bf16Block = flash, bf
 					if path == 0 {
 						p.flashPrefill, p.bf16Block = 0, 0
@@ -128,8 +151,11 @@ func TestPrefillComparison(t *testing.T) {
 				} else if !batchOnly {
 					selectPath(path)
 				}
-				m.PrefillBatch = 0
-				if path == 0 && !kernelsOnly && !factorsOnly {
+				m.PrefillBatch = 1024
+				if p.GufoPrefill {
+					m.PrefillBatch = 4096
+				}
+				if path == 0 && !kernelsOnly && !factorsOnly && !halfOnly {
 					m.PrefillBatch = 256
 					if batchOnly {
 						m.PrefillBatch = 512
@@ -145,11 +171,19 @@ func TestPrefillComparison(t *testing.T) {
 				if err != nil || r.Cached != 0 || len(r.IDs) != count {
 					t.Fatal(n, r.IDs, err)
 				}
-				if run == 0 && path == 0 {
-					ref = r
+				if run == 0 {
+					ref[path] = r
+					if path == 1 && halfOnly {
+						fmt.Printf("HALF,%d,%t,%v,%v\n", n, slices.Equal(ref[0].IDs, r.IDs), ref[0].IDs, r.IDs)
+					}
 				}
-				if !slices.Equal(ref.IDs[:count], r.IDs) {
-					t.Fatal("prefill mismatch", n, ref.IDs, r.IDs)
+				// 半精度改变舍入。记录两条路径的差异，分别检查每条路径的确定性。
+				want := ref[0]
+				if halfOnly {
+					want = ref[path]
+				}
+				if !slices.Equal(want.IDs[:count], r.IDs) {
+					t.Fatal("prefill mismatch", n, want.IDs, r.IDs)
 				}
 				if run > 0 {
 					fmt.Printf("PREFILL,%d,%d,%d,%.3f,%.2f,%d,%d\n", n, path, run, r.Prefill.Seconds()*1e3, float64(n)/r.Prefill.Seconds(), r.IDs[0], p.MappedSyncs-before)

@@ -24,9 +24,11 @@ Perch 是用 Go 学习文本推理引擎构建的项目，目前在 AMD Strix Ha
 
 交互和服务启动时会先预热，再显示就绪，时间计入启动总耗时。用 `-warmup=false` 跳过。单次 `-prompt` 直接处理你的问题。
 
-普通 `run` 和 `serve` 默认使用 `-profile mixed`，启用 GPU 解码、前缀复用和 Gufo 风格的 MTP 推测解码，每轮最多提出 7 个候选。预填充按矩阵形状选择 FP16 或 INT8，整数投影在 96 个位置起对适配的矩阵使用 AMD 整数矩阵指令，每块覆盖 32 个位置和 16 行权重。短输入继续使用原有点积路径。草稿使用 Q4_K 常用词表并补查汉字，主干验证仍使用完整词表。混合精度可能改变输出。用 `-profile legacy` 恢复上一版精度和自动策略。运行 `./scripts/test-mixed` 可验证当前默认路径，使用 `--compare` 可复现[第 58 步](docs/learn_58.md)的新旧分块对照。使用 `--wide` 可复现[第 59 步](docs/learn_59.md)的长输入对照。完整预载专家后，默认混合精度路径支持在 GPU 上完成预填充的专家分组。用 `./scripts/test-mixed --moe` 对照耗时和主机同步次数。
+普通 `run` 和 `serve` 的 HIP 设备解码默认使用 `-profile gufo`。参照 Gufo 0.43.0，预填充最大分块为 4096，每块最多 128 个专家槽，宽批使用 FP16 专家输出和 BF16 残差。单请求贪心 MTP 的继续预测阈值为 0.75。两套实现的性能仍有差距，实测 4K 时此配置比 mixed 多用 3.69% 时间。运行 `./scripts/test-prefill --gufo` 对照两套参数，见[第 82 步](docs/learn_82.md)。
 
-混合精度的 Gufo 风格策略会结合近期命中记录调整草稿长度。用 `./scripts/test-mtp-policy` 对照固定门槛与当前策略，查看接受数、验证数、跳过数、回滚数和解码速度，详见[第 64 步](docs/learn_64.md)。
+用 `-profile mixed` 切回 1024 分块和原有精度，启用 GPU 解码、前缀复用和 Gufo 风格的 MTP 推测解码，每轮最多提出 7 个候选。预填充按矩阵形状选择 FP16 或 INT8，整数投影在 96 个位置起对适配的矩阵使用 AMD 整数矩阵指令，每块覆盖 32 个位置和 16 行权重。短输入继续使用原有点积路径。草稿使用 Q4_K 常用词表并补查汉字，主干验证仍使用完整词表。混合精度可能改变输出。用 `-profile legacy` 恢复上一版精度和自动策略。运行 `./scripts/test-mixed` 可验证 mixed 路径，追加 `--gufo` 验证默认路径，使用 `--compare` 可复现[第 58 步](docs/learn_58.md)的新旧分块对照。使用 `--wide` 可复现[第 59 步](docs/learn_59.md)的长输入对照。完整预载专家后，默认混合精度路径支持在 GPU 上完成预填充的专家分组。用 `./scripts/test-mixed --moe` 对照耗时和主机同步次数。
+
+`-profile mixed` 的 Gufo 风格策略会结合近期命中记录调整草稿长度。用 `./scripts/test-mtp-policy` 对照固定门槛与当前策略，查看接受数、验证数、跳过数、回滚数和解码速度，详见[第 64 步](docs/learn_64.md)。
 
 对照测试可加 `-mtp=false` 关闭推测，或用 `-mtp-depth 1`、`-mtp-depth 2`、`-mtp-depth 3` 限制候选数。加 `-reuse=false` 可对照完整重算。`./scripts/test-mtp-depth` 一次对比关闭、自动和三档手动设置，`./scripts/test-decode` 检查中文聊天、取消请求和前缀复用。见[第 51 步](docs/learn_51.md)。运行 `./scripts/test-draft` 可对比[第 52 步](docs/learn_52.md)优化前后的首词时间、草稿和主干验证耗时。
 
@@ -60,7 +62,7 @@ PERCH_PROFILE=1 ./scripts/test-qwen4 -tokens 7
 
 已支持中英文多 token 纯文本输入。矩阵投影和循环状态更新在 AMD GPU 上运行，仍有部分算子在主机上执行。模型和术语见[第 17 篇](docs/learn_17.md)，专家优化见[第 18 篇](docs/learn_18.md)。加上 `PERCH_PROFILE=1` 会记录分项耗时，并对比通用内核、专用内核和 GPU 残差混合，见[第 19 篇](docs/learn_19.md)。默认基准对照共享内存映射和 GPU 循环层优化，见[第 20 篇](docs/learn_20.md)。第 21 步将选词放到 GPU 上，增加了 HIP 图重放和[固定前缀分数对照](docs/learn_21.md)。
 
-使用 `./scripts/bench-stages` 比较 5 种输入长度下的预填充、首个 token 延迟、解码和总耗时。逐轮 CSV 与 `medians.csv` 保存在 `build/bench/stages-*/`。默认同时测逐位置和最多 1024 个 token 一批的预填充，传入 `-compare-prefill=false` 可跳过逐位置对照。查看[计时口径](docs/learn_22.md)、[批处理实测](docs/learn_23.md)和[中位数数据](docs/learn_23.csv)。
+使用 `./scripts/bench-stages` 比较 5 种输入长度下的预填充、首个 token 延迟、解码和总耗时。逐轮 CSV 与 `medians.csv` 保存在 `build/bench/stages-*/`。默认同时测逐位置和最多 4096 个 token 一批的预填充，传入 `-compare-prefill=false` 可跳过逐位置对照。查看[计时口径](docs/learn_22.md)、[批处理实测](docs/learn_23.md)和[中位数数据](docs/learn_23.csv)。
 
 使用 `./scripts/profile-stages` 查看[专家搬运与同步等待](docs/learn_24.md)等分项耗时。使用 `./scripts/bench-stages -compare-prefill=false -compare-state` 单独对照[循环层批处理](docs/learn_25.md)。
 
@@ -263,3 +265,4 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 79. [4K 输入下的专家权重复用与分块上限](docs/learn_79.md)
 80. [4K Prefill 的 GPU 时间花在哪里](docs/learn_80.md)
 81. [让四路混合按需重建归一化向量](docs/learn_81.md)
+82. [Gufo 0.43.0 与 Perch 的 4K 专家投影对照](docs/learn_82.md)

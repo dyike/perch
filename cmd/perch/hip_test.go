@@ -33,6 +33,8 @@ func TestInferenceOptions(t *testing.T) {
 		depth                int
 		mixed, gufo, invalid bool
 	}{
+		{"gufo", "default", true, false, true, 0, true, true, false},
+		{"gufo", "default", true, false, false, 0, true, false, false},
 		{"mixed", "default", true, false, true, 0, true, true, false},
 		{"mixed", "default", true, false, false, 0, true, false, false},
 		{"mixed", "default", true, false, true, 2, true, false, false},

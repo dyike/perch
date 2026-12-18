@@ -33,6 +33,14 @@ func openMTP(t *testing.T) *Model {
 	}
 	t.Cleanup(func() { p.Close() })
 	m.MTP, m.DeviceDecode = true, true
+	m.PrefillBatch = 1024
+	if os.Getenv("PERCH_GUFO_ALIGNED") == "1" {
+		if err := p.EnableGufoPrefill(); err != nil {
+			t.Fatal(err)
+		}
+		m.Gufo043 = true
+		m.PrefillBatch = 4096
+	}
 	p.WMMA, p.DotExperts, p.MMQ, p.PairExperts, p.HalfDown = true, true, true, true, true
 	if err := m.Prepare(p); err != nil {
 		t.Fatal(err)

@@ -2,14 +2,15 @@ package qwen4
 
 import "time"
 
-// Gufo v0.40.0 单请求贪心模式。每个深度单独记录可观察的命中和首次拒绝。
+// Gufo v0.43.0 单请求贪心模式。每个深度单独记录可观察的命中和首次拒绝。
 // 热身、后续请求和前缀复用均从新的统计开始。
 type gufoPolicy struct {
-	hits, misses   [7]float32
-	rejected       [7]bool
-	retry          int
-	started        bool
-	cooldown, wins int
+	hits, misses                    [7]float32
+	rejected                        [7]bool
+	retry                           int
+	started                         bool
+	cooldown, wins                  int
+	requestStart, resume, copyStart int
 }
 
 // floor 决定当前候选是否值得验证，gate 决定是否再猜一个。
@@ -132,11 +133,86 @@ func gufoLookup(history, chain []int, room, minimum int) []int {
 	return out
 }
 
+// 0.43.0 的单请求贪心历史匹配。只在本次回答中取匹配后缀，复制源可以在提示里。
+// 三词键最多检查最近 16 次出现。上次复制至少命中一半时，允许在附近恢复复制。
+func (p *gufoPolicy) lookup043(history, chain []int, room, minimum int) []int {
+	if len(history) == 0 || len(chain) == 0 || room < minimum {
+		return nil
+	}
+	source := history[:len(history)-1]
+	context := len(source) + len(chain)
+	limit := min(64, context-p.requestStart)
+	if limit < 3 {
+		return nil
+	}
+	at := func(i int) int {
+		if i < len(source) {
+			return source[i]
+		}
+		return chain[i-len(source)]
+	}
+	best, start, seen := 0, 0, 0
+	for j := len(source) - 1; j >= 3 && seen < 16; j-- {
+		k := 0
+		for k < min(j, limit) && source[j-1-k] == at(context-1-k) {
+			k++
+		}
+		if k < 3 {
+			continue
+		}
+		seen++
+		resume := p.resume > 0 && j+8 >= p.resume && j <= p.resume+512
+		if k > best && (k >= 12 || resume && k >= 5) {
+			best, start = k, j
+		}
+	}
+	if best == 0 {
+		return nil
+	}
+	// 允许周期文本跨过历史末尾，从已提议的词继续复制。
+	out := make([]int, 0, room)
+	for len(out) < room {
+		i := start + len(out)
+		var token int
+		if i < context {
+			token = at(i)
+		} else {
+			token = out[i-context]
+		}
+		if token >= 248044 {
+			break
+		}
+		out = append(out, token)
+	}
+	if len(out) < minimum {
+		return nil
+	}
+	p.copyStart = start
+	return out
+}
+
+func (p *gufoPolicy) observeCopy(copied, accepted int) {
+	if copied == 0 {
+		return
+	}
+	p.resume = 0
+	if 2*accepted >= copied {
+		p.resume = p.copyStart + accepted
+	}
+}
+
 func (s *session) gufoStep(id, remaining int, history []int, policy *gufoPolicy, r *Result) (vector, error) {
 	start := time.Now()
 	chain := []int{id}
 	limit := min(remaining-1, 7)
 	hidden := s.rows[len(s.rows)-wide:]
+	find := gufoLookup
+	if s.Gufo043 {
+		find = policy.lookup043
+		if !policy.started {
+			policy.requestStart = len(history) - 1
+		}
+	}
 	lookup := policy.started
 	policy.started = true
 	if policy.retry > 0 {
@@ -150,7 +226,7 @@ func (s *session) gufoStep(id, remaining int, history []int, policy *gufoPolicy,
 	}
 	copied := 0
 	if lookup {
-		if tail := gufoLookup(history, chain, limit, 3); len(tail) > 0 {
+		if tail := find(history, chain, limit, 3); len(tail) > 0 {
 			if _, err := s.draft.predict(hidden, chain, true); err != nil {
 				return nil, err
 			}
@@ -164,19 +240,24 @@ func (s *session) gufoStep(id, remaining int, history []int, policy *gufoPolicy,
 			return nil, err
 		}
 		r.Draft++
-		floor, gate := policy.thresholds(s.adaptiveMTP, len(chain))
+		floor, gate := policy.thresholds(s.adaptiveMTP && !s.Gufo043, len(chain))
 		if s.draft.confidence < floor || candidate < 0 || candidate == 248044 || candidate == 248046 {
 			r.Skipped++
 			break
 		}
 		chain = append(chain, candidate)
 		if lookup {
-			tail := gufoLookup(history, chain, limit+1-len(chain), 1)
+			tail := find(history, chain, limit+1-len(chain), 1)
 			copied = len(tail)
 			chain = append(chain, tail...)
 		}
 		// 先保留本次预测，再决定是否继续。后续预测使用草稿自己的隐藏向量。
 		if s.draft.confidence < gate {
+			// Qwen4 35B v0.43.0 的 MtpAloneDropProbability。首个候选与历史复制不裁剪。
+			if s.Gufo043 && copied == 0 && len(chain) > 2 && s.draft.confidence < .30 {
+				chain = chain[:len(chain)-1]
+				r.Skipped++
+			}
 			break
 		}
 		hidden = s.draft.rows
@@ -196,6 +277,9 @@ func (s *session) gufoStep(id, remaining int, history []int, policy *gufoPolicy,
 	if err == nil {
 		accepted := r.Accepted - before
 		neural := len(chain) - 1 - copied
+		if s.Gufo043 {
+			policy.observeCopy(copied, max(0, accepted-neural))
+		}
 		// 复制失败不归因于神经预测，成功复制计入连续命中。
 		policy.observe(accepted, max(neural, accepted), base)
 		policy.track(accepted, neural)

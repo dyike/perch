@@ -61,6 +61,13 @@ type Packed struct {
 	MappedSyncs                                             uint64 // 主机等待映射缓冲区可读写的次数，不含设备流之间的事件。
 
 	clearBins, prefillRoutes, lastRoutes, compactPairs uintptr
+	save16, load16, norm16, hcHalf                     uintptr
+	wideGate, wideDown                                 [2]uintptr
+	compactWide                                        uintptr
+	GufoPrefill                                        bool // 128 个专家槽共用一组权重。
+	halfDown                                           [2]uintptr
+	mixHalf                                            uintptr
+	HalfOutput                                         bool
 	devicePair, deviceDown, gate128                    [2]uintptr
 	residualWide, residualFactors, hcFactors           uintptr
 	DisableW8A8                                        bool
@@ -211,6 +218,21 @@ func OpenPacked(path string) (*Packed, error) {
 	if getFunction(&p.packInt8, p.mod, "probe_pack8") != 0 || getFunction(&p.dotInt8, p.mod, "probe_dot") != 0 {
 		p.packInt8 = 0
 	}
+	for name, fn := range map[string]*uintptr{
+		"wide_gate_12": &p.wideGate[0], "wide_gate_13": &p.wideGate[1],
+		"wide_down_13": &p.wideDown[0], "wide_down_14": &p.wideDown[1],
+		"residual_save16": &p.save16, "residual_load16": &p.load16,
+		"residual_norm16": &p.norm16, "wmma_hc_half": &p.hcHalf,
+		"compact_wide": &p.compactWide,
+	} {
+		if getFunction(fn, p.mod, name) != 0 {
+			p.compactWide = 0
+			break
+		}
+	}
+	if getFunction(&p.halfDown[0], p.mod, "half_down_13") != 0 || getFunction(&p.halfDown[1], p.mod, "half_down_14") != 0 || getFunction(&p.mixHalf, p.mod, "mix_half") != 0 {
+		p.mixHalf = 0
+	}
 	if getFunction(&p.residualFactors, p.mod, "residual_factors") != 0 || getFunction(&p.hcFactors, p.mod, "wmma_hc_factors") != 0 {
 		p.residualFactors, p.hcFactors = 0, 0
 	}
@@ -237,9 +259,9 @@ func OpenPacked(path string) (*Packed, error) {
 			break
 		}
 	}
-	// 旧模块的槽表仅支持 256 或 512 行。禁用旧设备路由，
+	// 旧模块的槽表最多支持 1024 行。禁用旧设备路由，
 	// 保留其他独立内核，历史对照仍可在 256 行以内使用旧 Down。
-	if getFunction(&p.compactPairs, p.mod, "compact_pairs_1024") != 0 {
+	if getFunction(&p.compactPairs, p.mod, "compact_pairs_4096") != 0 {
 		p.compactPairs, p.prefillRoutes = 0, 0
 	}
 	if getFunction(&p.gate128[0], p.mod, "gate128_12") != 0 || getFunction(&p.gate128[1], p.mod, "gate128_13") != 0 {
@@ -705,7 +727,14 @@ func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []flo
 	lastOnly := deviceRoute && tokens > 8 && len(w.Next.Last) == 8192 && p.lastRoutes != 0 && !p.step.recording
 	ffn := func(f compute.ExpertFFN, ids []int, out, gate uintptr) error {
 		if deviceRoute && tokens > 8 && len(ids) > 0 {
-			return p.devicePairs(f, tokens, coeff, gate, out, lastOnly)
+			down := p.deviceDown
+			if p.useHalfOutput(tokens, lastOnly) {
+				down = p.halfDown
+				if p.GufoPrefill && p.compactWide != 0 {
+					down = p.wideDown
+				}
+			}
+			return p.devicePairs(f, tokens, coeff, gate, out, lastOnly, down)
 		}
 		batch := max(tokens, len(ids))
 		table := p.table
@@ -854,6 +883,19 @@ func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []flo
 	return p.finishExperts(w, y, sharedStart, lastOnly)
 }
 
+// EnableGufoPrefill requires the companion kernels from the same module.
+func (p *Packed) EnableGufoPrefill() error {
+	if p.compactWide == 0 || p.prefillRoutes == 0 || p.mixHalf == 0 {
+		return errors.New("Gufo prefill requires updated HIP kernels, run scripts/build-quant")
+	}
+	p.GufoPrefill = true
+	return nil
+}
+
+func (p *Packed) useHalfOutput(tokens int, lastOnly bool) bool {
+	return (p.HalfOutput || p.GufoPrefill) && tokens > 8 && !lastOnly && p.mixHalf != 0
+}
+
 func (p *Packed) finishExperts(w compute.ExpertWeights, y []float32, sharedStart time.Time, lastOnly bool) error {
 	const width = 2048
 	tokens := len(y) / width
@@ -871,10 +913,11 @@ func (p *Packed) finishExperts(w compute.ExpertWeights, y []float32, sharedStart
 		scalar += skip
 		tokens = 1
 	}
-	args := [4]unsafe.Pointer{unsafe.Pointer(&parts), unsafe.Pointer(&coeff), unsafe.Pointer(&shared), unsafe.Pointer(&scalar)}
-	status := p.launch(p.mix, width/32, uint32(tokens), 1, 32, 1, 1, 0, p.stream, &args[0], 0)
-	runtime.KeepAlive(args)
-	if err := p.check("mix_experts", status); err != nil {
+	mix, groups := p.mix, uint32(width/32)
+	if deviceRoute && p.useHalfOutput(tokens, lastOnly) {
+		mix, groups = p.mixHalf, width/32/16
+	}
+	if err := p.launchPairMix(mix, groups, tokens, parts, coeff, shared, scalar); err != nil {
 		return err
 	}
 	if p.Projections != nil {
@@ -967,10 +1010,25 @@ func (p *Packed) mixStreams(down, up, router compute.PackedMatrix, x, out []floa
 			}
 		}
 	}
+	// 在专家输出和下一次混合之间保存 BF16。最后一层及 PLE 仍使用 FP32。
+	halfNorm := p.GufoPrefill && p.mapped.active && fusedPanel != 0 && tiledMix
+	if halfNorm {
+		normWeight = 0
+		fn = p.norm16
+		if state.BF16 {
+			fn = p.load16
+		} else if state.Source == compute.ExpertDelta && len(state.Last) == 0 {
+			fn = p.save16
+		}
+	}
 	if state != nil {
+		if state.BF16 && !halfNorm {
+			return errors.New("inconsistent BF16 residual path")
+		}
 		if err := p.residual(state, tokens, normalized, fn); err != nil {
 			return err
 		}
+		state.BF16 = halfNorm && fn == p.save16
 	} else if !draft {
 		if err := p.writeInput(p.x, x); err != nil {
 			return err
@@ -1006,6 +1064,9 @@ func (p *Packed) mixStreams(down, up, router compute.PackedMatrix, x, out []floa
 				return err
 			}
 			mixFn := p.wmmaHCMix
+			if halfNorm {
+				mixFn = p.hcHalf
+			}
 			args := [7]unsafe.Pointer{unsafe.Pointer(&upPanel), unsafe.Pointer(&tmp), unsafe.Pointer(&normalized), unsafe.Pointer(&mixed), unsafe.Pointer(&n)}
 			if normWeight != 0 {
 				res := p.x + 2*workspace
@@ -1455,4 +1516,11 @@ func (p *Packed) GreedyBatch(w compute.PackedMatrix, x []float32) ([]int, error)
 		out[i] = int(id)
 	}
 	return out, nil
+}
+
+func (p *Packed) launchPairMix(mix uintptr, groups uint32, tokens int, parts, coeff, shared, scalar uintptr) error {
+	args := [4]unsafe.Pointer{unsafe.Pointer(&parts), unsafe.Pointer(&coeff), unsafe.Pointer(&shared), unsafe.Pointer(&scalar)}
+	status := p.launch(mix, groups, uint32(tokens), 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+	runtime.KeepAlive(args)
+	return p.check("mix_experts", status)
 }

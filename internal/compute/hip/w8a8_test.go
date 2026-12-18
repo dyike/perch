@@ -146,3 +146,50 @@ func TestW8A8Residual(t *testing.T) {
 		}
 	}
 }
+
+// 先写 BF16，下一层零增量读回。覆盖舍入中点两侧和正负数。
+func TestGufoResidual(t *testing.T) {
+	if os.Getenv("PERCH_TEST_MTP") != "1" {
+		t.Skip("run scripts/test-mixed")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if err := p.SetMapped(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.EnableMixed(compute.PackedMatrix{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.EnableGufoPrefill(); err != nil {
+		t.Fatal(err)
+	}
+	const n = 96
+	initial := make([]float32, n*8192)
+	for i := range initial {
+		initial[i] = math.Float32frombits(uint32(i%2)<<31 | 0x3f000000 | uint32(i))
+	}
+	b := compute.ResidualBatch{Initial: initial, Norm: make([]float32, 8192), Delta: make([]float32, n*2048), Scale: make([]float32, n*4)}
+	for i := range b.Norm {
+		b.Norm[i] = 1
+	}
+	if err := p.residual(&b, n, p.x, p.save16); err != nil {
+		t.Fatal(err)
+	}
+	b.Initial = nil
+	if err := p.residual(&b, n, p.x, p.load16); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]float32, len(initial))
+	if err := p.readOutput(p.x+2*workspace, got); err != nil {
+		t.Fatal(err)
+	}
+	for i, v := range initial {
+		want := float32(math.RoundToEven(float64(v)*256) / 256)
+		if got[i] != want {
+			t.Fatalf("index=%d input=%g got=%g want=%g", i, v, got[i], want)
+		}
+	}
+}

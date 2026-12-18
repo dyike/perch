@@ -27,7 +27,12 @@ func TestGufoPrefill(t *testing.T) {
 		t.Fatal(len(base), err)
 	}
 	ids := slices.Repeat(base, 16)
-	for _, n := range []int{64, 128, 256, 4096} {
+	sizes := []int{64, 128, 256, 4096}
+	profile := os.Getenv("PERCH_GUFO_PROFILE") == "1"
+	if profile {
+		sizes = []int{4096}
+	}
+	for _, n := range sizes {
 		text := m.Decode(ids[:n])
 		got, err := m.Encode(text)
 		if err != nil || !slices.Equal(ids[:n], got) {
@@ -40,7 +45,7 @@ func TestGufoPrefill(t *testing.T) {
 		var times []float64
 		for i := 0; i <= rounds; i++ {
 			count := 1
-			if i == 0 {
+			if i == 0 && !profile {
 				count = 8
 			}
 			r, err := gufo(text, n, count)

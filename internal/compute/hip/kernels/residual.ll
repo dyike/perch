@@ -18,23 +18,39 @@ define internal double @peer64(double %v, i32 %lane, i32 %mask) alwaysinline {
 }
 
 define amdgpu_kernel void @residual_norm(ptr addrspace(1) noalias %res, ptr addrspace(1) noalias %delta, ptr addrspace(1) %coeff, ptr addrspace(1) %weight, ptr addrspace(1) noalias %out) #0 {
-  call void @residual_body(ptr addrspace(1) %res, ptr addrspace(1) %delta, ptr addrspace(1) %coeff, ptr addrspace(1) %weight, ptr addrspace(1) %out, ptr addrspace(1) null, i1 false, i1 false)
+  call void @residual_body(ptr addrspace(1) %res, ptr addrspace(1) %delta, ptr addrspace(1) %coeff, ptr addrspace(1) %weight, ptr addrspace(1) %out, ptr addrspace(1) null, i1 false, i1 false, ptr addrspace(1) null, i1 false, i1 false)
   ret void
 }
 
 define amdgpu_kernel void @residual_w8a8(ptr addrspace(1) noalias %res, ptr addrspace(1) noalias %delta, ptr addrspace(1) %coeff, ptr addrspace(1) %weight, ptr addrspace(1) noalias %out, ptr addrspace(1) %tile) #0 {
-  call void @residual_body(ptr addrspace(1) %res, ptr addrspace(1) %delta, ptr addrspace(1) %coeff, ptr addrspace(1) %weight, ptr addrspace(1) %out, ptr addrspace(1) %tile, i1 true, i1 false)
+  call void @residual_body(ptr addrspace(1) %res, ptr addrspace(1) %delta, ptr addrspace(1) %coeff, ptr addrspace(1) %weight, ptr addrspace(1) %out, ptr addrspace(1) %tile, i1 true, i1 false, ptr addrspace(1) null, i1 false, i1 false)
   ret void
 }
 
 ; The paired HC kernel only needs one RMS factor per row.
 define amdgpu_kernel void @residual_factors(ptr addrspace(1) noalias %res, ptr addrspace(1) noalias %delta, ptr addrspace(1) %coeff, ptr addrspace(1) %weight, ptr addrspace(1) noalias %out, ptr addrspace(1) %tile) #0 {
-  call void @residual_body(ptr addrspace(1) %res, ptr addrspace(1) %delta, ptr addrspace(1) %coeff, ptr addrspace(1) %weight, ptr addrspace(1) %out, ptr addrspace(1) %tile, i1 true, i1 true)
+  call void @residual_body(ptr addrspace(1) %res, ptr addrspace(1) %delta, ptr addrspace(1) %coeff, ptr addrspace(1) %weight, ptr addrspace(1) %out, ptr addrspace(1) %tile, i1 true, i1 true, ptr addrspace(1) null, i1 false, i1 false)
   ret void
 }
 
-define internal void @residual_body(ptr addrspace(1) noalias %res, ptr addrspace(1) noalias %delta, ptr addrspace(1) %coeff, ptr addrspace(1) %weight, ptr addrspace(1) noalias %out, ptr addrspace(1) %packed, i1 %quant, i1 %compact) alwaysinline {
+define amdgpu_kernel void @residual_norm16(ptr addrspace(1) noalias %res, ptr addrspace(1) noalias %delta, ptr addrspace(1) %coeff, ptr addrspace(1) %weight, ptr addrspace(1) noalias %out, ptr addrspace(1) %tile, ptr addrspace(1) %bf) #0 {
+  call void @residual_body(ptr addrspace(1) %res, ptr addrspace(1) %delta, ptr addrspace(1) %coeff, ptr addrspace(1) %weight, ptr addrspace(1) %out, ptr addrspace(1) %tile, i1 true, i1 false, ptr addrspace(1) %bf, i1 false, i1 false)
+  ret void
+}
+
+define amdgpu_kernel void @residual_load16(ptr addrspace(1) noalias %res, ptr addrspace(1) noalias %delta, ptr addrspace(1) %coeff, ptr addrspace(1) %weight, ptr addrspace(1) noalias %out, ptr addrspace(1) %tile, ptr addrspace(1) %bf) #0 {
+  call void @residual_body(ptr addrspace(1) %res, ptr addrspace(1) %delta, ptr addrspace(1) %coeff, ptr addrspace(1) %weight, ptr addrspace(1) %out, ptr addrspace(1) %tile, i1 true, i1 false, ptr addrspace(1) %bf, i1 false, i1 true)
+  ret void
+}
+
+define amdgpu_kernel void @residual_save16(ptr addrspace(1) noalias %res, ptr addrspace(1) noalias %delta, ptr addrspace(1) %coeff, ptr addrspace(1) %weight, ptr addrspace(1) noalias %out, ptr addrspace(1) %tile, ptr addrspace(1) %bf) #0 {
+  call void @residual_body(ptr addrspace(1) %res, ptr addrspace(1) %delta, ptr addrspace(1) %coeff, ptr addrspace(1) %weight, ptr addrspace(1) %out, ptr addrspace(1) %tile, i1 true, i1 false, ptr addrspace(1) %bf, i1 true, i1 false)
+  ret void
+}
+
+define internal void @residual_body(ptr addrspace(1) noalias %res, ptr addrspace(1) noalias %delta, ptr addrspace(1) %coeff, ptr addrspace(1) %weight, ptr addrspace(1) noalias %out, ptr addrspace(1) %packed, i1 %quant, i1 %compact, ptr addrspace(1) %bf, i1 %save16, i1 %load16) alwaysinline {
 entry:
+  %halfNorm = icmp ne ptr addrspace(1) %bf, null
   %cache = alloca [16 x <4 x float>], align 16, addrspace(5)
   %row = call i32 @llvm.amdgcn.workgroup.id.x()
   %tid = call i32 @llvm.amdgcn.workitem.id.x()
@@ -50,18 +66,45 @@ entry:
   %wb = shl i32 %stream, 9
   br label %combine
 combine:
-  %ii = phi i32 [0,%entry],[%next,%combine]
-  %sum = phi <4 x double> [zeroinitializer,%entry],[%acc,%combine]
+  %ii = phi i32 [0,%entry],[%next,%accum]
+  %sum = phi <4 x double> [zeroinitializer,%entry],[%acc,%accum]
   %i = add i32 %ii, %lane
   %r = add i32 %base, %i
   %d = add i32 %db, %i
   %rp = getelementptr <4 x float>, ptr addrspace(1) %res, i32 %r
   %dp = getelementptr <4 x float>, ptr addrspace(1) %delta, i32 %d
-  %old = load <4 x float>, ptr addrspace(1) %rp, align 16
+  %bp = getelementptr <4 x i16>, ptr addrspace(1) %bf, i32 %r
+  br i1 %load16, label %expand, label %read32
+expand:
+  %short = load <4 x i16>, ptr addrspace(1) %bp, align 8
+  %ext = zext <4 x i16> %short to <4 x i32>
+  %bits = shl <4 x i32> %ext, <i32 16,i32 16,i32 16,i32 16>
+  %expanded = bitcast <4 x i32> %bits to <4 x float>
+  br label %add
+read32:
+  %full = load <4 x float>, ptr addrspace(1) %rp, align 16
+  br label %add
+add:
+  %old = phi <4 x float> [%full,%read32],[%expanded,%expand]
   %update = load <4 x float>, ptr addrspace(1) %dp, align 16
   %mul = fmul <4 x float> %update, %av
   %val = fadd <4 x float> %old, %mul
+  br i1 %save16, label %narrow, label %save32
+narrow:
+  ; Round BF16 ties to even. The current normalization still uses FP32.
+  %u = bitcast <4 x float> %val to <4 x i32>
+  %high = lshr <4 x i32> %u, <i32 16,i32 16,i32 16,i32 16>
+  %lsb = and <4 x i32> %high, <i32 1,i32 1,i32 1,i32 1>
+  %bias = add <4 x i32> %lsb, <i32 32767,i32 32767,i32 32767,i32 32767>
+  %rounded = add <4 x i32> %u, %bias
+  %upper = lshr <4 x i32> %rounded, <i32 16,i32 16,i32 16,i32 16>
+  %bfval = trunc <4 x i32> %upper to <4 x i16>
+  store <4 x i16> %bfval, ptr addrspace(1) %bp, align 8
+  br label %accum
+save32:
   store <4 x float> %val, ptr addrspace(1) %rp, align 16
+  br label %accum
+accum:
   %ci = lshr i32 %ii, 5
   %cell = getelementptr [16 x <4 x float>], ptr addrspace(5) %cache, i32 0, i32 %ci
   store <4 x float> %val, ptr addrspace(5) %cell, align 16
@@ -115,9 +158,19 @@ normalize:
   %rv = load <4 x float>, ptr addrspace(5) %ptr, align 16
   %w = load <4 x float>, ptr addrspace(1) %wp, align 16
   %scaled = fmul <4 x float> %rv, %sv
-  %y = fmul <4 x float> %scaled, %w
+  %normal = fmul <4 x float> %scaled, %w
+  %gamma = fmul <4 x float> %w, %sv
+  %aligned = fmul <4 x float> %rv, %gamma
+  %y = select i1 %halfNorm, <4 x float> %aligned, <4 x float> %normal
   br i1 %compact, label %pack, label %save
 save:
+  br i1 %halfNorm, label %savehalf, label %savefull
+savehalf:
+  %hptr = getelementptr <4 x half>, ptr addrspace(1) %out, i32 %ri
+  %hval = fptrunc <4 x float> %y to <4 x half>
+  store <4 x half> %hval, ptr addrspace(1) %hptr, align 8
+  br label %pack
+savefull:
   store <4 x float> %y, ptr addrspace(1) %dst, align 16
   br i1 %quant, label %pack, label %advance
 pack:

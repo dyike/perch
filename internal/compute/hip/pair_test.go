@@ -189,7 +189,7 @@ func TestPairKernel(t *testing.T) {
 				t.Fatal(err)
 			}
 			p.mixedTokens, p.mixedRows = n, 256
-			if err := p.devicePairs(f, n, p.x+n*2048*4, p.y, dst, false); err != nil {
+			if err := p.devicePairs(f, n, p.x+n*2048*4, p.y, dst, false, p.deviceDown); err != nil {
 				t.Fatal(err)
 			}
 			if err := p.readOutput(dst, ref); err != nil {
@@ -198,6 +198,50 @@ func TestPairKernel(t *testing.T) {
 			for i, v := range out {
 				if math.Float32bits(v) != math.Float32bits(ref[i]) {
 					t.Fatalf("slot=%d col=%d host=%g device=%g", i/2048, i%2048, v, ref[i])
+				}
+			}
+			// 半精度路径把每 16 列的奇偶项分开写回，合并后必须恢复原列序。
+			if p.mixHalf == 0 {
+				t.Fatal("missing half output kernels")
+			}
+			if err := p.writeInput(p.y+n*2048*4, inject); err != nil {
+				t.Fatal(err)
+			}
+			p.mixedTokens, p.mixedRows = n, 256
+			coeff := p.x + n*2048*4
+			if err := p.devicePairs(f, n, coeff, p.y, dst, false, p.wideDown); err != nil {
+				t.Fatal(err)
+			}
+			weights := make([]float32, len(ids))
+			for i := range weights {
+				weights[i] = float32(i%8+1) / 32
+			}
+			combined := make([]float32, n*2048)
+			shared, scalar := p.y, p.y+n*2048*4
+			for addr, values := range map[uintptr][]float32{coeff: weights, shared: combined, scalar: make([]float32, n)} {
+				if err := p.writeInput(addr, values); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := p.launchPairMix(p.mixHalf, 4, n, dst, coeff, shared, scalar); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.readOutput(shared, combined); err != nil {
+				t.Fatal(err)
+			}
+			for i, got := range combined {
+				var want float32
+				for j := range 8 {
+					slot := i/2048*8 + j
+					v := float64(out[slot*2048+i%2048])
+					// IEEE binary16 有 11 位有效数，最小步长为 2^-24。
+					_, exp := math.Frexp(v)
+					unit := math.Ldexp(1, max(exp-11, -24))
+					rounded := float32(math.RoundToEven(v/unit) * unit)
+					want += rounded * weights[slot]
+				}
+				if got != want {
+					t.Fatalf("half mix index=%d got=%g want=%g", i, got, want)
 				}
 			}
 			if p.lastRoutes == 0 {
@@ -213,7 +257,7 @@ func TestPairKernel(t *testing.T) {
 				t.Fatal(err)
 			}
 			p.mixedTokens, p.mixedRows = n, 256
-			if err := p.devicePairs(f, n, p.x+n*2048*4, p.y, dst, true); err != nil {
+			if err := p.devicePairs(f, n, p.x+n*2048*4, p.y, dst, true, p.deviceDown); err != nil {
 				t.Fatal(err)
 			}
 			if err := p.readOutput(dst, ref); err != nil {

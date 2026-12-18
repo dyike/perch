@@ -175,7 +175,7 @@ func combine(res, y, inject vector) {
 func (s *session) ple(ids []int, res vector, state *compute.ResidualBatch) {
 	const prefix = "blk.1.ple_"
 	const eos = 248044
-	x := make(vector, len(ids)*width)
+	x := batchBuffer(&s.buffers.ple, len(ids)*width)
 	if !s.recording {
 		emb := s.tensors["per_layer_token_embd.weight"]
 		dst := x
@@ -574,7 +574,20 @@ func (s *session) hidden(id int) vector {
 
 // trunk 按层处理一批连续位置。调用方只取最后一个位置做词表预测。
 func (s *session) trunk(ids ...int) vector {
-	res := make(vector, len(ids)*wide)
+	var res vector
+	// MTP 和合批会保留整份输出，不能让下一批复用它。
+	if len(ids) > 8 && !s.MTP && s.peers == nil && !s.recording {
+		res = batchBuffer(&s.buffers.embedding, len(ids)*wide)
+	} else {
+		res = make(vector, len(ids)*wide)
+	}
+	if len(ids) > 8 && s.DeviceDecode {
+		s.mixBuf, s.deltaBuf = s.buffers.mix, s.buffers.delta
+		defer func() {
+			s.buffers.mix, s.buffers.delta = s.mixBuf, s.deltaBuf
+			s.mixBuf, s.deltaBuf = nil, nil
+		}()
+	}
 	if !s.recording {
 		table := s.tensors["token_embd.weight"]
 		for t, id := range ids {
@@ -589,7 +602,7 @@ func (s *session) trunk(ids ...int) vector {
 	// 连续路径从首层开始保留残差。其他后端可在 PLE 之后再切换。
 	device := (len(ids) > 8 || s.DeviceDecode) && !s.SplitMix && !s.SplitMoE && !s.HostMix && s.gpu.DevicePrefill()
 	startResidual := func() *compute.ResidualBatch {
-		return &compute.ResidualBatch{Initial: res, Delta: make(vector, len(ids)*width), Scale: make(vector, len(ids)*streams)}
+		return &compute.ResidualBatch{Initial: res, Delta: batchBuffer(&s.buffers.initial, len(ids)*width), Scale: make(vector, len(ids)*streams)}
 	}
 	if device {
 		state = startResidual()

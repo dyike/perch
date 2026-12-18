@@ -26,9 +26,10 @@ func runQwen4(command string, args []string) error {
 	warmup := flags.Bool("warmup", true, "warm interactive and server inference before reporting readiness")
 	whole := flags.Bool("decode-graph", false, "replay the full ordinary decode step as a HIP graph")
 	flash := flags.String("dflash-model", "", "optional Qwen4 DFlash2 Q4_K_M GGUF for mixed GPU decode")
-	mtp := flags.Bool("mtp", true, "adaptive MTP on ordinary device decode")
-	profile := flags.String("profile", "mixed", "GPU inference profile: mixed or legacy")
-	policy := flags.String("mtp-policy", "default", "MTP policy: default (gufo on mixed, auto on legacy), auto or gufo")
+	mtp := flags.Bool("mtp", true, "MTP on ordinary device decode")
+	halfOutput := flags.Bool("half-output", false, "use FP16 expert output with -profile mixed (may change generated tokens)")
+	profile := flags.String("profile", "gufo", "GPU inference profile: gufo, mixed or legacy")
+	policy := flags.String("mtp-policy", "default", "MTP policy: default (gufo on gufo and mixed profiles, auto on legacy), auto or gufo")
 	depth := flags.Int("mtp-depth", 0, "MTP candidate limit (0 automatic, 1-3 manual)")
 	device := flags.Bool("device-decode", true, "keep decode residuals and KV on GPU")
 	reuse := flags.Bool("reuse", true, "reuse exact token prefixes")
@@ -108,6 +109,16 @@ func runQwen4(command string, args []string) error {
 	defer p.Close()
 	p.WMMA, p.DotExperts, p.MMQ = true, true, true
 	p.PairExperts, p.HalfDown = true, true
+	p.HalfOutput = *halfOutput
+	m.PrefillBatch = 1024
+	if mixed && *profile == "gufo" {
+		if err := p.EnableGufoPrefill(); err != nil {
+			return err
+		}
+		m.Gufo043 = true
+		m.PrefillBatch = 4096
+		fmt.Fprintln(os.Stderr, "Gufo 0.43.0 Prefill · batch 4096 · 128 expert slots · FP16 Down · BF16 residuals")
+	}
 	if err = m.Prepare(p); err != nil {
 		return err
 	}
@@ -183,10 +194,10 @@ func runQwen4(command string, args []string) error {
 
 // 整步图和主机解码保持原来的精度。手动深度继续使用支持 1–3 个候选的策略。
 func inferenceOptions(profile, policy string, device, whole, mtp bool, depth int) (mixed, gufo bool, err error) {
-	if profile != "mixed" && profile != "legacy" {
-		return false, false, fmt.Errorf("-profile must be mixed or legacy")
+	if profile != "gufo" && profile != "mixed" && profile != "legacy" {
+		return false, false, fmt.Errorf("-profile must be gufo, mixed or legacy")
 	}
-	mixed = profile == "mixed" && device && !whole
+	mixed = profile != "legacy" && device && !whole
 	switch policy {
 	case "default":
 		gufo = mixed && mtp && depth == 0

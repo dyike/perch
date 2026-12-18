@@ -467,6 +467,49 @@ write:
   ret void
 }
 
+; One lane handles 16 contiguous channels. Down wrote even channels
+; followed by odd channels, so one shuffle restores order for all 8 slots.
+define amdgpu_kernel void @mix_half(ptr addrspace(1) %parts, ptr addrspace(1) %weights, ptr addrspace(1) %shared, ptr addrspace(1) %gate) #0 {
+entry:
+  %t = call i32 @llvm.amdgcn.workgroup.id.y()
+  %i = call i32 @feature()
+  %base = shl i32 %t, 7
+  %dst = add i32 %base, %i
+  %gptr = getelementptr float, ptr addrspace(1) %gate, i32 %t
+  %slots = shl i32 %t, 3
+  br label %loop
+loop:
+  %j = phi i32 [0,%entry],[%next,%loop]
+  %acc = phi <16 x float> [zeroinitializer,%entry],[%sum,%loop]
+  %route = add i32 %slots, %j
+  %offset = shl i32 %route, 7
+  %index = add i32 %offset, %i
+  %pp = getelementptr <16 x half>, ptr addrspace(1) %parts, i32 %index
+  %wp = getelementptr float, ptr addrspace(1) %weights, i32 %route
+  %p = load <16 x half>, ptr addrspace(1) %pp, align 16
+  %v = fpext <16 x half> %p to <16 x float>
+  %w = load float, ptr addrspace(1) %wp
+  %w0 = insertelement <16 x float> poison, float %w, i32 0
+  %wv = shufflevector <16 x float> %w0, <16 x float> poison, <16 x i32> zeroinitializer
+  %prod = fmul <16 x float> %v, %wv
+  %sum = fadd <16 x float> %acc, %prod
+  %next = add i32 %j, 1
+  %more = icmp ult i32 %next, 8
+  br i1 %more, label %loop, label %write, !llvm.loop !0
+write:
+  %sp = getelementptr <16 x float>, ptr addrspace(1) %shared, i32 %dst
+  %s = load <16 x float>, ptr addrspace(1) %sp, align 16
+  %g = load float, ptr addrspace(1) %gptr
+  %sig = call float @sigmoid(float %g)
+  %g0 = insertelement <16 x float> poison, float %sig, i32 0
+  %gv = shufflevector <16 x float> %g0, <16 x float> poison, <16 x i32> zeroinitializer
+  %scaled = fmul <16 x float> %gv, %s
+  %ordered = shufflevector <16 x float> %sum, <16 x float> poison, <16 x i32> <i32 0,i32 8,i32 1,i32 9,i32 2,i32 10,i32 3,i32 11,i32 4,i32 12,i32 5,i32 13,i32 6,i32 14,i32 7,i32 15>
+  %result = fadd <16 x float> %ordered, %scaled
+  store <16 x float> %result, ptr addrspace(1) %sp, align 16
+  ret void
+}
+
 ; Hyper-connection bottleneck. Only the first 256 outputs are activated.
 ; The optional four injection coefficients immediately following them stay raw.
 define amdgpu_kernel void @hc_activate(ptr addrspace(1) %input, ptr addrspace(1) %outbuf, i32 %rows) #0 {

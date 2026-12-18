@@ -8,6 +8,17 @@ export PERCH_GUFO_PROMPT="${prompts[3]}"
 mkdir -p build
 out=$(mktemp -d build/gufo-prefill-XXXXXX)
 echo "Results: $out"
+extra=()
+export PERCH_GUFO_PROFILE=0
+case ${1:-} in
+    --profile)
+        export PERCH_GUFO_PROFILE=1
+        clang -shared -fPIC -O2 -Wno-override-module -o "$out/profile.so" scripts/testdata/gufo_profile.ll
+        extra=(--log-driver=k8s-file -v "$PWD/$out/profile.so:/profile.so:ro" -e LD_PRELOAD=/profile.so)
+        ;;
+    "") ;;
+    *) echo "usage: $0 [--profile]" >&2; exit 2 ;;
+esac
 image=ghcr.io/gufo-org/toolboxes/gufo-runtime:0.43.0
 shard=Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
 test -r "$PERCH_QWEN4_DIR/$shard" || { echo "Missing $shard" >&2; exit 1; }
@@ -15,7 +26,7 @@ if curl -s --max-time 2 http://127.0.0.1:8732/v1/models >/dev/null; then
     echo "Port 8732 already in use. Refusing to benchmark an unknown service." >&2
     exit 1
 fi
-id=$(podman run -d --network host --device /dev/kfd --device /dev/dri/renderD128 \
+id=$(podman run -d "${extra[@]}" --network host --device /dev/kfd --device /dev/dri/renderD128 \
     -v "$PERCH_QWEN4_DIR:/model:ro" "$image" gufo serve --host 127.0.0.1 --port 8732 \
     llm --served-model-name qwen4-35b-a3b --model "/model/$shard" --speculative off --context 16384)
 cleanup() {
@@ -38,3 +49,9 @@ test -s "$out/models.json" || { echo "Gufo startup timed out" >&2; exit 1; }
     echo 'input,run,prefill_ms,prefill_tps,ttft_ms,first_text'
     sed -n 's/^GUFO,//p' "$out/run.log"
 } >"$out/gufo.csv"
+
+if [[ $PERCH_GUFO_PROFILE == 1 ]]; then
+    cleanup
+    trap - EXIT
+    python3 scripts/testdata/gufo_profile.py "$out"
+fi

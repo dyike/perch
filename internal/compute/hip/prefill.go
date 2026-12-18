@@ -372,7 +372,9 @@ func (p *Packed) residual(b *compute.ResidualBatch, n int, normalized, fn uintpt
 			}
 		}
 	}
-	args := [6]unsafe.Pointer{unsafe.Pointer(&res), unsafe.Pointer(&delta), unsafe.Pointer(&coeff), unsafe.Pointer(&weight), unsafe.Pointer(&normalized), unsafe.Pointer(&p.projectionBuffer)}
+	// 映射模式下原设备输入区空闲，BF16 与当前的 FP32 残差不能原地互相覆盖。
+	bf := p.scratch + scratchSize + 2*workspace
+	args := [7]unsafe.Pointer{unsafe.Pointer(&res), unsafe.Pointer(&delta), unsafe.Pointer(&coeff), unsafe.Pointer(&weight), unsafe.Pointer(&normalized), unsafe.Pointer(&p.projectionBuffer), unsafe.Pointer(&bf)}
 	status := p.launch(fn, uint32(n*4), 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
 	runtime.KeepAlive(args)
 	return p.check("residual normalization", status)

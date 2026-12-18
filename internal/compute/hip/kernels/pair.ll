@@ -78,7 +78,7 @@ define internal <16 x half> @down_q6(ptr addrspace(1) %base, i32 %i, i32 %chunk)
   ret <16 x half> %v
 }
 
-; Each descriptor holds Gate and Up pointers, 64 slot IDs and a Down pointer.
+; Each descriptor holds Gate and Up pointers, 64 or 128 slot IDs and a Down pointer.
 ; Down reads per-slot SwiGLU values instead of the shared token input.
 define internal void @pair_tile(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 %five, i32 %ntiles, i1 %down, i1 %halfout, i32 %waves) alwaysinline {
 entry:
@@ -91,7 +91,11 @@ entry:
   %wave = add i32 %woff, %wid
   %lane = and i32 %l, 15
   %parity = lshr i32 %l, 4
-  %desc = getelementptr [19 x i64], ptr addrspace(1) %table, i32 %tile
+  ; Eight-wave workgroups use 128 slots. Host and narrow routes keep 64.
+  %wide = icmp eq i32 %waves, 8
+  %words = select i1 %wide, i32 35, i32 19
+  %descidx = mul i32 %tile, %words
+  %desc = getelementptr i64, ptr addrspace(1) %table, i32 %descidx
   %uptr = getelementptr i64, ptr addrspace(1) %desc, i32 1
   %gate = load ptr addrspace(1), ptr addrspace(1) %desc
   %up = load ptr addrspace(1), ptr addrspace(1) %uptr
@@ -138,6 +142,51 @@ entry:
   %shared3 = shl i32 %token3, 6
   %routed3 = shl i32 %safe3, 4
   %xb3 = select i1 %down, i32 %routed3, i32 %shared3
+  %long = icmp eq i32 %ntiles, 8
+  %start4 = select i1 %long, i32 72, i32 8
+  %si4 = add i32 %lane, %start4
+  %sp4 = getelementptr i16, ptr addrspace(1) %desc, i32 %si4
+  %id4 = load i16, ptr addrspace(1) %sp4
+  %slot4 = zext i16 %id4 to i32
+  %ok4 = icmp ne i32 %slot4, 65535
+  %safe4 = select i1 %ok4, i32 %slot4, i32 0
+  %token4 = lshr i32 %safe4, 3
+  %shared4 = shl i32 %token4, 6
+  %routed4 = shl i32 %safe4, 4
+  %xb4 = select i1 %down, i32 %routed4, i32 %shared4
+  %start5 = select i1 %long, i32 88, i32 8
+  %si5 = add i32 %lane, %start5
+  %sp5 = getelementptr i16, ptr addrspace(1) %desc, i32 %si5
+  %id5 = load i16, ptr addrspace(1) %sp5
+  %slot5 = zext i16 %id5 to i32
+  %ok5 = icmp ne i32 %slot5, 65535
+  %safe5 = select i1 %ok5, i32 %slot5, i32 0
+  %token5 = lshr i32 %safe5, 3
+  %shared5 = shl i32 %token5, 6
+  %routed5 = shl i32 %safe5, 4
+  %xb5 = select i1 %down, i32 %routed5, i32 %shared5
+  %start6 = select i1 %long, i32 104, i32 8
+  %si6 = add i32 %lane, %start6
+  %sp6 = getelementptr i16, ptr addrspace(1) %desc, i32 %si6
+  %id6 = load i16, ptr addrspace(1) %sp6
+  %slot6 = zext i16 %id6 to i32
+  %ok6 = icmp ne i32 %slot6, 65535
+  %safe6 = select i1 %ok6, i32 %slot6, i32 0
+  %token6 = lshr i32 %safe6, 3
+  %shared6 = shl i32 %token6, 6
+  %routed6 = shl i32 %safe6, 4
+  %xb6 = select i1 %down, i32 %routed6, i32 %shared6
+  %start7 = select i1 %long, i32 120, i32 8
+  %si7 = add i32 %lane, %start7
+  %sp7 = getelementptr i16, ptr addrspace(1) %desc, i32 %si7
+  %id7 = load i16, ptr addrspace(1) %sp7
+  %slot7 = zext i16 %id7 to i32
+  %ok7 = icmp ne i32 %slot7, 65535
+  %safe7 = select i1 %ok7, i32 %slot7, i32 0
+  %token7 = lshr i32 %safe7, 3
+  %shared7 = shl i32 %token7, 6
+  %routed7 = shl i32 %safe7, 4
+  %xb7 = select i1 %down, i32 %routed7, i32 %shared7
   %shift = select i1 %down, i32 4, i32 3
   %mb = shl i32 %wave, %shift
   %r8 = and i32 %lane, 7
@@ -147,7 +196,8 @@ entry:
   ; Each lane receives four matching pairs in one FP32 accumulator.
   %isgate = icmp ult i32 %lane, 8
   %gu = select i1 %isgate, ptr addrspace(1) %gate, ptr addrspace(1) %up
-  %dp = getelementptr i64, ptr addrspace(1) %desc, i32 18
+  %lastword = sub i32 %words, 1
+  %dp = getelementptr i64, ptr addrspace(1) %desc, i32 %lastword
   %dw = load ptr addrspace(1), ptr addrspace(1) %dp
   %weight = select i1 %down, ptr addrspace(1) %dw, ptr addrspace(1) %gu
   %bs = select i1 %five, i32 176, i32 144
@@ -169,6 +219,10 @@ loop:
   %acc1 = phi <8 x float> [zeroinitializer,%entry],[%acc1next,%advance]
   %acc2 = phi <8 x float> [zeroinitializer,%entry],[%acc2next,%advance]
   %acc3 = phi <8 x float> [zeroinitializer,%entry],[%acc3next,%advance]
+  %acc4 = phi <8 x float> [zeroinitializer,%entry],[%acc4next,%advance]
+  %acc5 = phi <8 x float> [zeroinitializer,%entry],[%acc5next,%advance]
+  %acc6 = phi <8 x float> [zeroinitializer,%entry],[%acc6next,%advance]
+  %acc7 = phi <8 x float> [zeroinitializer,%entry],[%acc7next,%advance]
   br i1 %six, label %q6, label %q45
 q6:
   %a6 = call <16 x half> @down_q6(ptr addrspace(1) %base, i32 %i, i32 %chunk)
@@ -247,11 +301,45 @@ fourth:
   %x13 = load <16 x half>, ptr addrspace(1) %p13, align 16
   %tmp3 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a, <16 x half> %x03, <8 x float> %acc3)
   %y3 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %b, <16 x half> %x13, <8 x float> %tmp3)
+  br i1 %long, label %upper, label %advance
+upper:
+  %xi4 = add i32 %xb4, %i
+  %p04 = getelementptr <32 x half>, ptr addrspace(1) %x, i32 %xi4
+  %p14 = getelementptr <16 x half>, ptr addrspace(1) %p04, i32 1
+  %x04 = load <16 x half>, ptr addrspace(1) %p04, align 16
+  %x14 = load <16 x half>, ptr addrspace(1) %p14, align 16
+  %tmp4 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a, <16 x half> %x04, <8 x float> %acc4)
+  %y4 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %b, <16 x half> %x14, <8 x float> %tmp4)
+  %xi5 = add i32 %xb5, %i
+  %p05 = getelementptr <32 x half>, ptr addrspace(1) %x, i32 %xi5
+  %p15 = getelementptr <16 x half>, ptr addrspace(1) %p05, i32 1
+  %x05 = load <16 x half>, ptr addrspace(1) %p05, align 16
+  %x15 = load <16 x half>, ptr addrspace(1) %p15, align 16
+  %tmp5 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a, <16 x half> %x05, <8 x float> %acc5)
+  %y5 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %b, <16 x half> %x15, <8 x float> %tmp5)
+  %xi6 = add i32 %xb6, %i
+  %p06 = getelementptr <32 x half>, ptr addrspace(1) %x, i32 %xi6
+  %p16 = getelementptr <16 x half>, ptr addrspace(1) %p06, i32 1
+  %x06 = load <16 x half>, ptr addrspace(1) %p06, align 16
+  %x16 = load <16 x half>, ptr addrspace(1) %p16, align 16
+  %tmp6 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a, <16 x half> %x06, <8 x float> %acc6)
+  %y6 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %b, <16 x half> %x16, <8 x float> %tmp6)
+  %xi7 = add i32 %xb7, %i
+  %p07 = getelementptr <32 x half>, ptr addrspace(1) %x, i32 %xi7
+  %p17 = getelementptr <16 x half>, ptr addrspace(1) %p07, i32 1
+  %x07 = load <16 x half>, ptr addrspace(1) %p07, align 16
+  %x17 = load <16 x half>, ptr addrspace(1) %p17, align 16
+  %tmp7 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a, <16 x half> %x07, <8 x float> %acc7)
+  %y7 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %b, <16 x half> %x17, <8 x float> %tmp7)
   br label %advance
 advance:
-  %acc1next = phi <8 x float> [zeroinitializer,%decoded],[%y1,%second],[%y1,%third],[%y1,%fourth]
-  %acc2next = phi <8 x float> [zeroinitializer,%decoded],[zeroinitializer,%second],[%y2,%third],[%y2,%fourth]
-  %acc3next = phi <8 x float> [zeroinitializer,%decoded],[zeroinitializer,%second],[zeroinitializer,%third],[%y3,%fourth]
+  %acc1next = phi <8 x float> [zeroinitializer,%decoded],[%y1,%second],[%y1,%third],[%y1,%fourth],[%y1,%upper]
+  %acc2next = phi <8 x float> [zeroinitializer,%decoded],[zeroinitializer,%second],[%y2,%third],[%y2,%fourth],[%y2,%upper]
+  %acc3next = phi <8 x float> [zeroinitializer,%decoded],[zeroinitializer,%second],[zeroinitializer,%third],[%y3,%fourth],[%y3,%upper]
+  %acc4next = phi <8 x float> [zeroinitializer,%decoded],[zeroinitializer,%second],[zeroinitializer,%third],[zeroinitializer,%fourth],[%y4,%upper]
+  %acc5next = phi <8 x float> [zeroinitializer,%decoded],[zeroinitializer,%second],[zeroinitializer,%third],[zeroinitializer,%fourth],[%y5,%upper]
+  %acc6next = phi <8 x float> [zeroinitializer,%decoded],[zeroinitializer,%second],[zeroinitializer,%third],[zeroinitializer,%fourth],[%y6,%upper]
+  %acc7next = phi <8 x float> [zeroinitializer,%decoded],[zeroinitializer,%second],[zeroinitializer,%third],[zeroinitializer,%fourth],[%y7,%upper]
   %next = add i32 %i, 1
   %more = icmp ult i32 %next, %groups
   br i1 %more, label %loop, label %out0, !llvm.loop !82
@@ -274,9 +362,35 @@ store2:
   br label %out3
 out3:
   %valid3 = and i1 %has4, %ok3
-  br i1 %valid3, label %store3, label %done
+  br i1 %valid3, label %store3, label %nextset
 store3:
   call void @pair_store(ptr addrspace(1) %y, i32 %slot3, i32 %mb, i32 %parity, <8 x float> %acc3next, i1 %down, i1 %halfout)
+  br label %nextset
+nextset:
+  br i1 %long, label %out4, label %done
+out4:
+  %valid4 = and i1 %has4, %ok4
+  br i1 %valid4, label %store4, label %out5
+store4:
+  call void @pair_store(ptr addrspace(1) %y, i32 %slot4, i32 %mb, i32 %parity, <8 x float> %acc4next, i1 %down, i1 %halfout)
+  br label %out5
+out5:
+  %valid5 = and i1 %has4, %ok5
+  br i1 %valid5, label %store5, label %out6
+store5:
+  call void @pair_store(ptr addrspace(1) %y, i32 %slot5, i32 %mb, i32 %parity, <8 x float> %acc5next, i1 %down, i1 %halfout)
+  br label %out6
+out6:
+  %valid6 = and i1 %has4, %ok6
+  br i1 %valid6, label %store6, label %out7
+store6:
+  call void @pair_store(ptr addrspace(1) %y, i32 %slot6, i32 %mb, i32 %parity, <8 x float> %acc6next, i1 %down, i1 %halfout)
+  br label %out7
+out7:
+  %valid7 = and i1 %has4, %ok7
+  br i1 %valid7, label %store7, label %done
+store7:
+  call void @pair_store(ptr addrspace(1) %y, i32 %slot7, i32 %mb, i32 %parity, <8 x float> %acc7next, i1 %down, i1 %halfout)
   br label %done
 done:
   ret void
@@ -286,6 +400,23 @@ define internal void @pair_store(ptr addrspace(1) %y, i32 %slot, i32 %mb, i32 %p
 entry:
   br i1 %down, label %project, label %gate
 project:
+  br i1 %halfout, label %short, label %wide
+short:
+  ; Keep even and odd channels separate until after the weighted sum.
+  %valid = icmp ne i32 %slot, 65535
+  br i1 %valid, label %emit, label %skip
+emit:
+  %row = shl i32 %slot, 11
+  %at = add i32 %row, %mb
+  %side = shl i32 %parity, 3
+  %halfidx = add i32 %at, %side
+  %to = getelementptr half, ptr addrspace(1) %y, i32 %halfidx
+  %values = fptrunc <8 x float> %acc to <8 x half>
+  store <8 x half> %values, ptr addrspace(1) %to, align 16
+  br label %skip
+skip:
+  ret void
+wide:
   ; The row index is an expert slot (8 per token), not a channel. Only 0xffff is padding.
   call void @save_tile(ptr addrspace(1) %y, i32 %mb, i32 %parity, i32 2048, i32 65535, i32 %slot, <8 x float> %acc)
   ret void
@@ -368,7 +499,21 @@ bounds:
 skip:
   ret void
 start:
-  %desc = getelementptr [19 x i64], ptr addrspace(1) %table, i32 %tile
+  ; Eight-wave workgroups use 128 slots. Host and narrow routes keep 64.
+  %wide = icmp eq i32 %waves, 8
+  %words = select i1 %wide, i32 35, i32 19
+  %descidx = mul i32 %tile, %words
+  %desc = getelementptr i64, ptr addrspace(1) %table, i32 %descidx
+  br i1 %wide, label %check8, label %check2
+check8:
+  %p4 = getelementptr i16, ptr addrspace(1) %desc, i32 72
+  %s4 = load i16, ptr addrspace(1) %p4
+  %w8 = icmp ne i16 %s4, -1
+  br i1 %w8, label %eight, label %check2
+eight:
+  call void @pair_tile(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 %five, i32 8, i1 %down, i1 %halfout, i32 %waves)
+  ret void
+check2:
   %p1 = getelementptr i16, ptr addrspace(1) %desc, i32 24
   %s1 = load i16, ptr addrspace(1) %p1
   %w2 = icmp ne i16 %s1, -1
@@ -461,11 +606,21 @@ define amdgpu_kernel void @device_down_14(ptr addrspace(1) %table, ptr addrspace
   ret void
 }
 
+define amdgpu_kernel void @half_down_13(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y) #60 {
+  call void @dispatch_pair(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 true, i1 true, i1 true, i32 4)
+  ret void
+}
+
+define amdgpu_kernel void @half_down_14(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y) #60 {
+  call void @dispatch_pair(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 false, i1 true, i1 true, i32 4)
+  ret void
+}
+
 attributes #60 = { "amdgpu-flat-work-group-size"="128,128" }
 !82 = distinct !{!82, !83}
 !83 = !{!"llvm.loop.unroll.count", i32 8}
 
-; 256 counters followed by 1024 slots per expert. The tile count sits
+; 256 counters followed by 4096 slots per expert. The tile count sits
 ; immediately before the table, outside the descriptor payload.
 define amdgpu_kernel void @clear_bins(ptr addrspace(1) %bins, ptr addrspace(1) %table) #0 {
   %i = call i32 @feature()
@@ -482,7 +637,7 @@ done:
 }
 
 declare i32 @llvm.amdgcn.readlane(i32, i32)
-define amdgpu_kernel void @compact_pairs_1024(ptr addrspace(1) %bins, ptr addrspace(1) %table, i64 %gate, i64 %up, i64 %down, i64 %gs, i64 %ds) #0 {
+define amdgpu_kernel void @compact_pairs_4096(ptr addrspace(1) %bins, ptr addrspace(1) %table, i64 %gate, i64 %up, i64 %down, i64 %gs, i64 %ds) #0 {
 entry:
   %e = call i32 @llvm.amdgcn.workgroup.id.x()
   %l = call i32 @llvm.amdgcn.workitem.id.x()
@@ -508,7 +663,7 @@ broadcast:
   %ga = add i64 %gate, %go
   %ua = add i64 %up, %go
   %da = add i64 %down, %do
-  %bo = shl i32 %e, 10
+  %bo = shl i32 %e, 12
   %offset = add i32 %bo, 256
   %src = getelementptr i32, ptr addrspace(1) %bins, i32 %offset
   %pair = shl i32 %l, 1
@@ -548,3 +703,108 @@ write:
 done:
   ret void
 }
+
+; Wide device descriptors hold 128 slot IDs and three addresses.
+define amdgpu_kernel void @compact_wide(ptr addrspace(1) %bins, ptr addrspace(1) %table, i64 %gate, i64 %up, i64 %down, i64 %gs, i64 %ds) #0 {
+entry:
+  %e = call i32 @llvm.amdgcn.workgroup.id.x()
+  %l = call i32 @llvm.amdgcn.workitem.id.x()
+  %cp = getelementptr i32, ptr addrspace(1) %bins, i32 %e
+  %n = load i32, ptr addrspace(1) %cp
+  %empty = icmp eq i32 %n, 0
+  br i1 %empty, label %done, label %live
+live:
+  %last = add i32 %n, 127
+  %count = lshr i32 %last, 7
+  %leader = icmp eq i32 %l, 0
+  br i1 %leader, label %reserve, label %broadcast
+reserve:
+  %counter = getelementptr i32, ptr addrspace(1) %table, i32 -1
+  %at = atomicrmw add ptr addrspace(1) %counter, i32 %count monotonic
+  br label %broadcast
+broadcast:
+  %first = phi i32 [%at,%reserve],[0,%live]
+  %base = call i32 @llvm.amdgcn.readlane(i32 %first, i32 0)
+  %expert = zext i32 %e to i64
+  %go = mul i64 %expert, %gs
+  %do = mul i64 %expert, %ds
+  %ga = add i64 %gate, %go
+  %ua = add i64 %up, %go
+  %da = add i64 %down, %do
+  %bo = shl i32 %e, 12
+  %offset = add i32 %bo, 256
+  %src = getelementptr i32, ptr addrspace(1) %bins, i32 %offset
+  %pair = shl i32 %l, 1
+  br label %loop
+loop:
+  %i = phi i32 [0,%broadcast],[%next,%write]
+  %tile = add i32 %base, %i
+  %desc = getelementptr [35 x i64], ptr addrspace(1) %table, i32 %tile
+  br i1 %leader, label %header, label %write
+header:
+  %u = getelementptr i64, ptr addrspace(1) %desc, i32 1
+  %d = getelementptr i64, ptr addrspace(1) %desc, i32 34
+  store i64 %ga, ptr addrspace(1) %desc
+  store i64 %ua, ptr addrspace(1) %u
+  store i64 %da, ptr addrspace(1) %d
+  br label %write
+write:
+  %start = shl i32 %i, 7
+  %j = add i32 %start, %pair
+  %k = add i32 %j, 1
+  %p = getelementptr i32, ptr addrspace(1) %src, i32 %j
+  %q = getelementptr i32, ptr addrspace(1) %src, i32 %k
+  %x = load i32, ptr addrspace(1) %p
+  %y = load i32, ptr addrspace(1) %q
+  %a = icmp ult i32 %j, %n
+  %b = icmp ult i32 %k, %n
+  %lo = select i1 %a, i32 %x, i32 65535
+  %hi = select i1 %b, i32 %y, i32 65535
+  %upper = shl i32 %hi, 16
+  %word = or i32 %lo, %upper
+  %idx = add i32 %l, 4
+  %dst = getelementptr i32, ptr addrspace(1) %desc, i32 %idx
+  store i32 %word, ptr addrspace(1) %dst
+  %start64 = add i32 %start, 64
+  %j2 = add i32 %start64, %pair
+  %k2 = add i32 %j2, 1
+  %p2 = getelementptr i32, ptr addrspace(1) %src, i32 %j2
+  %q2 = getelementptr i32, ptr addrspace(1) %src, i32 %k2
+  %x2 = load i32, ptr addrspace(1) %p2
+  %y2 = load i32, ptr addrspace(1) %q2
+  %a2 = icmp ult i32 %j2, %n
+  %b2 = icmp ult i32 %k2, %n
+  %lo2 = select i1 %a2, i32 %x2, i32 65535
+  %hi2 = select i1 %b2, i32 %y2, i32 65535
+  %upper2 = shl i32 %hi2, 16
+  %word2 = or i32 %lo2, %upper2
+  %idx2 = add i32 %l, 36
+  %dst2 = getelementptr i32, ptr addrspace(1) %desc, i32 %idx2
+  store i32 %word2, ptr addrspace(1) %dst2
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, %count
+  br i1 %more, label %loop, label %done
+done:
+  ret void
+}
+
+define amdgpu_kernel void @wide_gate_12(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y) #93 {
+  call void @dispatch_pair(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 false, i1 false, i1 true, i32 8)
+  ret void
+}
+
+define amdgpu_kernel void @wide_gate_13(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y) #93 {
+  call void @dispatch_pair(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 true, i1 false, i1 true, i32 8)
+  ret void
+}
+
+define amdgpu_kernel void @wide_down_13(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y) #93 {
+  call void @dispatch_pair(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 true, i1 true, i1 true, i32 8)
+  ret void
+}
+
+define amdgpu_kernel void @wide_down_14(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y) #93 {
+  call void @dispatch_pair(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 false, i1 true, i1 true, i32 8)
+  ret void
+}
+attributes #93 = { "amdgpu-flat-work-group-size"="256,256" }
