@@ -18,19 +18,27 @@ define internal double @peer64(double %v, i32 %lane, i32 %mask) alwaysinline {
 }
 
 define amdgpu_kernel void @residual_norm(ptr addrspace(1) noalias %res, ptr addrspace(1) noalias %delta, ptr addrspace(1) %coeff, ptr addrspace(1) %weight, ptr addrspace(1) noalias %out) #0 {
-  call void @residual_body(ptr addrspace(1) %res, ptr addrspace(1) %delta, ptr addrspace(1) %coeff, ptr addrspace(1) %weight, ptr addrspace(1) %out, ptr addrspace(1) null, i1 false)
+  call void @residual_body(ptr addrspace(1) %res, ptr addrspace(1) %delta, ptr addrspace(1) %coeff, ptr addrspace(1) %weight, ptr addrspace(1) %out, ptr addrspace(1) null, i1 false, i1 false)
   ret void
 }
 
 define amdgpu_kernel void @residual_w8a8(ptr addrspace(1) noalias %res, ptr addrspace(1) noalias %delta, ptr addrspace(1) %coeff, ptr addrspace(1) %weight, ptr addrspace(1) noalias %out, ptr addrspace(1) %tile) #0 {
-  call void @residual_body(ptr addrspace(1) %res, ptr addrspace(1) %delta, ptr addrspace(1) %coeff, ptr addrspace(1) %weight, ptr addrspace(1) %out, ptr addrspace(1) %tile, i1 true)
+  call void @residual_body(ptr addrspace(1) %res, ptr addrspace(1) %delta, ptr addrspace(1) %coeff, ptr addrspace(1) %weight, ptr addrspace(1) %out, ptr addrspace(1) %tile, i1 true, i1 false)
   ret void
 }
 
-define internal void @residual_body(ptr addrspace(1) noalias %res, ptr addrspace(1) noalias %delta, ptr addrspace(1) %coeff, ptr addrspace(1) %weight, ptr addrspace(1) noalias %out, ptr addrspace(1) %packed, i1 %quant) alwaysinline {
+; The paired HC kernel only needs one RMS factor per row.
+define amdgpu_kernel void @residual_factors(ptr addrspace(1) noalias %res, ptr addrspace(1) noalias %delta, ptr addrspace(1) %coeff, ptr addrspace(1) %weight, ptr addrspace(1) noalias %out, ptr addrspace(1) %tile) #0 {
+  call void @residual_body(ptr addrspace(1) %res, ptr addrspace(1) %delta, ptr addrspace(1) %coeff, ptr addrspace(1) %weight, ptr addrspace(1) %out, ptr addrspace(1) %tile, i1 true, i1 true)
+  ret void
+}
+
+define internal void @residual_body(ptr addrspace(1) noalias %res, ptr addrspace(1) noalias %delta, ptr addrspace(1) %coeff, ptr addrspace(1) %weight, ptr addrspace(1) noalias %out, ptr addrspace(1) %packed, i1 %quant, i1 %compact) alwaysinline {
 entry:
+  %cache = alloca [16 x <4 x float>], align 16, addrspace(5)
   %row = call i32 @llvm.amdgcn.workgroup.id.x()
-  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %tid = call i32 @llvm.amdgcn.workitem.id.x()
+  %lane = and i32 %tid, 31
   %token = lshr i32 %row, 2
   %stream = and i32 %row, 3
   %cp = getelementptr float, ptr addrspace(1) %coeff, i32 %row
@@ -42,8 +50,9 @@ entry:
   %wb = shl i32 %stream, 9
   br label %combine
 combine:
-  %i = phi i32 [%lane,%entry],[%next,%combine]
+  %ii = phi i32 [0,%entry],[%next,%combine]
   %sum = phi <4 x double> [zeroinitializer,%entry],[%acc,%combine]
+  %i = add i32 %ii, %lane
   %r = add i32 %base, %i
   %d = add i32 %db, %i
   %rp = getelementptr <4 x float>, ptr addrspace(1) %res, i32 %r
@@ -53,10 +62,14 @@ combine:
   %mul = fmul <4 x float> %update, %av
   %val = fadd <4 x float> %old, %mul
   store <4 x float> %val, ptr addrspace(1) %rp, align 16
+  %ci = lshr i32 %ii, 5
+  %cell = getelementptr [16 x <4 x float>], ptr addrspace(5) %cache, i32 0, i32 %ci
+  store <4 x float> %val, ptr addrspace(5) %cell, align 16
   %xd = fpext <4 x float> %val to <4 x double>
-  %sq = fmul <4 x double> %xd, %xd
-  %acc = fadd <4 x double> %sum, %sq
-  %next = add i32 %i, 32
+  ; FP32 squares fit exactly in FP64, so contracting preserves the sum.
+  %sq = fmul contract <4 x double> %xd, %xd
+  %acc = fadd contract <4 x double> %sum, %sq
+  %next = add i32 %ii, 32
   %more = icmp ult i32 %next, 512
   br i1 %more, label %combine, label %reduce, !llvm.loop !64
 reduce:
@@ -81,18 +94,30 @@ reduce:
   %scale = fptrunc double %inv to float
   %sv0 = insertelement <4 x float> poison, float %scale, i32 0
   %sv = shufflevector <4 x float> %sv0, <4 x float> poison, <4 x i32> zeroinitializer
+  %first = icmp eq i32 %lane, 0
+  %write = and i1 %compact, %first
+  br i1 %write, label %factor, label %start
+factor:
+  %fpout = getelementptr float, ptr addrspace(1) %out, i32 %row
+  store float %scale, ptr addrspace(1) %fpout
+  br label %start
+start:
   br label %normalize
 normalize:
-  %j = phi i32 [%lane,%reduce],[%inc,%advance]
+  %jj = phi i32 [0,%start],[%inc,%advance]
+  %j = add i32 %jj, %lane
   %ri = add i32 %base, %j
   %wi = add i32 %wb, %j
-  %src = getelementptr <4 x float>, ptr addrspace(1) %res, i32 %ri
   %wp = getelementptr <4 x float>, ptr addrspace(1) %weight, i32 %wi
   %dst = getelementptr <4 x float>, ptr addrspace(1) %out, i32 %ri
-  %rv = load <4 x float>, ptr addrspace(1) %src, align 16
+  %cj = lshr i32 %jj, 5
+  %ptr = getelementptr [16 x <4 x float>], ptr addrspace(5) %cache, i32 0, i32 %cj
+  %rv = load <4 x float>, ptr addrspace(5) %ptr, align 16
   %w = load <4 x float>, ptr addrspace(1) %wp, align 16
   %scaled = fmul <4 x float> %rv, %sv
   %y = fmul <4 x float> %scaled, %w
+  br i1 %compact, label %pack, label %save
+save:
   store <4 x float> %y, ptr addrspace(1) %dst, align 16
   br i1 %quant, label %pack, label %advance
 pack:
@@ -100,15 +125,15 @@ pack:
   call void @w8a8_quant(ptr addrspace(1) %packed, <4 x float> %y, i32 %lane, i32 %token, i32 8192, i32 %si)
   br label %advance
 advance:
-  %inc = add i32 %j, 32
+  %inc = add i32 %jj, 32
   %again = icmp ult i32 %inc, 512
-  br i1 %again, label %normalize, label %done
+  br i1 %again, label %normalize, label %done, !llvm.loop !64
 done:
   ret void
 }
 
 !64 = distinct !{!64, !65}
-!65 = !{!"llvm.loop.unroll.count", i32 8}
+!65 = !{!"llvm.loop.unroll.count", i32 16}
 
 ; Apply the first expert output before PLE consumes all four residual streams.
 define amdgpu_kernel void @add_delta(ptr addrspace(1) %res, ptr addrspace(1) %delta, ptr addrspace(1) %coeff) #0 {

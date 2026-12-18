@@ -98,12 +98,12 @@ func TestW8A8Residual(t *testing.T) {
 		return v
 	}
 	b := compute.ResidualBatch{Initial: values(n * cols), Norm: values(cols), Scale: values(n * 4), Delta: values(n * 2048)}
-	run := func(fuse bool) []float32 {
+	run := func(fn uintptr) []float32 {
 		t.Helper()
-		if err := p.residual(&b, n, p.x, fuse); err != nil {
+		if err := p.residual(&b, n, p.x, fn); err != nil {
 			t.Fatal(err)
 		}
-		if !fuse {
+		if fn == p.residualNorm {
 			if err := p.decodeKernel(p.packW8A8, n*cols/128, p.x, p.projectionBuffer, cols, cols, n); err != nil {
 				t.Fatal(err)
 			}
@@ -114,10 +114,35 @@ func TestW8A8Residual(t *testing.T) {
 		}
 		return buf
 	}
-	want, got := run(false), run(true)
-	for i, v := range want {
-		if math.Float32bits(v) != math.Float32bits(got[i]) {
-			t.Fatalf("packed data mismatch at byte %d", i*4)
+	if p.residualFactors == 0 || p.hcFactors == 0 {
+		t.Fatal("missing compact HC kernels")
+	}
+	want := run(p.residualNorm)
+	// 保留完整归一化结果，再用紧凑路径的系数重建每个元素。
+	full := make([]float32, n*cols)
+	if err := p.readOutput(p.x, full); err != nil {
+		t.Fatal(err)
+	}
+	for _, fn := range []uintptr{p.residualWide, p.residualFactors} {
+		got := run(fn)
+		for i, v := range want {
+			if math.Float32bits(v) != math.Float32bits(got[i]) {
+				t.Fatalf("compact=%t packed data mismatch at byte %d", fn == p.residualFactors, i*4)
+			}
+		}
+	}
+
+	factors, res := make([]float32, n*4), make([]float32, n*cols)
+	if err := p.readOutput(p.x, factors); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.readOutput(p.x+2*workspace, res); err != nil {
+		t.Fatal(err)
+	}
+	for i, v := range res {
+		rebuilt := float32(v*factors[i/2048]) * b.Norm[i%cols]
+		if math.Float32bits(rebuilt) != math.Float32bits(full[i]) {
+			t.Fatalf("row=%d col=%d got=%g want=%g", i/2048, i%2048, rebuilt, full[i])
 		}
 	}
 }

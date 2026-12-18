@@ -62,7 +62,7 @@ type Packed struct {
 
 	clearBins, prefillRoutes, lastRoutes, compactPairs uintptr
 	devicePair, deviceDown, gate128                    [2]uintptr
-	residualWide                                       uintptr
+	residualWide, residualFactors, hcFactors           uintptr
 	DisableW8A8                                        bool
 	packW8A8, w8a8                                     uintptr
 	DisableInt8Tile                                    bool // 性能对照时退回每个波前处理 4 个位置、1 行权重。
@@ -210,6 +210,9 @@ func OpenPacked(path string) (*Packed, error) {
 	}
 	if getFunction(&p.packInt8, p.mod, "probe_pack8") != 0 || getFunction(&p.dotInt8, p.mod, "probe_dot") != 0 {
 		p.packInt8 = 0
+	}
+	if getFunction(&p.residualFactors, p.mod, "residual_factors") != 0 || getFunction(&p.hcFactors, p.mod, "wmma_hc_factors") != 0 {
+		p.residualFactors, p.hcFactors = 0, 0
 	}
 	if getFunction(&p.residualWide, p.mod, "residual_w8a8") != 0 {
 		p.residualWide = 0
@@ -943,12 +946,29 @@ func (p *Packed) mixStreams(down, up, router compute.PackedMatrix, x, out []floa
 			return errors.New("router not resident")
 		}
 	}
-	var fusedPanel uintptr
-	if state != nil && p.useWideInt8(tokens) && p.residualWide != 0 && tokens%32 == 0 && down.Kind == 8 && len(down.Data) > 0 && p.stream == 0 && !p.Graphs {
+	if len(down.Data) == 0 || len(up.Data) == 0 {
+		return errors.New("empty mix weight")
+	}
+	z := p.y + uintptr(4*(len(out)-tokens*projected))
+	upPanel := p.tiles.weights[tileKey{p.cache[&up.Data[0]], 4 * width, bottleneck}]
+	tiledMix := p.WMMA && p.wmmaHCMix != 0 && up.Kind == 8 && tokens > 8 && upPanel != 0 && down.Rows%4 == 0 && z%16 == 0
+	var fusedPanel, normWeight uintptr
+	if state != nil && p.useWideInt8(tokens) && p.residualWide != 0 && tokens%32 == 0 && down.Kind == 8 && p.stream == 0 && !p.Graphs {
 		fusedPanel = p.tiles.weights[tileKey{p.cache[&down.Data[0]], down.Rows, down.Cols}]
 	}
+	// 只有两个内核配套且归一化权重常驻时，才能用每行一个系数代替完整向量。
+	fn := p.residualNorm
+	if fusedPanel != 0 {
+		fn = p.residualWide
+		if tiledMix && p.residualFactors != 0 && p.hcFactors != 0 && len(state.NormBytes) == 8192*4 {
+			normWeight = p.cache[&state.NormBytes[0]]
+			if normWeight != 0 {
+				fn = p.residualFactors
+			}
+		}
+	}
 	if state != nil {
-		if err := p.residual(state, tokens, normalized, fusedPanel != 0); err != nil {
+		if err := p.residual(state, tokens, normalized, fn); err != nil {
 			return err
 		}
 	} else if !draft {
@@ -956,12 +976,8 @@ func (p *Packed) mixStreams(down, up, router compute.PackedMatrix, x, out []floa
 			return err
 		}
 	}
-	if len(down.Data) == 0 || len(up.Data) == 0 {
-		return errors.New("empty mix weight")
-	}
 	if err := p.replay(graphKey{keepInput: keep, router: routeAddr, tokens: tokens, first: p.cache[&down.Data[0]], second: p.cache[&up.Data[0]]}, func() error {
 		// 工作区按批次分成输出、降维和门控三个互不重叠的区域。
-		z := p.y + uintptr(4*(len(out)-tokens*projected))
 		gate := z + uintptr(4*tokens*down.Rows)
 		if fusedPanel != 0 {
 			if err := p.decodeKernel(p.w8a8, uint32(tokens/32*((down.Rows+15)/16)), fusedPanel, p.projectionBuffer, z, uintptr(down.Cols), uintptr(down.Rows), uintptr(tokens)); err != nil {
@@ -979,7 +995,7 @@ func (p *Packed) mixStreams(down, up, router compute.PackedMatrix, x, out []floa
 		if err := p.check("hc_activate", status); err != nil {
 			return err
 		}
-		if upPanel := p.tiles.weights[tileKey{p.cache[&up.Data[0]], 4 * width, bottleneck}]; p.WMMA && p.wmmaHCMix != 0 && up.Kind == 8 && tokens > 8 && upPanel != 0 && down.Rows%4 == 0 && z%16 == 0 {
+		if tiledMix {
 			tmp := p.halfWorkspace
 			cols, pitch, n := uint32(bottleneck), uint32(down.Rows), uint32(tokens)
 			gy := uint32((tokens + 31) / 32)
@@ -989,8 +1005,17 @@ func (p *Packed) mixStreams(down, up, router compute.PackedMatrix, x, out []floa
 			if err := p.check("pack HC up input", status); err != nil {
 				return err
 			}
-			args := [5]unsafe.Pointer{unsafe.Pointer(&upPanel), unsafe.Pointer(&tmp), unsafe.Pointer(&normalized), unsafe.Pointer(&mixed), unsafe.Pointer(&n)}
-			status = p.launch(p.wmmaHCMix, width/16, gy, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+			mixFn := p.wmmaHCMix
+			args := [7]unsafe.Pointer{unsafe.Pointer(&upPanel), unsafe.Pointer(&tmp), unsafe.Pointer(&normalized), unsafe.Pointer(&mixed), unsafe.Pointer(&n)}
+			if normWeight != 0 {
+				res := p.x + 2*workspace
+				mixFn = p.hcFactors
+				args = [7]unsafe.Pointer{
+					unsafe.Pointer(&upPanel), unsafe.Pointer(&tmp), unsafe.Pointer(&res),
+					unsafe.Pointer(&normalized), unsafe.Pointer(&normWeight), unsafe.Pointer(&mixed), unsafe.Pointer(&n),
+				}
+			}
+			status = p.launch(mixFn, width/16, gy, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
 			runtime.KeepAlive(args)
 			if err := p.check("wmma_hc_mix", status); err != nil {
 				return err

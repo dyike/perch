@@ -2,13 +2,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/prefill-prompts
-export PERCH_PROFILE_KERNELS=0 PERCH_COMPARE_WMMA=0 PERCH_COMPARE_BATCH=0
+export PERCH_COMPARE_FACTORS=0 PERCH_PROFILE_KERNELS=0 PERCH_COMPARE_WMMA=0 PERCH_COMPARE_BATCH=0
 case ${1:-} in
+    --factors) export PERCH_COMPARE_FACTORS=1 ;;
     --profile) export PERCH_PROFILE_KERNELS=1 ;;
     --batch) export PERCH_COMPARE_BATCH=1 ;;
     --wmma) export PERCH_COMPARE_WMMA=1 ;;
     "") ;;
-    *) echo "usage: $0 [--batch|--wmma|--profile]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--batch|--wmma|--profile|--factors]" >&2; exit 2 ;;
 esac
 export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"}
 ./scripts/build-quant
@@ -25,6 +26,11 @@ elif [[ $PERCH_COMPARE_BATCH == 1 ]]; then
     echo "Same kernels, baseline batch 512 vs current default"
 else
     base=e19cb83bb37afc6ad4f714ce4f2e171e6199bdb8
+    if [[ $PERCH_COMPARE_FACTORS == 1 ]]; then
+        base=50edee894aeb62fbb52624a1343bb03dfd4bdc5b
+        sizes=(128 256 512 1024 4096)
+        echo "Same batch size, full normalized vectors vs per-row RMS factors"
+    fi
     mkdir "$out/base"
     git archive "$base" scripts/build-quant internal/compute/hip/kernels | tar -x -C "$out/base"
     (cd "$out/base" && ./scripts/build-quant)

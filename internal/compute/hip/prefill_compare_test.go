@@ -24,6 +24,7 @@ func TestPrefillComparison(t *testing.T) {
 	profile := os.Getenv("PERCH_PROFILE_KERNELS") == "1"
 	batchOnly := os.Getenv("PERCH_COMPARE_BATCH") == "1"
 	kernelsOnly := os.Getenv("PERCH_COMPARE_WMMA") == "1"
+	factorsOnly := os.Getenv("PERCH_COMPARE_FACTORS") == "1"
 	var old *Packed
 	if !batchOnly && !kernelsOnly && !profile {
 		old, err = OpenPacked(os.Getenv("PERCH_BASE_KERNEL"))
@@ -66,6 +67,14 @@ func TestPrefillComparison(t *testing.T) {
 		if current == path {
 			return
 		}
+		p.residualFactors, old.residualFactors = old.residualFactors, p.residualFactors
+		p.hcFactors, old.hcFactors = old.hcFactors, p.hcFactors
+		if factorsOnly {
+			p.residualWide, old.residualWide = old.residualWide, p.residualWide
+			p.wmmaHCMix, old.wmmaHCMix = old.wmmaHCMix, p.wmmaHCMix
+			current = path
+			return
+		}
 		p.flashPrefill, old.flashPrefill = old.flashPrefill, p.flashPrefill
 		p.bf16Block, old.bf16Block = old.bf16Block, p.bf16Block
 		p.lastRoutes, old.lastRoutes = old.lastRoutes, p.lastRoutes
@@ -93,14 +102,19 @@ func TestPrefillComparison(t *testing.T) {
 	sizes := []int{64, 128, 256, 4096}
 
 	flash, bf := p.flashPrefill, p.bf16Block
-	if kernelsOnly {
+	if factorsOnly {
+		if p.residualFactors == 0 || p.hcFactors == 0 || old.residualWide == 0 || old.wmmaHCMix == 0 {
+			t.Fatal("missing residual comparison kernels")
+		}
+		sizes = []int{128, 256, 512, 1024, 4096}
+	} else if kernelsOnly {
 		sizes = []int{256, 512, 1024, 2048, 4096}
 	} else if batchOnly {
 		sizes = []int{512, 1024, 2048, 4096}
 	}
 	for _, n := range sizes {
 		rounds := 7
-		if n > 256 {
+		if n > 256 && !factorsOnly {
 			rounds = 3
 		}
 		var ref qwen4.Result
@@ -115,7 +129,7 @@ func TestPrefillComparison(t *testing.T) {
 					selectPath(path)
 				}
 				m.PrefillBatch = 0
-				if path == 0 && !kernelsOnly {
+				if path == 0 && !kernelsOnly && !factorsOnly {
 					m.PrefillBatch = 256
 					if batchOnly {
 						m.PrefillBatch = 512

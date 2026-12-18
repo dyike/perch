@@ -262,3 +262,4 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 78. [用 AMD 矩阵指令加速长输入 Prefill](docs/learn_78.md)
 79. [4K 输入下的专家权重复用与分块上限](docs/learn_79.md)
 80. [4K Prefill 的 GPU 时间花在哪里](docs/learn_80.md)
+81. [让四路混合按需重建归一化向量](docs/learn_81.md)

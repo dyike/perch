@@ -301,7 +301,7 @@ func (p *Packed) deviceCoefficients() uintptr {
 
 // 输入区后半段保留四条残差流；前半段按顺序存归一化输出、增量、系数和权重。
 // 其他层只使用前半段，中间结果在各次 MixStreams 之间保持有效。
-func (p *Packed) residual(b *compute.ResidualBatch, n int, normalized uintptr, pack bool) error {
+func (p *Packed) residual(b *compute.ResidualBatch, n int, normalized, fn uintptr) error {
 	var weight uintptr
 	if len(b.NormBytes) == 8192*4 {
 		weight = p.cache[&b.NormBytes[0]]
@@ -371,10 +371,6 @@ func (p *Packed) residual(b *compute.ResidualBatch, n int, normalized uintptr, p
 				return err
 			}
 		}
-	}
-	fn := p.residualNorm
-	if pack {
-		fn = p.residualWide
 	}
 	args := [6]unsafe.Pointer{unsafe.Pointer(&res), unsafe.Pointer(&delta), unsafe.Pointer(&coeff), unsafe.Pointer(&weight), unsafe.Pointer(&normalized), unsafe.Pointer(&p.projectionBuffer)}
 	status := p.launch(fn, uint32(n*4), 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
