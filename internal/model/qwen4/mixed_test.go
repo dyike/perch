@@ -37,12 +37,15 @@ func TestMixedGeneration(t *testing.T) {
 	wide := os.Getenv("PERCH_COMPARE_WIDE") == "1"
 	moe := os.Getenv("PERCH_COMPARE_MOE") == "1"
 	gate := os.Getenv("PERCH_COMPARE_GATE") == "1"
+	verify := os.Getenv("PERCH_COMPARE_VERIFY") == "1"
 	gpu.DisableGate128 = moe
 	gpu.DisableW8A8 = compare
 	gpu.DisableDevicePairs = compare || wide
-	if wide || moe || gate {
+	if wide || moe || gate || verify {
 		selectPath := func(j int) {
-			if gate {
+			if verify {
+				gpu.DisableReuse, gpu.DisableShortMM = j == 0, j == 0
+			} else if gate {
 				gpu.DisableGate128 = j == 0
 			} else if moe {
 				gpu.DisableDevicePairs = j == 0
@@ -52,6 +55,7 @@ func TestMixedGeneration(t *testing.T) {
 		}
 		for _, n := range []int{64, 128, 256} {
 			var ref [2]Result
+			var stats [4]int
 			for j := range ref {
 				m.ClearPrefix()
 				selectPath(j)
@@ -64,11 +68,19 @@ func TestMixedGeneration(t *testing.T) {
 					m.ClearPrefix()
 					before := gpu.DevicePairCalls
 					got := run(all[:n], 16, true)
+					if verify {
+						curr := [4]int{got.Draft, got.Skipped, got.Accepted, got.Restores}
+						if i == 0 && j == 0 {
+							stats = curr
+						} else if curr != stats {
+							t.Fatalf("n=%d MTP stats %v want %v", n, curr, stats)
+						}
+					}
 					expected := uint64(j * layers)
-					if gate {
+					if gate || verify {
 						expected = layers
 					}
-					if (moe || gate) && (gpu.DevicePairCalls-before != expected || !slices.Equal(got.IDs, ref[0].IDs)) {
+					if (moe || gate || verify) && (gpu.DevicePairCalls-before != expected || !slices.Equal(got.IDs, ref[0].IDs)) {
 						t.Fatalf("n=%d path=%d device layers=%d output=%v want=%v", n, j, gpu.DevicePairCalls-before, got.IDs, ref[0].IDs)
 					}
 					if got.Cached != 0 || got.Stopped != ref[j].Stopped || !slices.Equal(got.IDs, ref[j].IDs) {
@@ -78,6 +90,9 @@ func TestMixedGeneration(t *testing.T) {
 						fmt.Printf("WIDE,%d,%d,%d,%t,%.3f,%.3f,%.3f,%d,%d,%d\n", j, n, i, slices.Equal(got.IDs, ref[0].IDs), got.Prefill.Seconds()*1e3, got.First.Seconds()*1e3, float64(len(got.IDs)-1)/got.Decode.Seconds(), got.Draft-got.Skipped, got.Accepted, got.Restores)
 					}
 				}
+			}
+			if verify {
+				continue
 			}
 			// 对齐 Gufo 的单输出历史采样，避免把额外草稿层算进预填充。
 			for i := 0; i <= 7; i++ {

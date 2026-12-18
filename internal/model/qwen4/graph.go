@@ -19,7 +19,7 @@ func (m *Model) EnableDecodeGraph() error {
 	if !ok || !m.DeviceDecode || m.MTP || m.SplitRouter || m.HostMix || m.SplitMix || m.SplitMoE || m.SplitDelta || m.ReadLogits {
 		return fmt.Errorf("decode graph requires ordinary fused device decode")
 	}
-	if err := gpu.PrepareDecode(m.tensors["token_embd.weight"].data, m.tensors["per_layer_token_embd.weight"].data, m.mult, m.mod, m.offset, angles[:]); err != nil {
+	if err := gpu.PrepareDecode(m.tensors["token_embd.weight"].data, m.tensors["per_layer_token_embd.weight"].data, m.mult, m.mod, m.offset, angles[:compute.QwenDenseContext*64]); err != nil {
 		return err
 	}
 	m.decoder = gpu

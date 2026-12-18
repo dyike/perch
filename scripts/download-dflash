@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+name=Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf
+dir=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"}
+dest=${PERCH_DFLASH_MODEL:-"$(dirname "$dir")/$name"}
+check() {
+    echo "a03cca1d7211e663fd032689fe8c128c7d7e8cb47f19632747875fa75cee0cac  $1" | sha256sum --check
+}
+if [[ -e "$dest" ]]; then
+    check "$dest"
+    exit
+fi
+mkdir -p "$(dirname "$dest")"
+tmp=$(mktemp "$dest.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+curl -fsSL --retry 2 "https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF/resolve/66d7eb473e4a26ce6331e7cf78a2551b439e341a/$name" -o "$tmp"
+check "$tmp"
+ln "$tmp" "$dest"
+echo "$dest"

@@ -3,6 +3,17 @@ package compute
 // MaxPrefillBatch 是当前 Qwen4 投影和专家工作区能容纳的最大连续位置数。
 const MaxPrefillBatch = 256
 
+// Qwen4 的历史以四个词元为一组，从完整组中选择 2048 个位置。
+const (
+	QwenContext      = 16384
+	QwenDenseContext = 2048
+)
+
+type AttentionIndex struct {
+	Rope                     []float32
+	Query, Key, QNorm, KNorm PackedMatrix
+}
+
 // PackedMatrix 描述 GGUF 中按行存储的矩阵，Kind 是 GGUF 量化类型编号。
 type PackedMatrix struct {
 	Data             []byte
@@ -48,6 +59,7 @@ type ResidualBatch struct {
 
 // AttentionBatch 的 K、V 包含历史前缀，并给这批新位置预留了尾部。
 type AttentionBatch struct {
+	Index AttentionIndex
 	// Slot 为 1..10 时，在设备上按层保存历史，Past 是已写位置数。
 	Slot, Past int
 	Draft      bool // 使用独立的 MTP 设备历史。输出为空时仅追加 K/V。

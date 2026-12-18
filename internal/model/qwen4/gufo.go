@@ -5,10 +5,44 @@ import "time"
 // Gufo v0.40.0 单请求贪心模式。每个深度单独记录可观察的命中和首次拒绝。
 // 热身、后续请求和前缀复用均从新的统计开始。
 type gufoPolicy struct {
-	hits, misses [7]float32
-	rejected     [7]bool
-	retry        int
-	started      bool
+	hits, misses   [7]float32
+	rejected       [7]bool
+	retry          int
+	started        bool
+	cooldown, wins int
+}
+
+// floor 决定当前候选是否值得验证，gate 决定是否再猜一个。
+// 只放宽从一词扩到两词的条件，避免误猜后继续向更深处累积无效候选。
+func (p *gufoPolicy) thresholds(adaptive bool, depth int) (floor, gate float32) {
+	if !adaptive {
+		return 0, .75
+	}
+	if depth == 1 {
+		if p.cooldown > 0 {
+			return .30, .90
+		}
+		if p.wins >= 2 && p.hits[1] > 0 && !p.rejected[1] {
+			return .10, .50
+		}
+	}
+	return .10, .75
+}
+
+// 只观察神经草稿。命中后单候选被拒绝时，短暂收紧三轮。
+// 冷启动和长链拒绝保留原续猜门槛，避免误伤下一轮的高置信候选。
+func (p *gufoPolicy) track(accepted, neural int) {
+	if neural == 0 {
+		return
+	}
+	if neural == 1 && accepted == 0 && p.wins > 0 {
+		p.cooldown = 3
+	}
+	if accepted >= neural {
+		p.wins++
+	} else {
+		p.wins = 0
+	}
 }
 
 func (p *gufoPolicy) observe(accepted, proposed, context int) {
@@ -29,10 +63,10 @@ func (p *gufoPolicy) observe(accepted, proposed, context int) {
 		}
 	}
 	// 参照 mtp_costs.hpp 的单请求相对成本，仅用于决定是否暂停推测。
-	// Perch 上下文上限 2048，落在前两个测量点之间。
+	// 超过当前成本表的测量范围后保留末端值。
 	short := [8]float32{38.5, 47.3, 56.1, 65.7, 74.1, 82.2, 89.7, 96.8}
 	long := [8]float32{39.7, 49.3, 59.8, 69.7, 79.1, 89.1, 98.6, 108.8}
-	cost := func(i int) float32 { return short[i] + float32(context)/4096*(long[i]-short[i]) }
+	cost := func(i int) float32 { return short[i] + float32(min(context, 4096))/4096*(long[i]-short[i]) }
 	survival, expected := float32(1), float32(1)
 	for i, h := range p.hits {
 		prob := float32(.75)
@@ -130,7 +164,8 @@ func (s *session) gufoStep(id, remaining int, history []int, policy *gufoPolicy,
 			return nil, err
 		}
 		r.Draft++
-		if candidate < 0 || candidate == 248044 || candidate == 248046 {
+		floor, gate := policy.thresholds(s.adaptiveMTP, len(chain))
+		if s.draft.confidence < floor || candidate < 0 || candidate == 248044 || candidate == 248046 {
 			r.Skipped++
 			break
 		}
@@ -141,7 +176,7 @@ func (s *session) gufoStep(id, remaining int, history []int, policy *gufoPolicy,
 			chain = append(chain, tail...)
 		}
 		// 先保留本次预测，再决定是否继续。后续预测使用草稿自己的隐藏向量。
-		if s.draft.confidence < .75 {
+		if s.draft.confidence < gate {
 			break
 		}
 		hidden = s.draft.rows
@@ -150,6 +185,9 @@ func (s *session) gufoStep(id, remaining int, history []int, policy *gufoPolicy,
 	r.Draft += copied
 	r.DraftTime += time.Since(start)
 	s.draft.pos = s.pos
+	if policy.cooldown > 0 {
+		policy.cooldown--
+	}
 	if len(chain) == 1 {
 		return s.hidden(id), s.err
 	}
@@ -160,6 +198,7 @@ func (s *session) gufoStep(id, remaining int, history []int, policy *gufoPolicy,
 		neural := len(chain) - 1 - copied
 		// 复制失败不归因于神经预测，成功复制计入连续命中。
 		policy.observe(accepted, max(neural, accepted), base)
+		policy.track(accepted, neural)
 	}
 	return x, err
 }

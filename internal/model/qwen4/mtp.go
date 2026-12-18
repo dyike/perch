@@ -37,7 +37,7 @@ func (s *session) predict(hidden vector, ids []int, kvOnly bool, recent ...int) 
 		return 0, err
 	}
 	// 草稿有自己的注意力历史。补齐历史时不投影查询，也不运行专家。
-	batch := compute.AttentionBatch{Draft: true, Past: s.pos,
+	batch := compute.AttentionBatch{Index: s.attentionIndex(p), Draft: true, Past: s.pos,
 		Query: s.matrix(p + "attn_q"), Key: s.matrix(p + "attn_k"), Value: s.matrix(p + "attn_v"), Output: s.matrix(p + "attn_output"),
 		QNorm: s.values(p + "attn_q_norm"), KNorm: s.values(p + "attn_k_norm"), Angles: angles[s.pos*64 : (s.pos+n)*64],
 	}
@@ -87,7 +87,7 @@ func (s *session) predict(hidden vector, ids []int, kvOnly bool, recent ...int) 
 func (s *session) consume(ids []int) vector {
 	prev := s.rows
 	res := s.trunk(ids...)
-	if s.draft == nil || s.err != nil {
+	if s.flash != nil || s.draft == nil || s.err != nil {
 		return res
 	}
 	// 四条流各占一行。首行跨批次时从上次主干末尾取隐藏向量。
@@ -132,6 +132,9 @@ func (s *session) step(id, remaining int, history []int, streak int, policy *guf
 		}
 		x, _ := s.mix("output_hc", h)
 		return x, s.err
+	}
+	if s.flash != nil {
+		return s.flashStep(id, remaining, r)
 	}
 	if s.draft.pos != s.pos-1 {
 		return nil, fmt.Errorf("MTP position mismatch: %d vs %d", s.draft.pos, s.pos)
@@ -250,8 +253,10 @@ func (s *session) verify(chain []int, r *Result) (vector, error) {
 		r.RestoreTime += time.Since(start)
 	}
 	if keep > 1 {
-		if _, err := s.draft.predict(s.rows[:(keep-1)*wide], chain[1:keep], true); err != nil {
-			return nil, err
+		if s.flash == nil {
+			if _, err := s.draft.predict(s.rows[:(keep-1)*wide], chain[1:keep], true); err != nil {
+				return nil, err
+			}
 		}
 		r.Accepted += keep - 1
 		r.IDs = append(r.IDs, chain[1:keep]...)

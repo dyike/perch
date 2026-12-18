@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source scripts/prefill-prompts
+export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"}
+case ${1:-} in
+    ""|--bench) ;;
+    *) echo "usage: $0 [--bench]" >&2; exit 2 ;;
+esac
+./scripts/build-quant
+out=$(mktemp -d build/context-XXXXXX)
+echo "Results: $out"
+if [[ ${1:-} == --bench ]]; then
+    PERCH_LONG_BENCH=1 PERCH_CONTEXT_PROMPT="${prompts[3]}" PERCH_TEST_MTP=1 ./scripts/hip-go test -timeout 20m -v -count=1 ./internal/model/qwen4 -run '^TestContextThroughput$' | tee "$out/run.log"
+    {
+        echo 'run,mtp,input,output,prefill_ms,decode_ms,decode_tps,draft_ms,verify_ms,accepted,restores'
+        sed -n 's/^LONG,//p' "$out/run.log"
+    } > "$out/compare.csv"
+    exit
+fi
+PERCH_TEST_CONTEXT=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run "^(TestIndexSelection|TestSequenceStorage)$"
+PERCH_CONTEXT_PROMPT="${prompts[3]}" PERCH_TEST_MTP=1 ./scripts/hip-go test -timeout 20m -v -count=1 ./internal/model/qwen4 -run '^TestLongContext$' | tee "$out/run.log"

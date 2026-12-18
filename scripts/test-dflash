@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source scripts/prefill-prompts
+export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"}
+export PERCH_DFLASH_MODEL=${PERCH_DFLASH_MODEL:-"$(dirname "$PERCH_QWEN4_DIR")/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf"}
+echo "a03cca1d7211e663fd032689fe8c128c7d7e8cb47f19632747875fa75cee0cac  $PERCH_DFLASH_MODEL" | sha256sum --check
+./scripts/build-quant
+out=$(mktemp -d build/dflash-XXXXXX)
+echo "Results: $out"
+PERCH_CONTEXT_PROMPT="${prompts[3]}" PERCH_TEST_MTP=1 ./scripts/hip-go test -timeout 20m -v -count=1 ./internal/model/qwen4 -run '^TestDFlash$' | tee "$out/run.log"
+{
+    echo 'case,dflash,run,output,proposed,skipped,accepted,restores,prefill_ms,draft_ms,decode_tps'
+    sed -n 's/^FLASH,//p' "$out/run.log"
+} > "$out/compare.csv"

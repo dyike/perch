@@ -1,0 +1,273 @@
+//go:build hip && linux && amd64
+
+package hip
+
+import (
+	"fmt"
+	"math"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/dyike/perch/internal/compute"
+	"github.com/dyike/perch/internal/model/qwen4"
+)
+
+type verifyCapture struct {
+	*Packed
+	calls   [9]int
+	pairs   [9]int
+	samples [9][]verifySample
+	head    compute.PackedMatrix
+	input   []float32
+}
+
+type verifySample struct {
+	w        compute.ExpertWeights
+	table, x []float32
+}
+
+func (g *verifyCapture) Experts(w compute.ExpertWeights, ids []int, weights, x, y []float32) error {
+	if err := g.Packed.Experts(w, ids, weights, x, y); err != nil {
+		return err
+	}
+	n := len(ids) / 8
+	if n < 2 || n > 8 || w.Next == nil || !w.Next.DeviceRoute {
+		return nil
+	}
+	// 前 3×64 个地址每个占两字，后面是 64 个配对槽号。
+	s := verifySample{w, make([]float32, 3*64*2+64), nil}
+	if err := g.check("read table", g.download(&s.table[0], g.table, uintptr(len(s.table)*4), deviceToHost)); err != nil {
+		return err
+	}
+	g.calls[n]++
+	for t := 0; t+1 < n; t += 2 {
+		for i := 0; i < 8; i++ {
+			for j := 8; j < 16; j++ {
+				a, b := 2*(8*t+i), 2*(8*t+j)
+				if math.Float32bits(s.table[a]) == math.Float32bits(s.table[b]) && math.Float32bits(s.table[a+1]) == math.Float32bits(s.table[b+1]) {
+					g.pairs[n]++
+				}
+			}
+		}
+	}
+	if n <= 3 && len(g.samples[n]) < 40 {
+		s.x = make([]float32, n*2048)
+		if err := g.check("read x", g.download(&s.x[0], g.x, uintptr(len(s.x)*4), deviceToHost)); err != nil {
+			return err
+		}
+
+		g.samples[n] = append(g.samples[n], s)
+	}
+	return nil
+}
+
+func (g *verifyCapture) GreedyBatch(w compute.PackedMatrix, x []float32) ([]int, error) {
+	g.head = w
+	if len(g.input) < len(x) {
+		g.input = append([]float32(nil), x...)
+	}
+	return g.Packed.GreedyBatch(w, x)
+}
+
+func TestVerifyKernels(t *testing.T) {
+	prompt := os.Getenv("PERCH_VERIFY_PROMPT")
+	if prompt == "" {
+		t.Skip("run scripts/profile-verify")
+	}
+	m, err := qwen4.Open(os.Getenv("PERCH_QWEN4_DIR"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	g := &verifyCapture{Packed: p}
+	m.MTP, m.GufoMTP, m.DeviceDecode = true, true, true
+	p.WMMA, p.HalfDown, p.MMQ, p.DotExperts = true, true, true, true
+	if err := m.Prepare(g); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.PrepareMixed(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.PrepareTiles(m.DenseQ8()); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.SetMapped(true); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := p.PrepareExperts(m.RoutedMatrices(), 256); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	ids, err := m.Encode(prompt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) < 256 || p.pairedRoutes == 0 {
+		t.Fatal("need 256 tokens and GPU routing")
+	}
+	for _, n := range []int{64, 128, 256} {
+		g.calls, g.pairs = [9]int{}, [9]int{}
+		r, err := m.RunIDs(ids[:n], 16)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Println("WIDTH", n, r.Widths, g.calls, g.pairs)
+	}
+	if len(g.input) == 0 {
+		t.Fatal("no verify")
+	}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(addr uintptr, size int) []float32 {
+		v := make([]float32, size)
+		check(p.check("read results", p.download(&v[0], addr, uintptr(size*4), deviceToHost)))
+		return v
+	}
+	equal := func(a, b []float32) {
+		t.Helper()
+		for i, v := range a {
+			if math.Float32bits(v) != math.Float32bits(b[i]) {
+				t.Fatalf("index %d baseline=%g new=%g", i, v, b[i])
+			}
+		}
+	}
+	measure := func(label string, n int, fn func(bool)) {
+		for i := 0; i <= 7; i++ {
+			for _, j := range []int{i % 2, 1 - i%2} {
+				start := time.Now()
+				for range 4 {
+					fn(j == 1)
+				}
+				check(p.check("sync", p.mapped.sync(0)))
+				if i > 0 {
+					fmt.Printf("%s,%d,%d,%d,%.3f\n", label, n, j, i, float64(time.Since(start))/4e6)
+				}
+			}
+		}
+	}
+	for _, n := range []int{1, 2, 3} {
+		if len(g.input) < n*2048 || (n > 1 && len(g.samples[n]) != 40) {
+			t.Fatalf("missing %d-row verification", n)
+		}
+		check(p.writeInput(p.x, g.input[:n*2048]))
+		head := func(on bool) {
+			p.DisableShortMM = !on
+			check(p.dense(g.head, p.x, p.scratch, n, 2048, maxFloats))
+		}
+		head(false)
+		ref := read(p.scratch, n*maxFloats)
+		head(true)
+		equal(ref, read(p.scratch, n*maxFloats))
+		measure("HEAD", n, head)
+		if n == 1 {
+			continue
+		}
+		oldX, oldTable := p.x, p.table
+		upload := func(addr uintptr, v []float32) {
+			check(p.check("upload sample", p.upload(addr, &v[0], uintptr(len(v)*4), hostToDevice)))
+		}
+		// 各层输入独立常驻，计时区只提交 Gate/Up 和 Down。
+		const step = 32768
+		for i, s := range g.samples[n] {
+			addr := p.scratch + uintptr(i*step)
+			upload(addr, s.table)
+			upload(addr+2048, s.x)
+		}
+		const output = 4 << 20
+		parts := p.scratch + output
+		size := n * (9*2048 + 1 + 9*512)
+		hidden := parts + uintptr(4*n*(9*2048+1))
+		layer := func(i int, on bool) {
+			p.DisableReuse = !on
+			p.table = p.scratch + uintptr(i*step)
+			p.x = p.table + 2048
+			check(p.decodeExperts(g.samples[n][i].w, hidden, parts, n))
+		}
+		for i := range g.samples[n] {
+			layer(i, false)
+			want := read(parts, size)
+			upload(parts, make([]float32, size))
+			layer(i, true)
+			equal(want, read(parts, size))
+		}
+		measure("EXPERT", n, func(on bool) {
+			for i := range g.samples[n] {
+				layer(i, on)
+			}
+		})
+		p.x, p.table = oldX, oldTable
+	}
+
+	// 每种列宽取一张最大矩阵，验证专用入口的所有输出。
+	for _, cols := range []int{2048, 4096, 8192} {
+		var w compute.PackedMatrix
+		for _, m := range m.DenseQ8() {
+			if m.Cols == cols && m.Rows > w.Rows {
+				w = m
+			}
+		}
+		if w.Rows == 0 {
+			t.Fatalf("missing Q8 width %d", cols)
+		}
+		x := make([]float32, cols*3)
+		for i := range x {
+			x[i] = g.input[i%len(g.input)]
+		}
+		check(p.writeInput(p.x, x))
+		for n := 1; n <= 3; n++ {
+			if cols == 8192 && n == 1 {
+				continue
+			}
+			proj := func(on bool) {
+				p.DisableShortMM = !on
+				check(p.dense(w, p.x, p.scratch, n, cols, w.Rows))
+			}
+			proj(false)
+			want := read(p.scratch, n*w.Rows)
+			proj(true)
+			equal(want, read(p.scratch, n*w.Rows))
+			measure(fmt.Sprintf("Q8_%d", cols), n, proj)
+		}
+	}
+	// 各对依次覆盖完全重合、无重合、部分重合，奇数批次尾行单独算。
+	w := g.samples[2][0].w
+	for n := 2; n <= 8; n++ {
+		x := make([]float32, n*2048)
+		for i := range x {
+			x[i] = float32(i%47-23) / 23
+		}
+		check(p.writeInput(p.x, x))
+		inject := make([]float32, n*20)
+		for row := 0; row < n; row++ {
+			for j := 0; j < 8; j++ {
+				id := j
+				if row%2 == 1 {
+					id = 7 - j + []int{0, 8, 4}[(row/2)%3]
+				}
+				inject[4*n+row*16+j] = float32(id)
+			}
+		}
+		size := n * (9*2048 + 1 + 9*512)
+		layer := func(on bool) []float32 {
+			p.DisableReuse = !on
+			p.mixedTokens, p.mixedRows = n, 256
+			check(p.writeInput(p.y+uintptr(n*2048*4), inject))
+			check(p.routeTables(w.Routed, n, p.x+uintptr(n*2048*4)))
+			check(p.decodeExperts(w, p.scratch+uintptr(n*(9*2048+1)*4), p.scratch, n))
+			return read(p.scratch, size)
+		}
+		want := layer(false)
+		zero := make([]float32, size)
+		check(p.check("clear", p.upload(p.scratch, &zero[0], uintptr(size*4), hostToDevice)))
+		equal(want, layer(true))
+	}
+}

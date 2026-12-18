@@ -1,0 +1,36 @@
+draft adaptive=false " told" -> " us" p=0.96455
+draft adaptive=false " us" -> " the" p=0.07415
+verify rows=3 choices=" us that bridge"
+draft adaptive=false " that" -> " the" p=0.33855
+verify rows=2 choices=" we bridge"
+draft adaptive=false " we" -> " had" p=0.25304
+verify rows=2 choices=" could to"
+draft adaptive=false " could" -> " not" p=0.84845
+draft adaptive=false " not" -> " go" p=0.24660
+verify rows=3 choices=" not cross over"
+draft adaptive=false " cross" -> " because" p=0.27914
+verify rows=2 choices=" the the"
+draft adaptive=false " the" -> " bridge" p=0.96080
+draft adaptive=false " bridge" -> " until" p=0.20718
+verify rows=3 choices=" bridge until the"
+draft adaptive=false " the" -> " train" p=0.34166
+verify rows=2 choices=" train had"
+draft adaptive=false " had" -> " passed" p=0.52988
+verify rows=2 choices=" passed."
+draft adaptive=true " told" -> " us" p=0.96455
+draft adaptive=true " us" -> " the" p=0.07415
+verify rows=2 choices=" us that"
+draft adaptive=true " that" -> " the" p=0.33855
+verify rows=2 choices=" we bridge"
+draft adaptive=true " we" -> " had" p=0.25304
+draft adaptive=true " could" -> " not" p=0.84845
+verify rows=2 choices=" not cross"
+draft adaptive=true " cross" -> " because" p=0.27914
+draft adaptive=true " the" -> " bridge" p=0.96080
+draft adaptive=true " bridge" -> " until" p=0.20718
+verify rows=3 choices=" bridge until the"
+draft adaptive=true " the" -> " train" p=0.34166
+verify rows=2 choices=" train had"
+draft adaptive=true " had" -> " passed" p=0.52988
+draft adaptive=true " passed" -> "." p=0.41096
+verify rows=3 choices=" passed. We"

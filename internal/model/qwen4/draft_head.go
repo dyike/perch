@@ -28,7 +28,11 @@ func (m *Model) PrepareMixed() error {
 		}
 		prefix = draftPrefix(w, 32768)
 	}
-	return gpu.EnableMixed(prefix)
+	if err := gpu.EnableMixed(prefix); err != nil {
+		return err
+	}
+	m.adaptiveMTP = true
+	return nil
 }
 
 // Gufo v0.40.0 的草稿前缀经 Q6_K → Q8_0 → Q4_K。

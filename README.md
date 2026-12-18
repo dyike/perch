@@ -18,9 +18,15 @@ Perch 是用 Go 学习文本推理引擎构建的项目，目前在 AMD Strix Ha
 
 交互模式用 `/clear` 清空历史、`/exit` 退出。服务默认地址为 `http://127.0.0.1:8080/v1`，支持模型列表和文本聊天。要在任意目录使用 `perch`，可在项目根目录执行 `ln -s "$PWD/scripts/perch" ~/.local/bin/perch`，确保该目录已在 PATH 中。
 
+默认 HIP 路径支持 16,384 个词元的上下文，输入和输出共享额度。整步 HIP Graph 和拆分算子调试模式仍限 2,048。运行 `./scripts/test-context` 验证稀疏选块、前缀扩容、长输入和跨段问答。
+
+多人服务可用 `./scripts/perch serve qwen4-35b-a3b -batch-size 4` 开启[连续合批](docs/learn_68.md)和[多会话缓存](docs/learn_69.md)。2 到 8 路使用贪心解码。个人聊天默认仍使用原生 MTP。可选 [DFlash2 草稿模型](docs/learn_67.md)用 `./scripts/download-dflash` 下载，运行时通过 `-dflash-model` 指定 GGUF 文件。
+
 交互和服务启动时会先预热，再显示就绪，时间计入启动总耗时。用 `-warmup=false` 跳过。单次 `-prompt` 直接处理你的问题。
 
 普通 `run` 和 `serve` 默认使用 `-profile mixed`，启用 GPU 解码、前缀复用和 Gufo 风格的 MTP 推测解码，每轮最多提出 7 个候选。预填充按矩阵形状选择 FP16 或 INT8，整数投影在 96 个位置起对适配的矩阵使用 AMD 整数矩阵指令，每块覆盖 32 个位置和 16 行权重。短输入继续使用原有点积路径。草稿使用 Q4_K 常用词表并补查汉字，主干验证仍使用完整词表。混合精度可能改变输出。用 `-profile legacy` 恢复上一版精度和自动策略。运行 `./scripts/test-mixed` 可验证当前默认路径，使用 `--compare` 可复现[第 58 步](docs/learn_58.md)的新旧分块对照。使用 `--wide` 可复现[第 59 步](docs/learn_59.md)的长输入对照。完整预载专家后，默认混合精度路径支持在 GPU 上完成预填充的专家分组。用 `./scripts/test-mixed --moe` 对照耗时和主机同步次数。
+
+混合精度的 Gufo 风格策略会结合近期命中记录调整草稿长度。用 `./scripts/test-mtp-policy` 对照固定门槛与当前策略，查看接受数、验证数、跳过数、回滚数和解码速度，详见[第 64 步](docs/learn_64.md)。
 
 对照测试可加 `-mtp=false` 关闭推测，或用 `-mtp-depth 1`、`-mtp-depth 2`、`-mtp-depth 3` 限制候选数。加 `-reuse=false` 可对照完整重算。`./scripts/test-mtp-depth` 一次对比关闭、自动和三档手动设置，`./scripts/test-decode` 检查中文聊天、取消请求和前缀复用。见[第 51 步](docs/learn_51.md)。运行 `./scripts/test-draft` 可对比[第 52 步](docs/learn_52.md)优化前后的首词时间、草稿和主干验证耗时。
 
@@ -233,3 +239,12 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 59. [跟着 Gufo 用 AMD 整数矩阵指令加速长输入预填充](docs/learn_59.md)
 60. [把预填充的专家分组移到 AMD GPU，减少每层的主机等待](docs/learn_60.md)
 61. [回放 40 层真实专家权重，优化门控和升维矩阵的工作组大小](docs/learn_61.md)
+62. [对照 Gufo v0.43.0，梳理单卡专家复用和 Q6_K 词表投影](docs/learn_62.md)
+63. [复用相邻词元的专家权重，加速 Q8 主干与 Q6_K 词表投影](docs/learn_63.md)
+64. [根据近期命中情况调整 MTP 草稿长度和验证门槛](docs/learn_64.md)
+65. [读懂英文聊天指标，核对 Perch 与 Gufo 的性能和服务能力](docs/learn_65.md)
+66. [从 2K 扩展到 16K，GPU 稀疏注意力和逐层 KV 扩容](docs/learn_66.md)
+67. [DFlash2 并行草稿和六组逐词对照](docs/learn_67.md)
+68. [连续合批，比较 1、2、4、8 路 GPU 解码](docs/learn_68.md)
+69. [多会话 KV 缓存、动态扩容和淘汰](docs/learn_69.md)
+70. [16K 下的 MTP 首次验证、预热吞吐和总耗时](docs/learn_70.md)

@@ -2,8 +2,12 @@
 # 用真实 HIP 模型检查多轮、清空和两种 HTTP 返回。系统分配空闲端口。
 set -euo pipefail
 cd "$(dirname "$0")/.."
-printf '%s\n' '我的代号是松树。只回复收到。' '我的代号是什么？' /clear '只回答 2+3 的结果。' /exit |
-    ./scripts/perch run qwen4-35b-a3b -tokens 32
+reply=$(mktemp)
+trap 'rm -f "$reply"' EXIT
+printf '%s\n' 'Remember this project name for the next question: Orion. Reply only with OK.' 'What project name did I just give you? Reply with only the name.' /clear 'What is 2+3? Reply with the number only.' /exit |
+    ./scripts/perch run qwen4-35b-a3b -tokens 32 >"$reply"
+cat "$reply"
+sed -n '2p' "$reply" | grep -q 'Orion' || { echo "Expected project name Orion" >&2; exit 1; }
 python3 - <<'PY'
 import json
 import subprocess
@@ -25,7 +29,7 @@ try:
     answers = []
     for stream in (False, True):
         body = dict(model=model, stream=stream, max_tokens=24,
-                    messages=[dict(role="user", content="请只回答中国的首都。")])
+                    messages=[dict(role="user", content="What is the capital of China? Reply only with its English name.")])
         req = urllib.request.Request(base + "/chat/completions", json.dumps(body).encode(),
                                      {"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=60) as resp:
@@ -39,7 +43,7 @@ try:
                 answer = json.load(resp)["choices"][0]["message"]["content"]
             print("stream =", stream, answer)
             answers.append(answer)
-    assert answers[0] == answers[1] and "北京" in answers[0]
+    assert answers[0] == answers[1] and "Beijing" in answers[0]
 finally:
     if server.poll() is None:
         server.terminate()

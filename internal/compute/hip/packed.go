@@ -42,10 +42,17 @@ const kvBytes = 2048 * 512 * 4
 
 // Packed 直接使用量化权重。单线程同步调用，模型的稠密矩阵常驻，专家按需上传。
 type Packed struct {
-	DisableGate128     bool   // 对照测试时由每个工作组计算 32 对门控和升维输出。
-	DisableDevicePairs bool   // 对照测试时由 Go 收集预填充的专家槽号。
-	DevicePairCalls    uint64 // GPU 构造专家任务表的次数。
-	MappedSyncs        uint64 // 主机等待映射缓冲区可读写的次数，不含设备流之间的事件。
+	sequences                                       [8]sequence
+	active                                          []*sequence
+	flash                                           flashState
+	banks                                           [11]attentionBank
+	indexNorm, indexScore, indexSelect, sparseHeads uintptr
+	copyGPU                                         func(uintptr, uintptr, uintptr) int32
+	DisableGate128                                  bool   // 对照测试时由每个工作组计算 32 对门控和升维输出。
+	DisableReuse, DisableShortMM                    bool   // 验证阶段对照开关。
+	DisableDevicePairs                              bool   // 对照测试时由 Go 收集预填充的专家槽号。
+	DevicePairCalls                                 uint64 // GPU 构造专家任务表的次数。
+	MappedSyncs                                     uint64 // 主机等待映射缓冲区可读写的次数，不含设备流之间的事件。
 
 	clearBins, prefillRoutes, compactPairs uintptr
 	devicePair, deviceDown, gate128        [2]uintptr
@@ -65,13 +72,17 @@ type Packed struct {
 	draftNorm, draftExtra, draftHalf, draftAdd, draftWMMA uintptr
 	SplitDecodeExperts                                    bool // 单位置解码及多位置验证时保留分开投影，用于数值与性能对照。
 	mvGate, mvDown                                        [2]uintptr
+	reuseGate, reuseDown                                  [2]uintptr
+	pairedRoutes                                          uintptr
+	headQ6                                                [3]uintptr
+	shortQ8                                               [3][3]uintptr
 	fusedExpertCalls                                      uint64
 	step                                                  decodeGraph
 	decodeRoutes                                          uintptr
 	checkpoint, extraCheckpoint                           uintptr
 	verifyRows                                            uint32
 	snapshots                                             [7]uintptr
-	kv, draftKV                                           uintptr
+	kv, indexAngles                                       uintptr
 	*api
 	side                                sideQueue
 	registered                          registeredExperts
@@ -160,7 +171,7 @@ func OpenPacked(path string) (*Packed, error) {
 		"hipHostMalloc": &p.mapped.allocate, "hipHostGetDevicePointer": &p.mapped.address,
 		"hipHostFree": &p.mapped.release, "hipStreamSynchronize": &p.mapped.sync,
 		"hipMemGetInfo": &p.resident.info, "hipInit": &initHIP, "hipModuleLoad": &loadModule, "hipModuleGetFunction": &getFunction, "hipModuleUnload": &p.unload,
-		"hipModuleLaunchKernel": &p.launch, "hipMemcpy": &p.uploadBytes,
+		"hipMemcpyDtoD": &p.copyGPU, "hipModuleLaunchKernel": &p.launch, "hipMemcpy": &p.uploadBytes,
 	} {
 		if err := bind(lib, name, fn); err != nil {
 			return nil, err
@@ -205,6 +216,9 @@ func OpenPacked(path string) (*Packed, error) {
 	if getFunction(&p.gate128[0], p.mod, "gate128_12") != 0 || getFunction(&p.gate128[1], p.mod, "gate128_13") != 0 {
 		p.gate128 = [2]uintptr{}
 	}
+	if getFunction(&p.pairedRoutes, p.mod, "paired_routes") != 0 {
+		p.pairedRoutes = 0
+	}
 	if getFunction(&p.decodeRoutes, p.mod, "decode_routes") != 0 {
 		p.decodeRoutes = 0
 	}
@@ -222,7 +236,15 @@ func OpenPacked(path string) (*Packed, error) {
 		"router_block": &p.routerBlock, "route_top8": &p.routeTop8, "pack_x8": &p.packX8, "pack_swiglu": &p.packSwiGLU, "dot_13_down": &p.dotDown, "dot_12": &p.dotRoute[12], "dot_13": &p.dotRoute[13], "dot_14": &p.dotRoute[14],
 		"route_12": &p.routed[12], "route_13": &p.routed[13], "route_14": &p.routed[14],
 		"mv_gate_up_12": &p.mvGate[0], "mv_gate_up_13": &p.mvGate[1], "mv_down_13": &p.mvDown[0], "mv_down_14": &p.mvDown[1],
+		"reuse_gate_up_12": &p.reuseGate[0], "reuse_gate_up_13": &p.reuseGate[1], "reuse_down_13": &p.reuseDown[0], "reuse_down_14": &p.reuseDown[1],
+		"head1": &p.headQ6[0], "head2": &p.headQ6[1], "head3": &p.headQ6[2],
+		"short_q8_2048_1": &p.shortQ8[0][0], "short_q8_4096_1": &p.shortQ8[1][0],
+		"short_q8_2048_2": &p.shortQ8[0][1], "short_q8_2048_3": &p.shortQ8[0][2],
+		"short_q8_4096_2": &p.shortQ8[1][1], "short_q8_4096_3": &p.shortQ8[1][2],
+		"short_q8_8192_2": &p.shortQ8[2][1], "short_q8_8192_3": &p.shortQ8[2][2],
 		"decode_advance": &p.step.advanceFn, "decode_embedding": &p.step.embedFn, "decode_ple": &p.step.pleFn, "decode_shift": &p.step.shiftFn, "decode_append": &p.step.appendFn, "decode_rotate_heads": &p.step.rotateFn, "decode_causal_heads": &p.step.causalFn,
+		"df_capture": &p.flash.capture, "df_rope": &p.flash.rope, "df_conv": &p.flash.conv, "df_attn": &p.flash.attn, "df_top": &p.flash.top, "df_pick": &p.flash.pick,
+		"index_norm": &p.indexNorm, "index_score": &p.indexScore, "index_select": &p.indexSelect, "sparse_heads": &p.sparseHeads,
 		"rotate_heads": &p.rotateHeads, "causal_heads": &p.causalHeads, "wmma_tile1": &p.tileMM[0], "wmma_tile2": &p.tileMM[1], "wmma_tile4": &p.tileMM[2], "wmma_hc_mix": &p.wmmaHCMix,
 		"draft_norm": &p.draftNorm, "draft_extra": &p.draftExtra, "draft_half": &p.draftHalf, "draft_add": &p.draftAdd, "wmma_draft": &p.draftWMMA,
 		"mm_q6k_pair": &p.mmQ6Pair, "mm_q4k": &p.mmK[0], "mm_q5k": &p.mmK[1], "mm_q6k": &p.mmK[2],
@@ -289,9 +311,22 @@ func (p *Packed) Close() error {
 		err = errors.Join(err, p.check("free wide checkpoint", p.free(p.extraCheckpoint)))
 		p.extraCheckpoint = 0
 	}
-	if p.draftKV != 0 {
-		err = errors.Join(err, p.check("free draft KV", p.free(p.draftKV)))
-		p.draftKV = 0
+	if p.flash.pool != 0 {
+		err = errors.Join(err, p.check("free DFlash2", p.free(p.flash.pool)))
+		p.flash.pool = 0
+	}
+	for i := range p.sequences {
+		err = errors.Join(err, p.ReleaseSequence(i))
+	}
+	for i, b := range p.banks {
+		if b.ptr != 0 {
+			err = errors.Join(err, p.check("free attention bank", p.free(b.ptr)))
+			p.banks[i] = attentionBank{}
+		}
+	}
+	if p.indexAngles != 0 {
+		err = errors.Join(err, p.check("free index angles", p.free(p.indexAngles)))
+		p.indexAngles = 0
 	}
 	if p.kv != 0 {
 		err = errors.Join(err, p.check("free KV", p.free(p.kv)))
@@ -363,7 +398,7 @@ func (p *Packed) project(m compute.PackedMatrix, experts []int, x, y uintptr, nx
 func (p *Packed) projectInput(m compute.PackedMatrix, experts []int, x, y uintptr, nx, ny int, reuse *bool) error {
 	w, kind, cols, rows := m.Data, m.Kind, m.Cols, m.Rows
 	batch := max(1, len(experts))
-	if p.mod == 0 || batch > 8*maxTokens || rows <= 0 || cols <= 0 || cols > 8192 || rows > workspace || cols%32 != 0 || ny > workspace || ny != rows*batch || nx > workspace || (nx != cols && nx != cols*batch && !(batch%8 == 0 && nx == cols*(batch/8))) {
+	if p.mod == 0 || batch > 8*maxTokens || rows <= 0 || cols <= 0 || cols > 10240 || rows > workspace || cols%32 != 0 || ny > workspace || ny != rows*batch || nx > workspace || (nx != cols && nx != cols*batch && !(batch%8 == 0 && nx == cols*(batch/8))) {
 		return errors.New("invalid packed matrix dimensions")
 	}
 	var stride int
@@ -517,6 +552,9 @@ func (p *Packed) launchProjection(addr, x, y uintptr, m compute.PackedMatrix, st
 	fn := p.fn
 	if !p.Generic && cols%256 == 0 && kind < len(p.special) && p.special[kind] != 0 {
 		fn = p.special[kind]
+		if !indirect && ny == rows {
+			fn = p.shortProjection(fn, kind, cols, rows, 1)
+		}
 	}
 	status := p.launch(fn, uint32(ny), 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
 	runtime.KeepAlive(args)
@@ -1054,11 +1092,14 @@ func (p *Packed) Recurrent(layer int, reset bool, w compute.RecurrentWeights, x,
 		if err := p.dense(w.QKV, p.x, p.y, tokens, 2048, 12288); err != nil {
 			return err
 		}
-		history := p.state + 30*stateBytes + uintptr(layer)*historyBytes
+		original := p.state
+		if len(p.active) > 0 {
+			defer func() { p.state = original }()
+		}
 		deltaBatch := p.y + uintptr(12288*4*tokens)
 		// 同一层的位置按顺序读写历史。两端的投影可并行处理整批。
 		step := tokens
-		if p.SerialState {
+		if p.SerialState || len(p.active) > 1 {
 			step = 1
 		}
 		count := uint32(step)
@@ -1066,6 +1107,10 @@ func (p *Packed) Recurrent(layer int, reset bool, w compute.RecurrentWeights, x,
 		for t := 0; t < tokens; t += step {
 			qkv := p.y + uintptr(t*12288*4)
 			first := reset && t == 0
+			if len(p.active) > 0 {
+				p.state = p.active[min(t, len(p.active)-1)].state
+			}
+			history := p.state + 30*stateBytes + uintptr(layer)*historyBytes
 			var clearState uint32
 			if first {
 				clearState = 1
@@ -1293,7 +1338,11 @@ func (p *Packed) routeTables(w compute.ExpertFFN, tokens int, weights uintptr) e
 	scale := p.deviceCoefficients()
 	n := uint32(tokens)
 	args := [11]unsafe.Pointer{unsafe.Pointer(&inject), unsafe.Pointer(&weights), unsafe.Pointer(&scale), unsafe.Pointer(&p.table), unsafe.Pointer(&addr[0]), unsafe.Pointer(&addr[1]), unsafe.Pointer(&addr[2]), unsafe.Pointer(&size[0]), unsafe.Pointer(&size[1]), unsafe.Pointer(&size[2]), unsafe.Pointer(&n)}
-	status := p.launch(p.decodeRoutes, n, 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+	fn := p.decodeRoutes
+	if tokens > 1 && p.pairedRoutes != 0 && !p.DisableReuse {
+		fn = p.pairedRoutes
+	}
+	status := p.launch(fn, n, 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
 	runtime.KeepAlive(args)
 	p.Requests += uint64(24 * tokens)
 	p.Hits += uint64(24 * tokens)

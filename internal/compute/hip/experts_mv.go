@@ -37,12 +37,16 @@ func (p *Packed) decodeExperts(w compute.ExpertWeights, hidden, parts uintptr, t
 		return errors.New("missing shared expert weights")
 	}
 	input := p.x
+	gateFn, downFn := p.mvGate, p.mvDown
+	if tokens > 1 && p.pairedRoutes != 0 && !p.DisableReuse {
+		gateFn, downFn = p.reuseGate, p.reuseDown
+	}
 	if p.Probe&ProbeExperts != 0 {
 		if err := p.probeInput(&input, tokens, 2048, 2048); err != nil {
 			return err
 		}
 	}
-	if err := p.decodeKernel(p.mvGate[w.Routed.Gate.Kind-12], uint32(tokens*(9*512+1)), p.table, input, hidden, gate, up, scalar, uintptr(tokens)); err != nil {
+	if err := p.decodeKernel(gateFn[w.Routed.Gate.Kind-12], uint32(tokens*(9*512+1)), p.table, input, hidden, gate, up, scalar, uintptr(tokens)); err != nil {
 		return err
 	}
 	if p.Probe&ProbeExperts != 0 {
@@ -50,5 +54,5 @@ func (p *Packed) decodeExperts(w compute.ExpertWeights, hidden, parts uintptr, t
 			return err
 		}
 	}
-	return p.decodeKernel(p.mvDown[w.Routed.Down.Kind-13], uint32(tokens*9*2048), p.table, hidden, parts, down, uintptr(tokens))
+	return p.decodeKernel(downFn[w.Routed.Down.Kind-13], uint32(tokens*9*2048), p.table, hidden, parts, down, uintptr(tokens))
 }

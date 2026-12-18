@@ -11,23 +11,38 @@ define internal <8 x float> @broadcast8(float %v) alwaysinline {
 }
 
 define amdgpu_kernel void @causal_heads(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past) #0 {
-  call void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past)
+  call void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) null)
   ret void
 }
 
 define amdgpu_kernel void @decode_causal_heads(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, ptr addrspace(1) %control) #0 {
   %pp = getelementptr i32, ptr addrspace(1) %control, i32 3
   %past = load i32, ptr addrspace(1) %pp
-  call void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past)
+  call void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) null)
   ret void
 }
 
-define internal void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past) alwaysinline {
+define amdgpu_kernel void @sparse_heads(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %list) #0 {
+  call void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %list)
+  ret void
+}
+
+define internal void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %list) alwaysinline {
 entry:
   %r = call i32 @llvm.amdgcn.workgroup.id.x()
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
   %t = lshr i32 %r, 4
-  %limit = add i32 %past, %t
+  %last = add i32 %past, %t
+  %indexed = icmp ne ptr addrspace(1) %list, null
+  %visible = add i32 %last, 1
+  %complete = lshr i32 %visible, 2
+  %tail = and i32 %visible, 3
+  %large = icmp ugt i32 %complete, 512
+  %compact = and i1 %indexed, %large
+  %end = add i32 %tail, 2047
+  %limit = select i1 %compact, i32 %end, i32 %last
+  %rowbase = mul i32 %t, 513
+  %blocks = getelementptr i32, ptr addrspace(1) %list, i32 %rowbase
   %head = and i32 %r, 15
   %kv = lshr i32 %head, 3
   %base = shl i32 %kv, 5
@@ -40,11 +55,22 @@ entry:
   %gate = load <8 x float>, ptr addrspace(1) %gp, align 16
   br label %step
 step:
-  %j = phi i32 [0,%entry],[%next,%step]
-  %peak = phi float [0xFFF0000000000000,%entry],[%high,%step]
-  %z = phi float [0.0,%entry],[%den,%step]
-  %acc = phi <8 x float> [zeroinitializer,%entry],[%sum,%step]
-  %offset = shl i32 %j, 6
+  %j = phi i32 [0,%entry],[%next,%attend]
+  %peak = phi float [0xFFF0000000000000,%entry],[%high,%attend]
+  %z = phi float [0.0,%entry],[%den,%attend]
+  %acc = phi <8 x float> [zeroinitializer,%entry],[%sum,%attend]
+  br i1 %compact, label %lookup, label %attend
+lookup:
+  %block = lshr i32 %j, 2
+  %item = getelementptr i32, ptr addrspace(1) %blocks, i32 %block
+  %which = load i32, ptr addrspace(1) %item
+  %first = shl i32 %which, 2
+  %within = and i32 %j, 3
+  %selected = add i32 %first, %within
+  br label %attend
+attend:
+  %position = phi i32 [%selected,%lookup],[%j,%step]
+  %offset = shl i32 %position, 6
   %ki = add i32 %offset, %idx
   %kp = getelementptr <8 x float>, ptr addrspace(1) %keys, i32 %ki
   %vp = getelementptr <8 x float>, ptr addrspace(1) %values, i32 %ki

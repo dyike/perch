@@ -2,14 +2,15 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/prefill-prompts
-export PERCH_COMPARE_WIDE=0 PERCH_COMPARE_MOE=0 PERCH_COMPARE_GATE=0
+export PERCH_COMPARE_WIDE=0 PERCH_COMPARE_MOE=0 PERCH_COMPARE_GATE=0 PERCH_COMPARE_VERIFY=0
 case ${1:-} in
+    --verify) export PERCH_COMPARE_TILES=0 PERCH_COMPARE_VERIFY=1 ;;
     --gate) export PERCH_COMPARE_TILES=0 PERCH_COMPARE_GATE=1 ;;
     --moe) export PERCH_COMPARE_TILES=0 PERCH_COMPARE_MOE=1 ;;
     --wide) export PERCH_COMPARE_TILES=0 PERCH_COMPARE_WIDE=1 ;;
     --compare) export PERCH_COMPARE_TILES=1 ;;
     "") export PERCH_COMPARE_TILES=0 ;;
-    *) echo "usage: $0 [--compare|--wide|--moe|--gate]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--compare|--wide|--moe|--gate|--verify]" >&2; exit 2 ;;
 esac
 export PERCH_BRIDGE="$bridge"
 export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"}
@@ -18,14 +19,26 @@ out=$(mktemp -d build/mixed-XXXXXX)
 echo "Results: $out"
 PERCH_TEST_MTP=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^(TestIntegerProjection|TestW8A8|TestW8A8Residual|TestPairKernel)$'
 PERCH_TEST_MTP=1 ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestMixedGeneration$' | tee "$out/run.log"
-if [[ $PERCH_COMPARE_WIDE == 1 || $PERCH_COMPARE_MOE == 1 || $PERCH_COMPARE_GATE == 1 ]]; then
+if [[ $PERCH_COMPARE_WIDE == 1 || $PERCH_COMPARE_MOE == 1 || $PERCH_COMPARE_GATE == 1 || $PERCH_COMPARE_VERIFY == 1 ]]; then
     name=wide
     if [[ $PERCH_COMPARE_MOE == 1 ]]; then name=moe; fi
     if [[ $PERCH_COMPARE_GATE == 1 ]]; then name=gate; fi
+    if [[ $PERCH_COMPARE_VERIFY == 1 ]]; then name=verify; fi
     {
         echo "$name,input,run,same_tokens,prefill_ms,first_ms,decode_tps,verified,accepted,restores"
         sed -n 's/^WIDE,//p' "$out/run.log"
     } > "$out/$name.csv"
+    if [[ $name == verify ]]; then
+        echo "input  baseline_tps  optimized_tps  gain"
+        for n in 64 128 256; do
+            medians=()
+            for path in 0 1; do
+                medians+=("$(awk -F, -v p="$path" -v n="$n" '$1==p && $2==n {print $7}' "$out/verify.csv" | sort -n | sed -n '4p')")
+            done
+            awk -v n="$n" -v a="${medians[0]}" -v b="${medians[1]}" 'BEGIN {printf "%5d  %12.3f  %13.3f  %+.2f%%\n", n,a,b,100*(b/a-1)}'
+        done
+        exit 0
+    fi
     {
         if [[ $name != wide ]]; then
             echo "$name,input,run,prefill_ms,first_ms,token,mapped_syncs,device_layers"

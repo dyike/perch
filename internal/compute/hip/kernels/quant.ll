@@ -929,3 +929,71 @@ define amdgpu_kernel void @route_14(ptr addrspace(1) %table, ptr addrspace(1) %x
   call void @routed(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 14, i32 %rows, i32 %shift, i32 %n)
   ret void
 }
+
+; Fix the loop bound and number of accumulators at compile time. The
+; Q6_K output matrix has eight 210-byte blocks per vocabulary entry.
+define internal void @short_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %kind, i32 %n) alwaysinline {
+  %r = call i32 @llvm.amdgcn.workgroup.id.x()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %offset = mul i32 %r, %stride
+  %base = getelementptr i8, ptr addrspace(1) %w, i32 %offset
+  %o2 = shl i32 %cols, 1
+  call void @dot4rows(ptr addrspace(1) %base, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %cols, i32 %kind, i32 %lane, i32 %n, i32 0, i32 1, i32 2, i32 3, i32 0, i32 %cols, i32 %o2, i32 0)
+  ret void
+}
+
+define amdgpu_kernel void @head1(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %kind, i32 %rows, i32 %xstride, i32 %indirect) #0 {
+  call void @short_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 2048, i32 1680, i32 248320, i32 14, i32 1)
+  ret void
+}
+
+define amdgpu_kernel void @head2(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @short_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 2048, i32 1680, i32 248320, i32 14, i32 2)
+  ret void
+}
+
+define amdgpu_kernel void @head3(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @short_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 2048, i32 1680, i32 248320, i32 14, i32 3)
+  ret void
+}
+
+define amdgpu_kernel void @short_q8_2048_1(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %kind, i32 %rows, i32 %xstride, i32 %indirect) #0 {
+  call void @short_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 2048, i32 2176, i32 %rows, i32 8, i32 1)
+  ret void
+}
+
+define amdgpu_kernel void @short_q8_2048_2(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @short_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 2048, i32 2176, i32 %rows, i32 8, i32 2)
+  ret void
+}
+
+define amdgpu_kernel void @short_q8_2048_3(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @short_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 2048, i32 2176, i32 %rows, i32 8, i32 3)
+  ret void
+}
+
+define amdgpu_kernel void @short_q8_4096_1(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %kind, i32 %rows, i32 %xstride, i32 %indirect) #0 {
+  call void @short_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 4096, i32 4352, i32 %rows, i32 8, i32 1)
+  ret void
+}
+
+define amdgpu_kernel void @short_q8_4096_2(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @short_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 4096, i32 4352, i32 %rows, i32 8, i32 2)
+  ret void
+}
+
+define amdgpu_kernel void @short_q8_4096_3(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @short_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 4096, i32 4352, i32 %rows, i32 8, i32 3)
+  ret void
+}
+
+
+define amdgpu_kernel void @short_q8_8192_2(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @short_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 8192, i32 8704, i32 %rows, i32 8, i32 2)
+  ret void
+}
+
+define amdgpu_kernel void @short_q8_8192_3(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @short_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 8192, i32 8704, i32 %rows, i32 8, i32 3)
+  ret void
+}

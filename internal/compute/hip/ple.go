@@ -19,7 +19,11 @@ func (p *Packed) PLE(w compute.PLEBatch, x, res, history []float32) (bool, error
 	if !p.WMMA || p.HostPLE || (n <= 8 && w.State == nil) || n < 1 {
 		return false, nil
 	}
-	if p.mod == 0 || n > maxTokens || len(x) != n*width || len(res) != n*wide || len(history) != 9*wide ||
+	histSize := 9 * wide
+	if len(p.active) > 1 {
+		histSize = n * 10 * wide
+	}
+	if p.mod == 0 || n > maxTokens || len(x) != n*width || len(res) != n*wide || len(history) != histSize ||
 		w.Key.Cols != width || w.Value.Cols != width || w.Key.Rows != wide || w.Value.Rows != width ||
 		len(w.KeyNorm) != wide || len(w.QueryNorm) != wide || len(w.ConvNorm) != wide || len(w.Conv) != 4*wide {
 		return false, errors.New("invalid PLE shape")
@@ -98,6 +102,20 @@ func (p *Packed) PLE(w compute.PLEBatch, x, res, history []float32) (bool, error
 		status := p.launch(fn, uint32(groups), 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
 		runtime.KeepAlive(args)
 		return p.check("PLE", status)
+	}
+	if len(p.active) > 1 {
+		// 每个槽的九行历史后留一行写入当前归一化值，卷积无法越界读到邻居。
+		for i := range n {
+			row := uintptr(i * wide * 4)
+			h := past + row*10
+			if err := launch(p.pleGate, 4, keys+row, values+uintptr(i*width*4), residual+row, weights, h+9*wide*4); err != nil {
+				return false, err
+			}
+			if err := launch(p.pleConv, wide/32, h, weights+3*4*wide, keys+row, residual+row); err != nil {
+				return false, err
+			}
+		}
+		return true, p.readOutput(past, history)
 	}
 	if err := launch(p.pleGate, n*4, keys, values, residual, weights, norm); err != nil {
 		return false, err

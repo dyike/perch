@@ -28,7 +28,7 @@ func serve(addr string, m generator, limit int) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "Perch API http://%s/v1 · Ctrl+C 退出\n", ln.Addr())
+	fmt.Fprintf(os.Stderr, "Perch API http://%s/v1 · Press Ctrl+C to quit\n", ln.Addr())
 	srv := http.Server{Handler: api(m, limit), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 3 * time.Minute}
 	return srv.Serve(ln)
 }
@@ -39,8 +39,12 @@ func api(m generator, limit int) http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(object{"object": "list", "data": []object{{"id": modelName, "object": "model", "owned_by": "perch", "created": 0}}})
 	})
-	// 分词表延迟初始化，GPU 计算也共享工作区。一次只允许一条请求进入模型。
-	slot := make(chan struct{}, 1)
+	// 合批模式允许一个批次计算、一个批次等待。单请求模式仍独占工作区。
+	capacity := 1
+	if b, ok := m.(*qwen4.Batcher); ok {
+		capacity = 2 * b.Capacity()
+	}
+	slot := make(chan struct{}, capacity)
 	mux.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		fail := func(status int, msg string) {
@@ -68,14 +72,14 @@ func api(m generator, limit int) http.Handler {
 			n = *req.MaxTokens
 		}
 		if n < 1 || n > qwen4.MaxContext {
-			fail(400, "token limit must be between 1 and 2048")
+			fail(400, fmt.Sprintf("token limit must be between 1 and %d", qwen4.MaxContext))
 			return
 		}
 		select {
 		case slot <- struct{}{}:
 			defer func() { <-slot }()
 		default:
-			fail(429, "GPU busy, retry after current generation")
+			fail(429, "GPU queue full, retry later")
 			return
 		}
 		ids, n, err := prepare(m, req.Messages, n)

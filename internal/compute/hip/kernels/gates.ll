@@ -61,6 +61,50 @@ done:
 
 ; Decode only. Each of eight lanes builds one expert pointer per projection.
 ; Keep the host softmax's accumulation order and its FP32 rounding points.
+
+; Top-8 IDs are unique per position. Match adjacent positions directly from
+; the immutable router output, without synchronizing across workgroups.
+define amdgpu_kernel void @paired_routes(ptr addrspace(1) %inject, ptr addrspace(1) %weights, ptr addrspace(1) %scale, ptr addrspace(1) %tables, i64 %gate, i64 %up, i64 %down, i64 %gs, i64 %us, i64 %ds, i32 %n) #0 {
+  call void @route_weights(ptr addrspace(1) %inject, ptr addrspace(1) %weights, ptr addrspace(1) %scale, ptr addrspace(1) %tables, i64 %gate, i64 %up, i64 %down, i64 %gs, i64 %us, i64 %ds, i32 %n, i1 false)
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %t = call i32 @llvm.amdgcn.workgroup.id.x()
+  %active = icmp ult i32 %lane, 8
+  br i1 %active, label %match, label %end
+match:
+  %other = xor i32 %t, 1
+  %valid = icmp ult i32 %other, %n
+  %safe = select i1 %valid, i32 %other, i32 %t
+  %skip = shl i32 %n, 2
+  %ids = getelementptr float, ptr addrspace(1) %inject, i32 %skip
+  %base = shl i32 %t, 4
+  %i = add i32 %base, %lane
+  %ip = getelementptr float, ptr addrspace(1) %ids, i32 %i
+  %id = load float, ptr addrspace(1) %ip
+  %offset = shl i32 %safe, 4
+  %op = getelementptr float, ptr addrspace(1) %ids, i32 %offset
+  %targets = load <8 x float>, ptr addrspace(1) %op, align 4
+  %one = insertelement <8 x float> poison, float %id, i32 0
+  %all = shufflevector <8 x float> %one, <8 x float> poison, <8 x i32> zeroinitializer
+  %equal = fcmp oeq <8 x float> %all, %targets
+  %bits = bitcast <8 x i1> %equal to i8
+  %mask = zext i8 %bits to i32
+  %j = call i32 @llvm.cttz.i32(i32 %mask, i1 false)
+  %found = icmp ne i32 %mask, 0
+  %use = and i1 %valid, %found
+  %first = shl i32 %other, 3
+  %peer = add i32 %first, %j
+  %result = select i1 %use, i32 %peer, i32 -1
+  %start = shl i32 %t, 3
+  %slot = add i32 %start, %lane
+  ; Reserve 3 x 64 addresses before the partner indices.
+  %pairs = getelementptr i64, ptr addrspace(1) %tables, i32 192
+  %dst = getelementptr i32, ptr addrspace(1) %pairs, i32 %slot
+  store i32 %result, ptr addrspace(1) %dst
+  br label %end
+end:
+  ret void
+}
+
 define amdgpu_kernel void @decode_routes(ptr addrspace(1) %inject, ptr addrspace(1) %weights, ptr addrspace(1) %scale, ptr addrspace(1) %tables, i64 %gate, i64 %up, i64 %down, i64 %gs, i64 %us, i64 %ds, i32 %n) #0 {
   call void @route_weights(ptr addrspace(1) %inject, ptr addrspace(1) %weights, ptr addrspace(1) %scale, ptr addrspace(1) %tables, i64 %gate, i64 %up, i64 %down, i64 %gs, i64 %us, i64 %ds, i32 %n, i1 false)
   ret void

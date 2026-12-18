@@ -13,8 +13,8 @@ const (
 	width             = 2048
 	streams           = 4
 	wide              = streams * width
-	layers            = 40   // 第 41 块用于 MTP 辅助预测，不属于主干。
-	MaxContext        = 2048 // 此长度内稀疏注意力仍可见全部历史。
+	layers            = 40 // 第 41 块用于 MTP 辅助预测，不属于主干。
+	MaxContext        = compute.QwenContext
 )
 
 type vector = []float32
@@ -23,6 +23,7 @@ type state struct {
 	conv, k, v vector
 }
 type session struct {
+	peers      []*session // 合批时每行对应独立会话。
 	recording  bool
 	confidence float32 // 草稿层选中词在候选词表内的概率。
 	verified   int     // 主干在最后一个有效位置选出的下一个 token。
@@ -178,7 +179,10 @@ func (s *session) ple(ids []int, res vector, state *compute.ResidualBatch) {
 	if !s.recording {
 		emb := s.tensors["per_layer_token_embd.weight"]
 		dst := x
-		for _, id := range ids {
+		for j, id := range ids {
+			if s.peers != nil {
+				s.prev = s.peers[j].prev
+			}
 			hash := uint64(id) * s.mult[0]
 			for i, t := range s.prev {
 				hash ^= t * s.mult[i+1]
@@ -193,6 +197,9 @@ func (s *session) ple(ids []int, res vector, state *compute.ResidualBatch) {
 			if id == eos {
 				s.prev[1] = eos
 			}
+			if s.peers != nil {
+				s.peers[j].prev = s.prev
+			}
 		}
 	}
 	if (len(ids) > 8 || state != nil) && s.err == nil {
@@ -205,7 +212,18 @@ func (s *session) ple(ids []int, res vector, state *compute.ResidualBatch) {
 			KeyNorm: s.values(prefix + "norm_key"), QueryNorm: s.values(prefix + "norm_query"),
 			ConvNorm: s.values(prefix + "norm_conv"), Conv: s.values(prefix + "conv1d"),
 		}
+		if s.peers != nil {
+			s.pleHistory = make(vector, 10*wide*len(ids))
+			for i, peer := range s.peers {
+				copy(s.pleHistory[i*10*wide:], peer.pleHistory)
+			}
+		}
 		used, err := s.gpu.PLE(w, x, res, s.pleHistory)
+		if s.peers != nil && used && err == nil {
+			for i, peer := range s.peers {
+				copy(peer.pleHistory, s.pleHistory[(i*10+1)*wide:])
+			}
+		}
 		if err != nil || used {
 			s.err = err
 			return
@@ -356,6 +374,13 @@ func softmax(x vector) {
 }
 
 // 第四层使用带输出门的分组注意力。Q 和 gate 在每个头内相邻排列。
+func (s *session) attentionIndex(prefix string) compute.AttentionIndex {
+	if !s.indexed {
+		return compute.AttentionIndex{}
+	}
+	return compute.AttentionIndex{Rope: angles[:], Query: s.matrix(prefix + "indexer.q_proj"), Key: s.matrix(prefix + "indexer.k_proj"), QNorm: s.matrix(prefix + "indexer.q_norm"), KNorm: s.matrix(prefix + "indexer.k_norm")}
+}
+
 func (s *session) attention(p string, b *state, x vector, next *compute.ResidualBatch) vector {
 	n := len(x) / width
 	if next != nil {
@@ -369,7 +394,14 @@ func (s *session) attention(p string, b *state, x vector, next *compute.Residual
 			Query: s.matrix(p + "attn_q"), Key: s.matrix(p + "attn_k"), Value: s.matrix(p + "attn_v"), Output: s.matrix(p + "attn_output"),
 			QNorm: qw, KNorm: kw, Angles: angles[s.pos*64 : (s.pos+n)*64],
 		}
+		if s.peers != nil {
+			batch.Angles = make(vector, 64*n)
+			for i, peer := range s.peers {
+				copy(batch.Angles[i*64:], angles[peer.pos*64:])
+			}
+		}
 		if b.slot != 0 && next != nil {
+			batch.Index = s.attentionIndex(p)
 			batch.Slot = b.slot
 			batch.Past = s.pos
 		} else {
@@ -570,7 +602,7 @@ func (s *session) trunk(ids ...int) vector {
 		if final && (state.DeviceRoute || state.DeviceFinal) {
 			return
 		}
-		if final && s.MTP {
+		if final && (s.MTP || s.peers != nil) {
 			combine(res, y, inject)
 			return
 		}
@@ -613,6 +645,9 @@ func (s *session) trunk(ids ...int) vector {
 			}
 		}
 		x, inject, ab := s.mixRoute(p+"hc_attn", res, params, state, attn != nil)
+		if s.err == nil && s.MTP && s.flash != nil && i >= 20 && i%4 == 0 {
+			s.err = s.flash.gpu.CaptureFlash((i-20)/4, len(ids))
+		}
 		if s.err != nil {
 			return nil
 		}
@@ -625,7 +660,7 @@ func (s *session) trunk(ids ...int) vector {
 		update(y, inject, false)
 		if state != nil && i == layers-1 {
 			state.Last = res[len(res)-wide:]
-			if s.MTP {
+			if s.MTP || s.peers != nil {
 				state.Last = res
 			}
 		}
@@ -655,8 +690,14 @@ func (s *session) trunk(ids ...int) vector {
 			return nil
 		}
 	}
-	if s.MTP {
+	if s.MTP || s.peers != nil {
 		s.rows = res
+	}
+	if s.MTP && s.flash != nil {
+		if err := s.flash.gpu.CommitFlash(s.pos, len(ids)); err != nil {
+			s.err = err
+			return nil
+		}
 	}
 	s.pos += len(ids)
 	return res[len(res)-wide:]

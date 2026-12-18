@@ -64,9 +64,53 @@ done:
   ret float %result
 }
 
+; A matched slot with a smaller index owns both outputs.
+define internal i32 @partner(ptr addrspace(1) %table, i32 %slot) alwaysinline {
+  %pairs = getelementptr i64, ptr addrspace(1) %table, i32 192
+  %p = getelementptr i32, ptr addrspace(1) %pairs, i32 %slot
+  %v = load i32, ptr addrspace(1) %p
+  ret i32 %v
+}
+
+define internal <2 x float> @two_swiglu(ptr addrspace(1) %gate, ptr addrspace(1) %up, ptr addrspace(1) %x, i32 %kind, i32 %lane) alwaysinline {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [0,%entry],[%next,%loop]
+  %a = phi float [0.0,%entry],[%a1,%loop]
+  %b = phi float [0.0,%entry],[%b1,%loop]
+  %c = phi float [0.0,%entry],[%c1,%loop]
+  %d = phi float [0.0,%entry],[%d1,%loop]
+  %start = shl i32 %i, 5
+  %col = add i32 %start, %lane
+  %g = call float @unpack(ptr addrspace(1) %gate, i32 %lane, i32 %kind, i32 %i)
+  %u = call float @unpack(ptr addrspace(1) %up, i32 %lane, i32 %kind, i32 %i)
+  %a1 = call float @mac(ptr addrspace(1) %x, i32 0, i32 %col, float %g, float %a)
+  %b1 = call float @mac(ptr addrspace(1) %x, i32 0, i32 %col, float %u, float %b)
+  %c1 = call float @mac(ptr addrspace(1) %x, i32 2048, i32 %col, float %g, float %c)
+  %d1 = call float @mac(ptr addrspace(1) %x, i32 2048, i32 %col, float %u, float %d)
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, 64
+  br i1 %more, label %loop, label %done, !llvm.loop !0
+done:
+  %a2 = call float @mv_reduce(float %a1, i32 %lane)
+  %b2 = call float @mv_reduce(float %b1, i32 %lane)
+  %c2 = call float @mv_reduce(float %c1, i32 %lane)
+  %d2 = call float @mv_reduce(float %d1, i32 %lane)
+  %sig0 = call float @sigmoid(float %a2)
+  %act0 = fmul float %a2, %sig0
+  %res0 = fmul float %act0, %b2
+  %v0 = insertelement <2 x float> poison, float %res0, i32 0
+  %sig1 = call float @sigmoid(float %c2)
+  %act1 = fmul float %c2, %sig1
+  %res1 = fmul float %act1, %d2
+  %v1 = insertelement <2 x float> %v0, float %res1, i32 1
+  ret <2 x float> %v1
+}
+
 ; The last wave of each position computes the shared expert's scalar gate. Store it just
 ; before the 9 x 512 activations, next to the final shared output.
-define internal void @mv_gate_up(ptr addrspace(1) %table, ptr addrspace(1) %inputs, ptr addrspace(1) %out, ptr addrspace(1) %sg, ptr addrspace(1) %su, ptr addrspace(1) %scalar, i32 %kind, i32 %stride, i32 %n) alwaysinline {
+define internal void @mv_gate_up(ptr addrspace(1) %table, ptr addrspace(1) %inputs, ptr addrspace(1) %out, ptr addrspace(1) %sg, ptr addrspace(1) %su, ptr addrspace(1) %scalar, i32 %kind, i32 %stride, i32 %n, i1 %reuse) alwaysinline {
 entry:
   ; First 8*N routed activations, then N shared activations.
   %raw = call i32 @llvm.amdgcn.workgroup.id.x()
@@ -96,6 +140,29 @@ routed:
   %off = mul i32 %row, %stride
   %gp = getelementptr i8, ptr addrspace(1) %g, i32 %off
   %up = getelementptr i8, ptr addrspace(1) %u, i32 %off
+  br i1 %reuse, label %check, label %single
+check:
+  %peer = call i32 @partner(ptr addrspace(1) %table, i32 %expert)
+  %alone = icmp eq i32 %peer, -1
+  br i1 %alone, label %single, label %matched
+matched:
+  %owner = icmp ult i32 %expert, %peer
+  br i1 %owner, label %dual, label %end
+dual:
+  %both = call <2 x float> @two_swiglu(ptr addrspace(1) %gp, ptr addrspace(1) %up, ptr addrspace(1) %x, i32 %kind, i32 %lane)
+  %leader = icmp eq i32 %lane, 0
+  br i1 %leader, label %put, label %end
+put:
+  %pbase = shl i32 %peer, 9
+  %pr = add i32 %pbase, %row
+  %p0 = getelementptr float, ptr addrspace(1) %out, i32 %r
+  %p1 = getelementptr float, ptr addrspace(1) %out, i32 %pr
+  %v0 = extractelement <2 x float> %both, i32 0
+  %v1 = extractelement <2 x float> %both, i32 1
+  store float %v0, ptr addrspace(1) %p0
+  store float %v1, ptr addrspace(1) %p1
+  br label %end
+single:
   %v = call float @mv_pair(ptr addrspace(1) %gp, ptr addrspace(1) %up, ptr addrspace(1) %x, i32 %kind, i32 %lane)
   br label %join
 other:
@@ -109,11 +176,35 @@ shared:
   %so = mul i32 %j, 2176
   %sgp = getelementptr i8, ptr addrspace(1) %sg, i32 %so
   %sup = getelementptr i8, ptr addrspace(1) %su, i32 %so
+  br i1 %reuse, label %shared_check, label %shared_single
+shared_check:
+  %shared_other = xor i32 %st, 1
+  %shared_alone = icmp uge i32 %shared_other, %n
+  br i1 %shared_alone, label %shared_single, label %shared_matched
+shared_matched:
+  %shared_owner = icmp ult i32 %st, %shared_other
+  br i1 %shared_owner, label %shared_dual, label %end
+shared_dual:
+  %shared_peer = add i32 %slots, %shared_other
+  %shared_both = call <2 x float> @two_swiglu(ptr addrspace(1) %sgp, ptr addrspace(1) %sup, ptr addrspace(1) %x, i32 8, i32 %lane)
+  %shared_leader = icmp eq i32 %lane, 0
+  br i1 %shared_leader, label %shared_put, label %end
+shared_put:
+  %shared_pbase = shl i32 %shared_peer, 9
+  %shared_pr = add i32 %shared_pbase, %j
+  %shared_p0 = getelementptr float, ptr addrspace(1) %out, i32 %r
+  %shared_p1 = getelementptr float, ptr addrspace(1) %out, i32 %shared_pr
+  %shared_v0 = extractelement <2 x float> %shared_both, i32 0
+  %shared_v1 = extractelement <2 x float> %shared_both, i32 1
+  store float %shared_v0, ptr addrspace(1) %shared_p0
+  store float %shared_v1, ptr addrspace(1) %shared_p1
+  br label %end
+shared_single:
   %sv = call float @mv_pair(ptr addrspace(1) %sgp, ptr addrspace(1) %sup, ptr addrspace(1) %x, i32 8, i32 %lane)
   br label %join
 join:
-  %val = phi float [%v,%routed],[%s,%control],[%sv,%shared]
-  %index = phi i32 [%r,%routed],[%scalarindex,%control],[%r,%shared]
+  %val = phi float [%v,%single],[%s,%control],[%sv,%shared_single]
+  %index = phi i32 [%r,%single],[%scalarindex,%control],[%r,%shared_single]
   %first = icmp eq i32 %lane, 0
   br i1 %first, label %write, label %end
 write:
@@ -124,7 +215,7 @@ end:
   ret void
 }
 
-define internal void @mv_down(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %shared, i32 %kind, i32 %stride, i32 %n) alwaysinline {
+define internal void @mv_down(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %shared, i32 %kind, i32 %stride, i32 %n, i1 %reuse) alwaysinline {
 entry:
   %raw = call i32 @llvm.amdgcn.workgroup.id.x()
   %r = call i32 @expert_row(i32 %raw, i32 %n, i32 11)
@@ -143,15 +234,43 @@ routed:
   %w = load ptr addrspace(1), ptr addrspace(1) %slot
   %off = mul i32 %row, %stride
   %wp = getelementptr i8, ptr addrspace(1) %w, i32 %off
+  br i1 %reuse, label %check, label %single
+check:
+  %peer = call i32 @partner(ptr addrspace(1) %table, i32 %expert)
+  %alone = icmp eq i32 %peer, -1
+  br i1 %alone, label %single, label %matched
+matched:
+  %owner = icmp ult i32 %expert, %peer
+  br i1 %owner, label %dual, label %end
+dual:
+  %poff = shl i32 %peer, 9
+  call void @dot4rows(ptr addrspace(1) %wp, ptr addrspace(1) %x, ptr addrspace(1) %out, i32 %row, i32 2048, i32 512, i32 %kind, i32 %lane, i32 %slots, i32 %expert, i32 %peer, i32 64, i32 64, i32 %base, i32 %poff, i32 0, i32 0)
+  br label %end
+single:
   %v = call float @mv_dot(ptr addrspace(1) %wp, ptr addrspace(1) %input, i32 %kind, i32 16, i32 %lane)
   br label %join
 common:
   %so = mul i32 %row, 544
   %sp = getelementptr i8, ptr addrspace(1) %shared, i32 %so
+  br i1 %reuse, label %shared_check, label %shared_single
+shared_check:
+  %shared_pos = sub i32 %expert, %slots
+  %shared_other = xor i32 %shared_pos, 1
+  %shared_alone = icmp uge i32 %shared_other, %n
+  br i1 %shared_alone, label %shared_single, label %shared_matched
+shared_matched:
+  %shared_owner = icmp ult i32 %shared_pos, %shared_other
+  br i1 %shared_owner, label %shared_dual, label %end
+shared_dual:
+  %shared_peer = add i32 %slots, %shared_other
+  %shared_poff = shl i32 %shared_peer, 9
+  call void @dot4rows(ptr addrspace(1) %sp, ptr addrspace(1) %x, ptr addrspace(1) %out, i32 %row, i32 2048, i32 512, i32 8, i32 %lane, i32 72, i32 %expert, i32 %shared_peer, i32 72, i32 72, i32 %base, i32 %shared_poff, i32 0, i32 0)
+  br label %end
+shared_single:
   %sv = call float @mv_dot(ptr addrspace(1) %sp, ptr addrspace(1) %input, i32 8, i32 16, i32 %lane)
   br label %join
 join:
-  %val = phi float [%v,%routed],[%sv,%common]
+  %val = phi float [%v,%single],[%sv,%shared_single]
   %first = icmp eq i32 %lane, 0
   br i1 %first, label %write, label %end
 write:
@@ -164,25 +283,49 @@ end:
 
 define amdgpu_kernel void @mv_gate_up_12(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %sg, ptr addrspace(1) %su, ptr addrspace(1) %scalar, i64 %positions) #0 {
   %n = trunc i64 %positions to i32
-  call void @mv_gate_up(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %sg, ptr addrspace(1) %su, ptr addrspace(1) %scalar, i32 12, i32 1152, i32 %n)
+  call void @mv_gate_up(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %sg, ptr addrspace(1) %su, ptr addrspace(1) %scalar, i32 12, i32 1152, i32 %n, i1 false)
   ret void
 }
 
 define amdgpu_kernel void @mv_gate_up_13(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %sg, ptr addrspace(1) %su, ptr addrspace(1) %scalar, i64 %positions) #0 {
   %n = trunc i64 %positions to i32
-  call void @mv_gate_up(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %sg, ptr addrspace(1) %su, ptr addrspace(1) %scalar, i32 13, i32 1408, i32 %n)
+  call void @mv_gate_up(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %sg, ptr addrspace(1) %su, ptr addrspace(1) %scalar, i32 13, i32 1408, i32 %n, i1 false)
   ret void
 }
 
 define amdgpu_kernel void @mv_down_13(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %shared, i64 %positions) #0 {
   %n = trunc i64 %positions to i32
-  call void @mv_down(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %shared, i32 13, i32 352, i32 %n)
+  call void @mv_down(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %shared, i32 13, i32 352, i32 %n, i1 false)
   ret void
 }
 
 define amdgpu_kernel void @mv_down_14(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %shared, i64 %positions) #0 {
   %n = trunc i64 %positions to i32
-  call void @mv_down(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %shared, i32 14, i32 420, i32 %n)
+  call void @mv_down(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %shared, i32 14, i32 420, i32 %n, i1 false)
+  ret void
+}
+
+define amdgpu_kernel void @reuse_gate_up_12(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %sg, ptr addrspace(1) %su, ptr addrspace(1) %scalar, i64 %positions) #0 {
+  %n = trunc i64 %positions to i32
+  call void @mv_gate_up(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %sg, ptr addrspace(1) %su, ptr addrspace(1) %scalar, i32 12, i32 1152, i32 %n, i1 true)
+  ret void
+}
+
+define amdgpu_kernel void @reuse_gate_up_13(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %sg, ptr addrspace(1) %su, ptr addrspace(1) %scalar, i64 %positions) #0 {
+  %n = trunc i64 %positions to i32
+  call void @mv_gate_up(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %sg, ptr addrspace(1) %su, ptr addrspace(1) %scalar, i32 13, i32 1408, i32 %n, i1 true)
+  ret void
+}
+
+define amdgpu_kernel void @reuse_down_13(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %shared, i64 %positions) #0 {
+  %n = trunc i64 %positions to i32
+  call void @mv_down(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %shared, i32 13, i32 352, i32 %n, i1 true)
+  ret void
+}
+
+define amdgpu_kernel void @reuse_down_14(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %shared, i64 %positions) #0 {
+  %n = trunc i64 %positions to i32
+  call void @mv_down(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %shared, i32 14, i32 420, i32 %n, i1 true)
   ret void
 }
 

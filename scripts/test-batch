@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"}
+./scripts/build-quant
+out=$(mktemp -d build/batch-XXXXXX)
+echo "Results: $out"
+PERCH_TEST_MTP=1 ./scripts/hip-go test -timeout 20m -v -count=1 ./internal/model/qwen4 -run '^TestBatchGPU$' | tee "$out/run.log"
+{
+    echo 'run,batch,decoded_tokens,decode_ms,total_decode_tps'
+    sed -n 's/^BATCH,//p' "$out/run.log"
+} > "$out/compare.csv"

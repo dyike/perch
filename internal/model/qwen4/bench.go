@@ -10,6 +10,7 @@ import (
 )
 
 type Result struct {
+	DFlash                             bool
 	Cached                             int
 	Stopped                            bool
 	IDs                                []int
@@ -49,8 +50,11 @@ func (m *Model) Generate(prompt []int, count int, emit func(string) error) (Resu
 			return Result{}, fmt.Errorf("MTP requires device decode with fused layers")
 		}
 	}
+	if err := m.configureIndex(len(prompt) + count - 1); err != nil {
+		return Result{}, err
+	}
 	start := time.Now()
-	var result Result
+	result := Result{DFlash: m.flash != nil && m.MTP}
 	streak := 0
 	var policy gufoPolicy
 	s := m.cached
@@ -178,10 +182,26 @@ func bestToken(logits vector) (int, error) {
 	return id, nil
 }
 
+func (m *Model) configureIndex(length int) error {
+	supported := m.DeviceDecode && m.decoder == nil && !m.SplitMix && !m.SplitMoE && !m.HostMix && m.gpu.DevicePrefill()
+	if length > compute.QwenDenseContext && !supported {
+		return fmt.Errorf("contexts above %d require fused GPU decode without the full-step graph", compute.QwenDenseContext)
+	}
+	indexed := supported && (m.ReusePrefix || length > compute.QwenDenseContext)
+	if indexed != m.indexed {
+		m.ClearPrefix()
+	}
+	m.indexed = indexed
+	return nil
+}
+
 // Scores 固定输入 ID，逐步重放历史。只在最后一个位置读回完整词表，供数值诊断。
 func (m *Model) Scores(prefix []int) ([]float32, error) {
 	if m.gpu == nil || len(prefix) == 0 || len(prefix) > MaxContext {
 		return nil, fmt.Errorf("invalid prefix or missing GPU")
+	}
+	if err := m.configureIndex(len(prefix)); err != nil {
+		return nil, err
 	}
 	s := m.newSession()
 	var x vector

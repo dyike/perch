@@ -3,10 +3,10 @@ package main
 import (
 	"context"
 	"errors"
-	"io"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dyike/perch/internal/model/qwen4"
 )
@@ -27,15 +27,20 @@ func (m *fakeChat) Generate(ids []int, n int, emit func(string) error) (qwen4.Re
 			return qwen4.Result{}, err
 		}
 	}
-	return qwen4.Result{IDs: []int{1, 2, 3}}, nil
+	return qwen4.Result{IDs: []int{1, 2, 3}, First: 7 * time.Millisecond, Decode: 20 * time.Millisecond, Draft: 2, Skipped: 1, Accepted: 1}, nil
 }
 
 func TestInteractiveHistory(t *testing.T) {
 	m := &fakeChat{length: 5}
 	in := strings.NewReader("一\n二\n/clear\n三\n/exit\n四\n")
-	var out strings.Builder
-	if err := interact(in, &out, io.Discard, m, "", 3); err != nil {
+	var out, log strings.Builder
+	if err := interact(in, &out, &log, m, "", 3); err != nil {
 		t.Fatal(err)
+	}
+	for _, label := range []string{"Input Tokens 5 · Output Tokens 3 · TTFT 7.0 ms", "Cached Tokens 0 · Prefill Tokens 5", "MTP Drafted 2 · Skipped 1 · Verified 1 · Accepted 1", "Decode 100.0 tok/s", "Chat history cleared."} {
+		if !strings.Contains(log.String(), label) {
+			t.Fatalf("missing %q in %s", label, log.String())
+		}
 	}
 	if out.String() != strings.Repeat("北京\n", 3) || len(m.turns) != 3 || m.turns[0] != 1 || m.turns[1] != 3 || m.turns[2] != 1 {
 		t.Fatal(out.String(), m.turns)

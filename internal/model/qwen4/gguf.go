@@ -1,4 +1,4 @@
-// Package qwen4 implements a short-context benchmark for the pinned
+// Package qwen4 implements GPU inference for the pinned
 // Qwen4-35B-A3B UD-Q4_K_XL checkpoint. See docs/learn_17.md.
 package qwen4
 
@@ -49,7 +49,10 @@ type Accelerator interface {
 }
 
 type Model struct {
+	flash             *flashDraft
+	indexed           bool    // 需要跨 2048 的稀疏注意力或保留能继续增长的前缀。
 	draftThreshold    float32 // 仅供对照测试，零值沿用默认策略。
+	adaptiveMTP       bool    // 混合精度下按近期命中情况调整 Gufo 的单请求门槛。
 	legacyDraftPolicy bool    // 对照测试时仅按连续命中次数扩展候选。
 	decoder           stepDecoder
 	MTP               bool // 加载第 41 层并启用推测解码。
@@ -263,10 +266,10 @@ func (m *Model) DenseQ8() []compute.PackedMatrix {
 func (m *Model) Prepare(gpu Accelerator) error {
 	for name, t := range m.tensors {
 		draft := strings.HasPrefix(name, "blk.40.")
-		if t.experts != 1 || t.kind == iq4 || (draft && !m.MTP) || strings.Contains(name, "indexer.") {
+		if t.experts != 1 || t.kind == iq4 || (draft && !m.MTP) {
 			continue
 		}
-		if name == "output_hc_norm.weight" || (draft && t.kind == q5k) || t.kind == q8 || t.kind == q6k || t.kind == bf16 || t.kind == f32 && (strings.Contains(name, "ffn_gate_inp") || strings.HasSuffix(name, ".ssm_conv1d.weight") || strings.HasSuffix(name, ".ssm_norm.weight") || strings.HasSuffix(name, ".hc_attn_norm.weight") || strings.HasSuffix(name, ".hc_ffn_norm.weight") || strings.HasSuffix(name, ".ssm_a") || strings.HasSuffix(name, ".ssm_dt.bias")) {
+		if strings.Contains(name, "indexer.") || name == "output_hc_norm.weight" || (draft && t.kind == q5k) || t.kind == q8 || t.kind == q6k || t.kind == bf16 || t.kind == f32 && (strings.Contains(name, "ffn_gate_inp") || strings.HasSuffix(name, ".ssm_conv1d.weight") || strings.HasSuffix(name, ".ssm_norm.weight") || strings.HasSuffix(name, ".hc_attn_norm.weight") || strings.HasSuffix(name, ".hc_ffn_norm.weight") || strings.HasSuffix(name, ".ssm_a") || strings.HasSuffix(name, ".ssm_dt.bias")) {
 			if err := gpu.PreparePacked(t.data); err != nil {
 				return fmt.Errorf("%s: %w", name, err)
 			}

@@ -25,6 +25,7 @@ func runQwen4(command string, args []string) error {
 	dir := flags.String("dir", path, "directory containing both GGUF shards")
 	warmup := flags.Bool("warmup", true, "warm interactive and server inference before reporting readiness")
 	whole := flags.Bool("decode-graph", false, "replay the full ordinary decode step as a HIP graph")
+	flash := flags.String("dflash-model", "", "optional Qwen4 DFlash2 Q4_K_M GGUF for mixed GPU decode")
 	mtp := flags.Bool("mtp", true, "adaptive MTP on ordinary device decode")
 	profile := flags.String("profile", "mixed", "GPU inference profile: mixed or legacy")
 	policy := flags.String("mtp-policy", "default", "MTP policy: default (gufo on mixed, auto on legacy), auto or gufo")
@@ -32,8 +33,10 @@ func runQwen4(command string, args []string) error {
 	device := flags.Bool("device-decode", true, "keep decode residuals and KV on GPU")
 	reuse := flags.Bool("reuse", true, "reuse exact token prefixes")
 	limit := flags.Int("tokens", 256, "maximum generated tokens (server default)")
+	batch := 1
 	var addr, prompt string
 	if command == "serve" {
+		flags.IntVar(&batch, "batch-size", 1, "continuous greedy decode slots (2..8), 1 keeps single-request mode")
 		flags.StringVar(&addr, "addr", "127.0.0.1:8080", "HTTP listen address")
 	} else {
 		flags.StringVar(&prompt, "prompt", "", "answer once and exit")
@@ -45,7 +48,10 @@ func runQwen4(command string, args []string) error {
 		return fmt.Errorf("expected flags after model name and 1..%d tokens", qwen4.MaxContext)
 	}
 	// 旧的整步图和主机解码命令继续可用，显式要求冲突选项时才报错。
-	if *whole || !*device {
+	if batch < 1 || batch > 8 || batch > 1 && (*whole || !*device) {
+		return fmt.Errorf("-batch-size requires 1..8 and batched mode needs device decode without graphs")
+	}
+	if *whole || !*device || batch > 1 {
 		explicit := false
 		flags.Visit(func(f *flag.Flag) {
 			if f.Name == "mtp" {
@@ -55,6 +61,9 @@ func runQwen4(command string, args []string) error {
 		if !explicit {
 			*mtp = false
 		}
+	}
+	if batch > 1 && *mtp {
+		return fmt.Errorf("continuous batching cannot be combined with -mtp")
 	}
 	mixed, gufo, err := inferenceOptions(*profile, *policy, *device, *whole, *mtp, *depth)
 	if err != nil {
@@ -69,8 +78,11 @@ func runQwen4(command string, args []string) error {
 	if *mtp && !*device {
 		return fmt.Errorf("-mtp requires -device-decode")
 	}
+	if *flash != "" && (!mixed || !gufo) {
+		return fmt.Errorf("-dflash-model requires mixed device decode, automatic depth and default or gufo MTP policy")
+	}
 	start := time.Now()
-	fmt.Fprintln(os.Stderr, "正在加载", modelName, "· HIP")
+	fmt.Fprintln(os.Stderr, "Loading", modelName, "· HIP")
 	m, err := qwen4.Open(*dir)
 	if err != nil {
 		return err
@@ -78,12 +90,14 @@ func runQwen4(command string, args []string) error {
 	defer m.Close()
 	m.MTP, m.MTPDepth, m.GufoMTP = *mtp, *depth, gufo
 	if m.MTP {
-		if m.GufoMTP {
-			fmt.Fprintln(os.Stderr, "MTP Gufo · 每轮最多 7 个候选")
+		if *flash != "" {
+			fmt.Fprintln(os.Stderr, "DFlash2 · up to 7 draft tokens per step · Q6_K full vocabulary")
+		} else if m.GufoMTP {
+			fmt.Fprintln(os.Stderr, "MTP Gufo · up to 7 draft tokens per step")
 		} else if m.MTPDepth == 0 {
-			fmt.Fprintln(os.Stderr, "MTP 自动 · 每轮最多 3 个候选")
+			fmt.Fprintln(os.Stderr, "MTP Auto · up to 3 draft tokens per step")
 		} else {
-			fmt.Fprintf(os.Stderr, "MTP · 每轮最多 %d 个候选\n", m.MTPDepth)
+			fmt.Fprintf(os.Stderr, "MTP · up to %d draft tokens per step\n", m.MTPDepth)
 		}
 	}
 	m.DeviceDecode, m.ReusePrefix = *device, *reuse
@@ -101,12 +115,12 @@ func runQwen4(command string, args []string) error {
 		if err = m.PrepareMixed(); err != nil {
 			return err
 		}
-		fmt.Fprintln(os.Stderr, "混合精度预填充 · FP16 / INT8 · 分块复用输入与权重")
-		if m.MTP {
-			fmt.Fprintln(os.Stderr, "Q4_K 草稿 · 32768 词元前缀 + 汉字补查")
+		fmt.Fprintln(os.Stderr, "Mixed-Precision Prefill · FP16 / INT8 · Tiled Input and Weight Reuse")
+		if *flash == "" && m.MTP {
+			fmt.Fprintln(os.Stderr, "Q4_K Draft Head · 32768-token vocabulary prefix + Han character lookup")
 		}
 	} else {
-		fmt.Fprintln(os.Stderr, "传统精度配置 · legacy")
+		fmt.Fprintln(os.Stderr, "Legacy Precision Profile")
 	}
 	if _, err = p.PrepareTiles(m.DenseQ8()); err != nil {
 		return err
@@ -115,9 +129,14 @@ func runQwen4(command string, args []string) error {
 	if err = p.SetMapped(true); err != nil {
 		return err
 	}
+	if *flash != "" {
+		if err = m.EnableDFlash(*flash); err != nil {
+			return err
+		}
+	}
 	prepare := p.PrepareExperts
 	if *whole {
-		fmt.Fprintln(os.Stderr, "整步 HIP Graph · 额外加载约 11 GiB 的 IQ4 嵌入表")
+		fmt.Fprintln(os.Stderr, "Full-Step HIP Graph · IQ4 embeddings require about 11 GiB extra")
 		prepare = p.PrepareDecodeExperts
 	}
 	_, eager, err := prepare(m.RoutedMatrices(), qwen4.RoutedExpertCount)
@@ -133,7 +152,7 @@ func runQwen4(command string, args []string) error {
 		}
 	}
 	if *warmup && prompt == "" {
-		fmt.Fprintf(os.Stderr, "权重加载完成 · %.2fs · 正在预热推理\n", time.Since(start).Seconds())
+		fmt.Fprintf(os.Stderr, "Weights loaded · %.2fs · Warming up\n", time.Since(start).Seconds())
 		warmStart := time.Now()
 		ids, err := m.ChatIDs([]qwen4.Message{{Role: "user", Content: "请用两句话介绍杭州。"}})
 		if err != nil {
@@ -144,10 +163,19 @@ func runQwen4(command string, args []string) error {
 		if err != nil {
 			return fmt.Errorf("warm up inference: %w", err)
 		}
-		fmt.Fprintf(os.Stderr, "预热完成 · %.2fs\n", time.Since(warmStart).Seconds())
+		fmt.Fprintf(os.Stderr, "Warmup complete · %.2fs\n", time.Since(warmStart).Seconds())
 	}
-	fmt.Fprintf(os.Stderr, "模型已就绪 · %.2fs\n", time.Since(start).Seconds())
+	fmt.Fprintf(os.Stderr, "Model ready · %.2fs\n", time.Since(start).Seconds())
 	if command == "serve" {
+		if batch > 1 {
+			b, err := m.NewBatcher(batch)
+			if err != nil {
+				return err
+			}
+			defer b.Close()
+			fmt.Fprintf(os.Stderr, "Continuous Batching · %d slots · Greedy Decode\n", batch)
+			return serve(addr, b, *limit)
+		}
 		return serve(addr, m, *limit)
 	}
 	return interact(os.Stdin, os.Stdout, os.Stderr, m, prompt, *limit)

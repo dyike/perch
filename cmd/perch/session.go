@@ -24,7 +24,7 @@ func prepare(m generator, messages []qwen4.Message, limit int) ([]int, int, erro
 		return nil, 0, err
 	}
 	if len(ids) >= qwen4.MaxContext {
-		return nil, 0, fmt.Errorf("输入占 %d tokens，上下文上限 %d，请缩短输入或清空历史", len(ids), qwen4.MaxContext)
+		return nil, 0, fmt.Errorf("input uses %d tokens of a %d-token context window, shorten the prompt or clear history", len(ids), qwen4.MaxContext)
 	}
 	return ids, min(limit, qwen4.MaxContext-len(ids)), nil
 }
@@ -33,7 +33,7 @@ func prepare(m generator, messages []qwen4.Message, limit int) ([]int, int, erro
 func streamText(ctx context.Context, m generator, ids []int, n int, send func(string) error) (qwen4.Result, error) {
 	var pending string
 	var text strings.Builder
-	r, err := m.Generate(ids, n, func(piece string) error {
+	emit := func(piece string) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -50,7 +50,14 @@ func streamText(ctx context.Context, m generator, ids []int, n int, send func(st
 		pending = pending[end:]
 		text.WriteString(chunk)
 		return send(chunk)
-	})
+	}
+	var r qwen4.Result
+	var err error
+	if b, ok := m.(*qwen4.Batcher); ok {
+		r, err = b.GenerateContext(ctx, ids, n, emit)
+	} else {
+		r, err = m.Generate(ids, n, emit)
+	}
 	r.Text = text.String()
 	return r, err
 }
@@ -71,19 +78,23 @@ func interact(in io.Reader, out, log io.Writer, m generator, prompt string, limi
 		if r.Text != "" {
 			history = append(messages, qwen4.Message{Role: "assistant", Content: r.Text})
 		}
-		fmt.Fprintf(log, "输入 %d · 输出 %d · 首 token %.1f ms", len(ids), len(r.IDs), r.First.Seconds()*1000)
-		fmt.Fprintf(log, " · 复用 %d · 新处理 %d", r.Cached, len(ids)-r.Cached)
+		fmt.Fprintf(log, "Input Tokens %d · Output Tokens %d · TTFT %.1f ms", len(ids), len(r.IDs), r.First.Seconds()*1000)
+		fmt.Fprintf(log, " · Cached Tokens %d · Prefill Tokens %d", r.Cached, len(ids)-r.Cached)
 		if r.Draft > 0 {
-			fmt.Fprintf(log, " · MTP 预测 %d · 跳过 %d · 验证 %d · 接受 %d", r.Draft, r.Skipped, r.Draft-r.Skipped, r.Accepted)
+			draft := "MTP"
+			if r.DFlash {
+				draft = "DFlash2"
+			}
+			fmt.Fprintf(log, " · %s Drafted %d · Skipped %d · Verified %d · Accepted %d", draft, r.Draft, r.Skipped, r.Draft-r.Skipped, r.Accepted)
 			if r.Copied > 0 {
-				fmt.Fprintf(log, " · 片段候选 %d", r.Copied)
+				fmt.Fprintf(log, " · Copied %d", r.Copied)
 			}
 		}
 		if r.Decode > 0 {
-			fmt.Fprintf(log, " · 解码 %.1f tok/s", float64(len(r.IDs)-1)/r.Decode.Seconds())
+			fmt.Fprintf(log, " · Decode %.1f tok/s", float64(len(r.IDs)-1)/r.Decode.Seconds())
 		}
 		if !r.Stopped {
-			fmt.Fprint(log, " · 已达生成上限")
+			fmt.Fprint(log, " · Token limit reached")
 		}
 		fmt.Fprintln(log)
 		return nil
@@ -91,7 +102,7 @@ func interact(in io.Reader, out, log io.Writer, m generator, prompt string, limi
 	if prompt != "" {
 		return ask(prompt)
 	}
-	fmt.Fprintln(log, "输入问题开始聊天，/clear 清空历史，/exit 退出")
+	fmt.Fprintln(log, "Enter a prompt to chat. Use /clear to reset history or /exit to quit.")
 	scan := bufio.NewScanner(in)
 	for {
 		fmt.Fprint(log, ">>> ")
@@ -107,7 +118,7 @@ func interact(in io.Reader, out, log io.Writer, m generator, prompt string, limi
 			if cache, ok := m.(interface{ ClearPrefix() }); ok {
 				cache.ClearPrefix()
 			}
-			fmt.Fprintln(log, "历史已清空")
+			fmt.Fprintln(log, "Chat history cleared.")
 		case "/exit", "/quit":
 			return nil
 		default:

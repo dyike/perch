@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source scripts/prefill-prompts
+export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"}
+./scripts/build-quant
+out=$(mktemp -d build/mtp-policy-XXXXXX)
+echo "Results: $out"
+PERCH_POLICY_PROMPT="${prompts[3]}" PERCH_TEST_MTP=1 ./scripts/hip-go test -v -count=1 ./internal/model/qwen4 -run '^TestMTPPolicy$' | tee "$out/run.log"
+{
+    echo 'case,input,output,adaptive,run,accepted,verified,skipped,restores,verify_batches,copied,prefill_ms,decode_tps'
+    sed -n 's/^POLICY,//p' "$out/run.log"
+} > "$out/policy.csv"
+python3 - "$out/policy.csv" <<'PY'
+import csv
+import statistics
+import sys
+
+with open(sys.argv[1]) as f:
+    rows = list(csv.DictReader(f))
+print('case       accepted/verified   decode token/s')
+for name in dict.fromkeys(r['case'] for r in rows):
+    rates, speeds = [], []
+    for mode in ('0', '1'):
+        group = [r for r in rows if r['case'] == name and r['adaptive'] == mode]
+        rates.append(group[0]['accepted'] + '/' + group[0]['verified'])
+        speeds.append(statistics.median(float(r['decode_tps']) for r in group))
+    print(f'{name:10} {rates[0]:>5} -> {rates[1]:>5}      {speeds[0]:.2f} -> {speeds[1]:.2f}')
+PY

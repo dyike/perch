@@ -37,7 +37,7 @@ func (p *Packed) dense(m compute.PackedMatrix, x, y uintptr, n, pitch, rows int)
 }
 
 func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows int, reuseHalf *bool) error {
-	if n < 1 || n > maxTokens || m.Rows != rows || rows <= 0 || rows > workspace/n || m.Cols <= 0 || m.Cols > 8192 || m.Cols%32 != 0 || pitch < m.Cols || pitch > 8192 {
+	if n < 1 || n > maxTokens || m.Rows != rows || rows <= 0 || rows > workspace/n || m.Cols <= 0 || m.Cols > 10240 || m.Cols%32 != 0 || pitch < m.Cols || pitch > 10240 {
 		return errors.New("invalid dense projection")
 	}
 	if n == 1 {
@@ -93,6 +93,9 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 	}
 	gz := 1
 	gx, gy := rows, (n+3)/4
+	if pitch == m.Cols {
+		fn = p.shortProjection(fn, m.Kind, m.Cols, rows, n)
+	}
 	if m.Kind == 0 && rows == 256 && m.Cols == 2048 && n >= 32 {
 		// 每个 wave 同时算 4 个专家和 4 个位置，复用输入与权重。
 		fn, gx, gy = p.routerBlock, rows/4, (n+3)/4
@@ -396,15 +399,11 @@ func (p *Packed) PrefillAttention(proj compute.PackedMatrix, qg, k, v, out []flo
 	if err := p.writeInput(values, v); err != nil {
 		return false, err
 	}
-	return p.causalProject(proj, p.x, keys, values, heads, n, history, out)
+	return p.causalProject(proj, p.x, keys, values, heads, n, history, out, 0)
 }
 
-func (p *Packed) causalProject(proj compute.PackedMatrix, q, keys, values, heads uintptr, n, history int, out []float32) (bool, error) {
-	past := uint32(history - n)
-	args := [5]unsafe.Pointer{unsafe.Pointer(&q), unsafe.Pointer(&keys), unsafe.Pointer(&values), unsafe.Pointer(&heads), unsafe.Pointer(&past)}
-	status := p.launch(p.causalHeads, uint32(n*16), 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
-	runtime.KeepAlive(args)
-	if err := p.check("causal attention", status); err != nil {
+func (p *Packed) causalProject(proj compute.PackedMatrix, q, keys, values, heads uintptr, n, history int, out []float32, selection uintptr) (bool, error) {
+	if err := p.causalRows(q, keys, values, heads, n, history, selection); err != nil {
 		return false, err
 	}
 	if err := p.dense(proj, heads, p.y, n, 4096, 2048); err != nil {
@@ -427,28 +426,25 @@ func (p *Packed) Attention(b compute.AttentionBatch, x, out []float32) (bool, er
 		return false, nil
 	}
 	history := len(b.K) / 512
-	if b.Draft {
-		if b.Slot != 0 || b.Next != nil || len(b.K)+len(b.V) != 0 || b.Past < 0 || b.Past > 2048-n || p.step.recording {
-			return false, errors.New("invalid draft KV")
+	device := b.Draft || b.Slot != 0
+	maxHistory := compute.QwenDenseContext
+	if device {
+		if b.Index.Key.Rows != 0 {
+			maxHistory = compute.QwenContext
 		}
-		if p.draftKV == 0 {
-			if err := p.check("allocate draft KV", p.malloc(&p.draftKV, 2*kvBytes)); err != nil {
-				return false, err
+		if b.Past < 0 || b.Past > maxHistory-n || len(b.K)+len(b.V) != 0 {
+			return false, errors.New("invalid device KV range")
+		}
+		if b.Draft {
+			if b.Slot != 0 || b.Next != nil || p.step.recording {
+				return false, errors.New("invalid draft KV")
 			}
-		}
-		history = b.Past + n
-	} else if b.Slot != 0 {
-		if b.Slot < 1 || b.Slot > 10 || b.Next == nil || b.Past < 0 || b.Past > 2048-n || len(b.K)+len(b.V) != 0 {
+		} else if b.Slot < 1 || b.Slot > 10 || b.Next == nil {
 			return false, errors.New("invalid device KV slot")
-		}
-		if p.kv == 0 {
-			if err := p.check("allocate KV", p.malloc(&p.kv, 20*kvBytes)); err != nil {
-				return false, err
-			}
 		}
 		history = b.Past + n
 	}
-	if n > maxTokens || (!kvOnly && len(out) != n*2048) || (b.Next == nil && len(x) != n*2048) || (b.Next != nil && x != nil) || (!b.Draft && b.Slot == 0 && len(b.K) != history*512) || len(b.V) != len(b.K) || history < n || history > 2048 || len(b.QNorm) != 256 || len(b.KNorm) != 256 || len(b.Angles) != 64*n || b.Output.Cols != 4096 || b.Query.Cols != 2048 || b.Key.Cols != 2048 || b.Value.Cols != 2048 {
+	if n > maxTokens || (!kvOnly && len(out) != n*2048) || (b.Next == nil && len(x) != n*2048) || (b.Next != nil && x != nil) || (!b.Draft && b.Slot == 0 && len(b.K) != history*512) || len(b.V) != len(b.K) || history < n || history > maxHistory || len(b.QNorm) != 256 || len(b.KNorm) != 256 || len(b.Angles) != 64*n || b.Output.Cols != 4096 || b.Query.Cols != 2048 || b.Key.Cols != 2048 || b.Value.Cols != 2048 {
 		return false, errors.New("invalid attention batch")
 	}
 	// x 的后半段保存跨层残差。y 开头的查询在输出投影时即可覆盖。
@@ -464,13 +460,28 @@ func (p *Packed) Attention(b compute.AttentionBatch, x, out []float32) (bool, er
 	keys := p.y + uintptr(n*8192*4)
 	values := keys + uintptr(len(b.K)*4)
 	past := (history - n) * 512
-	if b.Draft {
-		keys, values = p.draftKV, p.draftKV+kvBytes
-	} else if b.Slot != 0 {
-		keys = p.kv + uintptr(b.Slot-1)*2*kvBytes
-		values = keys + kvBytes
-		if p.step.recording {
-			return true, p.decodeAttention(b, keys, values)
+	var bank *attentionBank
+	if len(p.active) > 1 {
+		if !device || b.Draft || len(p.active) != n {
+			return false, errors.New("invalid sequence attention")
+		}
+	} else if device {
+		if p.step.host != nil && !b.Draft {
+			keys = p.kv + uintptr(b.Slot-1)*2*kvBytes
+			values = keys + kvBytes
+			if p.step.recording {
+				return true, p.decodeAttention(b, keys, values)
+			}
+		} else {
+			bank = &p.banks[b.Slot]
+			if len(p.active) == 1 {
+				bank = &p.active[0].banks[b.Slot]
+			}
+			if err := p.growBank(bank, b.Past, history); err != nil {
+				return false, err
+			}
+			keys = bank.ptr
+			values = keys + uintptr(bank.rows*512*4)
 		}
 	}
 	kp, vp := keys+uintptr(past*4), values+uintptr(past*4)
@@ -484,6 +495,17 @@ func (p *Packed) Attention(b compute.AttentionBatch, x, out []float32) (bool, er
 			if err := p.writeInput(in.addr, in.data); err != nil {
 				return false, err
 			}
+		}
+	}
+	if len(p.active) > 1 {
+		return true, p.sequenceAttention(b, w, angles, heads)
+	}
+	var selection uintptr
+	if bank != nil && b.Index.Key.Rows != 0 {
+		var err error
+		selection, err = p.indexBlocks(bank, b, n, kvOnly, angles, p.x)
+		if err != nil {
+			return false, err
 		}
 	}
 	var packedHalf bool
@@ -514,7 +536,7 @@ func (p *Packed) Attention(b compute.AttentionBatch, x, out []float32) (bool, er
 	if kvOnly {
 		return true, p.finishMapped()
 	}
-	if _, err := p.causalProject(b.Output, p.y, keys, values, heads, n, history, out); err != nil {
+	if _, err := p.causalProject(b.Output, p.y, keys, values, heads, n, history, out, selection); err != nil {
 		return false, err
 	}
 	if b.Draft {
@@ -540,6 +562,46 @@ func (p *Packed) deferDelta() error {
 	}
 	if p.Graphs || p.Timing != nil || p.stream != 0 {
 		return p.finishMapped()
+	}
+	return nil
+}
+
+// 固定列数和同时累加的向量数，让编译器展开循环。输入行之间不能有填充。
+// 单行入口与多行入口的参数表不同，分别由 launchProjection 和 denseWith 调用。
+func (p *Packed) shortProjection(fallback uintptr, kind, cols, rows, n int) uintptr {
+	if p.DisableShortMM || n < 1 || n > 3 {
+		return fallback
+	}
+	if kind == 14 && cols == 2048 && rows == maxFloats {
+		return p.headQ6[n-1]
+	}
+	if kind == 8 {
+		switch cols {
+		case 2048:
+			return p.shortQ8[0][n-1]
+		case 4096:
+			return p.shortQ8[1][n-1]
+		case 8192:
+			// 8192 列单行投影在 8060S 上沿用原内核。
+			if n > 1 {
+				return p.shortQ8[2][n-1]
+			}
+		}
+	}
+	return fallback
+}
+
+func (p *Packed) causalRows(q, keys, values, heads uintptr, n, history int, selection uintptr) error {
+	past := uint32(history - n)
+	fn := p.causalHeads
+	if selection != 0 {
+		fn = p.sparseHeads
+	}
+	args := [6]unsafe.Pointer{unsafe.Pointer(&q), unsafe.Pointer(&keys), unsafe.Pointer(&values), unsafe.Pointer(&heads), unsafe.Pointer(&past), unsafe.Pointer(&selection)}
+	status := p.launch(fn, uint32(n*16), 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+	runtime.KeepAlive(args)
+	if err := p.check("causal attention", status); err != nil {
+		return err
 	}
 	return nil
 }

@@ -46,3 +46,53 @@ func TestGufoObservations(t *testing.T) {
 		t.Fatal(p)
 	}
 }
+
+func TestAdaptiveDraftThresholds(t *testing.T) {
+	var p gufoPolicy
+	check := func(adaptive bool, depth int, wantFloor, wantGate float32) {
+		t.Helper()
+		floor, gate := p.thresholds(adaptive, depth)
+		if floor != wantFloor || gate != wantGate {
+			t.Fatalf("depth %d got %g/%g want %g/%g", depth, floor, gate, wantFloor, wantGate)
+		}
+	}
+	check(true, 1, .1, .75)
+	p.track(0, 1)
+	check(true, 1, .1, .75)
+	for range 2 {
+		p.track(1, 1)
+		p.observe(1, 1, 64)
+	}
+	// 连续猜对一个词，还没有第二个词命中的证据。
+	check(true, 1, .1, .75)
+	p.track(2, 2)
+	p.observe(2, 2, 64)
+	check(true, 1, .1, .5)
+	check(true, 2, .1, .75)
+	check(false, 1, 0, .75)
+	p.track(0, 0)
+	check(true, 1, .1, .5)
+	p.track(0, 1)
+	check(true, 1, .3, .9)
+	check(false, 1, 0, .75)
+	check(true, 2, .1, .75)
+	if p.cooldown != 3 || p.wins != 0 {
+		t.Fatal(p)
+	}
+	p.cooldown = 0
+	p.observe(1, 2, 64)
+	for range 2 {
+		p.track(2, 2)
+		p.observe(2, 2, 64)
+	}
+	check(true, 1, .1, .75)
+}
+
+func TestLongDraftRejectionKeepsGate(t *testing.T) {
+	var p gufoPolicy
+	p.track(2, 2)
+	p.track(0, 3)
+	if floor, gate := p.thresholds(true, 1); floor != .1 || gate != .75 || p.wins != 0 {
+		t.Fatalf("long rejection changed gate %g/%g, wins=%d", floor, gate, p.wins)
+	}
+}
