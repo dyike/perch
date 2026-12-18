@@ -40,8 +40,8 @@ func TestAttentionProfile(t *testing.T) {
 	v := k + 4096*512*4
 	list := v + 4096*512*4
 	for _, past := range []int{0, 1920, 3072, 3584} {
-		for _, n := range []int{64, 128, 256, 512} {
-			if past == 3584 && n != 512 {
+		for _, n := range []int{64, 128, 256, 512, maxTokens} {
+			if past+n > 4096 || past == 3584 && n != 512 {
 				continue
 			}
 			sel := uintptr(0)

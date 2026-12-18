@@ -158,7 +158,7 @@ func routeTiles(ids []int, ptrs, table []uintptr, dot bool) (int, int) {
 		heads[e] = uint16(slot + 1)
 	}
 	// 通用描述符占两个字，整数点积使用四个字，最后一字用于对齐。
-	// 每个专家最多浪费 7 个槽，整数点积至多 (4096+7*256)/8=736 组。
+	// 每个专家最多浪费 7 个槽，整数点积至多 (8192+7*256)/8=1248 组。
 	stride := 2
 	if dot {
 		stride = 4
@@ -631,9 +631,9 @@ func (p *Packed) causalRows(q, keys, values, heads uintptr, n, history int, sele
 
 // 把 Q、K 转成 WMMA 输入格式，V 在每个 16 行块内转置。KV 缓存保持 FP32。
 func (p *Packed) tiledAttention(q, keys, values, heads uintptr, n, history int, selection uintptr) error {
-	// scratch 前 13 MiB 分别存 V、稀疏掩码、Q、K。索引列表位于 128 MiB 之后。
+	// scratch 前 17 MiB 分别存 V、稀疏掩码、Q、K。索引列表位于 128 MiB 之后。
 	const valueBytes = 4096 * 512 * 2
-	const maskBytes = 1 << 20
+	const maskBytes = maxTokens * 1024
 	const queryBytes = maxTokens * 16 * 256 * 2
 	v := p.scratch
 	var mask uintptr

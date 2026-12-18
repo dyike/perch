@@ -1,7 +1,7 @@
 package compute
 
 // MaxPrefillBatch 是当前 Qwen4 投影和专家工作区能容纳的最大连续位置数。
-const MaxPrefillBatch = 512
+const MaxPrefillBatch = 1024
 
 // Qwen4 的历史以四个词元为一组，从完整组中选择 2048 个位置。
 const (

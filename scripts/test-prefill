@@ -19,7 +19,7 @@ if [[ $PERCH_COMPARE_WMMA == 1 ]]; then
     echo "Same batch size, paired heads vs WMMA attention and tiled BF16"
 elif [[ $PERCH_COMPARE_BATCH == 1 ]]; then
     sizes=(512 1024 2048 4096)
-    echo "Same kernels, baseline batch 256 vs current default"
+    echo "Same kernels, baseline batch 512 vs current default"
 else
     base=e19cb83bb37afc6ad4f714ce4f2e171e6199bdb8
     mkdir "$out/base"

@@ -112,6 +112,9 @@ func TestPrefillComparison(t *testing.T) {
 				m.PrefillBatch = 0
 				if path == 0 && !kernelsOnly {
 					m.PrefillBatch = 256
+					if batchOnly {
+						m.PrefillBatch = 512
+					}
 				}
 				m.ClearPrefix()
 				count := 1

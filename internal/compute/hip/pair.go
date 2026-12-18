@@ -15,7 +15,7 @@ const pairTableOffset = 256*(maxTokens+1)*4 + 256
 const pairWords = 3 + pairRows/4
 
 // 每块依次保存 Gate 和 Up 地址、64 个原始槽号、Down 地址。尾块的 0xffff 不写回。
-// 最多 256 个专家、4096 个槽，最多 316 块，仍能放进一张地址表。
+// 最多 256 个专家、8192 个槽，最多 380 块，仍能放进一张地址表。
 func pairTable(ids []int, gate, up, size uintptr, table []uintptr) (int, error) {
 	var heads [256]uint16
 	var prev [8 * maxTokens]uint16

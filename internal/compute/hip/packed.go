@@ -234,9 +234,9 @@ func OpenPacked(path string) (*Packed, error) {
 			break
 		}
 	}
-	// 老模块的槽表只有 256 行，且 Down 只写前 2048 个槽。禁用旧设备路由，
+	// 旧模块的槽表仅支持 256 或 512 行。禁用旧设备路由，
 	// 保留其他独立内核，历史对照仍可在 256 行以内使用旧 Down。
-	if getFunction(&p.compactPairs, p.mod, "compact_pairs_512") != 0 {
+	if getFunction(&p.compactPairs, p.mod, "compact_pairs_1024") != 0 {
 		p.compactPairs, p.prefillRoutes = 0, 0
 	}
 	if getFunction(&p.gate128[0], p.mod, "gate128_12") != 0 || getFunction(&p.gate128[1], p.mod, "gate128_13") != 0 {
