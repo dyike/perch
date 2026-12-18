@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# 与 test-prefill 串行运行，使用相同的 GGUF 和输入 ID。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source scripts/prefill-prompts
+export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"}
+export PERCH_GUFO_PROMPT="${prompts[3]}"
+mkdir -p build
+out=$(mktemp -d build/gufo-prefill-XXXXXX)
+echo "Results: $out"
+image=ghcr.io/gufo-org/toolboxes/gufo-runtime:0.43.0
+shard=Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
+test -r "$PERCH_QWEN4_DIR/$shard" || { echo "Missing $shard" >&2; exit 1; }
+if curl -s --max-time 2 http://127.0.0.1:8732/v1/models >/dev/null; then
+    echo "Port 8732 already in use. Refusing to benchmark an unknown service." >&2
+    exit 1
+fi
+id=$(podman run -d --network host --device /dev/kfd --device /dev/dri/renderD128 \
+    -v "$PERCH_QWEN4_DIR:/model:ro" "$image" gufo serve --host 127.0.0.1 --port 8732 \
+    llm --served-model-name qwen4-35b-a3b --model "/model/$shard" --speculative off --context 16384)
+cleanup() {
+    podman logs "$id" >"$out/server.log" 2>&1 || true
+    podman rm -f "$id" >/dev/null
+}
+trap cleanup EXIT
+podman inspect --format '{{.ImageName}} {{.Image}}' "$id" | tee "$out/image.txt"
+for ((i=0;i<180;i++)); do
+    if curl -fs --max-time 2 http://127.0.0.1:8732/v1/models >"$out/models.json"; then break; fi
+    if [[ $(podman inspect --format '{{.State.Running}}' "$id") != true ]]; then
+        podman logs --tail 20 "$id" >&2
+        exit 1
+    fi
+    sleep 1
+done
+test -s "$out/models.json" || { echo "Gufo startup timed out" >&2; exit 1; }
+./scripts/hip-go test -timeout 20m -v -count=1 ./cmd/qwen4bench -run '^TestGufoPrefill$' | tee "$out/run.log"
+{
+    echo 'input,run,prefill_ms,prefill_tps,ttft_ms,first_text'
+    sed -n 's/^GUFO,//p' "$out/run.log"
+} >"$out/gufo.csv"

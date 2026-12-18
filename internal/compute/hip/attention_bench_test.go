@@ -5,6 +5,7 @@ package hip
 import (
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"os"
 	"slices"
 	"testing"
@@ -26,33 +27,47 @@ func TestAttentionProfile(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	x := make([]float32, 256*8192+4096*1024)
+	if p.flashPrefill == 0 || p.pairedHeads == 0 {
+		t.Fatal("rebuild attention kernels")
+	}
+	rng := rand.New(rand.NewPCG(19, 78))
+	x := make([]float32, maxTokens*8192+4096*1024)
 	for i := range x {
-		x[i] = float32((i*97+i/13)%211-105) / 128
+		x[i] = 2*rng.Float32() - 1
 	}
 	check(p.writeInput(p.x, x))
-	k := p.x + 256*8192*4
+	k := p.x + maxTokens*8192*4
 	v := k + 4096*512*4
 	list := v + 4096*512*4
-	a := make([]float32, 256*513)
-	for i := range a {
-		j := i % 513
-		b := 2 * j
-		if j == 512 {
-			b = (3073 + i/513) / 4
-		}
-		a[i] = math.Float32frombits(uint32(b))
-	}
-	check(p.writeInput(list, a))
-
-	for _, past := range []int{0, 1920, 3072} {
-		sel := uintptr(0)
-		if past == 3072 {
-			sel = list
-		}
-		for _, n := range []int{64, 128, 256} {
+	for _, past := range []int{0, 1920, 3072, 3584} {
+		for _, n := range []int{64, 128, 256, 512} {
+			if past == 3584 && n != 512 {
+				continue
+			}
+			sel := uintptr(0)
+			if n+past >= 2052 {
+				sel = list
+				a := make([]float32, n*513)
+				// 每行只使用已完成的四词块，故意跳过前几块，覆盖起始分块全被屏蔽的情况。
+				for i := range n {
+					complete := (past + i + 1) / 4
+					if complete <= 512 {
+						continue
+					}
+					for j := range 512 {
+						b := complete - 512 + j
+						if past == 3072 {
+							b = (3*j + i%2) / 2
+						}
+						a[i*513+j] = math.Float32frombits(uint32(b))
+					}
+					a[i*513+512] = math.Float32frombits(uint32(complete))
+				}
+				check(p.writeInput(list, a))
+			}
 			var ref []float32
-			for j := range 2 {
+			for j := range 3 {
+				p.mixed = j == 2
 				p.DisablePairedHeads = j == 0
 				run := func() { check(p.causalRows(p.x, k, v, p.y, n, n+past, sel)) }
 				run()
@@ -60,8 +75,23 @@ func TestAttentionProfile(t *testing.T) {
 				check(p.readOutput(p.y, got))
 				if j == 0 {
 					ref = got
+				} else if j == 2 {
+					var diff, norm float64
+					for i, v := range got {
+						d := float64(v) - float64(ref[i])
+						diff += d * d
+						norm += float64(ref[i]) * float64(ref[i])
+					}
+					rel := math.Sqrt(diff / norm)
+					if !(rel < 0.001) {
+						t.Fatalf("past=%d n=%d relative error=%g", past, n, rel)
+					}
+					fmt.Printf("REL,%d,%d,%.8f\n", past, n, rel)
 				} else if !slices.Equal(got, ref) {
 					t.Fatal("different attention", j, n, past)
+				}
+				if j == 0 {
+					continue
 				}
 				var times []float64
 				for range 3 {
@@ -73,7 +103,7 @@ func TestAttentionProfile(t *testing.T) {
 					times = append(times, time.Since(start).Seconds()*1000)
 				}
 				slices.Sort(times)
-				fmt.Printf("ATTN,%d,%d,%d,%.3f\n", past, n, j, times[1])
+				fmt.Printf("ATTN,%d,%d,%d,%.3f\n", past, n, j-1, times[1])
 			}
 		}
 	}

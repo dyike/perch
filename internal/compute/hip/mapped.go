@@ -27,7 +27,7 @@ type mappedBuffers struct {
 	sync            func(uintptr) int32
 }
 
-const tableBytes = maxTokens * 8 * 24 // 最多容纳 284 个 64 槽融合描述符或 1024 个整数点积描述符
+const tableBytes = maxTokens * 8 * 24 // 每个槽最多存三份投影地址，也能容纳分组后的描述符
 const tableCount = 3
 
 // SetMapped 只能在同步操作之间切换。保留传统拷贝路径，方便同一次运行内对照。

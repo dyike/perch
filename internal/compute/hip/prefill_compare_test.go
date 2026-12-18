@@ -21,17 +21,25 @@ func TestPrefillComparison(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	old, err := OpenPacked(os.Getenv("PERCH_BASE_KERNEL"))
-	if err != nil {
-		t.Fatal(err)
+	batchOnly := os.Getenv("PERCH_COMPARE_BATCH") == "1"
+	kernelsOnly := os.Getenv("PERCH_COMPARE_WMMA") == "1"
+	var old *Packed
+	if !batchOnly && !kernelsOnly {
+		old, err = OpenPacked(os.Getenv("PERCH_BASE_KERNEL"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer old.Close()
+		if old.deviceDown[0] == 0 || old.deviceDown[1] == 0 {
+			t.Fatal("missing baseline Down kernels")
+		}
 	}
-	defer old.Close()
 	p, err := OpenPacked("../../../build/quant.hsaco")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer p.Close()
-	if p.pairedHeads == 0 || p.group4 == 0 {
+	if p.flashPrefill == 0 || p.bf16Block == 0 || p.pairedHeads == 0 || p.group4 == 0 || p.compactPairs == 0 || p.prefillRoutes == 0 {
 		t.Fatal("rebuild prefill kernels")
 	}
 	p.WMMA, p.DotExperts, p.MMQ, p.PairExperts, p.HalfDown = true, true, true, true, true
@@ -57,6 +65,8 @@ func TestPrefillComparison(t *testing.T) {
 		if current == path {
 			return
 		}
+		p.flashPrefill, old.flashPrefill = old.flashPrefill, p.flashPrefill
+		p.bf16Block, old.bf16Block = old.bf16Block, p.bf16Block
 		p.lastRoutes, old.lastRoutes = old.lastRoutes, p.lastRoutes
 		p.group4, old.group4 = old.group4, p.group4
 		p.tileMM, old.tileMM = old.tileMM, p.tileMM
@@ -75,7 +85,15 @@ func TestPrefillComparison(t *testing.T) {
 	}
 	ids := slices.Repeat(base, 16)
 
-	for _, n := range []int{64, 128, 256, 4096} {
+	sizes := []int{64, 128, 256, 4096}
+
+	flash, bf := p.flashPrefill, p.bf16Block
+	if kernelsOnly {
+		sizes = []int{256, 512, 1024, 2048, 4096}
+	} else if batchOnly {
+		sizes = []int{512, 1024, 2048, 4096}
+	}
+	for _, n := range sizes {
 		rounds := 7
 		if n > 256 {
 			rounds = 3
@@ -83,7 +101,18 @@ func TestPrefillComparison(t *testing.T) {
 		var ref qwen4.Result
 		for run := 0; run <= rounds; run++ {
 			for _, path := range []int{run % 2, 1 - run%2} {
-				selectPath(path)
+				if kernelsOnly {
+					p.flashPrefill, p.bf16Block = flash, bf
+					if path == 0 {
+						p.flashPrefill, p.bf16Block = 0, 0
+					}
+				} else if !batchOnly {
+					selectPath(path)
+				}
+				m.PrefillBatch = 0
+				if path == 0 && !kernelsOnly {
+					m.PrefillBatch = 256
+				}
 				m.ClearPrefix()
 				count := 1
 				if run == 0 {

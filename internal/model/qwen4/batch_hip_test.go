@@ -9,6 +9,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/dyike/perch/internal/compute"
 )
 
 func TestBatchGPU(t *testing.T) {
@@ -91,7 +93,7 @@ func TestBatchGPU(t *testing.T) {
 	// 让长输入先跨过 2K，途中插入短请求，取消其中一个再补入新请求。
 	a := job(long, 6)
 	b.admit(a)
-	for range (len(long) - 1) / 256 {
+	for range (len(long) - 1) / compute.MaxPrefillBatch {
 		b.tick()
 	}
 	c := job(prompts[2], 10)

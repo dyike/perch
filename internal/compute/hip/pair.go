@@ -11,11 +11,11 @@ import (
 )
 
 const pairRows = 64
-const pairTableOffset = 512 << 10
+const pairTableOffset = 256*(maxTokens+1)*4 + 256
 const pairWords = 3 + pairRows/4
 
 // 每块依次保存 Gate 和 Up 地址、64 个原始槽号、Down 地址。尾块的 0xffff 不写回。
-// 最多 256 个专家、2048 个槽，最多 284 块，仍能放进一张地址表。
+// 最多 256 个专家、4096 个槽，最多 316 块，仍能放进一张地址表。
 func pairTable(ids []int, gate, up, size uintptr, table []uintptr) (int, error) {
 	var heads [256]uint16
 	var prev [8 * maxTokens]uint16
@@ -72,7 +72,7 @@ func (p *Packed) pairedGate(f compute.ExpertFFN, ids []int, x, dst uintptr, plan
 		return false, err
 	}
 	kernel := p.pairKernel[g.Kind-12]
-	if d := f.Down; p.HalfDown && dotDownShape(d) {
+	if d := f.Down; p.HalfDown && (len(ids) <= 2048 || p.compactPairs != 0) && dotDownShape(d) {
 		stride := uintptr(2048 * 2 * (176 + 34*(d.Kind-13)))
 		if uintptr(len(d.Data)) == 256*stride {
 			down := p.resident.whole[&d.Data[0]]
@@ -159,7 +159,7 @@ func (p *Packed) devicePairs(f compute.ExpertFFN, tokens int, weights, gate, par
 		}
 		addr[i] = b.next
 	}
-	// 前 257 KiB 存 256 个计数及 256×256 个槽号。表的前一个字存实际块数。
+	// 存 256 个计数及每个专家最多 maxTokens 个槽号。表的前一个字存实际块数。
 	bins, table := p.scratch, p.scratch+pairTableOffset
 	if err := p.decodeKernel(p.clearBins, 8, bins, table); err != nil {
 		return err

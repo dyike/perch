@@ -42,21 +42,23 @@ const kvBytes = 2048 * 512 * 4
 
 // Packed 直接使用量化权重。单线程同步调用，模型的稠密矩阵常驻，专家按需上传。
 type Packed struct {
-	group4                                          uintptr
-	DisableAsyncAttention                           bool // 对照测试时每层读回注意力写入系数。
-	DisablePairedHeads                              bool // 对照测试时每个波前只计算一个查询头。
-	pairedHeads                                     uintptr
-	sequences                                       [8]sequence
-	active                                          []*sequence
-	flash                                           flashState
-	banks                                           [11]attentionBank
-	indexNorm, indexScore, indexSelect, sparseHeads uintptr
-	copyGPU                                         func(uintptr, uintptr, uintptr) int32
-	DisableGate128                                  bool   // 对照测试时由每个工作组计算 32 对门控和升维输出。
-	DisableReuse, DisableShortMM                    bool   // 验证阶段对照开关。
-	DisableDevicePairs                              bool   // 对照测试时由 Go 收集预填充的专家槽号。
-	DevicePairCalls                                 uint64 // GPU 构造专家任务表的次数。
-	MappedSyncs                                     uint64 // 主机等待映射缓冲区可读写的次数，不含设备流之间的事件。
+	valueTiles, maskSet, maskClear, flashPrefill, flashGate uintptr
+	bf16Block                                               uintptr
+	group4                                                  uintptr
+	DisableAsyncAttention                                   bool // 对照测试时每层读回注意力写入系数。
+	DisablePairedHeads                                      bool // 对照测试时每个波前只计算一个查询头。
+	pairedHeads                                             uintptr
+	sequences                                               [8]sequence
+	active                                                  []*sequence
+	flash                                                   flashState
+	banks                                                   [11]attentionBank
+	indexNorm, indexScore, indexSelect, sparseHeads         uintptr
+	copyGPU                                                 func(uintptr, uintptr, uintptr) int32
+	DisableGate128                                          bool   // 对照测试时由每个工作组计算 32 对门控和升维输出。
+	DisableReuse, DisableShortMM                            bool   // 验证阶段对照开关。
+	DisableDevicePairs                                      bool   // 对照测试时由 Go 收集预填充的专家槽号。
+	DevicePairCalls                                         uint64 // GPU 构造专家任务表的次数。
+	MappedSyncs                                             uint64 // 主机等待映射缓冲区可读写的次数，不含设备流之间的事件。
 
 	clearBins, prefillRoutes, lastRoutes, compactPairs uintptr
 	devicePair, deviceDown, gate128                    [2]uintptr
@@ -194,6 +196,12 @@ func OpenPacked(path string) (*Packed, error) {
 	if getFunction(&p.lastRoutes, p.mod, "last_routes") != 0 {
 		p.lastRoutes = 0
 	}
+	if getFunction(&p.valueTiles, p.mod, "pack_value_tiles") != 0 || getFunction(&p.maskSet, p.mod, "mask_set") != 0 || getFunction(&p.maskClear, p.mod, "mask_clear") != 0 || getFunction(&p.flashGate, p.mod, "flash_gate") != 0 || getFunction(&p.flashPrefill, p.mod, "flash_prefill") != 0 {
+		p.flashPrefill = 0
+	}
+	if getFunction(&p.bf16Block, p.mod, "bf16_block") != 0 {
+		p.bf16Block = 0
+	}
 	if getFunction(&p.group4, p.mod, "wmma_group4") != 0 {
 		p.group4 = 0
 	}
@@ -217,7 +225,7 @@ func OpenPacked(path string) (*Packed, error) {
 	}
 	// 精简版 ROCm 可能不带双精度数学库，保留原有的主机计算路径。
 	for name, fn := range map[string]*uintptr{
-		"clear_bins": &p.clearBins, "prefill_routes": &p.prefillRoutes, "compact_pairs": &p.compactPairs,
+		"clear_bins": &p.clearBins, "prefill_routes": &p.prefillRoutes,
 		"device_pair_12": &p.devicePair[0], "device_pair_13": &p.devicePair[1],
 		"device_down_13": &p.deviceDown[0], "device_down_14": &p.deviceDown[1],
 	} {
@@ -225,6 +233,11 @@ func OpenPacked(path string) (*Packed, error) {
 			p.prefillRoutes = 0
 			break
 		}
+	}
+	// 老模块的槽表只有 256 行，且 Down 只写前 2048 个槽。禁用旧设备路由，
+	// 保留其他独立内核，历史对照仍可在 256 行以内使用旧 Down。
+	if getFunction(&p.compactPairs, p.mod, "compact_pairs_512") != 0 {
+		p.compactPairs, p.prefillRoutes = 0, 0
 	}
 	if getFunction(&p.gate128[0], p.mod, "gate128_12") != 0 || getFunction(&p.gate128[1], p.mod, "gate128_13") != 0 {
 		p.gate128 = [2]uintptr{}

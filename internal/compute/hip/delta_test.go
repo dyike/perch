@@ -34,7 +34,7 @@ func TestDeltaPrefill(t *testing.T) {
 	if err := p.writeInput(params, coeff); err != nil {
 		t.Fatal(err)
 	}
-	for _, n := range []uint32{9, 17, 128, 255, 256} {
+	for _, n := range []uint32{9, 17, 128, 255, 256, 257, maxTokens} {
 		run := func(layer int) []float32 {
 			launch := func() {
 				var err error

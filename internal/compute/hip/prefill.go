@@ -100,6 +100,8 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 	if m.Kind == 0 && rows == 256 && m.Cols == 2048 && n >= 32 {
 		// 每个 wave 同时算 4 个专家和 4 个位置，复用输入与权重。
 		fn, gx, gy = p.routerBlock, rows/4, (n+3)/4
+	} else if m.Kind == 30 && m.Cols == 2048 && rows%4 == 0 && n >= 32 && p.bf16Block != 0 {
+		fn, gx = p.bf16Block, rows/4
 	}
 	if p.WMMA && m.Kind == 8 && n > 8 && rows >= 256 && pitch%4 == 0 && x%16 == 0 {
 		fn = p.wmmaQ8
@@ -109,7 +111,7 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 			tiles := 1
 			if n >= 32 && rows >= 1024 {
 				tiles = 2
-				if (n >= 128 && rows >= 8192 && m.Cols >= 2048) || (n == 256 && m.Cols == 4096 && rows >= 2048) {
+				if (n >= 128 && rows >= 8192 && m.Cols >= 2048) || (n >= 256 && m.Cols == 4096 && rows >= 2048) {
 					tiles = 4
 				}
 			}
@@ -156,7 +158,7 @@ func routeTiles(ids []int, ptrs, table []uintptr, dot bool) (int, int) {
 		heads[e] = uint16(slot + 1)
 	}
 	// 通用描述符占两个字，整数点积使用四个字，最后一字用于对齐。
-	// 最多 256 个专家、2048 个槽，整数点积至多 (2048+7*256)/8=480 组。
+	// 每个专家最多浪费 7 个槽，整数点积至多 (4096+7*256)/8=736 组。
 	stride := 2
 	if dot {
 		stride = 4
@@ -604,6 +606,10 @@ func (p *Packed) shortProjection(fallback uintptr, kind, cols, rows, n int) uint
 }
 
 func (p *Packed) causalRows(q, keys, values, heads uintptr, n, history int, selection uintptr) error {
+	// 每个波前处理两个位置。只在混合精度路径使用完整的 16 行历史块。
+	if p.mixed && !p.DisablePairedHeads && p.flashPrefill != 0 && n >= 64 && n%2 == 0 && history%16 == 0 && history <= 4096 && history >= 256 {
+		return p.tiledAttention(q, keys, values, heads, n, history, selection)
+	}
 	past := uint32(history - n)
 	fn := p.causalHeads
 	if selection != 0 {
@@ -621,4 +627,44 @@ func (p *Packed) causalRows(q, keys, values, heads uintptr, n, history int, sele
 		return err
 	}
 	return nil
+}
+
+// 把 Q、K 转成 WMMA 输入格式，V 在每个 16 行块内转置。KV 缓存保持 FP32。
+func (p *Packed) tiledAttention(q, keys, values, heads uintptr, n, history int, selection uintptr) error {
+	// scratch 前 13 MiB 分别存 V、稀疏掩码、Q、K。索引列表位于 128 MiB 之后。
+	const valueBytes = 4096 * 512 * 2
+	const maskBytes = 1 << 20
+	const queryBytes = maxTokens * 16 * 256 * 2
+	v := p.scratch
+	var mask uintptr
+	if selection != 0 {
+		mask = v + valueBytes
+		if err := p.decodeKernel(p.maskClear, uint32(n*2), mask); err != nil {
+			return err
+		}
+		if err := p.decodeKernel(p.maskSet, uint32(n*16), mask, selection, uintptr(history-n)); err != nil {
+			return err
+		}
+	}
+	if err := p.decodeKernel(p.valueTiles, uint32(history), values, v); err != nil {
+		return err
+	}
+	pq := v + valueBytes + maskBytes
+	pk := pq + queryBytes
+	pack := func(x, y uintptr, cols, pitch, rows uint32) error {
+		args := [5]unsafe.Pointer{unsafe.Pointer(&x), unsafe.Pointer(&y), unsafe.Pointer(&cols), unsafe.Pointer(&pitch), unsafe.Pointer(&rows)}
+		code := p.launch(p.packHalf, cols/32, rows/16, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+		runtime.KeepAlive(args)
+		return p.check("pack attention", code)
+	}
+	if err := pack(q, pq, 256, 512, uint32(n*16)); err != nil {
+		return err
+	}
+	if err := pack(keys, pk, 512, 512, uint32(history)); err != nil {
+		return err
+	}
+	if err := p.decodeKernel(p.flashPrefill, uint32(n), pq, pk, v, heads, uintptr(history-n), mask); err != nil {
+		return err
+	}
+	return p.decodeKernel(p.flashGate, uint32(n*16), q, heads)
 }

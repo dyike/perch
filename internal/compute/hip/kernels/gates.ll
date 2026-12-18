@@ -140,11 +140,11 @@ route:
   %i = add i32 %at, %lane
   br i1 %prefill, label %bucket, label %addresses
 bucket:
-  ; Top-8 contains no repeated expert. At most 256 slots per expert.
+  ; Top-8 contains no repeated expert. At most 512 slots per expert.
   %expert = trunc i64 %index to i32
   %counter = getelementptr i32, ptr addrspace(1) %tables, i32 %expert
   %rank = atomicrmw add ptr addrspace(1) %counter, i32 1 monotonic
-  %bin = shl i32 %expert, 8
+  %bin = shl i32 %expert, 9
   %pos = add i32 %bin, %rank
   %slots = getelementptr i32, ptr addrspace(1) %tables, i32 256
   %slot = getelementptr i32, ptr addrspace(1) %slots, i32 %pos

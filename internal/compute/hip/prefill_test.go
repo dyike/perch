@@ -268,7 +268,7 @@ func TestPackedQ8Tiles(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, m := range matrices {
-			for _, n := range []int{9, 16, 17, 31, 32, 33, 47, 64, 97, 128, 129, 255, 256} {
+			for _, n := range []int{9, 16, 17, 31, 32, 33, 47, 64, 97, 128, 129, 255, 256, 257, 511, maxTokens} {
 				pitch := m.Cols + 4
 				x := make([]float32, n*pitch)
 				for i := range x {
@@ -508,30 +508,44 @@ func TestRouterBlock(t *testing.T) {
 		t.Fatal(err)
 	}
 	const cols, rows = 2048, 256
-	data := make([]byte, (rows+1)*cols*4)
-	for i := range len(data) / 4 {
-		binary.LittleEndian.PutUint32(data[i*4:], math.Float32bits(float32(i%103-51)/103))
+	if p.bf16Block == 0 {
+		t.Fatal("missing bf16 kernel")
 	}
-	if err := p.PreparePacked(data); err != nil {
-		t.Fatal(err)
-	}
-	x := make([]float32, maxTokens*cols)
-	for i := range x {
-		x[i] = float32(i%73-36) / 73
-	}
-	for _, n := range []int{32, 33, 128, 255, 256} {
-		run := func(r int) []float32 {
-			y := make([]float32, n*r)
-			m := compute.PackedMatrix{Data: data[:r*cols*4], Rows: r, Cols: cols}
-			if err := p.Dense(m, x[:n*cols], y); err != nil {
-				t.Fatal(err)
-			}
-			return y
+	for _, kind := range []int{0, 30} {
+		size := 4
+		if kind == 30 {
+			size = 2
 		}
-		want, got := run(rows+1), run(rows)
-		for i := range n {
-			if !slices.Equal(want[i*(rows+1):i*(rows+1)+rows], got[i*rows:(i+1)*rows]) {
-				t.Fatalf("router mismatch n=%d token=%d", n, i)
+		data := make([]byte, (rows+1)*cols*size)
+		for i := range len(data) / size {
+			bits := math.Float32bits(float32(i%103-51) / 103)
+			if size == 4 {
+				binary.LittleEndian.PutUint32(data[i*size:], bits)
+			} else {
+				binary.LittleEndian.PutUint16(data[i*size:], uint16(bits>>16))
+			}
+		}
+		if err := p.PreparePacked(data); err != nil {
+			t.Fatal(err)
+		}
+		x := make([]float32, maxTokens*cols)
+		for i := range x {
+			x[i] = float32(i%73-36) / 73
+		}
+		for _, n := range []int{32, 33, 128, 255, 256, 257, 511, maxTokens} {
+			run := func(r int) []float32 {
+				y := make([]float32, n*r)
+				m := compute.PackedMatrix{Kind: kind, Data: data[:r*cols*size], Rows: r, Cols: cols}
+				if err := p.Dense(m, x[:n*cols], y); err != nil {
+					t.Fatal(err)
+				}
+				return y
+			}
+			want, got := run(rows+1), run(rows)
+			for i := range n {
+				if !slices.Equal(want[i*(rows+1):i*(rows+1)+rows], got[i*rows:(i+1)*rows]) {
+					t.Fatalf("projection kind=%d n=%d token=%d", kind, n, i)
+				}
 			}
 		}
 	}
@@ -574,7 +588,7 @@ func TestFusedHCMix(t *testing.T) {
 		t.Fatal(err)
 	}
 	fusedFn := p.wmmaHCMix
-	for _, n := range []int{9, 17, 32, 64, 256} {
+	for _, n := range []int{9, 17, 32, 64, 256, 257, 511, maxTokens} {
 		want := make([]float32, n*(width+4))
 		p.wmmaHCMix = 0
 		if err := p.MixStreams(down, up, compute.PackedMatrix{}, x[:n*wide], want, nil); err != nil {

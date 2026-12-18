@@ -286,7 +286,8 @@ define internal void @pair_store(ptr addrspace(1) %y, i32 %slot, i32 %mb, i32 %p
 entry:
   br i1 %down, label %project, label %gate
 project:
-  call void @save_tile(ptr addrspace(1) %y, i32 %mb, i32 %parity, i32 2048, i32 2048, i32 %slot, <8 x float> %acc)
+  ; The row index is an expert slot (8 per token), not a channel. Only 0xffff is padding.
+  call void @save_tile(ptr addrspace(1) %y, i32 %mb, i32 %parity, i32 2048, i32 65535, i32 %slot, <8 x float> %acc)
   ret void
 gate:
   %base = shl i32 %slot, 9
@@ -464,7 +465,7 @@ attributes #60 = { "amdgpu-flat-work-group-size"="128,128" }
 !82 = distinct !{!82, !83}
 !83 = !{!"llvm.loop.unroll.count", i32 8}
 
-; 256 counters followed by 256 slots per expert. The tile count sits
+; 256 counters followed by 512 slots per expert. The tile count sits
 ; immediately before the table, outside the descriptor payload.
 define amdgpu_kernel void @clear_bins(ptr addrspace(1) %bins, ptr addrspace(1) %table) #0 {
   %i = call i32 @feature()
@@ -481,7 +482,7 @@ done:
 }
 
 declare i32 @llvm.amdgcn.readlane(i32, i32)
-define amdgpu_kernel void @compact_pairs(ptr addrspace(1) %bins, ptr addrspace(1) %table, i64 %gate, i64 %up, i64 %down, i64 %gs, i64 %ds) #0 {
+define amdgpu_kernel void @compact_pairs_512(ptr addrspace(1) %bins, ptr addrspace(1) %table, i64 %gate, i64 %up, i64 %down, i64 %gs, i64 %ds) #0 {
 entry:
   %e = call i32 @llvm.amdgcn.workgroup.id.x()
   %l = call i32 @llvm.amdgcn.workitem.id.x()
@@ -507,7 +508,7 @@ broadcast:
   %ga = add i64 %gate, %go
   %ua = add i64 %up, %go
   %da = add i64 %down, %do
-  %bo = shl i32 %e, 8
+  %bo = shl i32 %e, 9
   %offset = add i32 %bo, 256
   %src = getelementptr i32, ptr addrspace(1) %bins, i32 %offset
   %pair = shl i32 %l, 1

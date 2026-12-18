@@ -57,6 +57,16 @@ done:
 ; Router projection: share every input across adjacent experts and every
 ; weight across several tokens, keeping the exact FP32 lane reduction order.
 define amdgpu_kernel void @router_block(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @block4x4(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 0)
+  ret void
+}
+
+define amdgpu_kernel void @bf16_block(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @block4x4(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 30)
+  ret void
+}
+
+define internal void @block4x4(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 %kind) alwaysinline {
 entry:
   %rx = call i32 @llvm.amdgcn.workgroup.id.x()
   %ty = call i32 @llvm.amdgcn.workgroup.id.y()
@@ -65,13 +75,13 @@ entry:
   %rb = mul i32 %rx, 4
   %tb = mul i32 %ty, 4
   %r0 = add i32 %rb, 0
-  %w0 = mul i32 %r0, 2048
+  %w0 = mul i32 %r0, %stride
   %r1 = add i32 %rb, 1
-  %w1 = mul i32 %r1, 2048
+  %w1 = mul i32 %r1, %stride
   %r2 = add i32 %rb, 2
-  %w2 = mul i32 %r2, 2048
+  %w2 = mul i32 %r2, %stride
   %r3 = add i32 %rb, 3
-  %w3 = mul i32 %r3, 2048
+  %w3 = mul i32 %r3, %stride
   %t0 = add i32 %tb, 0
   %k0 = call i32 @llvm.umin.i32(i32 %t0, i32 %last)
   %o0 = mul i32 %k0, %pitch
@@ -103,30 +113,26 @@ loop:
   %a31 = phi float [0.0,%entry],[%v31,%loop]
   %a32 = phi float [0.0,%entry],[%v32,%loop]
   %a33 = phi float [0.0,%entry],[%v33,%loop]
-  %j0 = add i32 %w0, %col
-  %p0 = getelementptr float, ptr addrspace(1) %w, i32 %j0
-  %f0 = load float, ptr addrspace(1) %p0
+  %base0 = getelementptr i8, ptr addrspace(1) %w, i32 %w0
+  %f0 = call float @unpack(ptr addrspace(1) %base0, i32 %col, i32 %kind, i32 0)
   %v00 = call float @mac(ptr addrspace(1) %x, i32 %o0, i32 %col, float %f0, float %a00)
   %v01 = call float @mac(ptr addrspace(1) %x, i32 %o1, i32 %col, float %f0, float %a01)
   %v02 = call float @mac(ptr addrspace(1) %x, i32 %o2, i32 %col, float %f0, float %a02)
   %v03 = call float @mac(ptr addrspace(1) %x, i32 %o3, i32 %col, float %f0, float %a03)
-  %j1 = add i32 %w1, %col
-  %p1 = getelementptr float, ptr addrspace(1) %w, i32 %j1
-  %f1 = load float, ptr addrspace(1) %p1
+  %base1 = getelementptr i8, ptr addrspace(1) %w, i32 %w1
+  %f1 = call float @unpack(ptr addrspace(1) %base1, i32 %col, i32 %kind, i32 0)
   %v10 = call float @mac(ptr addrspace(1) %x, i32 %o0, i32 %col, float %f1, float %a10)
   %v11 = call float @mac(ptr addrspace(1) %x, i32 %o1, i32 %col, float %f1, float %a11)
   %v12 = call float @mac(ptr addrspace(1) %x, i32 %o2, i32 %col, float %f1, float %a12)
   %v13 = call float @mac(ptr addrspace(1) %x, i32 %o3, i32 %col, float %f1, float %a13)
-  %j2 = add i32 %w2, %col
-  %p2 = getelementptr float, ptr addrspace(1) %w, i32 %j2
-  %f2 = load float, ptr addrspace(1) %p2
+  %base2 = getelementptr i8, ptr addrspace(1) %w, i32 %w2
+  %f2 = call float @unpack(ptr addrspace(1) %base2, i32 %col, i32 %kind, i32 0)
   %v20 = call float @mac(ptr addrspace(1) %x, i32 %o0, i32 %col, float %f2, float %a20)
   %v21 = call float @mac(ptr addrspace(1) %x, i32 %o1, i32 %col, float %f2, float %a21)
   %v22 = call float @mac(ptr addrspace(1) %x, i32 %o2, i32 %col, float %f2, float %a22)
   %v23 = call float @mac(ptr addrspace(1) %x, i32 %o3, i32 %col, float %f2, float %a23)
-  %j3 = add i32 %w3, %col
-  %p3 = getelementptr float, ptr addrspace(1) %w, i32 %j3
-  %f3 = load float, ptr addrspace(1) %p3
+  %base3 = getelementptr i8, ptr addrspace(1) %w, i32 %w3
+  %f3 = call float @unpack(ptr addrspace(1) %base3, i32 %col, i32 %kind, i32 0)
   %v30 = call float @mac(ptr addrspace(1) %x, i32 %o0, i32 %col, float %f3, float %a30)
   %v31 = call float @mac(ptr addrspace(1) %x, i32 %o1, i32 %col, float %f3, float %a31)
   %v32 = call float @mac(ptr addrspace(1) %x, i32 %o2, i32 %col, float %f3, float %a32)
@@ -135,22 +141,22 @@ loop:
   %more = icmp ult i32 %next, 2048
   br i1 %more, label %loop, label %save, !llvm.loop !90
 save:
-  call void @save_row(ptr addrspace(1) %y, i32 %r0, i32 256, i32 %t0, i32 %n, i32 %lane, float %v00)
-  call void @save_row(ptr addrspace(1) %y, i32 %r0, i32 256, i32 %t1, i32 %n, i32 %lane, float %v01)
-  call void @save_row(ptr addrspace(1) %y, i32 %r0, i32 256, i32 %t2, i32 %n, i32 %lane, float %v02)
-  call void @save_row(ptr addrspace(1) %y, i32 %r0, i32 256, i32 %t3, i32 %n, i32 %lane, float %v03)
-  call void @save_row(ptr addrspace(1) %y, i32 %r1, i32 256, i32 %t0, i32 %n, i32 %lane, float %v10)
-  call void @save_row(ptr addrspace(1) %y, i32 %r1, i32 256, i32 %t1, i32 %n, i32 %lane, float %v11)
-  call void @save_row(ptr addrspace(1) %y, i32 %r1, i32 256, i32 %t2, i32 %n, i32 %lane, float %v12)
-  call void @save_row(ptr addrspace(1) %y, i32 %r1, i32 256, i32 %t3, i32 %n, i32 %lane, float %v13)
-  call void @save_row(ptr addrspace(1) %y, i32 %r2, i32 256, i32 %t0, i32 %n, i32 %lane, float %v20)
-  call void @save_row(ptr addrspace(1) %y, i32 %r2, i32 256, i32 %t1, i32 %n, i32 %lane, float %v21)
-  call void @save_row(ptr addrspace(1) %y, i32 %r2, i32 256, i32 %t2, i32 %n, i32 %lane, float %v22)
-  call void @save_row(ptr addrspace(1) %y, i32 %r2, i32 256, i32 %t3, i32 %n, i32 %lane, float %v23)
-  call void @save_row(ptr addrspace(1) %y, i32 %r3, i32 256, i32 %t0, i32 %n, i32 %lane, float %v30)
-  call void @save_row(ptr addrspace(1) %y, i32 %r3, i32 256, i32 %t1, i32 %n, i32 %lane, float %v31)
-  call void @save_row(ptr addrspace(1) %y, i32 %r3, i32 256, i32 %t2, i32 %n, i32 %lane, float %v32)
-  call void @save_row(ptr addrspace(1) %y, i32 %r3, i32 256, i32 %t3, i32 %n, i32 %lane, float %v33)
+  call void @save_row(ptr addrspace(1) %y, i32 %r0, i32 %rows, i32 %t0, i32 %n, i32 %lane, float %v00)
+  call void @save_row(ptr addrspace(1) %y, i32 %r0, i32 %rows, i32 %t1, i32 %n, i32 %lane, float %v01)
+  call void @save_row(ptr addrspace(1) %y, i32 %r0, i32 %rows, i32 %t2, i32 %n, i32 %lane, float %v02)
+  call void @save_row(ptr addrspace(1) %y, i32 %r0, i32 %rows, i32 %t3, i32 %n, i32 %lane, float %v03)
+  call void @save_row(ptr addrspace(1) %y, i32 %r1, i32 %rows, i32 %t0, i32 %n, i32 %lane, float %v10)
+  call void @save_row(ptr addrspace(1) %y, i32 %r1, i32 %rows, i32 %t1, i32 %n, i32 %lane, float %v11)
+  call void @save_row(ptr addrspace(1) %y, i32 %r1, i32 %rows, i32 %t2, i32 %n, i32 %lane, float %v12)
+  call void @save_row(ptr addrspace(1) %y, i32 %r1, i32 %rows, i32 %t3, i32 %n, i32 %lane, float %v13)
+  call void @save_row(ptr addrspace(1) %y, i32 %r2, i32 %rows, i32 %t0, i32 %n, i32 %lane, float %v20)
+  call void @save_row(ptr addrspace(1) %y, i32 %r2, i32 %rows, i32 %t1, i32 %n, i32 %lane, float %v21)
+  call void @save_row(ptr addrspace(1) %y, i32 %r2, i32 %rows, i32 %t2, i32 %n, i32 %lane, float %v22)
+  call void @save_row(ptr addrspace(1) %y, i32 %r2, i32 %rows, i32 %t3, i32 %n, i32 %lane, float %v23)
+  call void @save_row(ptr addrspace(1) %y, i32 %r3, i32 %rows, i32 %t0, i32 %n, i32 %lane, float %v30)
+  call void @save_row(ptr addrspace(1) %y, i32 %r3, i32 %rows, i32 %t1, i32 %n, i32 %lane, float %v31)
+  call void @save_row(ptr addrspace(1) %y, i32 %r3, i32 %rows, i32 %t2, i32 %n, i32 %lane, float %v32)
+  call void @save_row(ptr addrspace(1) %y, i32 %r3, i32 %rows, i32 %t3, i32 %n, i32 %lane, float %v33)
   ret void
 }
 !90 = distinct !{!90, !91}

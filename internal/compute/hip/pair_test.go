@@ -19,7 +19,7 @@ func TestPairTable(t *testing.T) {
 	}
 	var table [tableBytes / 8]uintptr
 	words, err := pairTable(ids, 1024, 2048, 16, table[:])
-	if err != nil || words != 284*pairWords {
+	if err != nil || words != (255+(maxTokens*8-255+63)/64)*pairWords {
 		t.Fatalf("words=%d err=%v", words, err)
 	}
 	seen := make([]bool, len(ids))
@@ -63,7 +63,7 @@ func TestPairKernel(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer p.Close()
-			const n = 65
+			const n = maxTokens
 			ids := make([]int, n*8)
 			for i := range ids {
 				ids[i] = i % 8

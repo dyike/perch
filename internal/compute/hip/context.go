@@ -26,7 +26,7 @@ func (p *Packed) growBank(bank *attentionBank, past, history int) error {
 	}
 	rows := compute.QwenDenseContext
 	if len(p.active) > 0 {
-		rows = compute.MaxPrefillBatch
+		rows = 256
 	}
 	for rows < history {
 		rows *= 2
@@ -98,8 +98,8 @@ func (p *Packed) indexBlocks(bank *attentionBank, b compute.AttentionBatch, n in
 	}
 	// 查询、分数、按时间排序的块号分开，选块之后的 QKV 投影不使用这段空间。
 	q := p.scratch + (128 << 20)
-	scores := q + (1 << 20)
-	list := scores + (4 << 20)
+	scores := q + maxTokens*512*4
+	list := scores + maxTokens*(compute.QwenContext/4)*4
 	if err := p.dense(idx.Query, input, q, n, 2048, 512); err != nil {
 		return 0, err
 	}

@@ -2,22 +2,38 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/prefill-prompts
+export PERCH_COMPARE_WMMA=0 PERCH_COMPARE_BATCH=0
+case ${1:-} in
+    --batch) export PERCH_COMPARE_BATCH=1 ;;
+    --wmma) export PERCH_COMPARE_WMMA=1 ;;
+    "") ;;
+    *) echo "usage: $0 [--batch|--wmma]" >&2; exit 2 ;;
+esac
 export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"}
 ./scripts/build-quant
 out=$(mktemp -d build/prefill-XXXXXX)
 echo "Results: $out"
-base=e19cb83bb37afc6ad4f714ce4f2e171e6199bdb8
-mkdir "$out/base"
-git archive "$base" scripts/build-quant internal/compute/hip/kernels | tar -x -C "$out/base"
-(cd "$out/base" && ./scripts/build-quant)
-export PERCH_BASE_KERNEL="$PWD/$out/base/build/quant.hsaco"
+sizes=(64 128 256 4096)
+if [[ $PERCH_COMPARE_WMMA == 1 ]]; then
+    sizes=(256 512 1024 2048 4096)
+    echo "Same batch size, paired heads vs WMMA attention and tiled BF16"
+elif [[ $PERCH_COMPARE_BATCH == 1 ]]; then
+    sizes=(512 1024 2048 4096)
+    echo "Same kernels, baseline batch 256 vs current default"
+else
+    base=e19cb83bb37afc6ad4f714ce4f2e171e6199bdb8
+    mkdir "$out/base"
+    git archive "$base" scripts/build-quant internal/compute/hip/kernels | tar -x -C "$out/base"
+    (cd "$out/base" && ./scripts/build-quant)
+    export PERCH_BASE_KERNEL="$PWD/$out/base/build/quant.hsaco"
+fi
 PERCH_PREFILL_COMPARE=1 PERCH_CONTEXT_PROMPT="${prompts[3]}" ./scripts/hip-go test -timeout 20m -v -count=1 ./internal/compute/hip -run '^TestPrefillComparison$' | tee "$out/run.log"
 {
     echo 'input,optimized,run,prefill_ms,prefill_tps,token,mapped_syncs'
     sed -n 's/^PREFILL,//p' "$out/run.log"
 } > "$out/compare.csv"
 echo 'input   baseline_ms   optimized_ms   latency_reduction'
-for n in 64 128 256 4096; do
+for n in "${sizes[@]}"; do
     medians=()
     for path in 0 1; do
         medians+=("$(awk -F, -v n="$n" -v path="$path" '$1==n && $2==path {print $4}' "$out/compare.csv" |
