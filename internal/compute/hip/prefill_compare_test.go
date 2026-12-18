@@ -56,6 +56,9 @@ func TestPrefillComparison(t *testing.T) {
 	}
 	p.WMMA, p.DotExperts, p.MMQ, p.PairExperts, p.HalfDown = true, true, true, true, true
 	m.DeviceDecode, m.ReusePrefix = true, true
+	if os.Getenv("PERCH_PROFILE_VERIFY") == "1" || os.Getenv("PERCH_VERIFY_COMPARE") == "1" {
+		m.MTP, m.GufoMTP, m.Gufo043 = true, true, true
+	}
 	if err = m.Prepare(p); err != nil {
 		t.Fatal(err)
 	}
@@ -120,8 +123,20 @@ func TestPrefillComparison(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if !p.GufoPrefill {
+		if p.GufoPrefill {
+			m.PrefillBatch = 4096
+		} else {
 			m.PrefillBatch = 1024
+		}
+		if os.Getenv("PERCH_VERIFY_COMPARE") == "1" {
+			compareVerifyAttention(t, p, m, base)
+			return
+		}
+		if os.Getenv("PERCH_REFERENCE_ATTENTION") == "1" {
+			p.indexFour, p.verifyAttention = 0, 0
+		}
+		if os.Getenv("PERCH_REFERENCE_ATTENTION") == "1" || os.Getenv("PERCH_REFERENCE_KERNELS") == "1" {
+			p.compactFlash, p.verifyQ8 = 0, [3]uintptr{}
 		}
 		profilePrefill(t, p, m, ids)
 		return
@@ -241,6 +256,68 @@ func TestPrefillComparison(t *testing.T) {
 				}
 				if run > 0 {
 					fmt.Printf("PREFILL,%d,%d,%d,%.3f,%.2f,%d,%d\n", n, path, run, r.Prefill.Seconds()*1e3, float64(n)/r.Prefill.Seconds(), r.IDs[0], p.MappedSyncs-before)
+				}
+			}
+		}
+	}
+}
+
+// 各场景先走普通贪心，再交替测量两条验证路径。每次清掉历史。
+func compareVerifyAttention(t *testing.T, p *Packed, m *qwen4.Model, base []int) {
+	split, four := p.verifyAttention, p.indexFour
+	if split == 0 || four == 0 {
+		t.Fatal("rebuild attention kernels")
+	}
+	kernels := os.Getenv("PERCH_COMPARE_KERNELS") == "1"
+	flash, q8 := p.compactFlash, p.verifyQ8
+	if kernels && (flash == 0 || slices.Contains(q8[:], uintptr(0))) {
+		t.Fatal("missing compact attention or Q8")
+	}
+	choose := func(on bool) {
+		p.verifyAttention, p.indexFour = split, four
+		p.compactFlash, p.verifyQ8 = 0, [3]uintptr{}
+		if kernels && on {
+			p.compactFlash, p.verifyQ8 = flash, q8
+		}
+		if !kernels && !on {
+			p.verifyAttention, p.indexFour = 0, 0
+		}
+	}
+	ids := slices.Repeat(base, 64)
+	cases := [][]int{base, ids[:4096], ids[:16376]}
+	if kernels {
+		copyIDs, err := m.ChatIDs([]qwen4.Message{{Role: "user", Content: "请逐字重复下面的英文句子，不要解释，只输出原句。\n" + m.Decode(base[:64])}})
+		if err != nil || len(copyIDs) != 104 {
+			t.Fatal(len(copyIDs), err)
+		}
+		cases = append([][]int{copyIDs}, cases...)
+	}
+	for _, prompt := range cases {
+		n := len(prompt)
+		count := 16
+		if n == 16376 {
+			count = 8
+		} else if n == 104 {
+			count = 64
+		}
+		choose(false)
+		m.MTP = false
+		m.ClearPrefix()
+		ref, err := m.RunIDs(prompt, count)
+		if err != nil || len(ref.IDs) != count {
+			t.Fatal(n, ref.IDs, err)
+		}
+		m.MTP = true
+		for run := 0; run <= 3; run++ {
+			for _, path := range []int{run % 2, 1 - run%2} {
+				choose(path == 1)
+				m.ClearPrefix()
+				r, err := m.RunIDs(prompt, count)
+				if err != nil || r.Cached != 0 || r.VerifyBatches == 0 || !slices.Equal(r.IDs, ref.IDs) {
+					t.Fatal(n, path, r.IDs, ref.IDs, err)
+				}
+				if run != 0 {
+					fmt.Printf("VERIFY,%d,%d,%d,%.3f,%.3f,%.3f,%.3f,%d,%d,%d\n", n, path, run, r.Prefill.Seconds()*1000, r.VerifyTime.Seconds()*1000, r.Decode.Seconds()*1000, float64(count-1)/r.Decode.Seconds(), r.Accepted, r.Draft-r.Skipped, r.VerifyBatches)
 				}
 			}
 		}

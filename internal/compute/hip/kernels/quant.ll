@@ -1040,3 +1040,144 @@ define amdgpu_kernel void @short_q8_8192_3(ptr addrspace(1) %w, ptr addrspace(1)
   call void @short_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 8192, i32 8704, i32 %rows, i32 8, i32 3)
   ret void
 }
+
+; One wave covers four output rows. Eight lanes per row read four
+; consecutive columns each. XOR 4,2,1 on these lanes reduces the original
+; column bits 16,8,4. Finish bits 2 and 1 locally in the same FP32 order.
+define internal void @verify_save4(ptr addrspace(1) %dst, i32 %row, i32 %lane, <4 x float> %acc) alwaysinline {
+  %x0 = extractelement <4 x float> %acc, i32 0
+  %x0_4 = call float @add_peer(float %x0, i32 %lane, i32 4)
+  %x0_4_2 = call float @add_peer(float %x0_4, i32 %lane, i32 2)
+  %x0_4_2_1 = call float @add_peer(float %x0_4_2, i32 %lane, i32 1)
+  %x1 = extractelement <4 x float> %acc, i32 1
+  %x1_4 = call float @add_peer(float %x1, i32 %lane, i32 4)
+  %x1_4_2 = call float @add_peer(float %x1_4, i32 %lane, i32 2)
+  %x1_4_2_1 = call float @add_peer(float %x1_4_2, i32 %lane, i32 1)
+  %x2 = extractelement <4 x float> %acc, i32 2
+  %x2_4 = call float @add_peer(float %x2, i32 %lane, i32 4)
+  %x2_4_2 = call float @add_peer(float %x2_4, i32 %lane, i32 2)
+  %x2_4_2_1 = call float @add_peer(float %x2_4_2, i32 %lane, i32 1)
+  %x3 = extractelement <4 x float> %acc, i32 3
+  %x3_4 = call float @add_peer(float %x3, i32 %lane, i32 4)
+  %x3_4_2 = call float @add_peer(float %x3_4, i32 %lane, i32 2)
+  %x3_4_2_1 = call float @add_peer(float %x3_4_2, i32 %lane, i32 1)
+  %sum2_0 = fadd float %x0_4_2_1, %x2_4_2_1
+  %sum2_1 = fadd float %x1_4_2_1, %x3_4_2_1
+  %sum1_0 = fadd float %sum2_0, %sum2_1
+  %sub = and i32 %lane, 7
+  %first = icmp eq i32 %sub, 0
+  br i1 %first, label %write, label %end
+write:
+  %out = getelementptr float, ptr addrspace(1) %dst, i32 %row
+  store float %sum1_0, ptr addrspace(1) %out
+  br label %end
+end:
+  ret void
+}
+
+define internal void @verify_q8_rows(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %width) alwaysinline {
+entry:
+  %group = call i32 @llvm.amdgcn.workgroup.id.x()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %batch = call i32 @llvm.amdgcn.workgroup.id.y()
+  %first = mul i32 %batch, %width
+  %xoff = mul i32 %first, %pitch
+  %yoff = mul i32 %first, %rows
+  %input = getelementptr float, ptr addrspace(1) %x, i32 %xoff
+  %output = getelementptr float, ptr addrspace(1) %y, i32 %yoff
+  %row0 = mul i32 %group, 4
+  %r = udiv i32 %lane, 8
+  %row = add i32 %row0, %r
+  %offset = mul i32 %row, %stride
+  %base = getelementptr i8, ptr addrspace(1) %w, i32 %offset
+  %sub = and i32 %lane, 7
+  %start = mul i32 %sub, 4
+  %code = add i32 %start, 2
+  %groups = lshr i32 %cols, 5
+  br label %loop
+loop:
+  %i = phi i32 [0,%entry],[%next,%loop]
+  %acc0 = phi <4 x float> [zeroinitializer,%entry],[%sum0,%loop]
+  %acc1 = phi <4 x float> [zeroinitializer,%entry],[%sum1,%loop]
+  %acc2 = phi <4 x float> [zeroinitializer,%entry],[%sum2,%loop]
+  %acc3 = phi <4 x float> [zeroinitializer,%entry],[%sum3,%loop]
+  %wo = mul i32 %i, 34
+  %block = getelementptr i8, ptr addrspace(1) %base, i32 %wo
+  %d = call float @scale(ptr addrspace(1) %block, i32 0)
+  %q = getelementptr i8, ptr addrspace(1) %block, i32 %code
+  %bytes = load <4 x i8>, ptr addrspace(1) %q, align 2
+  %wf = sitofp <4 x i8> %bytes to <4 x float>
+  %d0 = insertelement <4 x float> poison, float %d, i32 0
+  %scale = shufflevector <4 x float> %d0, <4 x float> poison, <4 x i32> zeroinitializer
+  %weight = fmul <4 x float> %wf, %scale
+  %col = shl i32 %i, 5
+  %idx = add i32 %col, %start
+  %o0 = mul i32 %pitch, 0
+  %pos0 = add i32 %o0, %idx
+  %xp0 = getelementptr float, ptr addrspace(1) %input, i32 %pos0
+  %v0 = load <4 x float>, ptr addrspace(1) %xp0, align 16
+  %prod0 = fmul contract <4 x float> %weight, %v0
+  %sum0 = fadd contract <4 x float> %acc0, %prod0
+  %o1 = mul i32 %pitch, 1
+  %pos1 = add i32 %o1, %idx
+  %xp1 = getelementptr float, ptr addrspace(1) %input, i32 %pos1
+  %v1 = load <4 x float>, ptr addrspace(1) %xp1, align 16
+  %prod1 = fmul contract <4 x float> %weight, %v1
+  %sum1 = fadd contract <4 x float> %acc1, %prod1
+  %has2 = icmp ugt i32 %width, 2
+  %stride2 = select i1 %has2, i32 %pitch, i32 0
+  %o2 = mul i32 %stride2, 2
+  %pos2 = add i32 %o2, %idx
+  %xp2 = getelementptr float, ptr addrspace(1) %input, i32 %pos2
+  %v2 = load <4 x float>, ptr addrspace(1) %xp2, align 16
+  %prod2 = fmul contract <4 x float> %weight, %v2
+  %sum2 = fadd contract <4 x float> %acc2, %prod2
+  %has3 = icmp ugt i32 %width, 3
+  %stride3 = select i1 %has3, i32 %pitch, i32 0
+  %o3 = mul i32 %stride3, 3
+  %pos3 = add i32 %o3, %idx
+  %xp3 = getelementptr float, ptr addrspace(1) %input, i32 %pos3
+  %v3 = load <4 x float>, ptr addrspace(1) %xp3, align 16
+  %prod3 = fmul contract <4 x float> %weight, %v3
+  %sum3 = fadd contract <4 x float> %acc3, %prod3
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, %groups
+  br i1 %more, label %loop, label %save, !llvm.loop !711
+save:
+  %base0 = mul i32 %rows, 0
+  %r0 = add i32 %row, %base0
+  call void @verify_save4(ptr addrspace(1) %output, i32 %r0, i32 %lane, <4 x float> %sum0)
+  %base1 = mul i32 %rows, 1
+  %r1 = add i32 %row, %base1
+  call void @verify_save4(ptr addrspace(1) %output, i32 %r1, i32 %lane, <4 x float> %sum1)
+  br i1 %has2, label %save2, label %end
+save2:
+  %base2 = mul i32 %rows, 2
+  %r2 = add i32 %row, %base2
+  call void @verify_save4(ptr addrspace(1) %output, i32 %r2, i32 %lane, <4 x float> %sum2)
+  br i1 %has3, label %save3, label %end
+save3:
+  %base3 = mul i32 %rows, 3
+  %r3 = add i32 %row, %base3
+  call void @verify_save4(ptr addrspace(1) %output, i32 %r3, i32 %lane, <4 x float> %sum3)
+  br label %end
+end:
+  ret void
+}
+
+define amdgpu_kernel void @verify_q8_2(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @verify_q8_rows(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 2)
+  ret void
+}
+
+define amdgpu_kernel void @verify_q8_3(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @verify_q8_rows(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 3)
+  ret void
+}
+
+define amdgpu_kernel void @verify_q8_4(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @verify_q8_rows(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 4)
+  ret void
+}
+!711 = distinct !{!711, !712}
+!712 = !{!"llvm.loop.unroll.count", i32 4}

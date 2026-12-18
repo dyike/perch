@@ -4,6 +4,7 @@ package hip
 
 import (
 	"math"
+	"math/rand/v2"
 	"os"
 	"slices"
 	"testing"
@@ -128,4 +129,91 @@ func TestSequenceStorage(t *testing.T) {
 	}
 	check(p.ReleaseSequence(0))
 	check(p.ReleaseSequence(1))
+}
+
+// 验证分段归并的浮点误差，并检查稀疏列表末尾不满四词的部分。
+func TestVerifyAttention(t *testing.T) {
+	if os.Getenv("PERCH_TEST_CONTEXT") != "1" {
+		t.Skip("run scripts/test-context")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if p.verifyAttention == 0 || p.indexFour == 0 {
+		t.Fatal("rebuild attention kernels")
+	}
+	const rows = 8
+	const capacity = 16384
+	data := make([]float32, rows*8192+capacity*1024)
+	rng := rand.New(rand.NewPCG(38, 77))
+	for i := range data {
+		data[i] = 4*rng.Float32() - 2
+	}
+	check(p.writeInput(p.x, data))
+	keys := p.x + rows*8192*4
+	values := keys + capacity*512*4
+	list := values + capacity*512*4
+	p.mixed = true
+	for _, past := range []int{128, 2047, 4095, capacity - rows} {
+		var sel uintptr
+		if past+rows >= 2052 {
+			sel = list
+			indices := make([]float32, rows*513)
+			for i := range rows {
+				complete := (past + i + 1) / 4
+				for j := range 512 {
+					indices[i*513+j] = math.Float32frombits(uint32(j * complete / 512))
+				}
+				indices[i*513+512] = math.Float32frombits(uint32(complete))
+			}
+			check(p.writeInput(list, indices))
+		}
+		for n := 2; n <= rows; n++ {
+			ref, got := make([]float32, n*4096), make([]float32, n*4096)
+			check(p.attentionRowsFP32(p.x, keys, values, p.y, n, past+n, sel))
+			check(p.readOutput(p.y, ref))
+			p.verifyRows = uint32(n)
+			check(p.causalRows(p.x, keys, values, p.y, n, past+n, sel))
+			p.verifyRows = 0
+			check(p.readOutput(p.y, got))
+			var norm, diff float64
+			for j, v := range ref {
+				d := float64(v) - float64(got[j])
+				diff += d * d
+				norm += float64(v) * float64(v)
+			}
+			rel := math.Sqrt(diff / norm)
+			if !(rel < 1e-5) {
+				t.Fatalf("past=%d rows=%d error=%g", past, n, rel)
+			}
+			t.Logf("past=%d rows=%d error=%g", past, n, rel)
+		}
+	}
+	// 逐分数比较，每组最后一至三个无效块不参与选块。
+	for _, past := range []int{2048, 4093, capacity - rows} {
+		const stride = capacity / 4
+		ref, got := make([]float32, rows*stride), make([]float32, rows*stride)
+		check(p.decodeKernel(p.indexScore, rows*stride, p.x, keys, p.y, stride, uintptr(past)))
+		check(p.readOutput(p.y, ref))
+		for i := range got {
+			got[i] = float32(math.NaN())
+		}
+		check(p.writeInput(p.y, got))
+		check(p.decodeKernel(p.indexFour, rows*stride/4, p.x, keys, p.y, stride, uintptr(past)))
+		check(p.readOutput(p.y, got))
+		for i := range rows {
+			k := (past + i + 1) / 4
+			if k > 512 && !slices.Equal(ref[i*stride:i*stride+k], got[i*stride:i*stride+k]) {
+				t.Fatal("different index scores", past, i)
+			}
+		}
+	}
 }

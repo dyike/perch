@@ -110,24 +110,7 @@ norm:
   ret void
 }
 
-; One wave scores one complete block against all four heads.
-define amdgpu_kernel void @index_score(ptr addrspace(1) %q, ptr addrspace(1) %pooled, ptr addrspace(1) %scores, i64 %pitch, i64 %past) #0 {
-entry:
-  %r = call i32 @llvm.amdgcn.workgroup.id.x()
-  %lane = call i32 @llvm.amdgcn.workitem.id.x()
-  %stride = trunc i64 %pitch to i32
-  %start = trunc i64 %past to i32
-  %row = udiv i32 %r, %stride
-  %b = urem i32 %r, %stride
-  %t = add i32 %start, %row
-  %n = add i32 %t, 1
-  %complete = lshr i32 %n, 2
-  %valid = icmp ult i32 %b, %complete
-  br i1 %valid, label %score, label %end
-score:
-  %q0 = shl i32 %row, 9
-  %qi = add i32 %q0, %lane
-  %qb = getelementptr float, ptr addrspace(1) %q, i32 %qi
+define internal float @index_dot(ptr addrspace(1) %qb, ptr addrspace(1) %pooled, i32 %b, i32 %lane) alwaysinline {
   %k0 = shl i32 %b, 7
   %ki = add i32 %k0, %lane
   %kb = getelementptr float, ptr addrspace(1) %pooled, i32 %ki
@@ -215,6 +198,28 @@ score:
   %dot3 = call float @mv_reduce(float %acc15, i32 %lane)
   %relu3 = call float @llvm.maxnum.f32(float %dot3, float 0.0)
   %sum3 = fadd float %relu3, %sum2
+  ret float %sum3
+}
+
+; One wave scores one complete block against all four heads.
+define amdgpu_kernel void @index_score(ptr addrspace(1) %q, ptr addrspace(1) %pooled, ptr addrspace(1) %scores, i64 %pitch, i64 %past) #0 {
+entry:
+  %r = call i32 @llvm.amdgcn.workgroup.id.x()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %stride = trunc i64 %pitch to i32
+  %start = trunc i64 %past to i32
+  %row = udiv i32 %r, %stride
+  %b = urem i32 %r, %stride
+  %t = add i32 %start, %row
+  %n = add i32 %t, 1
+  %complete = lshr i32 %n, 2
+  %valid = icmp ult i32 %b, %complete
+  br i1 %valid, label %score, label %end
+score:
+  %q0 = shl i32 %row, 9
+  %qi = add i32 %q0, %lane
+  %qb = getelementptr float, ptr addrspace(1) %q, i32 %qi
+  %sum3 = call float @index_dot(ptr addrspace(1) %qb, ptr addrspace(1) %pooled, i32 %b, i32 %lane)
   %leader = icmp eq i32 %lane, 0
   br i1 %leader, label %write, label %end
 write:
@@ -224,6 +229,52 @@ write:
 end:
   ret void
 }
+
+; Four neighboring blocks share one query. Dense rows need no scores.
+define amdgpu_kernel void @index_four(ptr addrspace(1) %q, ptr addrspace(1) %pooled, ptr addrspace(1) %scores, i64 %pitch, i64 %past) #0 {
+entry:
+  %group = call i32 @llvm.amdgcn.workgroup.id.x()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %stride = trunc i64 %pitch to i32
+  %start = trunc i64 %past to i32
+  %r = shl i32 %group, 2
+  %row = udiv i32 %r, %stride
+  %b = urem i32 %r, %stride
+  %pos = add i32 %start, %row
+  %visible = add i32 %pos, 1
+  %complete = lshr i32 %visible, 2
+  %sparse = icmp ugt i32 %complete, 512
+  %inside = icmp ult i32 %b, %complete
+  %valid = and i1 %sparse, %inside
+  br i1 %valid, label %score, label %end
+score:
+  %q0 = shl i32 %row, 9
+  %qi = add i32 %q0, %lane
+  %qb = getelementptr float, ptr addrspace(1) %q, i32 %qi
+  %max = sub i32 %complete, 1
+  br label %loop
+loop:
+  %j = phi i32 [0,%score],[%next,%loop]
+  %v = phi <4 x float> [poison,%score],[%values,%loop]
+  %idx = add i32 %b, %j
+  %key = call i32 @llvm.umin.i32(i32 %idx, i32 %max)
+  %dot = call float @index_dot(ptr addrspace(1) %qb, ptr addrspace(1) %pooled, i32 %key, i32 %lane)
+  %values = insertelement <4 x float> %v, float %dot, i32 %j
+  %next = add i32 %j, 1
+  %more = icmp ult i32 %next, 4
+  br i1 %more, label %loop, label %done, !llvm.loop !706
+done:
+  %leader = icmp eq i32 %lane, 0
+  br i1 %leader, label %write, label %end
+write:
+  %dst = getelementptr float, ptr addrspace(1) %scores, i32 %r
+  store <4 x float> %values, ptr addrspace(1) %dst, align 16
+  br label %end
+end:
+  ret void
+}
+!706 = distinct !{!706, !705}
+!705 = !{!"llvm.loop.unroll.count", i32 4}
 
 declare i32 @llvm.ctpop.i32(i32)
 

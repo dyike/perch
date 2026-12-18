@@ -107,7 +107,11 @@ func (p *Packed) indexBlocks(bank *attentionBank, b compute.AttentionBatch, n in
 		return 0, err
 	}
 	stride := (end/4 + 31) &^ 31
-	if err := p.decodeKernel(p.indexScore, uint32(n*stride), q, pooled, scores, uintptr(stride), uintptr(past)); err != nil {
+	score, groups := p.indexScore, n*stride
+	if n >= 64 && p.indexFour != 0 {
+		score, groups = p.indexFour, groups/4
+	}
+	if err := p.decodeKernel(score, uint32(groups), q, pooled, scores, uintptr(stride), uintptr(past)); err != nil {
 		return 0, err
 	}
 	return list, p.decodeKernel(p.indexSelect, uint32(n), scores, list, uintptr(stride), uintptr(past))

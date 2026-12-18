@@ -42,6 +42,9 @@ const kvBytes = 2048 * 512 * 4
 
 // Packed 直接使用量化权重。单线程同步调用，模型的稠密矩阵常驻，专家按需上传。
 type Packed struct {
+	verifyQ8                                                [3]uintptr
+	compactMasks, compactFlash, valueFour                   uintptr
+	verifyAttention, mergeAttention, indexFour              uintptr
 	valueTiles, maskSet, maskClear, flashPrefill, flashGate uintptr
 	maskLong, flashLong                                     uintptr
 	bf16Block                                               uintptr
@@ -209,6 +212,20 @@ func OpenPacked(path string) (*Packed, error) {
 	}
 	if getFunction(&p.lastRoutes, p.mod, "last_routes") != 0 {
 		p.lastRoutes = 0
+	}
+	if getFunction(&p.verifyAttention, p.mod, "verify_attention") != 0 || getFunction(&p.mergeAttention, p.mod, "merge_attention") != 0 {
+		p.verifyAttention, p.mergeAttention = 0, 0
+	}
+	if getFunction(&p.indexFour, p.mod, "index_four") != 0 {
+		p.indexFour = 0
+	}
+	if getFunction(&p.compactMasks, p.mod, "compact_masks") != 0 || getFunction(&p.valueFour, p.mod, "pack_value_four") != 0 || getFunction(&p.compactFlash, p.mod, "flash_prefill_compact") != 0 {
+		p.compactFlash = 0
+	}
+	for i := range p.verifyQ8 {
+		if getFunction(&p.verifyQ8[i], p.mod, fmt.Sprintf("verify_q8_%d", 2+i)) != 0 {
+			p.verifyQ8[i] = 0
+		}
 	}
 	if getFunction(&p.maskLong, p.mod, "mask_set_long") != 0 || getFunction(&p.flashLong, p.mod, "flash_prefill_long") != 0 {
 		p.maskLong, p.flashLong = 0, 0

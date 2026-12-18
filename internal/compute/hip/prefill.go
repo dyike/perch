@@ -116,6 +116,13 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 	if pitch == m.Cols {
 		fn = p.shortProjection(fn, m.Kind, m.Cols, rows, n)
 	}
+	// 大矩阵每个波前处理四个输出行，六行和八行验证在第二维均分。
+	// 五行、七行无法均分，小矩阵拆分后并行度不足，沿用原路径。
+	if m.Kind == 8 && p.verifyRows == uint32(n) && n >= 2 && n <= 8 && n%gy == 0 && rows >= 2048 && rows%4 == 0 && pitch%4 == 0 && x%16 == 0 && !p.DisableShortMM {
+		if fast := p.verifyQ8[n/gy-2]; fast != 0 {
+			fn, gx = fast, rows/4
+		}
+	}
 	if m.Kind == 0 && rows == 256 && m.Cols == 2048 && n >= 32 {
 		// 一个 wave 复用 8 行权重和 8 个位置的输入，旧模块仍按 4×4 启动。
 		fn, gx, gy = p.routerBlock, rows/4, (n+3)/4
@@ -629,6 +636,13 @@ func (p *Packed) shortProjection(fallback uintptr, kind, cols, rows, n int) uint
 }
 
 func (p *Packed) causalRows(q, keys, values, heads uintptr, n, history int, selection uintptr) error {
+	// 短批验证并行扫描 16 段历史，每个头写 16 份 264 个浮点数，最多使用 2112 KiB。
+	if p.mixed && n >= 2 && n <= 8 && p.verifyRows == uint32(n) && history-n >= 128 && p.verifyAttention != 0 {
+		if err := p.decodeKernel(p.verifyAttention, uint32(n*16*16), q, keys, values, p.scratch, uintptr(history-n), selection); err != nil {
+			return err
+		}
+		return p.decodeKernel(p.mergeAttention, uint32(n*16), q, p.scratch, heads)
+	}
 	// WMMA 一次处理相邻两个查询，K/V 每 16 个位置组成完整块。
 	if p.mixed && !p.DisablePairedHeads && p.flashPrefill != 0 && n >= 64 && history >= 256 {
 		if history <= 4096 && n%2 == 0 && history%16 == 0 {
@@ -678,7 +692,7 @@ func (p *Packed) attentionRowsFP32(q, keys, values, heads uintptr, n, history in
 	return nil
 }
 
-// 把 Q、K 转成 WMMA 输入格式，V 在每个 16 行块内转置。KV 缓存保持 FP32。
+// 把 Q、K 转成 WMMA 输入格式，V 按 16 行或 4 行转置。KV 缓存保持 FP32。
 func (p *Packed) tiledAttention(q, keys, values, heads uintptr, n, history int, selection uintptr) error {
 	// 16K 历史按每四个位置一字节标记。V、掩码、Q、K 合计最多 80 MiB，
 	// 不覆盖 scratch 从 128 MiB 开始的稀疏索引工作区。
@@ -700,7 +714,17 @@ func (p *Packed) tiledAttention(q, keys, values, heads uintptr, n, history int, 
 			return err
 		}
 	}
-	if err := p.decodeKernel(p.valueTiles, uint32(history), values, v); err != nil {
+	packV, groups := p.valueTiles, uint32(history)
+	if p.compactFlash != 0 && history-n >= 4096 && mask != 0 {
+		// 一对查询最多有 2×512 个不同历史块和一个尾块。每对占 1032 个
+		// uint32（4 个表头、1025 个块和 3 个补齐位），总计最多 8.063 MiB。
+		table := mask + maskBytes + queryBytes + valueBytes
+		if err := p.decodeKernel(p.compactMasks, uint32(n/2), mask, table, uintptr(history-n)); err != nil {
+			return err
+		}
+		mask, flash, packV, groups = table, p.compactFlash, p.valueFour, groups*4
+	}
+	if err := p.decodeKernel(packV, groups, values, v); err != nil {
 		return err
 	}
 	pq := v + valueBytes + maskBytes

@@ -42,15 +42,18 @@ func TestAttentionProfile(t *testing.T) {
 	long := os.Getenv("PERCH_ATTN_LONG") == "1"
 	pastSizes := []int{0, 1920, 3072, 3584}
 	if long {
-		pastSizes = []int{4095, 4096, 8192, 12288, 12289}
+		if p.compactFlash == 0 {
+			t.Fatal("missing compact Flash Attention")
+		}
+		pastSizes = []int{4095, 4096, 8192, 12288, 12289, 16320}
 	}
 	for _, past := range pastSizes {
 		sizes := []int{64, 128, 256, 512, maxTokens}
 		if long {
 			sizes = []int{512, maxTokens}
 			switch past {
-			case 4095:
-				sizes = []int{64} // 最小查询批次，首尾同时走 FP32。
+			case 4095, 16320:
+				sizes = []int{64} // 最小查询批次，覆盖非对齐起点和 16K 上限。
 			case 12289:
 				sizes = []int{512}
 			}
@@ -71,7 +74,10 @@ func TestAttentionProfile(t *testing.T) {
 					}
 					for j := range 512 {
 						b := complete - 512 + j
-						if past >= 4096 && (past != 12289 || i%2 == 0) {
+						if past == 16320 {
+							// 相邻两行的 512 个块完全不相交，外加尾块，覆盖 1025 个描述符的上限。
+							b = j + 512*(i%2)
+						} else if past >= 4096 && (past != 12289 || i%2 == 0) {
 							// 奇数起点用远近交错的掩码，不能只检查两个查询中的一行。
 							b = j * complete / 512
 						} else if past == 3072 {

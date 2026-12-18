@@ -5,7 +5,9 @@ package hip
 import (
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -269,5 +271,80 @@ func TestVerifyKernels(t *testing.T) {
 		zero := make([]float32, size)
 		check(p.check("clear", p.upload(p.scratch, &zero[0], uintptr(size*4), hostToDevice)))
 		equal(want, layer(true))
+	}
+}
+
+// 同一份 Q8_0 原始权重。覆盖 260 的输入步长、分两批的 6/8 行、
+// 5/7 行及小矩阵回退。比较所有输出，不能只比较最终选中的词。
+func TestVerifyQ8(t *testing.T) {
+	if os.Getenv("PERCH_VERIFY_Q8") != "1" {
+		t.Skip("run scripts/profile-verify --q8")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	fast := p.verifyQ8
+	if slices.Contains(fast[:], uintptr(0)) {
+		t.Fatal("rebuild Q8 kernels")
+	}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	rng := rand.New(rand.NewPCG(22, 71))
+	for _, s := range [][3]int{{12288, 2048, 2048}, {8192, 2048, 2048}, {2048, 4096, 4096}, {8192, 256, 260}, {260, 8192, 8192}} {
+		rows, cols, pitch := s[0], s[1], s[2]
+		data := make([]byte, rows*cols/32*34)
+		for i := range data {
+			data[i] = byte(rng.Uint32())
+			if i%34 == 1 {
+				data[i] = byte(32 + rng.IntN(24))
+			}
+		}
+		m := compute.PackedMatrix{Data: data, Kind: 8, Rows: rows, Cols: cols}
+		check(p.PreparePacked(data))
+		x := make([]float32, 8*pitch)
+		for i := range x {
+			x[i] = rng.Float32()*2 - 1
+		}
+		check(p.writeInput(p.x, x))
+		for n := 2; n <= 8; n++ {
+			p.verifyRows = uint32(n)
+			var want []float32
+			for run := 0; run <= 5; run++ {
+				for _, path := range []int{run % 2, 1 - run%2} {
+					p.verifyQ8 = [3]uintptr{}
+					if path == 1 {
+						p.verifyQ8 = fast
+					}
+					project := func() { check(p.dense(m, p.x, p.y, n, pitch, rows)) }
+					if run == 0 {
+						got := make([]float32, n*rows)
+						for i := range got {
+							got[i] = float32(math.NaN())
+						}
+						check(p.writeInput(p.y, got))
+						project()
+						check(p.readOutput(p.y, got))
+						if path == 0 {
+							want = got
+						} else if !slices.Equal(want, got) {
+							t.Fatalf("Q8 mismatch %v n=%d", s, n)
+						}
+						continue
+					}
+					start := time.Now()
+					for range 40 {
+						project()
+					}
+					check(p.check("sync Q8", p.mapped.sync(0)))
+					fmt.Printf("VERIFYQ8,%d,%d,%d,%d,%d,%.3f\n", rows, cols, n, path, run, float64(time.Since(start))/40000)
+				}
+			}
+		}
 	}
 }

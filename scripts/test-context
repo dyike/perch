@@ -28,5 +28,5 @@ if [[ ${1:-} == --bench ]]; then
     } > "$out/compare.csv"
     exit
 fi
-PERCH_TEST_CONTEXT=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run "^(TestIndexSelection|TestSequenceStorage)$"
+PERCH_TEST_CONTEXT=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run "^(TestIndexSelection|TestSequenceStorage|TestVerifyAttention)$"
 PERCH_CONTEXT_PROMPT="${prompts[3]}" PERCH_TEST_MTP=1 ./scripts/hip-go test -timeout 20m -v -count=1 ./internal/model/qwen4 -run '^TestLongContext$' | tee "$out/run.log"

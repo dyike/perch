@@ -50,9 +50,21 @@ func profilePrefill(t *testing.T, p *Packed, m *qwen4.Model, ids []int) {
 			}
 		}
 	}()
+	output := 1
+	verify := os.Getenv("PERCH_PROFILE_VERIFY") == "1"
+	if verify {
+		ids = ids[:256]
+		output = 16
+	}
+	if os.Getenv("PERCH_PROFILE_LONG") == "1" {
+		ids = slices.Repeat(ids, 4)[:16376]
+	}
 	count := 0
 	var label string
 	p.launch = func(fn uintptr, gx, gy, gz, bx, by, bz, shared uint32, stream uintptr, args *unsafe.Pointer, extra uintptr) int32 {
+		if verify && p.verifyRows == 0 {
+			return launch(fn, gx, gy, gz, bx, by, bz, shared, stream, args, extra)
+		}
 		i := count
 		count++
 		if i >= len(events) {
@@ -71,14 +83,20 @@ func profilePrefill(t *testing.T, p *Packed, m *qwen4.Model, ids []int) {
 	run := func() qwen4.Result {
 		count = 0
 		m.ClearPrefix()
-		r, err := m.RunIDs(ids, 1)
-		if err != nil || r.Cached != 0 || len(r.IDs) != 1 {
+		r, err := m.RunIDs(ids, output)
+		if err != nil || r.Cached != 0 || len(r.IDs) != output {
 			t.Fatalf("profile run: cached=%d ids=%v err=%v", r.Cached, r.IDs, err)
 		}
 		return r
 	}
 	rounds := 3
 	ref := run()
+	if verify && count == 0 {
+		t.Fatal("no verification launches")
+	}
+	if len(ids) > 4096 {
+		rounds = 1
+	}
 	if os.Getenv("PERCH_PROFILE_SLOTS") == "1" {
 		if !p.GufoPrefill || p.wideGate[0] == 0 || p.wideGate[1] == 0 {
 			t.Fatal("slot profiling requires wide expert projections")
@@ -198,7 +216,12 @@ func profilePrefill(t *testing.T, p *Packed, m *qwen4.Model, ids []int) {
 			c.ms += float64(ms)
 			totals[k] = c
 		}
-		fmt.Printf("PROFILE,%d,%d,%d,%.3f,%d\n", len(ids), round, count, r.Prefill.Seconds()*1000, r.IDs[0])
+		elapsedMS := r.Prefill.Seconds() * 1000
+		if verify {
+			elapsedMS = r.VerifyTime.Seconds() * 1000
+			fmt.Printf("WIDTHS %v\n", r.Widths)
+		}
+		fmt.Printf("PROFILE,%d,%d,%d,%.3f,%d\n", len(ids), round, count, elapsedMS, r.IDs[0])
 		var rows []cost
 		for _, v := range totals {
 			rows = append(rows, v)

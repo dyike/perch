@@ -11,24 +11,24 @@ define internal <8 x float> @broadcast8(float %v) alwaysinline {
 }
 
 define amdgpu_kernel void @causal_heads(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past) #0 {
-  call void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) null, i1 false)
+  call void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) null, i1 false, i1 false)
   ret void
 }
 
 define amdgpu_kernel void @decode_causal_heads(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, ptr addrspace(1) %control) #0 {
   %pp = getelementptr i32, ptr addrspace(1) %control, i32 3
   %past = load i32, ptr addrspace(1) %pp
-  call void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) null, i1 false)
+  call void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) null, i1 false, i1 false)
   ret void
 }
 
 define amdgpu_kernel void @sparse_heads(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %list) #0 {
-  call void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %list, i1 false)
+  call void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %list, i1 false, i1 false)
   ret void
 }
 
 define amdgpu_kernel void @paired_heads(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %list) #60 {
-  call void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %list, i1 true)
+  call void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %list, i1 true, i1 false)
   ret void
 }
 
@@ -76,9 +76,12 @@ define internal void @attention_store(ptr addrspace(1) %out, i32 %r, i32 %lane, 
   ret void
 }
 
-define internal void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %list, i1 %pair) alwaysinline {
+define internal void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %list, i1 %pair, i1 %split) alwaysinline {
 entry:
-  %group = call i32 @llvm.amdgcn.workgroup.id.x()
+  %raw = call i32 @llvm.amdgcn.workgroup.id.x()
+  %segment = and i32 %raw, 15
+  %headID = lshr i32 %raw, 4
+  %group = select i1 %split, i32 %headID, i32 %raw
   %tid = call i32 @llvm.amdgcn.workitem.id.x()
   %lane = and i32 %tid, 31
   %wave = lshr i32 %tid, 5
@@ -116,9 +119,17 @@ entry:
   %gpB = getelementptr <8 x float>, ptr addrspace(1) %qpB, i32 32
   %qB = load <8 x float>, ptr addrspace(1) %qpB, align 16
   %gateB = load <8 x float>, ptr addrspace(1) %gpB, align 16
+  ; Split the logical key list, including unpooled trailing keys.
+  %length = add i32 %limit, 1
+  %product = mul i32 %length, %segment
+  %begin = lshr i32 %product, 4
+  %bound = add i32 %product, %length
+  %stop = lshr i32 %bound, 4
+  %from = select i1 %split, i32 %begin, i32 0
+  %until = select i1 %split, i32 %stop, i32 %length
   br label %step
 step:
-  %j = phi i32 [0,%entry],[%next,%attend]
+  %j = phi i32 [%from,%entry],[%next,%attend]
   %peak = phi float [0xFFF0000000000000,%entry],[%high,%attend]
   %z = phi float [0.0,%entry],[%den,%attend]
   %acc = phi <8 x float> [zeroinitializer,%entry],[%sum,%attend]
@@ -151,9 +162,25 @@ attend:
   %denB = extractvalue {float, float, <8 x float>} %resultB, 1
   %sumB = extractvalue {float, float, <8 x float>} %resultB, 2
   %next = add i32 %j, 1
-  %more = icmp ult i32 %j, %limit
+  %more = icmp ult i32 %next, %until
   br i1 %more, label %step, label %write
 write:
+  br i1 %split, label %partial, label %single
+partial:
+  ; 256 floats followed by peak and denominator, padded to 32 bytes.
+  %start = mul i32 %raw, 33
+  %loc = add i32 %start, %lane
+  %vec = getelementptr <8 x float>, ptr addrspace(1) %out, i32 %loc
+  store <8 x float> %sum, ptr addrspace(1) %vec, align 16
+  %leader = icmp eq i32 %lane, 0
+  br i1 %leader, label %stats, label %done
+stats:
+  %mp = getelementptr float, ptr addrspace(1) %vec, i32 256
+  %zp = getelementptr float, ptr addrspace(1) %mp, i32 1
+  store float %high, ptr addrspace(1) %mp
+  store float %den, ptr addrspace(1) %zp
+  br label %done
+single:
   call void @attention_store(ptr addrspace(1) %out, i32 %r, i32 %lane, <8 x float> %gate, float %den, <8 x float> %sum)
   br i1 %pair, label %write_other, label %done
 write_other:
@@ -165,6 +192,59 @@ done:
 
 ; One wave normalizes a 256-channel head. Only channels 0..63 rotate.
 ; Query rows are interleaved with gate rows, keys are contiguous.
+
+define amdgpu_kernel void @verify_attention(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %v, ptr addrspace(1) %scratch, i32 %past, ptr addrspace(1) %list) #0 {
+  call void @causal_heads_impl(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %v, ptr addrspace(1) %scratch, i32 %past, ptr addrspace(1) %list, i1 false, i1 true)
+  ret void
+}
+
+; Merge partial softmaxes at a common maximum, then apply the gate once.
+define amdgpu_kernel void @merge_attention(ptr addrspace(1) %q, ptr addrspace(1) %scratch, ptr addrspace(1) %out) #0 {
+entry:
+  %r = call i32 @llvm.amdgcn.workgroup.id.x()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %base = mul i32 %r, 528
+  %first = getelementptr <8 x float>, ptr addrspace(1) %scratch, i32 %base
+  br label %loop
+loop:
+  %j = phi i32 [0,%entry],[%next,%loop]
+  %peak = phi float [0xFFF0000000000000,%entry],[%high,%loop]
+  %z = phi float [0.0,%entry],[%den,%loop]
+  %acc = phi <8 x float> [zeroinitializer,%entry],[%sum,%loop]
+  %offset = mul i32 %j, 33
+  %part = getelementptr <8 x float>, ptr addrspace(1) %first, i32 %offset
+  %vp = getelementptr <8 x float>, ptr addrspace(1) %part, i32 %lane
+  %mp = getelementptr float, ptr addrspace(1) %part, i32 256
+  %zp = getelementptr float, ptr addrspace(1) %part, i32 257
+  %v = load <8 x float>, ptr addrspace(1) %vp, align 16
+  %m = load float, ptr addrspace(1) %mp
+  %d = load float, ptr addrspace(1) %zp
+  %high = call float @llvm.maxnum.f32(float %peak, float %m)
+  %old = fsub float %peak, %high
+  %new = fsub float %m, %high
+  %a = call float @llvm.exp2.f32(float %old)
+  %b = call float @llvm.exp2.f32(float %new)
+  %za = fmul contract float %z, %a
+  %zb = fmul contract float %d, %b
+  %den = fadd contract float %za, %zb
+  %aa = call <8 x float> @broadcast8(float %a)
+  %bb = call <8 x float> @broadcast8(float %b)
+  %prev = fmul <8 x float> %acc, %aa
+  %term = fmul contract <8 x float> %v, %bb
+  %sum = fadd contract <8 x float> %prev, %term
+  %next = add i32 %j, 1
+  %more = icmp ult i32 %next, 16
+  br i1 %more, label %loop, label %write, !llvm.loop !4
+write:
+  %qb = shl i32 %r, 6
+  %qi = add i32 %qb, %lane
+  %gi = add i32 %qi, 32
+  %gp = getelementptr <8 x float>, ptr addrspace(1) %q, i32 %gi
+  %gate = load <8 x float>, ptr addrspace(1) %gp, align 16
+  call void @attention_store(ptr addrspace(1) %out, i32 %r, i32 %lane, <8 x float> %gate, float %den, <8 x float> %sum)
+  ret void
+}
+
 define amdgpu_kernel void @rotate_heads(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %w, ptr addrspace(1) %angles) #0 {
   ; Draft catch-up appends only keys and values. Skip query waves.
   %head = call i32 @llvm.amdgcn.workgroup.id.x()
