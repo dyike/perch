@@ -7,6 +7,14 @@ export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4
 ./scripts/build-quant
 out=$(mktemp -d build/verify-XXXXXX)
 echo "Results: $out"
+if [[ ${1:-} == --head ]]; then
+  PERCH_TEST_MTP=1 PERCH_GUFO_ALIGNED=1 PERCH_VERIFY_HEAD=1 ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestVerifyHeadBatch$' | tee "$out/run.log"
+  {
+    echo 'rows,batch,run,head_us'
+    sed -n 's/^HEAD,//p' "$out/run.log"
+  } >"$out/head.csv"
+  exit
+fi
 PERCH_TEST_MTP=1 ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestVerifyReplay$' | tee "$out/run.log"
 {
  echo 'position,anchor,expected,draft,confidence'

@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/dyike/perch/internal/compute/hip"
 )
 
 func TestLongContext(t *testing.T) {
@@ -115,6 +117,47 @@ func TestContextThroughput(t *testing.T) {
 				t.Fatal("context outputs differ", want, r.IDs)
 			}
 			fmt.Printf("LONG,%d,%t,%d,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%d,%d\n", run, mtp, len(ids), count, r.Prefill.Seconds()*1e3, r.Decode.Seconds()*1e3, float64(count-1)/r.Decode.Seconds(), r.DraftTime.Seconds()*1e3, r.VerifyTime.Seconds()*1e3, r.Accepted, r.Restores)
+		}
+	}
+}
+
+// 相同常驻权重下交替执行，先检查预测，再对比 4K 之后的注意力耗时。
+func TestLongAttentionComparison(t *testing.T) {
+	if os.Getenv("PERCH_COMPARE_LONG") != "1" {
+		t.Skip("run scripts/test-context --attention")
+	}
+	m := openMTP(t)
+	if err := m.PrepareMixed(); err != nil {
+		t.Fatal(err)
+	}
+	p := m.gpu.(*hip.Packed)
+	base, err := m.Encode(os.Getenv("PERCH_CONTEXT_PROMPT"))
+	if err != nil || len(base) != 256 {
+		t.Fatal(len(base), err)
+	}
+	ids := slices.Repeat(base, 64)
+	m.ReusePrefix = true
+	m.MTP = false
+	for _, n := range []int{8192, MaxContext - 8} {
+		var ref []int
+		for run := 0; run <= 3; run++ {
+			for _, path := range []int{run % 2, 1 - run%2} {
+				p.DisableLongAttention = path == 0
+				m.ClearPrefix()
+				r, err := m.RunIDs(ids[:n], 8)
+				if err != nil || len(r.IDs) != 8 || r.Cached != 0 {
+					t.Fatal(n, r.IDs, err)
+				}
+				if ref == nil {
+					ref = r.IDs
+				}
+				if !slices.Equal(ref, r.IDs) {
+					t.Fatal("long prompt output", n, ref, r.IDs)
+				}
+				if run > 0 {
+					fmt.Printf("ATTENTION,%d,%d,%d,%.3f,%d\n", n, path, run, r.Prefill.Seconds()*1000, r.IDs[0])
+				}
+			}
 		}
 	}
 }

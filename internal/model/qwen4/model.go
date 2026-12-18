@@ -136,7 +136,7 @@ func (s *session) mixRoute(name string, res vector, router compute.PackedMatrix,
 			out = make(vector, size)
 		}
 		if head {
-			out = out[:width]
+			out = out[:n*width]
 		}
 		if s.err == nil {
 			s.err = s.gpu.MixStreams(s.matrix(down), s.matrix(name+"_up"), router, x, out, state)

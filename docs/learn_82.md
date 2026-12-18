@@ -139,7 +139,7 @@ Radeon 8060S，Qwen4-35B-A3B UD-Q4_K_XL。两边都使用 gufo 配置，关闭 M
 
 4K 续写 16 个词元时，两边生成相同文本。关闭推测时 Gufo 和 Perch 分别达到 51.7、35.2 词元/秒。开启 MTP 后分别达到 105.7、65.4 词元/秒。英文复读时，Gufo 接受 55/55，Perch 接受 52/56，速度分别为 206.9、107.7 词元/秒。两边在 Orion 追问中都复用了 42 个词元。
 
-[Gufo](benchmarks/gufo-0.43.0/gufo-kernels.csv)和 [Perch](benchmarks/gufo-0.43.0/perch-kernels.csv)的 4K 内核计时另跑，未掺入上表。本次 Gufo 和 Perch 的注意力主内核分别为 68.624、123.514 ms。Perch 的 39 层宽批专家降维为 123.864 ms，Gufo 的 40 层合计为 124.976 ms。两者覆盖层数不同。对照 Gufo 的 [矩阵计算](https://github.com/gufo-org/gufo/blob/v0.43.0/src/families/qwen/qwen4exp_engine/rocm/kernels_gemm.hip.cpp)和[递归计算](https://github.com/gufo-org/gufo/blob/v0.43.0/src/families/qwen/qwen4exp_engine/rocm/kernels_gdn.hip.cpp)，卷积的一部分在投影写回时完成，不能直接用单个内核名称配对。Perch 的 [causalRows](../internal/compute/hip/prefill.go) 在历史超过 4096 时回到 FP32 注意力，属于长上下文需要单独测量的路径。
+[Gufo](benchmarks/gufo-0.43.0/gufo-kernels.csv)和 [Perch](benchmarks/gufo-0.43.0/perch-kernels.csv)的 4K 内核计时另跑，未掺入上表。本次 Gufo 和 Perch 的注意力主内核分别为 68.624、123.514 ms。Perch 的 39 层宽批专家降维为 123.864 ms，Gufo 的 40 层合计为 124.976 ms。两者覆盖层数不同。对照 Gufo 的 [矩阵计算](https://github.com/gufo-org/gufo/blob/v0.43.0/src/families/qwen/qwen4exp_engine/rocm/kernels_gemm.hip.cpp)和[递归计算](https://github.com/gufo-org/gufo/blob/v0.43.0/src/families/qwen/qwen4exp_engine/rocm/kernels_gdn.hip.cpp)，卷积的一部分在投影写回时完成，不能直接用单个内核名称配对。存档基线中 Perch 的 [causalRows](../internal/compute/hip/prefill.go) 在历史超过 4096 时回到 FP32 注意力，属于长上下文需要单独测量的路径。
 
 [可复跑脚本](../scripts/bench-reference)默认刷新两端。使用 `./scripts/bench-reference --reuse-gufo` 校验模型和请求后，只跑 Perch。结果在输出目录的 results 中。[请求集](benchmarks/gufo-0.43.0/cases.json.gz)、[逐轮输出和时间戳](benchmarks/gufo-0.43.0/requests.jsonl.gz)与[版本和校验值](benchmarks/gufo-0.43.0/manifest.txt)一起保存。
 
@@ -162,6 +162,8 @@ Radeon 8060S，Qwen4-35B-A3B UD-Q4_K_XL。两边都使用 gufo 配置，关闭 M
 | P2 | 调整 [专家 Gate 与 Up](../internal/compute/hip/kernels/pair.ll) 的权重读取和共享专家并行，保留 Down 回归对照 | 按有效槽数统计，核对 40 层与整段请求耗时 |
 
 跨阶段回归覆盖缓存追问、DFlash2 和 1、2、4、8 路并发。记录输出差异和内存压力。单项收益需要在整模复现后再启用。
+
+两项 P0 的变更、交替测速与完整回归见[长上下文注意力与 MTP 验证](learn_83.md)。
 
 ## 复现
 

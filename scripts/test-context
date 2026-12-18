@@ -5,13 +5,21 @@ source scripts/prefill-prompts
 export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"}
 export PERCH_GUFO_ALIGNED=0
 case ${1:-} in
-    --gufo) export PERCH_GUFO_ALIGNED=1 ;;
+    --gufo|--attention) export PERCH_GUFO_ALIGNED=1 ;;
     ""|--bench) ;;
-    *) echo "usage: $0 [--bench|--gufo]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--bench|--gufo|--attention]" >&2; exit 2 ;;
 esac
 ./scripts/build-quant
 out=$(mktemp -d build/context-XXXXXX)
 echo "Results: $out"
+if [[ ${1:-} == --attention ]]; then
+    PERCH_COMPARE_LONG=1 PERCH_CONTEXT_PROMPT="${prompts[3]}" PERCH_TEST_MTP=1 ./scripts/hip-go test -timeout 20m -v -count=1 ./internal/model/qwen4 -run '^TestLongAttentionComparison$' | tee "$out/run.log"
+    {
+        echo 'input,optimized,run,prefill_ms,first_id'
+        sed -n 's/^ATTENTION,//p' "$out/run.log"
+    } > "$out/compare.csv"
+    exit
+fi
 if [[ ${1:-} == --bench ]]; then
     PERCH_LONG_BENCH=1 PERCH_CONTEXT_PROMPT="${prompts[3]}" PERCH_TEST_MTP=1 ./scripts/hip-go test -timeout 20m -v -count=1 ./internal/model/qwen4 -run '^TestContextThroughput$' | tee "$out/run.log"
     {

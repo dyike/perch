@@ -34,6 +34,16 @@ define amdgpu_kernel void @mask_clear(ptr addrspace(1) %mask) #0 {
   ret void
 }
 define amdgpu_kernel void @mask_set(ptr addrspace(1) %mask, ptr addrspace(1) %list, i32 %past) #0 {
+  call void @mask_set_impl(ptr addrspace(1) %mask, ptr addrspace(1) %list, i32 %past, i32 10)
+  ret void
+}
+
+define amdgpu_kernel void @mask_set_long(ptr addrspace(1) %mask, ptr addrspace(1) %list, i32 %past) #0 {
+  call void @mask_set_impl(ptr addrspace(1) %mask, ptr addrspace(1) %list, i32 %past, i32 12)
+  ret void
+}
+
+define internal void @mask_set_impl(ptr addrspace(1) %mask, ptr addrspace(1) %list, i32 %past, i32 %maskShift) alwaysinline {
   %i = call i32 @feature()
   %row = lshr i32 %i, 9
   %pos = add i32 %row, %past
@@ -43,7 +53,7 @@ write:
   %idx = add i32 %i, %row
   %p = getelementptr i32, ptr addrspace(1) %list, i32 %idx
   %block = load i32, ptr addrspace(1) %p
-  %base = shl i32 %row, 10
+  %base = shl i32 %row, %maskShift
   %at = add i32 %base, %block
   %ptr = getelementptr i8, ptr addrspace(1) %mask, i32 %at
   store i8 -1, ptr addrspace(1) %ptr
@@ -53,6 +63,16 @@ done:
 }
 
 define amdgpu_kernel void @flash_prefill(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask) #0 {
+  call void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask, i32 10)
+  ret void
+}
+
+define amdgpu_kernel void @flash_prefill_long(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask) #0 {
+  call void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask, i32 12)
+  ret void
+}
+
+define internal void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask, i32 %maskShift) alwaysinline {
 entry:
   %g = call i32 @llvm.amdgcn.workgroup.id.x()
   %tid = call i32 @llvm.amdgcn.workitem.id.x()
@@ -83,39 +103,59 @@ entry:
   %large = icmp ugt i32 %complete, 512
   %indexed = icmp ne ptr addrspace(1) %mask, null
   %sparse = and i1 %large, %indexed
-  %mb = shl i32 %row, 10
+  %mb = shl i32 %row, %maskShift
   %start = add i32 %pair, %past
   %last = add i32 %start, 1
   br label %tile
 tile:
-  %j = phi i32 [0,%entry],[%next,%value]
+  %j = phi i32 [0,%entry],[%next,%value],[%after,%check]
   ; A finite initial maximum avoids -inf minus -inf for fully masked leading tiles.
-  %peak = phi float [0xC7EFFFFFE0000000,%entry],[%high,%value]
-  %den = phi float [0.0,%entry],[%z,%value]
-  %acc0 = phi <8 x float> [zeroinitializer,%entry],[%sum0,%value]
-  %acc1 = phi <8 x float> [zeroinitializer,%entry],[%sum1,%value]
-  %acc2 = phi <8 x float> [zeroinitializer,%entry],[%sum2,%value]
-  %acc3 = phi <8 x float> [zeroinitializer,%entry],[%sum3,%value]
-  %acc4 = phi <8 x float> [zeroinitializer,%entry],[%sum4,%value]
-  %acc5 = phi <8 x float> [zeroinitializer,%entry],[%sum5,%value]
-  %acc6 = phi <8 x float> [zeroinitializer,%entry],[%sum6,%value]
-  %acc7 = phi <8 x float> [zeroinitializer,%entry],[%sum7,%value]
-  %acc8 = phi <8 x float> [zeroinitializer,%entry],[%sum8,%value]
-  %acc9 = phi <8 x float> [zeroinitializer,%entry],[%sum9,%value]
-  %acc10 = phi <8 x float> [zeroinitializer,%entry],[%sum10,%value]
-  %acc11 = phi <8 x float> [zeroinitializer,%entry],[%sum11,%value]
-  %acc12 = phi <8 x float> [zeroinitializer,%entry],[%sum12,%value]
-  %acc13 = phi <8 x float> [zeroinitializer,%entry],[%sum13,%value]
-  %acc14 = phi <8 x float> [zeroinitializer,%entry],[%sum14,%value]
-  %acc15 = phi <8 x float> [zeroinitializer,%entry],[%sum15,%value]
+  %peak = phi float [0xC7EFFFFFE0000000,%entry],[%high,%value],[%peak,%check]
+  %den = phi float [0.0,%entry],[%z,%value],[%den,%check]
+  %acc0 = phi <8 x float> [zeroinitializer,%entry],[%sum0,%value],[%acc0,%check]
+  %acc1 = phi <8 x float> [zeroinitializer,%entry],[%sum1,%value],[%acc1,%check]
+  %acc2 = phi <8 x float> [zeroinitializer,%entry],[%sum2,%value],[%acc2,%check]
+  %acc3 = phi <8 x float> [zeroinitializer,%entry],[%sum3,%value],[%acc3,%check]
+  %acc4 = phi <8 x float> [zeroinitializer,%entry],[%sum4,%value],[%acc4,%check]
+  %acc5 = phi <8 x float> [zeroinitializer,%entry],[%sum5,%value],[%acc5,%check]
+  %acc6 = phi <8 x float> [zeroinitializer,%entry],[%sum6,%value],[%acc6,%check]
+  %acc7 = phi <8 x float> [zeroinitializer,%entry],[%sum7,%value],[%acc7,%check]
+  %acc8 = phi <8 x float> [zeroinitializer,%entry],[%sum8,%value],[%acc8,%check]
+  %acc9 = phi <8 x float> [zeroinitializer,%entry],[%sum9,%value],[%acc9,%check]
+  %acc10 = phi <8 x float> [zeroinitializer,%entry],[%sum10,%value],[%acc10,%check]
+  %acc11 = phi <8 x float> [zeroinitializer,%entry],[%sum11,%value],[%acc11,%check]
+  %acc12 = phi <8 x float> [zeroinitializer,%entry],[%sum12,%value],[%acc12,%check]
+  %acc13 = phi <8 x float> [zeroinitializer,%entry],[%sum13,%value],[%acc13,%check]
+  %acc14 = phi <8 x float> [zeroinitializer,%entry],[%sum14,%value],[%acc14,%check]
+  %acc15 = phi <8 x float> [zeroinitializer,%entry],[%sum15,%value],[%acc15,%check]
 
+  ; On long histories skip an empty tile only when both tokens agree.
+  ; Always evaluate the last tile, which may contain a partial block.
+  %long = icmp eq i32 %maskShift, 12
+  %bothSparse = icmp uge i32 %start, 2051
+  %longMask = and i1 %long, %indexed
+  %indexedLong = and i1 %longMask, %bothSparse
+  %after = add i32 %j, 16
+  %early = icmp ult i32 %after, %last
+  %scan = and i1 %indexedLong, %early
+  br i1 %scan, label %check, label %compute
+check:
+  %blk = lshr i32 %j, 2
+  %addr = add i32 %mb, %blk
+  %mark = getelementptr i8, ptr addrspace(1) %mask, i32 %addr
+  %flags = load i32, ptr addrspace(1) %mark, align 4
+  %present = icmp ne i32 %flags, 0
+  %votes = call i32 @llvm.amdgcn.ballot.i32(i1 %present)
+  %empty = icmp eq i32 %votes, 0
+  br i1 %empty, label %tile, label %compute
+compute:
   %kbase = shl i32 %j, 5
   %ki = add i32 %kbase, %ko
   %k = getelementptr <16 x half>, ptr addrspace(1) %keys, i32 %ki
   br label %dot
 dot:
-  %col = phi i32 [0,%tile],[%inc,%dot]
-  %part = phi <8 x float> [zeroinitializer,%tile],[%scores,%dot]
+  %col = phi i32 [0,%compute],[%inc,%dot]
+  %part = phi <8 x float> [zeroinitializer,%compute],[%scores,%dot]
   %qp = getelementptr <16 x half>, ptr addrspace(1) %q, i32 %col
   %kp = getelementptr <16 x half>, ptr addrspace(1) %k, i32 %col
   %qa = load <16 x half>, ptr addrspace(1) %qp, align 16

@@ -629,10 +629,36 @@ func (p *Packed) shortProjection(fallback uintptr, kind, cols, rows, n int) uint
 }
 
 func (p *Packed) causalRows(q, keys, values, heads uintptr, n, history int, selection uintptr) error {
-	// 每个波前处理两个位置。只在混合精度路径使用完整的 16 行历史块。
-	if p.mixed && !p.DisablePairedHeads && p.flashPrefill != 0 && n >= 64 && n%2 == 0 && history%16 == 0 && history <= 4096 && history >= 256 {
-		return p.tiledAttention(q, keys, values, heads, n, history, selection)
+	// WMMA 一次处理相邻两个查询，K/V 每 16 个位置组成完整块。
+	if p.mixed && !p.DisablePairedHeads && p.flashPrefill != 0 && n >= 64 && history >= 256 {
+		if history <= 4096 && n%2 == 0 && history%16 == 0 {
+			return p.tiledAttention(q, keys, values, heads, n, history, selection)
+		}
+		if !p.DisableLongAttention && history > 4096 && history <= compute.QwenContext && selection != 0 && p.flashLong != 0 {
+			// 续写可能从奇数位置开始。至多一个开头和 15 个结尾走 FP32，
+			// 中间段使用原始 K/V，查询、输出、索引列表同步移动。
+			lead := (history - n) & 1
+			tail := history % 16
+			middle := n - lead - tail
+			if lead != 0 {
+				if err := p.attentionRowsFP32(q, keys, values, heads, lead, history-n+lead, selection); err != nil {
+					return err
+				}
+			}
+			if err := p.tiledAttention(q+uintptr(lead*8192*4), keys, values, heads+uintptr(lead*4096*4), middle, history-tail, selection+uintptr(lead*513*4)); err != nil {
+				return err
+			}
+			if tail == 0 {
+				return nil
+			}
+			offset := n - tail
+			return p.attentionRowsFP32(q+uintptr(offset*8192*4), keys, values, heads+uintptr(offset*4096*4), tail, history, selection+uintptr(offset*513*4))
+		}
 	}
+	return p.attentionRowsFP32(q, keys, values, heads, n, history, selection)
+}
+
+func (p *Packed) attentionRowsFP32(q, keys, values, heads uintptr, n, history int, selection uintptr) error {
 	past := uint32(history - n)
 	fn := p.causalHeads
 	if selection != 0 {
@@ -654,18 +680,23 @@ func (p *Packed) causalRows(q, keys, values, heads uintptr, n, history int, sele
 
 // 把 Q、K 转成 WMMA 输入格式，V 在每个 16 行块内转置。KV 缓存保持 FP32。
 func (p *Packed) tiledAttention(q, keys, values, heads uintptr, n, history int, selection uintptr) error {
-	// scratch 前 17 MiB 分别存 V、稀疏掩码、Q、K。索引列表位于 128 MiB 之后。
-	const valueBytes = 4096 * 512 * 2
-	const maskBytes = maxTokens * 1024
+	// 16K 历史按每四个位置一字节标记。V、掩码、Q、K 合计最多 80 MiB，
+	// 不覆盖 scratch 从 128 MiB 开始的稀疏索引工作区。
+	capacity, scatter, flash := 4096, p.maskSet, p.flashPrefill
+	if history > 4096 {
+		capacity, scatter, flash = compute.QwenContext, p.maskLong, p.flashLong
+	}
+	valueBytes := uintptr(capacity * 512 * 2)
+	maskBytes := uintptr(maxTokens * capacity / 4)
 	const queryBytes = maxTokens * 16 * 256 * 2
 	v := p.scratch
 	var mask uintptr
 	if selection != 0 {
 		mask = v + valueBytes
-		if err := p.decodeKernel(p.maskClear, uint32(n*2), mask); err != nil {
+		if err := p.decodeKernel(p.maskClear, uint32(n*capacity/(4*32*16)), mask); err != nil {
 			return err
 		}
-		if err := p.decodeKernel(p.maskSet, uint32(n*16), mask, selection, uintptr(history-n)); err != nil {
+		if err := p.decodeKernel(scatter, uint32(n*16), mask, selection, uintptr(history-n)); err != nil {
 			return err
 		}
 	}
@@ -686,7 +717,7 @@ func (p *Packed) tiledAttention(q, keys, values, heads uintptr, n, history int, 
 	if err := pack(keys, pk, 512, 512, uint32(history)); err != nil {
 		return err
 	}
-	if err := p.decodeKernel(p.flashPrefill, uint32(n), pq, pk, v, heads, uintptr(history-n), mask); err != nil {
+	if err := p.decodeKernel(flash, uint32(n), pq, pk, v, heads, uintptr(history-n), mask); err != nil {
 		return err
 	}
 	return p.decodeKernel(p.flashGate, uint32(n*16), q, heads)

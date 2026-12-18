@@ -210,13 +210,10 @@ func (s *session) verify(chain []int, r *Result) (vector, error) {
 	prev := s.prev[0]
 	history := slices.Clone(s.pleHistory[wide : len(chain)*wide])
 	s.trunk(chain...)
-	heads := make(vector, 0, len(chain)*width)
-	for i := range chain {
-		if s.err != nil {
-			break
-		}
-		x, _ := s.mix("output_hc", s.rows[i*wide:(i+1)*wide])
-		heads = append(heads, x...)
+	// 一次混合全部候选的四路残差，避免逐行往返 GPU。
+	var heads vector
+	if s.err == nil {
+		heads, _ = s.mix("output_hc", s.rows[:len(chain)*wide])
 	}
 	if s.err != nil {
 		cp.EndVerify(len(chain))

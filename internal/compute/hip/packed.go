@@ -43,9 +43,11 @@ const kvBytes = 2048 * 512 * 4
 // Packed 直接使用量化权重。单线程同步调用，模型的稠密矩阵常驻，专家按需上传。
 type Packed struct {
 	valueTiles, maskSet, maskClear, flashPrefill, flashGate uintptr
+	maskLong, flashLong                                     uintptr
 	bf16Block                                               uintptr
 	group4                                                  uintptr
 	DisableAsyncAttention                                   bool // 对照测试时每层读回注意力写入系数。
+	DisableLongAttention                                    bool // 用于对照 4K 后的 FP32 路径。
 	DisablePairedHeads                                      bool // 对照测试时每个波前只计算一个查询头。
 	pairedHeads                                             uintptr
 	sequences                                               [8]sequence
@@ -207,6 +209,9 @@ func OpenPacked(path string) (*Packed, error) {
 	}
 	if getFunction(&p.lastRoutes, p.mod, "last_routes") != 0 {
 		p.lastRoutes = 0
+	}
+	if getFunction(&p.maskLong, p.mod, "mask_set_long") != 0 || getFunction(&p.flashLong, p.mod, "flash_prefill_long") != 0 {
+		p.maskLong, p.flashLong = 0, 0
 	}
 	if getFunction(&p.valueTiles, p.mod, "pack_value_tiles") != 0 || getFunction(&p.maskSet, p.mod, "mask_set") != 0 || getFunction(&p.maskClear, p.mod, "mask_clear") != 0 || getFunction(&p.flashGate, p.mod, "flash_gate") != 0 || getFunction(&p.flashPrefill, p.mod, "flash_prefill") != 0 {
 		p.flashPrefill = 0
@@ -989,7 +994,9 @@ func (p *Packed) mixStreams(down, up, router compute.PackedMatrix, x, out []floa
 	tokens := len(x) / (4 * width)
 	keep := state != nil && state.KeepInput
 	projected := compute.MixProjectionSize(router.Rows, keep)
-	if p.mod == 0 || tokens < 1 || tokens > maxTokens || len(x) != 4*width*tokens || down.Cols != 4*width || up.Cols != bottleneck || (tokens > 1 && down.Rows != 260) || (down.Rows != bottleneck && down.Rows != bottleneck+4) || len(out) != (width+down.Rows-bottleneck+projected)*tokens {
+	// 主干输出头只有 256 行，不产生写回系数。允许一次验证最多 8 行。
+	invalidHead := down.Rows == bottleneck && tokens > 1 && (tokens > 8 || state != nil || draft || router.Rows != 0)
+	if p.mod == 0 || tokens < 1 || tokens > maxTokens || len(x) != 4*width*tokens || down.Cols != 4*width || up.Cols != bottleneck || invalidHead || (down.Rows != bottleneck && down.Rows != bottleneck+4) || len(out) != (width+down.Rows-bottleneck+projected)*tokens {
 		return errors.New("invalid residual mix dimensions")
 	}
 	p.mixedTokens, p.mixedRows = 0, 0

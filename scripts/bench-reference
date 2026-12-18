@@ -36,10 +36,12 @@ collect() (
     source scripts/testdata/gufo-server.sh
     python3 scripts/testdata/reference.py "$root" "$1" | tee "$out/run.log"
 )
+reuse=false
 case ${1:-} in
     "") set -- off mtp dflash2 batch profile perch summary ;;
     --reuse-gufo)
         python3 scripts/testdata/reference_restore.py docs/benchmarks/gufo-0.43.0 "$root"
+        reuse=true
         set -- perch summary ;;
 esac
 for phase in "$@"; do
@@ -57,3 +59,6 @@ for phase in "$@"; do
         *) collect "$phase" ;;
     esac
 done
+if [[ $reuse == true ]]; then
+    python3 scripts/testdata/reference_delta.py docs/benchmarks/gufo-0.43.0 "$root/results"
+fi

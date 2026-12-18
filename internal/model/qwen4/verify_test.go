@@ -57,13 +57,9 @@ func TestVerifyReplay(t *testing.T) {
 				}
 				trunk += time.Since(start)
 				start = time.Now()
-				var heads vector
-				for j := range n {
-					x, _ := s.mix("output_hc", s.rows[j*wide:(j+1)*wide])
-					if s.err != nil {
-						t.Fatal(s.err)
-					}
-					heads = append(heads, x...)
+				heads, _ := s.mix("output_hc", s.rows[:n*wide])
+				if s.err != nil {
+					t.Fatal(s.err)
 				}
 				head += time.Since(start)
 				start = time.Now()
@@ -130,4 +126,52 @@ func TestVerifyReplay(t *testing.T) {
 			}
 		}
 	}
+}
+
+// 用同一组输入逐元素核对批量输出头，再覆盖每个可能的回滚位置。
+func TestVerifyHeadBatch(t *testing.T) {
+	if os.Getenv("PERCH_VERIFY_HEAD") != "1" {
+		t.Skip("run scripts/test-verify --head")
+	}
+	m := openMTP(t)
+	if err := m.PrepareMixed(); err != nil {
+		t.Fatal(err)
+	}
+	s := m.newSession()
+	rows := make(vector, 8*wide)
+	for i := range rows {
+		rows[i] = float32(i*31%1237-618) / 512
+	}
+	for n := 2; n <= 8; n++ {
+		var ref vector
+		for run := 0; run <= 5; run++ {
+			for _, batch := range []int{run % 2, 1 - run%2} {
+				start := time.Now()
+				for range 20 {
+					var got vector
+					if batch == 1 {
+						got, _ = s.mix("output_hc", rows[:n*wide])
+					} else {
+						for j := range n {
+							x, _ := s.mix("output_hc", rows[j*wide:(j+1)*wide])
+							got = append(got, x...)
+						}
+					}
+					if s.err != nil {
+						t.Fatal(s.err)
+					}
+					if ref == nil {
+						ref = got
+					}
+					if !slices.Equal(ref, got) {
+						t.Fatalf("output head differs for %d rows", n)
+					}
+				}
+				if run > 0 {
+					fmt.Printf("HEAD,%d,%d,%d,%.3f\n", n, batch, run, float64(time.Since(start).Nanoseconds())/20000)
+				}
+			}
+		}
+	}
+	checkRollbackRows(t, m, 8)
 }

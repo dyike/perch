@@ -268,3 +268,4 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 80. [4K Prefill 的 GPU 时间花在哪里](docs/learn_80.md)
 81. [让四路混合按需重建归一化向量](docs/learn_81.md)
 82. [对照 Gufo 优化 Prefill 专家矩阵、路由与 BF16 投影](docs/learn_82.md)
+83. [长上下文注意力与 MTP 验证](docs/learn_83.md)

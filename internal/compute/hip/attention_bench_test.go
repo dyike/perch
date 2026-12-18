@@ -27,21 +27,36 @@ func TestAttentionProfile(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if p.flashPrefill == 0 || p.pairedHeads == 0 {
+	if p.flashLong == 0 || p.flashPrefill == 0 || p.pairedHeads == 0 {
 		t.Fatal("rebuild attention kernels")
 	}
 	rng := rand.New(rand.NewPCG(19, 78))
-	x := make([]float32, maxTokens*8192+4096*1024)
+	x := make([]float32, maxTokens*8192+16384*1024)
 	for i := range x {
 		x[i] = 2*rng.Float32() - 1
 	}
 	check(p.writeInput(p.x, x))
 	k := p.x + maxTokens*8192*4
-	v := k + 4096*512*4
-	list := v + 4096*512*4
-	for _, past := range []int{0, 1920, 3072, 3584} {
-		for _, n := range []int{64, 128, 256, 512, maxTokens} {
-			if past+n > 4096 || past == 3584 && n != 512 {
+	v := k + 16384*512*4
+	list := v + 16384*512*4
+	long := os.Getenv("PERCH_ATTN_LONG") == "1"
+	pastSizes := []int{0, 1920, 3072, 3584}
+	if long {
+		pastSizes = []int{4095, 4096, 8192, 12288, 12289}
+	}
+	for _, past := range pastSizes {
+		sizes := []int{64, 128, 256, 512, maxTokens}
+		if long {
+			sizes = []int{512, maxTokens}
+			switch past {
+			case 4095:
+				sizes = []int{64} // 最小查询批次，首尾同时走 FP32。
+			case 12289:
+				sizes = []int{512}
+			}
+		}
+		for _, n := range sizes {
+			if !long && (past+n > 4096 || past == 3584 && n != 512) {
 				continue
 			}
 			sel := uintptr(0)
@@ -56,7 +71,10 @@ func TestAttentionProfile(t *testing.T) {
 					}
 					for j := range 512 {
 						b := complete - 512 + j
-						if past == 3072 {
+						if past >= 4096 && (past != 12289 || i%2 == 0) {
+							// 奇数起点用远近交错的掩码，不能只检查两个查询中的一行。
+							b = j * complete / 512
+						} else if past == 3072 {
 							b = (3*j + i%2) / 2
 						}
 						a[i*513+j] = math.Float32frombits(uint32(b))
@@ -96,11 +114,15 @@ func TestAttentionProfile(t *testing.T) {
 				var times []float64
 				for range 3 {
 					start := time.Now()
-					for range 10 {
+					loops := 10
+					if past >= 4096 {
+						loops = 2
+					}
+					for range loops {
 						run()
 					}
 					check(p.check("sync", p.mapped.sync(0)))
-					times = append(times, time.Since(start).Seconds()*1000)
+					times = append(times, time.Since(start).Seconds()*1000*10/float64(loops))
 				}
 				slices.Sort(times)
 				fmt.Printf("ATTN,%d,%d,%d,%.3f\n", past, n, j-1, times[1])
