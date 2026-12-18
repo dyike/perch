@@ -232,3 +232,4 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 58. [预填充同时复用输入和权重，保持整数点积与累加顺序](docs/learn_58.md)
 59. [跟着 Gufo 用 AMD 整数矩阵指令加速长输入预填充](docs/learn_59.md)
 60. [把预填充的专家分组移到 AMD GPU，减少每层的主机等待](docs/learn_60.md)
+61. [回放 40 层真实专家权重，优化门控和升维矩阵的工作组大小](docs/learn_61.md)

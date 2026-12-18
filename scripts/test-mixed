@@ -2,13 +2,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/prefill-prompts
-export PERCH_COMPARE_WIDE=0 PERCH_COMPARE_MOE=0
+export PERCH_COMPARE_WIDE=0 PERCH_COMPARE_MOE=0 PERCH_COMPARE_GATE=0
 case ${1:-} in
+    --gate) export PERCH_COMPARE_TILES=0 PERCH_COMPARE_GATE=1 ;;
     --moe) export PERCH_COMPARE_TILES=0 PERCH_COMPARE_MOE=1 ;;
     --wide) export PERCH_COMPARE_TILES=0 PERCH_COMPARE_WIDE=1 ;;
     --compare) export PERCH_COMPARE_TILES=1 ;;
     "") export PERCH_COMPARE_TILES=0 ;;
-    *) echo "usage: $0 [--compare|--wide|--moe]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--compare|--wide|--moe|--gate]" >&2; exit 2 ;;
 esac
 export PERCH_BRIDGE="$bridge"
 export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"}
@@ -17,16 +18,17 @@ out=$(mktemp -d build/mixed-XXXXXX)
 echo "Results: $out"
 PERCH_TEST_MTP=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^(TestIntegerProjection|TestW8A8|TestW8A8Residual|TestPairKernel)$'
 PERCH_TEST_MTP=1 ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestMixedGeneration$' | tee "$out/run.log"
-if [[ $PERCH_COMPARE_WIDE == 1 || $PERCH_COMPARE_MOE == 1 ]]; then
+if [[ $PERCH_COMPARE_WIDE == 1 || $PERCH_COMPARE_MOE == 1 || $PERCH_COMPARE_GATE == 1 ]]; then
     name=wide
     if [[ $PERCH_COMPARE_MOE == 1 ]]; then name=moe; fi
+    if [[ $PERCH_COMPARE_GATE == 1 ]]; then name=gate; fi
     {
         echo "$name,input,run,same_tokens,prefill_ms,first_ms,decode_tps,verified,accepted,restores"
         sed -n 's/^WIDE,//p' "$out/run.log"
     } > "$out/$name.csv"
     {
-        if [[ $name == moe ]]; then
-            echo 'moe,input,run,prefill_ms,first_ms,token,mapped_syncs,device_layers'
+        if [[ $name != wide ]]; then
+            echo "$name,input,run,prefill_ms,first_ms,token,mapped_syncs,device_layers"
             sed -n 's/^ROUTING,//p' "$out/run.log"
         else
             echo 'input,run,prefill_ms,first_ms,token'

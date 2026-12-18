@@ -42,12 +42,13 @@ const kvBytes = 2048 * 512 * 4
 
 // Packed 直接使用量化权重。单线程同步调用，模型的稠密矩阵常驻，专家按需上传。
 type Packed struct {
+	DisableGate128     bool   // 对照测试时由每个工作组计算 32 对门控和升维输出。
 	DisableDevicePairs bool   // 对照测试时由 Go 收集预填充的专家槽号。
 	DevicePairCalls    uint64 // GPU 构造专家任务表的次数。
 	MappedSyncs        uint64 // 主机等待映射缓冲区可读写的次数，不含设备流之间的事件。
 
 	clearBins, prefillRoutes, compactPairs uintptr
-	devicePair, deviceDown                 [2]uintptr
+	devicePair, deviceDown, gate128        [2]uintptr
 	residualWide                           uintptr
 	DisableW8A8                            bool
 	packW8A8, w8a8                         uintptr
@@ -200,6 +201,9 @@ func OpenPacked(path string) (*Packed, error) {
 			p.prefillRoutes = 0
 			break
 		}
+	}
+	if getFunction(&p.gate128[0], p.mod, "gate128_12") != 0 || getFunction(&p.gate128[1], p.mod, "gate128_13") != 0 {
+		p.gate128 = [2]uintptr{}
 	}
 	if getFunction(&p.decodeRoutes, p.mod, "decode_routes") != 0 {
 		p.decodeRoutes = 0

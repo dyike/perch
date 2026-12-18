@@ -171,6 +171,9 @@ func TestPairKernel(t *testing.T) {
 				t.Fatal("half down projection mismatch")
 			}
 			// 改由 GPU 收集槽号。原子加不保证处理顺序，输出仍按原始槽号逐位一致。
+			if os.Getenv("PERCH_COMPARE_GATE") == "1" && (p.gate128[kind-12] == 0 || p.prefillRoutes == 0) {
+				t.Fatal("missing GPU gate kernels")
+			}
 			if p.prefillRoutes == 0 {
 				t.Skip("missing device route kernels")
 			}

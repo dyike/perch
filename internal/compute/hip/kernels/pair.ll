@@ -436,6 +436,20 @@ define amdgpu_kernel void @device_pair_13(ptr addrspace(1) %table, ptr addrspace
   ret void
 }
 
+; Sixteen waves process 128 matching Gate/Up rows for one set of slots.
+; The input lanes and the K reduction order inside a wave are unchanged.
+define amdgpu_kernel void @gate128_12(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y) #61 {
+  call void @dispatch_pair(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 false, i1 false, i1 true, i32 16)
+  ret void
+}
+
+define amdgpu_kernel void @gate128_13(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y) #61 {
+  call void @dispatch_pair(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 true, i1 false, i1 true, i32 16)
+  ret void
+}
+
+attributes #61 = { "amdgpu-flat-work-group-size"="512,512" }
+
 define amdgpu_kernel void @device_down_13(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y) #60 {
   call void @dispatch_pair(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 true, i1 true, i1 false, i32 4)
   ret void

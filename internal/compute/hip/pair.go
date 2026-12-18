@@ -11,6 +11,7 @@ import (
 )
 
 const pairRows = 64
+const pairTableOffset = 512 << 10
 const pairWords = 3 + pairRows/4
 
 // 每块依次保存 Gate 和 Up 地址、64 个原始槽号、Down 地址。尾块的 0xffff 不写回。
@@ -159,7 +160,7 @@ func (p *Packed) devicePairs(f compute.ExpertFFN, tokens int, weights, gate, par
 		addr[i] = b.next
 	}
 	// 前 257 KiB 存 256 个计数及 256×256 个槽号。表的前一个字存实际块数。
-	bins, table := p.scratch, p.scratch+512*1024
+	bins, table := p.scratch, p.scratch+pairTableOffset
 	if err := p.decodeKernel(p.clearBins, 8, bins, table); err != nil {
 		return err
 	}
@@ -175,20 +176,30 @@ func (p *Packed) devicePairs(f compute.ExpertFFN, tokens int, weights, gate, par
 	}
 	// 多发出的工作组在读取描述符前退出，避免为获得网格大小同步到主机。
 	tiles := uint32(256 + tokens*8/pairRows)
-	project := func(fn uintptr, groups uint32, x, y uintptr) error {
-		args := [3]unsafe.Pointer{unsafe.Pointer(&table), unsafe.Pointer(&x), unsafe.Pointer(&y)}
-		status := p.launch(fn, groups, tiles, 1, 128, 1, 1, 0, 0, &args[0], 0)
-		runtime.KeepAlive(args)
-		return p.check("device expert pairs", status)
-	}
-	if err := project(p.devicePair[f.Gate.Kind-12], 16, p.halfWorkspace, gate); err != nil {
+	if err := p.launchPairGate(table, tiles, f.Gate.Kind, p.halfWorkspace, gate); err != nil {
 		return err
 	}
-	if err := project(p.deviceDown[f.Down.Kind-13], 32, gate, parts); err != nil {
+	if err := p.launchPairProjection(p.deviceDown[f.Down.Kind-13], table, gate, parts, 32, tiles, 128); err != nil {
 		return err
 	}
 	p.Hits += uint64(tokens * 24)
 	p.Requests += uint64(tokens * 24)
 	p.DevicePairCalls++
 	return nil
+}
+
+// 一个波前同时计算 8 行 Gate 和对应的 8 行 Up。扩大工作组让更多波前
+// 在同一个计算单元组内读取相同输入，512 行仍由 64 个波前完成。
+func (p *Packed) launchPairGate(table uintptr, tiles uint32, kind int, input, gate uintptr) error {
+	if fn := p.gate128[kind-12]; fn != 0 && !p.DisableGate128 {
+		return p.launchPairProjection(fn, table, input, gate, 4, tiles, 512)
+	}
+	return p.launchPairProjection(p.devicePair[kind-12], table, input, gate, 16, tiles, 128)
+}
+
+func (p *Packed) launchPairProjection(fn, table, x, y uintptr, groups, tiles, threads uint32) error {
+	args := [3]unsafe.Pointer{unsafe.Pointer(&table), unsafe.Pointer(&x), unsafe.Pointer(&y)}
+	status := p.launch(fn, groups, tiles, 1, threads, 1, 1, 0, 0, &args[0], 0)
+	runtime.KeepAlive(args)
+	return p.check("device expert pairs", status)
 }

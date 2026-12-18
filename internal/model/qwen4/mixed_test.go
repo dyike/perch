@@ -36,11 +36,15 @@ func TestMixedGeneration(t *testing.T) {
 	compare := os.Getenv("PERCH_COMPARE_TILES") == "1"
 	wide := os.Getenv("PERCH_COMPARE_WIDE") == "1"
 	moe := os.Getenv("PERCH_COMPARE_MOE") == "1"
+	gate := os.Getenv("PERCH_COMPARE_GATE") == "1"
+	gpu.DisableGate128 = moe
 	gpu.DisableW8A8 = compare
 	gpu.DisableDevicePairs = compare || wide
-	if wide || moe {
+	if wide || moe || gate {
 		selectPath := func(j int) {
-			if moe {
+			if gate {
+				gpu.DisableGate128 = j == 0
+			} else if moe {
 				gpu.DisableDevicePairs = j == 0
 			} else {
 				gpu.DisableW8A8 = j == 0
@@ -60,7 +64,11 @@ func TestMixedGeneration(t *testing.T) {
 					m.ClearPrefix()
 					before := gpu.DevicePairCalls
 					got := run(all[:n], 16, true)
-					if moe && (gpu.DevicePairCalls-before != uint64(j*layers) || !slices.Equal(got.IDs, ref[0].IDs)) {
+					expected := uint64(j * layers)
+					if gate {
+						expected = layers
+					}
+					if (moe || gate) && (gpu.DevicePairCalls-before != expected || !slices.Equal(got.IDs, ref[0].IDs)) {
 						t.Fatalf("n=%d path=%d device layers=%d output=%v want=%v", n, j, gpu.DevicePairCalls-before, got.IDs, ref[0].IDs)
 					}
 					if got.Cached != 0 || got.Stopped != ref[j].Stopped || !slices.Equal(got.IDs, ref[j].IDs) {
@@ -74,7 +82,7 @@ func TestMixedGeneration(t *testing.T) {
 			// 对齐 Gufo 的单输出历史采样，避免把额外草稿层算进预填充。
 			for i := 0; i <= 7; i++ {
 				paths := []int{1}
-				if moe {
+				if moe || gate {
 					paths = []int{i % 2, 1 - i%2}
 				}
 				for _, j := range paths {
@@ -86,7 +94,7 @@ func TestMixedGeneration(t *testing.T) {
 						t.Fatalf("n=%d unexpected first token %v", n, got.IDs)
 					}
 					if i > 0 {
-						if moe {
+						if moe || gate {
 							fmt.Printf("ROUTING,%d,%d,%d,%.3f,%.3f,%d,%d,%d\n", j, n, i, got.Prefill.Seconds()*1e3, got.First.Seconds()*1e3, got.IDs[0], gpu.MappedSyncs-before, gpu.DevicePairCalls-calls)
 						} else {
 							fmt.Printf("PREFILL,%d,%d,%.3f,%.3f,%d\n", n, i, got.Prefill.Seconds()*1e3, got.First.Seconds()*1e3, got.IDs[0])
