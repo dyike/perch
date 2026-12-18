@@ -763,3 +763,196 @@ output:
 }
 !725 = distinct !{!725,!726}
 !726 = !{!"llvm.loop.unroll.disable"}
+
+; Reorder BF16 weights without conversion. Round FP32 activations to
+; nearest BF16, ties to even. Both use pack_half's 16-row panel order.
+define amdgpu_kernel void @pack_bf16(ptr addrspace(1) %src, ptr addrspace(1) %out, i32 %cols, i32 %pitch, i32 %n, i32 %raw) #0 {
+entry:
+  %k = call i32 @llvm.amdgcn.workgroup.id.x()
+  %b = call i32 @llvm.amdgcn.workgroup.id.y()
+  %l = call i32 @llvm.amdgcn.workitem.id.x()
+  %lane = and i32 %l, 15
+  %base = shl i32 %b, 4
+  %t = add i32 %base, %lane
+  %valid = icmp ult i32 %t, %n
+  %row = mul i32 %t, %pitch
+  %col = shl i32 %k, 5
+  %half = and i32 %l, 16
+  %start = add i32 %row, %col
+  %idx = add i32 %start, %half
+  br i1 %valid, label %load, label %write
+load:
+  %wide = icmp eq i32 %raw, 0
+  br i1 %wide, label %convert, label %copy
+copy:
+  %src16 = getelementptr i16, ptr addrspace(1) %src, i32 %idx
+  %h = load <16 x half>, ptr addrspace(1) %src16, align 16
+  br label %write
+convert:
+  %p = getelementptr float, ptr addrspace(1) %src, i32 %idx
+  %f = load <16 x float>, ptr addrspace(1) %p, align 16
+  %bits = bitcast <16 x float> %f to <16 x i32>
+  %upper = lshr <16 x i32> %bits, splat (i32 16)
+  %low = and <16 x i32> %upper, splat (i32 1)
+  %bias = add <16 x i32> %low, splat (i32 32767)
+  %rounded = add <16 x i32> %bits, %bias
+  %high = lshr <16 x i32> %rounded, splat (i32 16)
+  %short = trunc <16 x i32> %high to <16 x i16>
+  %v = bitcast <16 x i16> %short to <16 x half>
+  br label %write
+write:
+  %a = phi <16 x half> [%v,%convert],[%h,%copy],[zeroinitializer,%entry]
+  %panel = mul i32 %b, %cols
+  %j = add i32 %panel, %col
+  %index = add i32 %j, %l
+  %dst = getelementptr <16 x half>, ptr addrspace(1) %out, i32 %index
+  store <16 x half> %a, ptr addrspace(1) %dst, align 16
+  ret void
+}
+
+declare <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.bf16.v8f32.v16i16(<16 x i16>, <16 x i16>, <8 x float>)
+
+; F16 router: accumulate the low and high K16 halves independently as
+; Gufo's unquantized projection does. Join the two FP32 chains once.
+define amdgpu_kernel void @project_router(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+entry:
+  %m = call i32 @llvm.amdgcn.workgroup.id.x()
+  %b = call i32 @llvm.amdgcn.workgroup.id.y()
+  %l = call i32 @llvm.amdgcn.workitem.id.x()
+  %lane = and i32 %l, 15
+  %parity = lshr i32 %l, 4
+  %mb = shl i32 %m, 4
+  %tb = shl i32 %b, 6
+  %token = add i32 %tb, %lane
+  %panel = shl i32 %m, 11
+  %xi = shl i32 %b, 13
+  %wi = add i32 %panel, %lane
+  %ti = add i32 %xi, %lane
+  %wp = getelementptr <16 x half>, ptr addrspace(1) %w, i32 %wi
+  %xp = getelementptr <16 x half>, ptr addrspace(1) %x, i32 %ti
+  br label %loop
+loop:
+  %k = phi i32 [0,%entry],[%next,%loop]
+  %s0 = phi <8 x float> [zeroinitializer,%entry],[%a0,%loop]
+  %h0 = phi <8 x float> [zeroinitializer,%entry],[%z0,%loop]
+  %s1 = phi <8 x float> [zeroinitializer,%entry],[%a1,%loop]
+  %h1 = phi <8 x float> [zeroinitializer,%entry],[%z1,%loop]
+  %s2 = phi <8 x float> [zeroinitializer,%entry],[%a2,%loop]
+  %h2 = phi <8 x float> [zeroinitializer,%entry],[%z2,%loop]
+  %s3 = phi <8 x float> [zeroinitializer,%entry],[%a3,%loop]
+  %h3 = phi <8 x float> [zeroinitializer,%entry],[%z3,%loop]
+  %p = getelementptr <16 x half>, ptr addrspace(1) %wp, i32 %k
+  %q = getelementptr <16 x half>, ptr addrspace(1) %p, i32 16
+  %w0 = load <16 x half>, ptr addrspace(1) %p, align 16
+  %w1 = load <16 x half>, ptr addrspace(1) %q, align 16
+  %xk = getelementptr <16 x half>, ptr addrspace(1) %xp, i32 %k
+  %p0 = getelementptr <16 x half>, ptr addrspace(1) %xk, i32 0
+  %q0 = getelementptr <16 x half>, ptr addrspace(1) %p0, i32 16
+  %lo0 = load <16 x half>, ptr addrspace(1) %p0, align 16
+  %hi0 = load <16 x half>, ptr addrspace(1) %q0, align 16
+  %a0 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %w0, <16 x half> %lo0, <8 x float> %s0)
+  %z0 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %w1, <16 x half> %hi0, <8 x float> %h0)
+  %p1 = getelementptr <16 x half>, ptr addrspace(1) %xk, i32 2048
+  %q1 = getelementptr <16 x half>, ptr addrspace(1) %p1, i32 16
+  %lo1 = load <16 x half>, ptr addrspace(1) %p1, align 16
+  %hi1 = load <16 x half>, ptr addrspace(1) %q1, align 16
+  %a1 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %w0, <16 x half> %lo1, <8 x float> %s1)
+  %z1 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %w1, <16 x half> %hi1, <8 x float> %h1)
+  %p2 = getelementptr <16 x half>, ptr addrspace(1) %xk, i32 4096
+  %q2 = getelementptr <16 x half>, ptr addrspace(1) %p2, i32 16
+  %lo2 = load <16 x half>, ptr addrspace(1) %p2, align 16
+  %hi2 = load <16 x half>, ptr addrspace(1) %q2, align 16
+  %a2 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %w0, <16 x half> %lo2, <8 x float> %s2)
+  %z2 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %w1, <16 x half> %hi2, <8 x float> %h2)
+  %p3 = getelementptr <16 x half>, ptr addrspace(1) %xk, i32 6144
+  %q3 = getelementptr <16 x half>, ptr addrspace(1) %p3, i32 16
+  %lo3 = load <16 x half>, ptr addrspace(1) %p3, align 16
+  %hi3 = load <16 x half>, ptr addrspace(1) %q3, align 16
+  %a3 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %w0, <16 x half> %lo3, <8 x float> %s3)
+  %z3 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %w1, <16 x half> %hi3, <8 x float> %h3)
+  %next = add i32 %k, 32
+  %more = icmp ult i32 %next, 2048
+  br i1 %more, label %loop, label %save, !llvm.loop !4
+save:
+  %out0 = fadd <8 x float> %a0, %z0
+  %t0 = add i32 %token, 0
+  call void @save_tile(ptr addrspace(1) %y, i32 %mb, i32 %parity, i32 %rows, i32 %n, i32 %t0, <8 x float> %out0)
+  %out1 = fadd <8 x float> %a1, %z1
+  %t1 = add i32 %token, 16
+  call void @save_tile(ptr addrspace(1) %y, i32 %mb, i32 %parity, i32 %rows, i32 %n, i32 %t1, <8 x float> %out1)
+  %out2 = fadd <8 x float> %a2, %z2
+  %t2 = add i32 %token, 32
+  call void @save_tile(ptr addrspace(1) %y, i32 %mb, i32 %parity, i32 %rows, i32 %n, i32 %t2, <8 x float> %out2)
+  %out3 = fadd <8 x float> %a3, %z3
+  %t3 = add i32 %token, 48
+  call void @save_tile(ptr addrspace(1) %y, i32 %mb, i32 %parity, i32 %rows, i32 %n, i32 %t3, <8 x float> %out3)
+  ret void
+}
+
+; BF16 index and PLE projections use one FP32 chain in K order.
+define amdgpu_kernel void @project_index(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+entry:
+  %m = call i32 @llvm.amdgcn.workgroup.id.x()
+  %b = call i32 @llvm.amdgcn.workgroup.id.y()
+  %l = call i32 @llvm.amdgcn.workitem.id.x()
+  %lane = and i32 %l, 15
+  %parity = lshr i32 %l, 4
+  %mb = shl i32 %m, 4
+  %tb = shl i32 %b, 6
+  %token = add i32 %tb, %lane
+  %panel = shl i32 %m, 11
+  %xi = shl i32 %b, 13
+  %wi = add i32 %panel, %lane
+  %ti = add i32 %xi, %lane
+  %wp = getelementptr <16 x i16>, ptr addrspace(1) %w, i32 %wi
+  %xp = getelementptr <16 x i16>, ptr addrspace(1) %x, i32 %ti
+  br label %loop
+loop:
+  %k = phi i32 [0,%entry],[%next,%loop]
+  %s0 = phi <8 x float> [zeroinitializer,%entry],[%a0,%loop]
+  %s1 = phi <8 x float> [zeroinitializer,%entry],[%a1,%loop]
+  %s2 = phi <8 x float> [zeroinitializer,%entry],[%a2,%loop]
+  %s3 = phi <8 x float> [zeroinitializer,%entry],[%a3,%loop]
+  %p = getelementptr <16 x i16>, ptr addrspace(1) %wp, i32 %k
+  %q = getelementptr <16 x i16>, ptr addrspace(1) %p, i32 16
+  %w0 = load <16 x i16>, ptr addrspace(1) %p, align 16
+  %w1 = load <16 x i16>, ptr addrspace(1) %q, align 16
+  %xk = getelementptr <16 x i16>, ptr addrspace(1) %xp, i32 %k
+  %p0 = getelementptr <16 x i16>, ptr addrspace(1) %xk, i32 0
+  %q0 = getelementptr <16 x i16>, ptr addrspace(1) %p0, i32 16
+  %lo0 = load <16 x i16>, ptr addrspace(1) %p0, align 16
+  %hi0 = load <16 x i16>, ptr addrspace(1) %q0, align 16
+  %v0 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.bf16.v8f32.v16i16(<16 x i16> %w0, <16 x i16> %lo0, <8 x float> %s0)
+  %a0 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.bf16.v8f32.v16i16(<16 x i16> %w1, <16 x i16> %hi0, <8 x float> %v0)
+  %p1 = getelementptr <16 x i16>, ptr addrspace(1) %xk, i32 2048
+  %q1 = getelementptr <16 x i16>, ptr addrspace(1) %p1, i32 16
+  %lo1 = load <16 x i16>, ptr addrspace(1) %p1, align 16
+  %hi1 = load <16 x i16>, ptr addrspace(1) %q1, align 16
+  %v1 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.bf16.v8f32.v16i16(<16 x i16> %w0, <16 x i16> %lo1, <8 x float> %s1)
+  %a1 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.bf16.v8f32.v16i16(<16 x i16> %w1, <16 x i16> %hi1, <8 x float> %v1)
+  %p2 = getelementptr <16 x i16>, ptr addrspace(1) %xk, i32 4096
+  %q2 = getelementptr <16 x i16>, ptr addrspace(1) %p2, i32 16
+  %lo2 = load <16 x i16>, ptr addrspace(1) %p2, align 16
+  %hi2 = load <16 x i16>, ptr addrspace(1) %q2, align 16
+  %v2 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.bf16.v8f32.v16i16(<16 x i16> %w0, <16 x i16> %lo2, <8 x float> %s2)
+  %a2 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.bf16.v8f32.v16i16(<16 x i16> %w1, <16 x i16> %hi2, <8 x float> %v2)
+  %p3 = getelementptr <16 x i16>, ptr addrspace(1) %xk, i32 6144
+  %q3 = getelementptr <16 x i16>, ptr addrspace(1) %p3, i32 16
+  %lo3 = load <16 x i16>, ptr addrspace(1) %p3, align 16
+  %hi3 = load <16 x i16>, ptr addrspace(1) %q3, align 16
+  %v3 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.bf16.v8f32.v16i16(<16 x i16> %w0, <16 x i16> %lo3, <8 x float> %s3)
+  %a3 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.bf16.v8f32.v16i16(<16 x i16> %w1, <16 x i16> %hi3, <8 x float> %v3)
+  %next = add i32 %k, 32
+  %more = icmp ult i32 %next, 2048
+  br i1 %more, label %loop, label %save, !llvm.loop !4
+save:
+  %t0 = add i32 %token, 0
+  call void @save_tile(ptr addrspace(1) %y, i32 %mb, i32 %parity, i32 %rows, i32 %n, i32 %t0, <8 x float> %a0)
+  %t1 = add i32 %token, 16
+  call void @save_tile(ptr addrspace(1) %y, i32 %mb, i32 %parity, i32 %rows, i32 %n, i32 %t1, <8 x float> %a1)
+  %t2 = add i32 %token, 32
+  call void @save_tile(ptr addrspace(1) %y, i32 %mb, i32 %parity, i32 %rows, i32 %n, i32 %t2, <8 x float> %a2)
+  %t3 = add i32 %token, 48
+  call void @save_tile(ptr addrspace(1) %y, i32 %mb, i32 %parity, i32 %rows, i32 %n, i32 %t3, <8 x float> %a3)
+  ret void
+}

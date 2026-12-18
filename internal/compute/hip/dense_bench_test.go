@@ -3,6 +3,7 @@
 package hip
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
 	"os"
@@ -186,6 +187,78 @@ func TestWideDense(t *testing.T) {
 					}
 					check(p.check("sync", p.mapped.sync(0)))
 					fmt.Printf("WIDE,%d,%d,%d,%d,%.3f\n", m.Rows, n, path, run, float64(time.Since(start))/1000/float64(loops))
+				}
+			}
+		}
+	}
+}
+
+// 整数输入用于对照 FP32 点积。给非零输入加一个小于半个
+// 目标格式末位的偏移，检查新内核是否在乘法前完成舍入，并核对所有行。
+func TestNarrowProjections(t *testing.T) {
+	if os.Getenv("PERCH_TEST_MTP") != "1" {
+		t.Skip("run scripts/test-prefill --narrow")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(err)
+	defer p.Close()
+	check(p.EnableNarrowProjections())
+	const cols = 2048
+	for _, rows := range []int{128, 256, 512, 2048, 8192} {
+		kind, size := 30, 2
+		if rows == 256 {
+			kind, size = 0, 4
+		}
+		m := compute.PackedMatrix{Kind: kind, Rows: rows, Cols: cols, Data: make([]byte, rows*cols*size)}
+		for j := range rows * cols {
+			v := float32((j*71+j/23+j/cols)%13 - 6)
+			if kind == 0 {
+				binary.LittleEndian.PutUint32(m.Data[4*j:], math.Float32bits(v))
+			} else {
+				binary.LittleEndian.PutUint16(m.Data[2*j:], uint16(math.Float32bits(v)>>16))
+			}
+		}
+		check(p.PreparePacked(m.Data))
+		for _, n := range []int{96, 127, 128, 129} {
+			x := make([]float32, n*cols)
+			for j := range x {
+				x[j] = float32((j*53+j/11+j/cols)%17 - 8)
+			}
+			want := make([]float32, n*rows)
+			got := make([]float32, n*rows)
+			p.narrowProjections = false
+			check(p.Dense(m, x, want))
+			p.narrowProjections = true
+			rounded := make([]float32, len(got))
+			check(p.Dense(m, x, rounded))
+			for j, v := range x {
+				if v != 0 {
+					if kind == 0 {
+						x[j] += 1.0 / 8192
+					} else {
+						x[j] += 1.0 / 512
+					}
+				}
+			}
+			for j := range got {
+				got[j] = float32(math.NaN())
+			}
+			check(p.writeInput(p.y, got))
+			check(p.Dense(m, x, got))
+			for j, v := range got {
+				// 两组输入经舍入后必须完全相同。另用 FP32 路径独立检查
+				// 索引和累加，允许矩阵指令与标量归约的浮点误差。
+				if v != rounded[j] {
+					t.Fatalf("rounding rows=%d tokens=%d output=%d got=%g want=%g", rows, n, j, v, rounded[j])
+				}
+				if math.Abs(float64(v-want[j])) > 0.001 {
+					t.Fatalf("rows=%d tokens=%d output=%d got=%g want=%g", rows, n, j, v, want[j])
 				}
 			}
 		}

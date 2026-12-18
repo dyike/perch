@@ -27,6 +27,7 @@ func runQwen4(command string, args []string) error {
 	whole := flags.Bool("decode-graph", false, "replay the full ordinary decode step as a HIP graph")
 	flash := flags.String("dflash-model", "", "optional Qwen4 DFlash2 Q4_K_M GGUF for mixed GPU decode")
 	mtp := flags.Bool("mtp", true, "MTP on ordinary device decode")
+	narrow := flags.Bool("narrow-projections", false, "use FP16 routing and BF16 index and PLE projections during prefill (may change generated tokens)")
 	halfOutput := flags.Bool("half-output", false, "use FP16 expert output with -profile mixed (may change generated tokens)")
 	profile := flags.String("profile", "gufo", "GPU inference profile: gufo, mixed or legacy")
 	policy := flags.String("mtp-policy", "default", "MTP policy: default (gufo on gufo and mixed profiles, auto on legacy), auto or gufo")
@@ -110,6 +111,12 @@ func runQwen4(command string, args []string) error {
 	p.WMMA, p.DotExperts, p.MMQ = true, true, true
 	p.PairExperts, p.HalfDown = true, true
 	p.HalfOutput = *halfOutput
+	if *narrow {
+		if err := p.EnableNarrowProjections(); err != nil {
+			return err
+		}
+		fmt.Fprintln(os.Stderr, "Prefill · FP16 router · BF16 index and PLE")
+	}
 	m.PrefillBatch = 1024
 	if mixed && *profile == "gufo" {
 		if err := p.EnableGufoPrefill(); err != nil {

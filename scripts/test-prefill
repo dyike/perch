@@ -4,8 +4,28 @@ cd "$(dirname "$0")/.."
 source scripts/prefill-prompts
 export PERCH_COMPARE_TAILS=0 PERCH_COMPARE_ROUTER=0 PERCH_COMPARE_INPUT_REUSE=0 PERCH_SERIAL_PROFILE=0
 export PERCH_PROFILE_SLOTS=0 PERCH_COMPARE_EXPERTS=0 PERCH_GUFO_ALIGNED=0 PERCH_COMPARE_HALF=0 PERCH_COMPARE_FACTORS=0 PERCH_PROFILE_KERNELS=0 PERCH_COMPARE_WMMA=0 PERCH_COMPARE_BATCH=0
-export PERCH_COMPARE_RECURRENT=0 PERCH_COMPARE_QKV=0 PERCH_COMPARE_KERNELS=0 PERCH_PROFILE_VERIFY=0 PERCH_PROFILE_LONG=0 PERCH_VERIFY_COMPARE=0
+export PERCH_COMPARE_NARROW=0 PERCH_COMPARE_RECURRENT=0 PERCH_COMPARE_QKV=0 PERCH_COMPARE_KERNELS=0 PERCH_PROFILE_VERIFY=0 PERCH_PROFILE_LONG=0 PERCH_VERIFY_COMPARE=0
 case ${1:-} in
+    --narrow-check)
+        mkdir -p build
+        out=$(mktemp -d build/narrow-check-XXXXXX)
+        echo "Results: $out"
+        prompt="Read this passage and name the landmark. ${prompts[3]} What landmark did we plan to cross? Answer in five words."
+        echo 'narrow,mtp,output_sha256' >"$out/check.csv"
+        for narrow in false true; do
+            for mtp in false true; do
+                file="$out/$narrow-$mtp"
+                ./scripts/perch run qwen4-35b-a3b -narrow-projections="$narrow" -mtp="$mtp" \
+                    -prompt "$prompt" -tokens 48 >"$file.txt" 2>"$file.log"
+                test -s "$file.txt"
+                echo "$narrow,$mtp,$(sha256sum "$file.txt" | cut -d' ' -f1)" >>"$out/check.csv"
+            done
+            cmp "$out/$narrow-false.txt" "$out/$narrow-true.txt"
+            echo "MTP matches greedy (narrow=$narrow)"
+        done
+        exit
+        ;;
+    --narrow) export PERCH_COMPARE_NARROW=1 PERCH_GUFO_ALIGNED=1 PERCH_PROFILE_KERNELS=1 ;;
     --recurrent) export PERCH_COMPARE_RECURRENT=1 PERCH_GUFO_ALIGNED=1 PERCH_PROFILE_KERNELS=1 ;;
     --qkv) export PERCH_COMPARE_QKV=1 PERCH_GUFO_ALIGNED=1 PERCH_PROFILE_KERNELS=1 ;;
     --kernel-compare) export PERCH_COMPARE_KERNELS=1 PERCH_VERIFY_COMPARE=1 PERCH_GUFO_ALIGNED=1 PERCH_PROFILE_KERNELS=1 ;;
@@ -27,7 +47,7 @@ case ${1:-} in
     --batch) export PERCH_COMPARE_BATCH=1 ;;
     --wmma) export PERCH_COMPARE_WMMA=1 ;;
     "") ;;
-    *) echo "usage: $0 [--recurrent|--qkv|--kernel-compare|--verify-compare|--verify-profile|--long-profile|--serial-profile|--router-profile|--tails|--router|--reuse|--slots|--experts|--batch|--wmma|--profile|--factors|--half-output|--gufo|--gufo-profile]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--narrow-check|--narrow|--recurrent|--qkv|--kernel-compare|--verify-compare|--verify-profile|--long-profile|--serial-profile|--router-profile|--tails|--router|--reuse|--slots|--experts|--batch|--wmma|--profile|--factors|--half-output|--gufo|--gufo-profile]" >&2; exit 2 ;;
 esac
 export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"}
 ./scripts/build-quant
@@ -38,7 +58,9 @@ if [[ $PERCH_PROFILE_KERNELS == 1 ]]; then
     if [[ $PERCH_PROFILE_SLOTS == 1 ]]; then
         echo "Diagnostic only. Five filtered Gate + Up launches per wide layer include launch and filter overhead."
     fi
-    if [[ $PERCH_COMPARE_RECURRENT == 1 ]]; then
+    if [[ $PERCH_COMPARE_NARROW == 1 ]]; then
+        echo "FP32 vs FP16 router and BF16 index and PLE projections"
+    elif [[ $PERCH_COMPARE_RECURRENT == 1 ]]; then
         echo "Recurrent prefill, separate vs fused convolution and W8A8 packing"
     elif [[ $PERCH_COMPARE_QKV == 1 ]]; then
         echo "QKV projection, 64 vs 128 tokens per workgroup"
@@ -93,12 +115,15 @@ else
     (cd "$out/base" && ./scripts/build-quant)
     export PERCH_BASE_KERNEL="$PWD/$out/base/build/quant.hsaco"
 fi
-if [[ $PERCH_COMPARE_RECURRENT == 1 ]]; then
+if [[ $PERCH_COMPARE_NARROW == 1 ]]; then
+    PERCH_TEST_MTP=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run "^TestNarrowProjections$"
+elif [[ $PERCH_COMPARE_RECURRENT == 1 ]]; then
     PERCH_TEST_MTP=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run "^TestRecurrentPrefill$"
 fi
 PERCH_PREFILL_COMPARE=1 PERCH_CONTEXT_PROMPT="${prompts[3]}" ./scripts/hip-go test -timeout 20m -v -count=1 ./internal/compute/hip -run '^TestPrefillComparison$' | tee "$out/run.log"
-if [[ $PERCH_COMPARE_QKV == 1 || $PERCH_COMPARE_RECURRENT == 1 ]]; then
+if [[ $PERCH_COMPARE_NARROW == 1 || $PERCH_COMPARE_QKV == 1 || $PERCH_COMPARE_RECURRENT == 1 ]]; then
     projection=qkv
+    if [[ $PERCH_COMPARE_NARROW == 1 ]]; then projection=narrow; fi
     if [[ $PERCH_COMPARE_RECURRENT == 1 ]]; then projection=recurrent; fi
     {
         echo 'input,optimized,run,prefill_ms,first_id'

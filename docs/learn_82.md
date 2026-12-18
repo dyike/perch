@@ -110,6 +110,28 @@ Radeon 8060S，Qwen4-35B-A3B UD-Q4_K_XL。两边都使用 gufo 配置，关闭 M
 
 </details>
 
+### 可选的 FP16 路由与 BF16 投影
+
+查阅 Gufo 0.43.0 的 [DeviceTensor Stack](https://github.com/gufo-org/gufo/blob/v0.43.0/src/families/qwen/qwen4exp_engine/rocm/device_model.cpp) 和 [DenseF16GEMMKernel](https://github.com/gufo-org/gufo/blob/v0.43.0/src/families/qwen/qwen4exp_engine/rocm/kernels_gemm.hip.cpp)，发现路由权重在加载时会转成 FP16。稀疏注意力索引及 PLE（根据最近几个词元补充输入信息）的 BF16 投影还会把输入转为 BF16。这样可以使用 AMD 的矩阵乘加指令 WMMA。
+
+[Perch 的调度](../internal/compute/hip/prefill.go)保留原始常驻权重，只在主计算流上用已有临时区转换数据。输入至少 96 个词元，列数和输入行跨度均为 2048 时，[投影内核](../internal/compute/hip/kernels/wmma.ll)的每个波前计算 16 行和 64 个位置。路由分两路累加，每路独立处理每组 32 列的前半或后半，最后相加。BF16 投影则按列顺序累加。累加器均为 FP32。
+
+在 `run` 或 `serve` 加上 `-narrow-projections` 启用。低精度舍入可能影响相近分数的排序，改变专家或注意力块的选择，所以默认关闭。解码和 MTP 验证的小批次仍用原路径。
+
+`./scripts/test-prefill --narrow` 先用 5 种矩阵形状和 4 种批次检查舍入、补零及输出位置。对照旧路径计算小整数点积，绝对误差上限为 0.001。给输入加入舍入后会消失的扰动，两次 WMMA 结果必须逐元素相同。随后运行[整模对照](benchmarks/qkv/narrow.csv)，沿用[循环层融合](learn_74.md)且只切换上述投影，关闭 MTP，交替三轮取预填充毫秒中位数。Gufo 列取自[同机历史数据](benchmarks/gufo-0.43.0/comparison.csv)。
+
+| 输入词元 | 默认 | 开启低精度投影 | 耗时减少 | Gufo 0.43.0 |
+|---:|---:|---:|---:|---:|
+| 512 | 209.097 | 203.551 | 2.65% | 216.289 |
+| 1024 | 372.382 | 359.885 | 3.36% | 364.861 |
+| 4096 | 1494.598 | 1439.509 | 3.69% | 1343.227 |
+| 8192 | 3037.242 | 2925.952 | 3.66% | 3759.807 |
+| 16376 | 6282.779 | 6073.779 | 3.33% | 5803.810 |
+
+两种配置在这五档提示上生成的词元一致。16376 档检查了 8 个生成词元，其他档各检查 1 个，不能据此推断任意提示都得到相同回答。
+
+运行 `./scripts/test-prefill --narrow-check`，用 300 个输入词元做英文问答，生成 48 个词元。两种精度下的回答措辞确实不同。分别在每种精度内比较，开启 MTP 和关闭 MTP 的输出逐字节相同。[输出摘要](benchmarks/qkv/narrow-check.csv)记录四次运行的 SHA-256 值，便于识别文本是否一致。
+
 ## Gufo 0.43.0 同机基线
 
 [逐场景结果](benchmarks/gufo-0.43.0/comparison.csv)覆盖单请求预填充、解码、MTP、DFlash2、长文检索、缓存追问和并发请求。[批量结果](benchmarks/gufo-0.43.0/batch.csv)用同一批所有请求的输出词元数除以整批耗时。它包含排队与预填充，不能当成单路解码速度。

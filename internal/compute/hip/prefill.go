@@ -13,6 +13,35 @@ import (
 
 const maxTokens = compute.MaxPrefillBatch
 
+// EnableNarrowProjections 对齐 Gufo 的路由和索引投影精度。输入舍入可能改变
+// 专家选择或稀疏注意力选中的键，因此仅在调用方显式选择时启用。
+func (p *Packed) EnableNarrowProjections() error {
+	if p.projectRouter == 0 || p.projectIndex == 0 || p.packBF16 == 0 {
+		return errors.New("missing narrow projection kernels, run scripts/build-quant")
+	}
+	p.narrowProjections = true
+	return nil
+}
+
+// 两个区域在主流上顺序复用，不覆盖共享专家流的临时区。权重最多
+// 8192×2048 个 16 位值，输入按每组 64 个词元补零。
+func (p *Packed) packNarrow(src, dst uintptr, rows int, bf16, weight bool) error {
+	cols, count, raw := uint32(2048), uint32(rows), uint32(0)
+	tiles := (count + 63) / 64 * 4
+	if weight {
+		tiles = count / 16
+		raw = 1
+	}
+	fn := p.packHalf
+	if bf16 {
+		fn = p.packBF16
+	}
+	args := [6]unsafe.Pointer{unsafe.Pointer(&src), unsafe.Pointer(&dst), unsafe.Pointer(&cols), unsafe.Pointer(&cols), unsafe.Pointer(&count), unsafe.Pointer(&raw)}
+	status := p.launch(fn, 64, tiles, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+	runtime.KeepAlive(args)
+	return p.check("pack narrow projection", status)
+}
+
 // Dense 以 token 为行计算 X Wᵀ。单个 token 继续使用解码时的矩阵向量内核。
 func (p *Packed) Dense(m compute.PackedMatrix, x, y []float32) error {
 	if p.mod == 0 || m.Cols < 1 || m.Rows < 1 || len(x) == 0 || len(x) > workspace || len(y) > workspace || len(x)%m.Cols != 0 {
@@ -123,7 +152,22 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 			fn, gx = fast, rows/4
 		}
 	}
-	if m.Kind == 0 && rows == 256 && m.Cols == 2048 && n >= 32 {
+	router := m.Kind == 0 && rows == 256
+	bf16 := m.Kind == 30 && (rows == 128 || rows == 512 || rows == 2048 || rows == 8192)
+	if p.narrowProjections && (router || bf16) && n >= 96 && p.stream == 0 && m.Cols == 2048 && pitch == 2048 && x%16 == 0 {
+		pw, px := p.halfWorkspace+workspace/2, p.halfWorkspace+workspace
+		fn, gx, gy = p.projectRouter, rows/16, (n+63)/64
+		if bf16 {
+			fn = p.projectIndex
+		}
+		if err := p.packNarrow(addr, pw, rows, bf16, true); err != nil {
+			return err
+		}
+		if err := p.packNarrow(x, px, n, bf16, false); err != nil {
+			return err
+		}
+		addr, x = pw, px
+	} else if m.Kind == 0 && rows == 256 && m.Cols == 2048 && n >= 32 {
 		// 一个 wave 复用 8 行权重和 8 个位置的输入，旧模块仍按 4×4 启动。
 		fn, gx, gy = p.routerBlock, rows/4, (n+3)/4
 		if p.router8 != 0 {

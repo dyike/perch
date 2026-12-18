@@ -128,7 +128,7 @@ func TestPrefillComparison(t *testing.T) {
 		} else {
 			m.PrefillBatch = 1024
 		}
-		if os.Getenv("PERCH_COMPARE_QKV") == "1" || os.Getenv("PERCH_COMPARE_RECURRENT") == "1" {
+		if os.Getenv("PERCH_COMPARE_NARROW") == "1" || os.Getenv("PERCH_COMPARE_QKV") == "1" || os.Getenv("PERCH_COMPARE_RECURRENT") == "1" {
 			compareProjection(t, p, m, base)
 			return
 		}
@@ -333,10 +333,16 @@ func compareProjection(t *testing.T, p *Packed, m *qwen4.Model, base []int) {
 	name := "QKV"
 	wide, conv, head := p.wideQKV, p.convHeads, p.headW8A8
 	recurrent := os.Getenv("PERCH_COMPARE_RECURRENT") == "1"
-	if recurrent {
+	narrow := os.Getenv("PERCH_COMPARE_NARROW") == "1"
+	if narrow {
+		name = "NARROW"
+		if err := p.EnableNarrowProjections(); err != nil {
+			t.Fatal(err)
+		}
+	} else if recurrent {
 		name = "RECURRENT"
 	}
-	if !p.GufoPrefill || p.tiles.pool == 0 || (recurrent && (conv == 0 || head == 0)) || (!recurrent && (wide == 0 || p.group4 == 0)) {
+	if !p.GufoPrefill || p.tiles.pool == 0 || (recurrent && (conv == 0 || head == 0)) || (!narrow && !recurrent && (wide == 0 || p.group4 == 0)) {
 		t.Fatal("rebuild projection kernels and enable Gufo prefill")
 	}
 	ids := slices.Repeat(base, 64)
@@ -349,7 +355,9 @@ func compareProjection(t *testing.T, p *Packed, m *qwen4.Model, base []int) {
 		for run := 0; run <= 3; run++ {
 			for _, path := range []int{run % 2, 1 - run%2} {
 				p.wideQKV, p.convHeads, p.headW8A8 = wide, conv, head
-				if path == 0 {
+				if narrow {
+					p.narrowProjections = path == 1
+				} else if path == 0 {
 					if recurrent {
 						p.convHeads, p.headW8A8 = 0, 0
 					} else {

@@ -42,6 +42,8 @@ const kvBytes = 2048 * 512 * 4
 
 // Packed 直接使用量化权重。单线程同步调用，模型的稠密矩阵常驻，专家按需上传。
 type Packed struct {
+	projectRouter, projectIndex, packBF16                   uintptr
+	narrowProjections                                       bool
 	verifyQ8                                                [3]uintptr
 	compactMasks, compactFlash, valueFour                   uintptr
 	verifyAttention, mergeAttention, indexFour              uintptr
@@ -272,6 +274,9 @@ func OpenPacked(path string) (*Packed, error) {
 	}
 	if getFunction(&p.residualFactors, p.mod, "residual_factors") != 0 || getFunction(&p.hcFactors, p.mod, "wmma_hc_factors") != 0 {
 		p.residualFactors, p.hcFactors = 0, 0
+	}
+	if getFunction(&p.projectRouter, p.mod, "project_router") != 0 || getFunction(&p.projectIndex, p.mod, "project_index") != 0 || getFunction(&p.packBF16, p.mod, "pack_bf16") != 0 {
+		p.projectRouter, p.projectIndex, p.packBF16 = 0, 0, 0
 	}
 	if getFunction(&p.convHeads, p.mod, "conv_heads") != 0 {
 		p.convHeads = 0
