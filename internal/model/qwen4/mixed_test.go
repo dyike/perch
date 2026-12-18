@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/dyike/perch/internal/compute/hip"
 )
 
 // 直接使用 run 和 serve 的生产路径，无测试词表代理，无固定文本验证器。
@@ -30,21 +32,40 @@ func TestMixedGeneration(t *testing.T) {
 		}
 		return r
 	}
+	gpu := m.gpu.(*hip.Packed)
+	compare := os.Getenv("PERCH_COMPARE_TILES") == "1"
 	for _, n := range []int{64, 65, 66, 67, 128, 256} {
 		m.ClearPrefix()
+		gpu.DisableInt8Tile = compare
 		greedy := run(all[:n], 16, false)
-		for i := 0; i <= 3; i++ {
-			m.ClearPrefix()
-			got := run(all[:n], 16, true)
-			if got.Cached != 0 || !slices.Equal(got.IDs, greedy.IDs) || got.Stopped != greedy.Stopped {
-				t.Fatalf("n=%d greedy=%v got=%v", n, greedy.IDs, got.IDs)
+		rounds := 3
+		if compare && n%8 == 0 {
+			rounds = 5
+		}
+		for i := 0; i <= rounds; i++ {
+			layouts := []bool{false}
+			if compare {
+				layouts = []bool{i%2 == 0, i%2 != 0}
 			}
-			if i > 0 {
-				fmt.Printf("MIXED,%d,%d,%.3f,%.3f,%.3f,%d,%d,%d\n", n, i, got.Prefill.Seconds()*1e3, got.First.Seconds()*1e3, float64(len(got.IDs)-1)/got.Decode.Seconds(), got.Draft-got.Skipped, got.Accepted, got.Restores)
+			for _, old := range layouts {
+				gpu.DisableInt8Tile = old
+				m.ClearPrefix()
+				got := run(all[:n], 16, true)
+				if got.Cached != 0 || !slices.Equal(got.IDs, greedy.IDs) || got.Stopped != greedy.Stopped {
+					t.Fatalf("n=%d old=%t greedy=%v got=%v", n, old, greedy.IDs, got.IDs)
+				}
+				if i > 0 {
+					tag := "MIXED"
+					if old {
+						tag = "BASE"
+					}
+					fmt.Printf("%s,%d,%d,%.3f,%.3f,%.3f,%d,%d,%d\n", tag, n, i, got.Prefill.Seconds()*1e3, got.First.Seconds()*1e3, float64(len(got.IDs)-1)/got.Decode.Seconds(), got.Draft-got.Skipped, got.Accepted, got.Restores)
+				}
 			}
 		}
 		t.Logf("n=%d %q", n, greedy.Text)
 	}
+	gpu.DisableInt8Tile = false
 	var expected []int
 	for _, mtp := range []bool{false, true} {
 		m.ClearPrefix()

@@ -55,13 +55,25 @@ func TestDenseProfile(t *testing.T) {
 		}
 		matrices = append(matrices, m)
 	}
-	for _, layout := range []string{"untiled", "tiled"} {
+	layouts := []string{"untiled", "tiled"}
+	if os.Getenv("PERCH_INT8_PROFILE") == "1" {
+		if p.tileInt8 == 0 {
+			t.Fatal("missing int8_tile")
+		}
+		layouts = []string{"four", "tile"}
+		p.mixed = true
+	}
+	for _, layout := range layouts {
+		p.DisableInt8Tile = layout == "four"
 		if layout == "tiled" {
 			if size, err := p.PrepareTiles(matrices); err != nil || size == 0 {
 				t.Fatalf("preparing Q8 tiles: %v", err)
 			}
 		}
 		for idx, shape := range shapes {
+			if p.mixed && (shape.kind != 8 || useHalfProjection(shape.rows, shape.cols)) {
+				continue
+			}
 			m := matrices[idx]
 			pitch := shape.cols
 			if shape.name == "up" || shape.name == "router" {

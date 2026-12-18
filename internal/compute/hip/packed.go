@@ -42,11 +42,13 @@ const kvBytes = 2048 * 512 * 4
 
 // Packed 直接使用量化权重。单线程同步调用，模型的稠密矩阵常驻，专家按需上传。
 type Packed struct {
+	DisableInt8Tile             bool // 性能对照时退回每个波前处理 4 个位置、1 行权重。
 	mixed                       bool
 	draftQ4                     compute.PackedMatrix
 	Probe                       ActivationProbe
 	probeQ8, projectionBuffer   uintptr
 	packInt8, dotInt8, fourInt8 uintptr
+	tileInt8                    uintptr
 
 	draftHan                                              []float32
 	SplitDraft                                            bool // 数值、耗时对照时使用原来的主机拼接路径。
@@ -166,6 +168,9 @@ func OpenPacked(path string) (*Packed, error) {
 	}
 	if getFunction(&p.packInt8, p.mod, "probe_pack8") != 0 || getFunction(&p.dotInt8, p.mod, "probe_dot") != 0 {
 		p.packInt8 = 0
+	}
+	if getFunction(&p.tileInt8, p.mod, "int8_tile") != 0 {
+		p.tileInt8 = 0
 	}
 	if getFunction(&p.fourInt8, p.mod, "probe_four") != 0 {
 		p.fourInt8 = 0

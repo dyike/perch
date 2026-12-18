@@ -41,22 +41,35 @@ func (p *Packed) allocateProjectionBuffer() error {
 	return p.check("projection buffer", p.malloc(&p.projectionBuffer, 2*maxTokens*8192*4))
 }
 
-// 每四个输入位置共用一份权重。尾部不足四行时，沿用相同累加顺序的单行内核。
-func (p *Packed) integerProjection(w, x, y uintptr, n, cols, pitch, rows, kind int, four bool) error {
+// 每个波前计算 8 个位置和 4 行权重，余下位置依次走四行和单行内核。
+// 所有路径保持相同的 8 元素点积和浮点累加顺序。
+func (p *Packed) integerProjection(w, x, y uintptr, n, cols, pitch, rows, kind int, grouped bool) error {
 	if err := p.packProjection(p.packInt8, &x, n, cols, pitch); err != nil {
 		return err
 	}
-	if four && kind == 8 && n >= 4 && p.fourInt8 != 0 {
-		aligned := n / 4 * 4
-		if err := p.decodeKernel(p.fourInt8, uint32(rows*aligned/4), w, x, y, uintptr(cols), uintptr(rows)); err != nil {
-			return err
+	if grouped && kind == 8 && n >= 4 && p.fourInt8 != 0 {
+		advance := func(count int) {
+			n -= count
+			x += uintptr(count * (cols / 32) * 36)
+			y += uintptr(count * rows * 4)
 		}
-		n -= aligned
+		if !p.DisableInt8Tile && p.tileInt8 != 0 && rows%4 == 0 && n >= 8 {
+			aligned := n / 8 * 8
+			if err := p.decodeKernel(p.tileInt8, uint32(rows*aligned/32), w, x, y, uintptr(cols), uintptr(rows)); err != nil {
+				return err
+			}
+			advance(aligned)
+		}
+		if n >= 4 {
+			aligned := n / 4 * 4
+			if err := p.decodeKernel(p.fourInt8, uint32(rows*aligned/4), w, x, y, uintptr(cols), uintptr(rows)); err != nil {
+				return err
+			}
+			advance(aligned)
+		}
 		if n == 0 {
 			return nil
 		}
-		x += uintptr(aligned * (cols / 32) * 36)
-		y += uintptr(aligned * rows * 4)
 	}
 	return p.decodeKernel(p.dotInt8, uint32(rows*n), w, x, y, uintptr(cols), uintptr(rows), uintptr(kind))
 }

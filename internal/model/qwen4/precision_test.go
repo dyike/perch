@@ -173,6 +173,7 @@ func TestPrecision(t *testing.T) {
 func TestPrecisionLive(t *testing.T) {
 	m := openMTP(t)
 	p := m.gpu.(*hip.Packed)
+	p.DisableInt8Tile = true // 保持第 56 步的四行基线。
 	prompt, err := m.Encode(os.Getenv("PERCH_BRIDGE"))
 	if err != nil || len(prompt) != 64 {
 		t.Fatal("run scripts/test-precision --bench")

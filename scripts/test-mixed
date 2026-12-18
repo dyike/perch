@@ -2,6 +2,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/prefill-prompts
+case ${1:-} in
+    --compare) export PERCH_COMPARE_TILES=1 ;;
+    "") export PERCH_COMPARE_TILES=0 ;;
+    *) echo "usage: $0 [--compare]" >&2; exit 2 ;;
+esac
 export PERCH_BRIDGE="$bridge"
 export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"}
 ./scripts/build-quant
@@ -13,3 +18,10 @@ PERCH_TEST_MTP=1 ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '
     echo 'input,run,prefill_ms,first_ms,decode_tps,verified,accepted,restores'
     sed -n 's/^MIXED,//p' "$out/run.log"
 } > "$out/mixed.csv"
+
+if [[ $PERCH_COMPARE_TILES == 1 ]]; then
+    {
+        echo 'layout,input,run,prefill_ms,first_ms,decode_tps,verified,accepted,restores'
+        grep -E '^(BASE|MIXED),' "$out/run.log"
+    } > "$out/compare.csv"
+fi

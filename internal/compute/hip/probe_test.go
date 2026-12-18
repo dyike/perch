@@ -25,7 +25,7 @@ func TestIntegerProjection(t *testing.T) {
 	defer p.Close()
 	rng := rand.New(rand.NewSource(56))
 	for _, kind := range []int{8, 14} {
-		rows, block, size, scale := 37, 32, 34, 0
+		rows, block, size, scale := 36, 32, 34, 0
 		if kind == 14 {
 			rows, block, size, scale = 32768, 256, 210, 208
 		}
@@ -38,13 +38,17 @@ func TestIntegerProjection(t *testing.T) {
 		if err := p.PreparePacked(w.Data); err != nil {
 			t.Fatal(err)
 		}
-		for _, n := range []int{1, 2, 7, 8} {
+		counts := []int{1, 2, 7, 8}
+		if kind == 8 {
+			counts = append(counts, 9, 12, 15, 16, 65, 128, 256)
+		}
+		for _, n := range counts {
 			x := make([]float32, n*w.Cols)
 			for i := 32; i < len(x); i++ {
 				x[i] = rng.Float32()*2 - 1
 			}
 			ref, out := make([]float32, n*rows), make([]float32, n*rows)
-			p.Probe = ProbeHead | ProbeDense
+			p.Probe = ProbeHead | ProbeDense | ProbeWide
 			if err := p.Dense(w, x, ref); err != nil {
 				t.Fatal(err)
 			}
@@ -53,8 +57,8 @@ func TestIntegerProjection(t *testing.T) {
 				t.Fatal(err)
 			}
 			if kind == 8 && n >= 4 {
-				if p.fourInt8 == 0 {
-					t.Fatal("missing four-row kernel")
+				if p.fourInt8 == 0 || p.tileInt8 == 0 {
+					t.Fatal("missing grouped projection kernels")
 				}
 				single := make([]float32, len(out))
 				p.Probe &^= ProbeFour

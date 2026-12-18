@@ -101,7 +101,7 @@ func runQwen4(command string, args []string) error {
 		if err = m.PrepareMixed(); err != nil {
 			return err
 		}
-		fmt.Fprintln(os.Stderr, "混合精度预填充 · FP16 / INT8 · 四行共享权重")
+		fmt.Fprintln(os.Stderr, "混合精度预填充 · FP16 / INT8 · 分块复用输入与权重")
 		if m.MTP {
 			fmt.Fprintln(os.Stderr, "Q4_K 草稿 · 32768 词元前缀 + 汉字补查")
 		}
