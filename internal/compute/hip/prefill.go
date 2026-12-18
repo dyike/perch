@@ -105,7 +105,7 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 			}
 			gy = (gy + tiles - 1) / tiles
 			// 与专家输入量化共用临时区，两类投影在同一流里依次执行。
-			tmp := p.history + 30*historyBytes
+			tmp := p.halfWorkspace
 			if p.stream != 0 && p.stream == p.side.stream {
 				tmp += workspace + workspace/2
 			}
@@ -222,7 +222,7 @@ func (p *Packed) groupedProject(m compute.PackedMatrix, ids []int, ptrs []uintpt
 	var stats uintptr
 	if useDot {
 		// 两个连续的独立区域分别存 int8 向量、每 16 个数的缩放系数与整数和。
-		packed := p.history + 30*historyBytes
+		packed := p.halfWorkspace
 		stats = packed + workspace
 		size := len(ids) * m.Cols
 		if shared {

@@ -8,6 +8,19 @@ import (
 	"github.com/dyike/perch/internal/compute"
 )
 
+// 单请求自动模式下，置信度较低的候选很少抵消额外一行主干验证的开销。
+const autoDraftThreshold = 0.35
+
+func (m *Model) draftFloor() float32 {
+	if m.draftThreshold != 0 {
+		return m.draftThreshold
+	}
+	if m.MTPDepth != 0 || m.legacyDraftPolicy {
+		return .20
+	}
+	return autoDraftThreshold
+}
+
 // MTP 的第 i 行由主干第 i 行残差与第 i+1 个 token 组成。
 // 两者先分别归一化，四条流共用同一个词嵌入，隐藏向量按整行归一化。
 func (s *session) predict(hidden vector, ids []int, kvOnly bool, recent ...int) (int, error) {
@@ -59,7 +72,7 @@ func (s *session) predict(hidden vector, ids []int, kvOnly bool, recent ...int) 
 	}); ok {
 		id, prob, err := gpu.DraftToken(s.matrix("output"), x, ids[0], recent)
 		s.confidence = prob
-		if err == nil && prob < 0.20 {
+		if err == nil && prob < s.draftFloor() {
 			return -1, nil
 		}
 		return id, err

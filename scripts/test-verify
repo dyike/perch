@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source scripts/prefill-prompts
+export PERCH_RIVER="$river" PERCH_BRIDGE="$bridge"
+export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"}
+./scripts/build-quant
+out=$(mktemp -d build/verify-XXXXXX)
+echo "Results: $out"
+PERCH_TEST_MTP=1 ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestVerifyReplay$' | tee "$out/run.log"
+{
+ echo 'position,anchor,expected,draft,confidence'
+ sed -n 's/^TRACE,//p' "$out/run.log"
+} >"$out/trace.csv"
+{
+ echo 'run,rows,trunk_ms,head_ms,vocab_ms,total_ms'
+ sed -n 's/^REPLAY,//p' "$out/run.log"
+} >"$out/replay.csv"
+{
+ echo 'input,output,run,threshold,first_ms,decode_tok_s,drafts,skipped,accepted,restores,restore_ms,verify_ms'
+ sed -n 's/^POLICY,//p' "$out/run.log"
+} >"$out/policy.csv"
+python3 - "$out" <<'PY'
+import csv
+import statistics
+import sys
+from pathlib import Path
+
+def records(name):
+    with (Path(sys.argv[1]) / name).open() as f:
+        return list(csv.DictReader(f))
+
+def report(name, keys, values):
+    rows = records(name)
+    print(*keys, *values)
+    def group(row):
+        return tuple(row[k] for k in keys)
+    for k in sorted(set(map(group, rows)), key=lambda key: tuple(map(float, key))):
+        sample = [row for row in rows if group(row) == k]
+        print(*k, *(f'{statistics.median(float(row[v]) for row in sample):.3f}' for v in values))
+
+report("replay.csv", ["rows"], ["trunk_ms", "head_ms", "vocab_ms", "total_ms"])
+report("policy.csv", ["input", "output", "threshold"], ["first_ms", "decode_tok_s", "accepted", "restores", "restore_ms", "verify_ms"])
+PY

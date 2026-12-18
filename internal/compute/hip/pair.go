@@ -92,7 +92,7 @@ func (p *Packed) pairedGate(f compute.ExpertFFN, ids []int, x, dst uintptr, plan
 	}
 	plan.table = addr
 	// 借用路由专家的量化区。融合完成后，Down 才会复用这块内存。
-	half := p.history + 30*historyBytes
+	half := p.halfWorkspace
 	pack := [2]unsafe.Pointer{unsafe.Pointer(&x), unsafe.Pointer(&half)}
 	status := p.launch(p.pairInput, uint32(len(ids)/8*2048/128), 1, 1, 32, 1, 1, 0, p.stream, &pack[0], 0)
 	runtime.KeepAlive(pack)

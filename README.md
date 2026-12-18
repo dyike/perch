@@ -24,6 +24,8 @@ Perch 是用 Go 学习文本推理引擎构建的项目，目前在 AMD Strix Ha
 
 对照测试可加 `-mtp=false` 关闭推测，或用 `-mtp-depth 1`、`-mtp-depth 2`、`-mtp-depth 3` 限制候选数。加 `-reuse=false` 可对照完整重算。`./scripts/test-mtp-depth` 一次对比关闭、自动和三档手动设置，`./scripts/test-decode` 检查中文聊天、取消请求和前缀复用。见[第 51 步](docs/learn_51.md)。运行 `./scripts/test-draft` 可对比[第 52 步](docs/learn_52.md)优化前后的首词时间、草稿和主干验证耗时。
 
+用 `./scripts/test-verify` 可固定相同的 token 序列，对照单行和双行计算成本，查看每个候选的置信度及回滚次数。详见[第 53 步](docs/learn_53.md)。
+
 实验性整步 HIP Graph 可通过 `./scripts/perch run qwen4-35b-a3b -decode-graph` 启用，服务入口也支持这个参数。需要额外约 11 GiB 的统一内存，不能与 `-mtp` 同开。对照测试见[第 48 步](docs/learn_48.md)。
 
 ## 推理引擎目标
@@ -218,3 +220,4 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 50. [MTP 推测解码提速与草稿置信度](docs/learn_50.md)
 51. [自动选择 MTP 候选数和部分回滚](docs/learn_51.md)
 52. [减少草稿重复计算，按语言缩小词表并控制验证成本](docs/learn_52.md)
+53. [固定序列回放、双行验证和免复制回滚](docs/learn_53.md)

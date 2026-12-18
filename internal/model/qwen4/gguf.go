@@ -49,7 +49,8 @@ type Accelerator interface {
 }
 
 type Model struct {
-	legacyDraftPolicy bool // 对照测试时仅按连续命中次数扩展候选。
+	draftThreshold    float32 // 仅供对照测试，零值沿用默认策略。
+	legacyDraftPolicy bool    // 对照测试时仅按连续命中次数扩展候选。
 	decoder           stepDecoder
 	MTP               bool // 加载第 41 层并启用推测解码。
 	MTPDepth          int  // 一轮最多提出 1 到 3 个候选，零值按命中情况和历史匹配自动选择。

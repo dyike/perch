@@ -1,3 +1,22 @@
+; In two-row verification, interleave 64-row chunks across 16 route slots.
+; Adjacent chunks of a repeated expert can then reuse the same weight lines.
+define internal i32 @expert_row(i32 %raw, i32 %n, i32 %shift) alwaysinline {
+  %two = icmp eq i32 %n, 2
+  %end = shl i32 16, %shift
+  %route = icmp ult i32 %raw, %end
+  %enabled = and i1 %two, %route
+  %slot0 = lshr i32 %raw, 6
+  %slot = and i32 %slot0, 15
+  %base = shl i32 %slot, %shift
+  %low = and i32 %raw, 63
+  %tile = lshr i32 %raw, 10
+  %high = shl i32 %tile, 6
+  %row = or i32 %high, %low
+  %dest = or i32 %base, %row
+  %result = select i1 %enabled, i32 %dest, i32 %raw
+  ret i32 %result
+}
+
 ; One to four positions, each with eight routed FFNs and one shared FFN. Keep the exact
 ; lane-wise FP32 accumulation and butterfly order of the single GEMV.
 define internal float @mv_reduce(float %v, i32 %lane) alwaysinline {
@@ -50,7 +69,8 @@ done:
 define internal void @mv_gate_up(ptr addrspace(1) %table, ptr addrspace(1) %inputs, ptr addrspace(1) %out, ptr addrspace(1) %sg, ptr addrspace(1) %su, ptr addrspace(1) %scalar, i32 %kind, i32 %stride, i32 %n) alwaysinline {
 entry:
   ; First 8*N routed activations, then N shared activations.
-  %r = call i32 @llvm.amdgcn.workgroup.id.x()
+  %raw = call i32 @llvm.amdgcn.workgroup.id.x()
+  %r = call i32 @expert_row(i32 %raw, i32 %n, i32 9)
   %nr = mul i32 %n, 4096
   %endrows = mul i32 %n, 4608
   %slots = mul i32 %n, 8
@@ -106,7 +126,8 @@ end:
 
 define internal void @mv_down(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %shared, i32 %kind, i32 %stride, i32 %n) alwaysinline {
 entry:
-  %r = call i32 @llvm.amdgcn.workgroup.id.x()
+  %raw = call i32 @llvm.amdgcn.workgroup.id.x()
+  %r = call i32 @expert_row(i32 %raw, i32 %n, i32 11)
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
   %expert = lshr i32 %r, 11
   %row = and i32 %r, 2047

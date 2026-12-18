@@ -52,7 +52,7 @@ type Packed struct {
 	decodeRoutes                                          uintptr
 	checkpoint                                            uintptr
 	verifyRows                                            uint32
-	copyDevice                                            func(uintptr, uintptr, uintptr, int32) int32
+	snapshots                                             [3]uintptr
 	kv, draftKV                                           uintptr
 	*api
 	side                                sideQueue
@@ -96,7 +96,7 @@ type Packed struct {
 	routed                              [15]uintptr
 	argmax, draftMass, draftProbability uintptr
 	Generic                             bool // 仅用于对照通用投影内核。
-	conv, normalize, history            uintptr
+	conv, normalize, halfWorkspace      uintptr
 	residualNorm, addDelta              uintptr
 	activateHC, mixHC                   uintptr
 	swiglu, mix                         uintptr
@@ -148,9 +148,6 @@ func OpenPacked(path string) (*Packed, error) {
 			return nil, err
 		}
 	}
-	if err := bind(lib, "hipMemcpy", &p.copyDevice); err != nil {
-		return nil, err
-	}
 	if err := p.check("hipInit", initHIP(0)); err != nil {
 		return nil, err
 	}
@@ -181,12 +178,12 @@ func OpenPacked(path string) (*Packed, error) {
 		"mm_q6k_pair": &p.mmQ6Pair, "mm_q4k": &p.mmK[0], "mm_q5k": &p.mmK[1], "mm_q6k": &p.mmK[2],
 		"pack_q8": &p.packQ8, "pack_half": &p.packHalf, "wmma_q8": &p.wmmaQ8, "mm_q8_pair": &p.mmQ8Pair, "mm_q8": &p.mmQ8, "mm_f32": &p.mmF32, "mm_bf16": &p.mmBF16,
 		"argmax": &p.argmax, "draft_mass": &p.draftMass, "draft_probability": &p.draftProbability,
-		"causal_conv_save": &p.conv, "normalize_head": &p.normalize,
+		"causal_conv_slots": &p.conv, "normalize_head": &p.normalize,
 		"add_delta": &p.addDelta, "residual_norm": &p.residualNorm, "hc_activate": &p.activateHC, "hc_mix": &p.mixHC,
 		"mv_f32": &p.special[0],
 		"mv_q8":  &p.special[8], "mv_q4k": &p.special[12],
 		"mv_q5k": &p.special[13], "mv_q6k": &p.special[14],
-		"packed_mv": &p.fn, "delta_save": &p.delta, "delta8": &p.delta8,
+		"packed_mv": &p.fn, "delta_slots": &p.delta, "delta8": &p.delta8,
 		"swiglu": &p.swiglu, "mix_experts": &p.mix,
 	} {
 		if err := p.check("hipModuleGetFunction "+name, getFunction(fn, p.mod, name)); err != nil {
@@ -202,7 +199,7 @@ func OpenPacked(path string) (*Packed, error) {
 	p.y = p.x + 4*workspace
 	p.table = p.y + 4*workspace
 	p.state = p.table + tableBytes
-	p.history = p.state + 30*stateBytes
+	p.halfWorkspace = p.state + checkpointBytes // 固定临时区，不能随回滚后的活动状态移动。
 	return p, nil
 }
 
@@ -507,12 +504,8 @@ func (p *Packed) launchDelta(fn uintptr, waves uint32, layer int, reset bool, x,
 	if reset {
 		clearState = 1
 	}
-	var backup uintptr
-	if tokens == p.verifyRows && tokens > 1 {
-		backup = p.checkpoint + uintptr(layer)*stateBytes
-	}
-	stride := uint32(checkpointBytes)
-	args := [8]unsafe.Pointer{unsafe.Pointer(&state), unsafe.Pointer(&x), unsafe.Pointer(&y), unsafe.Pointer(&clearState), unsafe.Pointer(&params), unsafe.Pointer(&tokens), unsafe.Pointer(&backup), unsafe.Pointer(&stride)}
+	backup := p.snapshotRows(tokens, uintptr(layer)*stateBytes)
+	args := [10]unsafe.Pointer{unsafe.Pointer(&state), unsafe.Pointer(&x), unsafe.Pointer(&y), unsafe.Pointer(&clearState), unsafe.Pointer(&params), unsafe.Pointer(&tokens), unsafe.Pointer(&backup[0]), unsafe.Pointer(&backup[1]), unsafe.Pointer(&backup[2])}
 	status := p.launch(fn, waves, 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
 	runtime.KeepAlive(args)
 	if err := p.check("delta", status); err != nil {
@@ -660,7 +653,7 @@ func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []flo
 			if packed {
 				fn = p.packSwiGLU
 			}
-			values := p.history + 30*historyBytes
+			values := p.halfWorkspace
 			stats := values + workspace
 			args := [4]unsafe.Pointer{unsafe.Pointer(&gate), unsafe.Pointer(&up), unsafe.Pointer(&values), unsafe.Pointer(&stats)}
 			status := p.launch(fn, uint32(n/32), 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
@@ -823,7 +816,7 @@ func (p *Packed) mixStreams(down, up, router compute.PackedMatrix, x, out []floa
 			return err
 		}
 		if upPanel := p.tiles.weights[tileKey{p.cache[&up.Data[0]], 4 * width, bottleneck}]; p.WMMA && p.wmmaHCMix != 0 && up.Kind == 8 && tokens > 8 && upPanel != 0 && down.Rows%4 == 0 && z%16 == 0 {
-			tmp := p.history + 30*historyBytes
+			tmp := p.halfWorkspace
 			cols, pitch, n := uint32(bottleneck), uint32(down.Rows), uint32(tokens)
 			gy := uint32((tokens + 31) / 32)
 			pack := [5]unsafe.Pointer{unsafe.Pointer(&z), unsafe.Pointer(&tmp), unsafe.Pointer(&cols), unsafe.Pointer(&pitch), unsafe.Pointer(&n)}
@@ -967,7 +960,7 @@ func (p *Packed) Recurrent(layer int, reset bool, w compute.RecurrentWeights, x,
 		if err := p.dense(w.QKV, p.x, p.y, tokens, 2048, 12288); err != nil {
 			return err
 		}
-		history := p.history + uintptr(layer)*historyBytes
+		history := p.state + 30*stateBytes + uintptr(layer)*historyBytes
 		deltaBatch := p.y + uintptr(12288*4*tokens)
 		// 同一层的位置按顺序读写历史。两端的投影可并行处理整批。
 		step := tokens
@@ -983,12 +976,8 @@ func (p *Packed) Recurrent(layer int, reset bool, w compute.RecurrentWeights, x,
 			if first {
 				clearState = 1
 			}
-			var backup uintptr
-			if count == p.verifyRows && count > 1 {
-				backup = p.checkpoint + 30*stateBytes + uintptr(layer)*historyBytes
-			}
-			stride := uint32(checkpointBytes)
-			args := [7]unsafe.Pointer{unsafe.Pointer(&qkv), unsafe.Pointer(&conv), unsafe.Pointer(&history), unsafe.Pointer(&clearState), unsafe.Pointer(&count), unsafe.Pointer(&backup), unsafe.Pointer(&stride)}
+			backup := p.snapshotRows(count, 30*stateBytes+uintptr(layer)*historyBytes)
+			args := [9]unsafe.Pointer{unsafe.Pointer(&qkv), unsafe.Pointer(&conv), unsafe.Pointer(&history), unsafe.Pointer(&clearState), unsafe.Pointer(&count), unsafe.Pointer(&backup[0]), unsafe.Pointer(&backup[1]), unsafe.Pointer(&backup[2])}
 			status := p.launch(p.conv, 8192/32, 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
 			runtime.KeepAlive(args)
 			if err := p.check("causal_conv", status); err != nil {
@@ -1133,14 +1122,26 @@ func (p *Packed) topExperts(scores, out uintptr, tokens int) error {
 
 const checkpointBytes = 30 * (stateBytes + historyBytes)
 
+func (p *Packed) snapshotRows(rows uint32, offset uintptr) (dst [3]uintptr) {
+	if rows == p.verifyRows && rows > 1 {
+		for i := range rows - 1 {
+			dst[i] = p.snapshots[i] + offset
+		}
+	}
+	return dst
+}
+
 // BeginVerify 为最多三个候选各保留一份可恢复的主干状态。最后一行直接留在工作区。
 func (p *Packed) BeginVerify(rows int) error {
-	if p.Graphs || p.SerialState || rows < 2 || rows > 4 {
+	if p.verifyRows != 0 || p.Graphs || p.SerialState || rows < 2 || rows > 4 {
 		return errors.New("invalid MTP verification batch")
 	}
 	if p.checkpoint == 0 {
 		if err := p.check("allocate checkpoints", p.malloc(&p.checkpoint, 3*checkpointBytes)); err != nil {
 			return err
+		}
+		for i := range p.snapshots {
+			p.snapshots[i] = p.checkpoint + uintptr(i)*checkpointBytes
 		}
 	}
 	p.verifyRows = uint32(rows)
@@ -1157,9 +1158,9 @@ func (p *Packed) EndVerify(keep int) error {
 	if keep == rows {
 		return nil
 	}
-	const deviceToDevice = 3
-	src := p.checkpoint + uintptr(keep-1)*checkpointBytes
-	return p.check("restore recurrent checkpoint", p.copyDevice(p.state, src, checkpointBytes, deviceToDevice))
+	// 交换地址即可提交正确前缀。原状态成为空闲快照，下一轮可以直接覆盖。
+	p.state, p.snapshots[keep-1] = p.snapshots[keep-1], p.state
+	return nil
 }
 
 // routeTables 只用于已完整预载的单步解码或多位置验证。三张表在同一条
