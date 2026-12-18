@@ -327,9 +327,19 @@ choose:
   %more = icmp ne i32 %nextbit, 0
   br i1 %more, label %search, label %compact
 compact:
-  %b = phi i32 [0,%choose],[%next,%advance]
-  %added = phi i32 [0,%choose],[%newcount,%advance]
-  %ties = phi i32 [%greater,%choose],[%newties,%advance]
+  call void @index_compact(ptr addrspace(1) %src, ptr addrspace(1) %dst, i32 %lane, i32 %before, i32 %complete, i32 %cut, i32 %greater)
+  br label %done
+done:
+  ret void
+}
+
+define internal void @index_compact(ptr addrspace(1) %src, ptr addrspace(1) %dst, i32 %lane, i32 %before, i32 %complete, i32 %cut, i32 %greater) alwaysinline {
+entry:
+  br label %compact
+compact:
+  %b = phi i32 [0,%entry],[%next,%advance]
+  %added = phi i32 [0,%entry],[%newcount,%advance]
+  %ties = phi i32 [%greater,%entry],[%newties,%advance]
   %idx = add i32 %b, %lane
   %sp = getelementptr i32, ptr addrspace(1) %src, i32 %idx
   %score = load i32, ptr addrspace(1) %sp
@@ -367,6 +377,224 @@ tail:
 last:
   %rest = getelementptr i32, ptr addrspace(1) %dst, i32 512
   store i32 %complete, ptr addrspace(1) %rest
+  br label %done
+done:
+  ret void
+}
+
+; Each of the original 32 lanes accumulated four terms 32 floats apart.
+define internal float @index_partial(ptr addrspace(1) %q, ptr addrspace(1) %k, i32 %offset) alwaysinline {
+  %idx0 = add i32 %offset, 0
+  %qp0 = getelementptr float, ptr addrspace(1) %q, i32 %idx0
+  %kp0 = getelementptr float, ptr addrspace(1) %k, i32 %idx0
+  %q0 = load float, ptr addrspace(1) %qp0
+  %k0 = load float, ptr addrspace(1) %kp0
+  %mul0 = fmul contract float %q0, %k0
+  %sum0 = fadd contract float %mul0, 0.0
+  %idx1 = add i32 %offset, 32
+  %qp1 = getelementptr float, ptr addrspace(1) %q, i32 %idx1
+  %kp1 = getelementptr float, ptr addrspace(1) %k, i32 %idx1
+  %q1 = load float, ptr addrspace(1) %qp1
+  %k1 = load float, ptr addrspace(1) %kp1
+  %mul1 = fmul contract float %q1, %k1
+  %sum1 = fadd contract float %mul1, %sum0
+  %idx2 = add i32 %offset, 64
+  %qp2 = getelementptr float, ptr addrspace(1) %q, i32 %idx2
+  %kp2 = getelementptr float, ptr addrspace(1) %k, i32 %idx2
+  %q2 = load float, ptr addrspace(1) %qp2
+  %k2 = load float, ptr addrspace(1) %kp2
+  %mul2 = fmul contract float %q2, %k2
+  %sum2 = fadd contract float %mul2, %sum1
+  %idx3 = add i32 %offset, 96
+  %qp3 = getelementptr float, ptr addrspace(1) %q, i32 %idx3
+  %kp3 = getelementptr float, ptr addrspace(1) %k, i32 %idx3
+  %q3 = load float, ptr addrspace(1) %qp3
+  %k3 = load float, ptr addrspace(1) %kp3
+  %mul3 = fmul contract float %q3, %k3
+  %sum3 = fadd contract float %mul3, %sum2
+  ret float %sum3
+}
+
+; Each lane folds four partial dots locally (0+16, 8+24) before
+; exchanging with lanes 4, 2 and 1. Keep index_dot's FP32 order.
+define internal float @index_head8(ptr addrspace(1) %qb, ptr addrspace(1) %kb, i32 %lane) alwaysinline {
+  %part0 = call float @index_partial(ptr addrspace(1) %qb, ptr addrspace(1) %kb, i32 0)
+  %part1 = call float @index_partial(ptr addrspace(1) %qb, ptr addrspace(1) %kb, i32 8)
+  %part2 = call float @index_partial(ptr addrspace(1) %qb, ptr addrspace(1) %kb, i32 16)
+  %part3 = call float @index_partial(ptr addrspace(1) %qb, ptr addrspace(1) %kb, i32 24)
+  %sum16 = fadd float %part0, %part2
+  %other16 = fadd float %part1, %part3
+  %sum8 = fadd float %sum16, %other16
+  %sum4 = call float @add_peer(float %sum8, i32 %lane, i32 4)
+  %sum2 = call float @add_peer(float %sum4, i32 %lane, i32 2)
+  %sum1 = call float @add_peer(float %sum2, i32 %lane, i32 1)
+  %relu0 = call float @llvm.maxnum.f32(float %sum1, float 0.0)
+  ret float %relu0
+}
+
+define internal float @index_dot8(ptr addrspace(1) %qb, ptr addrspace(1) %pooled, i32 %b, i32 %lane) alwaysinline {
+  %k0 = shl i32 %b, 7
+  %ki = add i32 %k0, %lane
+  %kb = getelementptr float, ptr addrspace(1) %pooled, i32 %ki
+  %head0 = getelementptr float, ptr addrspace(1) %qb, i32 0
+  %dot0 = call float @index_head8(ptr addrspace(1) %head0, ptr addrspace(1) %kb, i32 %lane)
+  %sum0 = fadd float %dot0, 0.0
+  %head1 = getelementptr float, ptr addrspace(1) %qb, i32 128
+  %dot1 = call float @index_head8(ptr addrspace(1) %head1, ptr addrspace(1) %kb, i32 %lane)
+  %sum1 = fadd float %dot1, %sum0
+  %head2 = getelementptr float, ptr addrspace(1) %qb, i32 256
+  %dot2 = call float @index_head8(ptr addrspace(1) %head2, ptr addrspace(1) %kb, i32 %lane)
+  %sum2 = fadd float %dot2, %sum1
+  %head3 = getelementptr float, ptr addrspace(1) %qb, i32 384
+  %dot3 = call float @index_head8(ptr addrspace(1) %head3, ptr addrspace(1) %kb, i32 %lane)
+  %sum3 = fadd float %dot3, %sum2
+  ret float %sum3
+}
+
+; Two adjacent queries share sixteen pooled keys. Each eight-lane
+; subgroup writes four scores per row. The second row bounds the loads,
+; while selection still excludes future blocks independently per row.
+define amdgpu_kernel void @index_pair(ptr addrspace(1) %q, ptr addrspace(1) %pooled, ptr addrspace(1) %scores, i64 %pitch, i64 %past) #0 {
+entry:
+  %group = call i32 @llvm.amdgcn.workgroup.id.x()
+  %tid = call i32 @llvm.amdgcn.workitem.id.x()
+  %lane = urem i32 %tid, 8
+  %side = udiv i32 %tid, 8
+  %add = mul i32 %side, 4
+  %stride = trunc i64 %pitch to i32
+  %start = trunc i64 %past to i32
+  %count = udiv i32 %stride, 16
+  %base = udiv i32 %group, %count
+  %row = mul i32 %base, 2
+  %g = urem i32 %group, %count
+  %block = mul i32 %g, 16
+  %b = add i32 %block, %add
+  %last = add i32 %row, 2
+  %pos = add i32 %start, %last
+  %complete = lshr i32 %pos, 2
+  %sparse = icmp ugt i32 %complete, 512
+  %inside = icmp ult i32 %b, %complete
+  %valid = and i1 %sparse, %inside
+  br i1 %valid, label %score, label %end
+score:
+  %max = sub i32 %complete, 1
+  %leader = icmp eq i32 %lane, 0
+  %idx0 = add i32 %b, 0
+  %key0 = call i32 @llvm.umin.i32(i32 %idx0, i32 %max)
+  %idx1 = add i32 %b, 1
+  %key1 = call i32 @llvm.umin.i32(i32 %idx1, i32 %max)
+  %idx2 = add i32 %b, 2
+  %key2 = call i32 @llvm.umin.i32(i32 %idx2, i32 %max)
+  %idx3 = add i32 %b, 3
+  %key3 = call i32 @llvm.umin.i32(i32 %idx3, i32 %max)
+  %t0 = add i32 %row, 0
+  %q0 = shl i32 %t0, 9
+  %qi0 = add i32 %q0, %lane
+  %qb0 = getelementptr float, ptr addrspace(1) %q, i32 %qi0
+  %dot0_0 = call float @index_dot8(ptr addrspace(1) %qb0, ptr addrspace(1) %pooled, i32 %key0, i32 %lane)
+  %v0_0 = insertelement <4 x float> poison, float %dot0_0, i32 0
+  %dot0_1 = call float @index_dot8(ptr addrspace(1) %qb0, ptr addrspace(1) %pooled, i32 %key1, i32 %lane)
+  %v0_1 = insertelement <4 x float> %v0_0, float %dot0_1, i32 1
+  %dot0_2 = call float @index_dot8(ptr addrspace(1) %qb0, ptr addrspace(1) %pooled, i32 %key2, i32 %lane)
+  %v0_2 = insertelement <4 x float> %v0_1, float %dot0_2, i32 2
+  %dot0_3 = call float @index_dot8(ptr addrspace(1) %qb0, ptr addrspace(1) %pooled, i32 %key3, i32 %lane)
+  %v0_3 = insertelement <4 x float> %v0_2, float %dot0_3, i32 3
+  %t1 = add i32 %row, 1
+  %q1 = shl i32 %t1, 9
+  %qi1 = add i32 %q1, %lane
+  %qb1 = getelementptr float, ptr addrspace(1) %q, i32 %qi1
+  %dot1_0 = call float @index_dot8(ptr addrspace(1) %qb1, ptr addrspace(1) %pooled, i32 %key0, i32 %lane)
+  %v1_0 = insertelement <4 x float> poison, float %dot1_0, i32 0
+  %dot1_1 = call float @index_dot8(ptr addrspace(1) %qb1, ptr addrspace(1) %pooled, i32 %key1, i32 %lane)
+  %v1_1 = insertelement <4 x float> %v1_0, float %dot1_1, i32 1
+  %dot1_2 = call float @index_dot8(ptr addrspace(1) %qb1, ptr addrspace(1) %pooled, i32 %key2, i32 %lane)
+  %v1_2 = insertelement <4 x float> %v1_1, float %dot1_2, i32 2
+  %dot1_3 = call float @index_dot8(ptr addrspace(1) %qb1, ptr addrspace(1) %pooled, i32 %key3, i32 %lane)
+  %v1_3 = insertelement <4 x float> %v1_2, float %dot1_3, i32 3
+  br i1 %leader, label %write, label %end
+write:
+  %off0 = mul i32 %t0, %stride
+  %out0 = add i32 %off0, %b
+  %dst0 = getelementptr float, ptr addrspace(1) %scores, i32 %out0
+  store <4 x float> %v0_3, ptr addrspace(1) %dst0, align 16
+  %off1 = mul i32 %t1, %stride
+  %out1 = add i32 %off1, %b
+  %dst1 = getelementptr float, ptr addrspace(1) %scores, i32 %out1
+  store <4 x float> %v1_3, ptr addrspace(1) %dst1, align 16
+  br label %end
+end:
+  ret void
+}
+
+; Cache at most 16384 / 4 pooled scores across a 32-lane wave.
+; Padding with zero never contributes to a positive search threshold.
+; Counts up to 4096 are exactly representable in FP32.
+!9871 = distinct !{!9871,!9872}
+!9872 = !{!"llvm.loop.unroll.full"}
+define amdgpu_kernel void @index_cached(ptr addrspace(1) %scores, ptr addrspace(1) %lists, i64 %pitch, i64 %past) #0 {
+entry:
+  %r = call i32 @llvm.amdgcn.workgroup.id.x()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %stride = trunc i64 %pitch to i32
+  %start = trunc i64 %past to i32
+  %t = add i32 %start, %r
+  %shown = add i32 %t, 1
+  %complete = lshr i32 %shown, 2
+  %base = mul i32 %r, %stride
+  %src = getelementptr i32, ptr addrspace(1) %scores, i32 %base
+  %offset = mul i32 %r, 513
+  %dst = getelementptr i32, ptr addrspace(1) %lists, i32 %offset
+  %first = shl i32 1, %lane
+  %before = sub i32 %first, 1
+  %sparse = icmp ugt i32 %complete, 512
+  %cache = alloca [128 x i32], align 4, addrspace(5)
+  br i1 %sparse, label %load, label %done
+load:
+  %p = phi i32 [0,%entry],[%pi,%load]
+  %base32 = shl i32 %p, 5
+  %idx32 = add i32 %base32, %lane
+  %valid = icmp ult i32 %idx32, %complete
+  %safe = select i1 %valid, i32 %idx32, i32 0
+  %addr = getelementptr i32, ptr addrspace(1) %src, i32 %safe
+  %val = load i32, ptr addrspace(1) %addr
+  %clean = select i1 %valid, i32 %val, i32 0
+  %cp = getelementptr i32, ptr addrspace(5) %cache, i32 %p
+  store i32 %clean, ptr addrspace(5) %cp
+  %pi = add i32 %p, 1
+  %cont = icmp ult i32 %pi, 128
+  br i1 %cont, label %load, label %search, !llvm.loop !9871
+search:
+  %bit = phi i32 [1073741824,%load],[%nextbit,%choose]
+  %lo = phi i32 [0,%load],[%cut,%choose]
+  %above = phi i32 [0,%load],[%greater,%choose]
+  %test = or i32 %lo, %bit
+  br label %count
+count:
+  %i = phi i32 [0,%search],[%inc,%count]
+  %total = phi i32 [0,%search],[%localcount,%count]
+  %cell = getelementptr i32, ptr addrspace(5) %cache, i32 %i
+  %v = load i32, ptr addrspace(5) %cell
+  %ge = icmp uge i32 %v, %test
+  %num = zext i1 %ge to i32
+  %localcount = add i32 %total, %num
+  %inc = add i32 %i, 1
+  %again = icmp ult i32 %inc, 128
+  br i1 %again, label %count, label %choose, !llvm.loop !9871
+choose:
+  %asfloat = uitofp i32 %localcount to float
+  %all = call float @mv_reduce(float %asfloat, i32 %lane)
+  %sum = fptoui float %all to i32
+  %enough = icmp uge i32 %sum, 512
+  %cut = select i1 %enough, i32 %test, i32 %lo
+  %greater = select i1 %enough, i32 %above, i32 %sum
+  %nextbit = lshr i32 %bit, 1
+  ; Exactly 512 scores reach this cut. All ties at the cut fit.
+  %refine = icmp ne i32 %sum, 512
+  %bitsLeft = icmp ne i32 %nextbit, 0
+  %more = and i1 %refine, %bitsLeft
+  br i1 %more, label %search, label %compact
+compact:
+  call void @index_compact(ptr addrspace(1) %src, ptr addrspace(1) %dst, i32 %lane, i32 %before, i32 %complete, i32 %cut, i32 %greater)
   br label %done
 done:
   ret void

@@ -46,6 +46,7 @@ type Packed struct {
 	narrowProjections                                       bool
 	verifyQ8                                                [3]uintptr
 	compactMasks, compactFlash, valueFour                   uintptr
+	indexPair, indexCached                                  uintptr
 	verifyAttention, mergeAttention, indexFour              uintptr
 	valueTiles, maskSet, maskClear, flashPrefill, flashGate uintptr
 	maskLong, flashLong                                     uintptr
@@ -218,6 +219,9 @@ func OpenPacked(path string) (*Packed, error) {
 	}
 	if getFunction(&p.verifyAttention, p.mod, "verify_attention") != 0 || getFunction(&p.mergeAttention, p.mod, "merge_attention") != 0 {
 		p.verifyAttention, p.mergeAttention = 0, 0
+	}
+	if getFunction(&p.indexPair, p.mod, "index_pair") != 0 || getFunction(&p.indexCached, p.mod, "index_cached") != 0 {
+		p.indexPair, p.indexCached = 0, 0
 	}
 	if getFunction(&p.indexFour, p.mod, "index_four") != 0 {
 		p.indexFour = 0

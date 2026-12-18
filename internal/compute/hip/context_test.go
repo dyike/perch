@@ -26,6 +26,9 @@ func TestIndexSelection(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if p.indexCached == 0 {
+		t.Fatal("rebuild index kernels")
+	}
 	for _, past := range []int{2047, 2051, 4093, 8191, 16376} {
 		const rows = 8
 		const stride = 4096
@@ -35,35 +38,48 @@ func TestIndexSelection(t *testing.T) {
 				scores[i] = float32((i*331+17)%751) / 37
 			}
 		}
+		// 第 4 行全零，第 5、6 行分别有 512 和 513 个并列最高分。
+		for j := range 513 {
+			if j < 512 {
+				scores[5*stride+j] = 64
+			}
+			scores[6*stride+j] = 64
+		}
 		check(p.writeInput(p.x, scores))
-		check(p.decodeKernel(p.indexSelect, rows, p.x, p.y, stride, uintptr(past)))
-		out := make([]float32, rows*513)
-		check(p.readOutput(p.y, out))
-		for i := range rows {
-			complete := (past + i + 1) / 4
-			if complete <= 512 {
-				continue
+		for _, fn := range []uintptr{p.indexSelect, p.indexCached} {
+			out := make([]float32, rows*513)
+			for j := range out {
+				out[j] = float32(math.NaN())
 			}
-			want := make([]int, complete)
-			for j := range want {
-				want[j] = j
-			}
-			row := scores[i*stride:]
-			slices.SortStableFunc(want, func(a, b int) int {
-				if row[a] > row[b] {
-					return -1
+			check(p.writeInput(p.y, out))
+			check(p.decodeKernel(fn, rows, p.x, p.y, stride, uintptr(past)))
+			check(p.readOutput(p.y, out))
+			for i := range rows {
+				complete := (past + i + 1) / 4
+				if complete <= 512 {
+					continue
 				}
-				if row[a] < row[b] {
-					return 1
+				want := make([]int, complete)
+				for j := range want {
+					want[j] = j
 				}
-				return 0
-			})
-			want = want[:512]
-			slices.Sort(want)
-			want = append(want, complete)
-			for j, v := range want {
-				if got := int(math.Float32bits(out[i*513+j])); got != v {
-					t.Fatalf("pos=%d selected[%d]=%d want %d", past+i, j, got, v)
+				row := scores[i*stride:]
+				slices.SortStableFunc(want, func(a, b int) int {
+					if row[a] > row[b] {
+						return -1
+					}
+					if row[a] < row[b] {
+						return 1
+					}
+					return 0
+				})
+				want = want[:512]
+				slices.Sort(want)
+				want = append(want, complete)
+				for j, v := range want {
+					if got := int(math.Float32bits(out[i*513+j])); got != v {
+						t.Fatalf("pos=%d selected[%d]=%d want %d", past+i, j, got, v)
+					}
 				}
 			}
 		}
@@ -147,7 +163,7 @@ func TestVerifyAttention(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if p.verifyAttention == 0 || p.indexFour == 0 {
+	if p.verifyAttention == 0 || p.indexFour == 0 || p.indexPair == 0 {
 		t.Fatal("rebuild attention kernels")
 	}
 	const rows = 8
@@ -203,16 +219,22 @@ func TestVerifyAttention(t *testing.T) {
 		ref, got := make([]float32, rows*stride), make([]float32, rows*stride)
 		check(p.decodeKernel(p.indexScore, rows*stride, p.x, keys, p.y, stride, uintptr(past)))
 		check(p.readOutput(p.y, ref))
-		for i := range got {
-			got[i] = float32(math.NaN())
-		}
-		check(p.writeInput(p.y, got))
-		check(p.decodeKernel(p.indexFour, rows*stride/4, p.x, keys, p.y, stride, uintptr(past)))
-		check(p.readOutput(p.y, got))
-		for i := range rows {
-			k := (past + i + 1) / 4
-			if k > 512 && !slices.Equal(ref[i*stride:i*stride+k], got[i*stride:i*stride+k]) {
-				t.Fatal("different index scores", past, i)
+		// past=4093 时，同一对查询的后一行刚好能多看到一个完整块。
+		for _, path := range []struct {
+			fn     uintptr
+			scores int
+		}{{p.indexFour, 4}, {p.indexPair, 32}} {
+			for i := range got {
+				got[i] = float32(math.NaN())
+			}
+			check(p.writeInput(p.y, got))
+			check(p.decodeKernel(path.fn, uint32(rows*stride/path.scores), p.x, keys, p.y, stride, uintptr(past)))
+			check(p.readOutput(p.y, got))
+			for i := range rows {
+				k := (past + i + 1) / 4
+				if k > 512 && !slices.Equal(ref[i*stride:i*stride+k], got[i*stride:i*stride+k]) {
+					t.Fatal("different index scores", past, i, path.scores)
+				}
 			}
 		}
 	}

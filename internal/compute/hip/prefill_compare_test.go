@@ -128,7 +128,7 @@ func TestPrefillComparison(t *testing.T) {
 		} else {
 			m.PrefillBatch = 1024
 		}
-		if os.Getenv("PERCH_COMPARE_NARROW") == "1" || os.Getenv("PERCH_COMPARE_QKV") == "1" || os.Getenv("PERCH_COMPARE_RECURRENT") == "1" {
+		if os.Getenv("PERCH_COMPARE_INDEX") == "1" || os.Getenv("PERCH_COMPARE_NARROW") == "1" || os.Getenv("PERCH_COMPARE_QKV") == "1" || os.Getenv("PERCH_COMPARE_RECURRENT") == "1" {
 			compareProjection(t, p, m, base)
 			return
 		}
@@ -334,7 +334,21 @@ func compareProjection(t *testing.T, p *Packed, m *qwen4.Model, base []int) {
 	wide, conv, head := p.wideQKV, p.convHeads, p.headW8A8
 	recurrent := os.Getenv("PERCH_COMPARE_RECURRENT") == "1"
 	narrow := os.Getenv("PERCH_COMPARE_NARROW") == "1"
-	if narrow {
+	index := os.Getenv("PERCH_COMPARE_INDEX") == "1"
+	cached := p.indexCached
+	sizes := []int{512, 1024, 4096, 8192, 16376}
+	if index {
+		name = "SPARSE"
+		sizes = []int{4096, 8192, 16376}
+		if cached == 0 || p.indexPair == 0 || p.indexFour == 0 {
+			t.Fatal("rebuild index kernels")
+		}
+		if os.Getenv("PERCH_INDEX_NARROW") == "1" {
+			if err := p.EnableNarrowProjections(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	} else if narrow {
 		name = "NARROW"
 		if err := p.EnableNarrowProjections(); err != nil {
 			t.Fatal(err)
@@ -342,11 +356,11 @@ func compareProjection(t *testing.T, p *Packed, m *qwen4.Model, base []int) {
 	} else if recurrent {
 		name = "RECURRENT"
 	}
-	if !p.GufoPrefill || p.tiles.pool == 0 || (recurrent && (conv == 0 || head == 0)) || (!narrow && !recurrent && (wide == 0 || p.group4 == 0)) {
+	if !p.GufoPrefill || p.tiles.pool == 0 || (recurrent && (conv == 0 || head == 0)) || (name == "QKV" && (wide == 0 || p.group4 == 0)) {
 		t.Fatal("rebuild projection kernels and enable Gufo prefill")
 	}
 	ids := slices.Repeat(base, 64)
-	for _, n := range []int{512, 1024, 4096, 8192, 16376} {
+	for _, n := range sizes {
 		count := 1
 		if n == 16376 {
 			count = 8
@@ -355,7 +369,12 @@ func compareProjection(t *testing.T, p *Packed, m *qwen4.Model, base []int) {
 		for run := 0; run <= 3; run++ {
 			for _, path := range []int{run % 2, 1 - run%2} {
 				p.wideQKV, p.convHeads, p.headW8A8 = wide, conv, head
-				if narrow {
+				if index {
+					p.indexCached = cached
+					if path == 0 {
+						p.indexCached = 0
+					}
+				} else if narrow {
 					p.narrowProjections = path == 1
 				} else if path == 0 {
 					if recurrent {

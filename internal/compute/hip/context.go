@@ -108,11 +108,20 @@ func (p *Packed) indexBlocks(bank *attentionBank, b compute.AttentionBatch, n in
 	}
 	stride := (end/4 + 31) &^ 31
 	score, groups := p.indexScore, n*stride
+	// 每个波前同时处理两行，末行不成对时仍走单行版本。
+	selectFn := p.indexSelect
 	if n >= 64 && p.indexFour != 0 {
 		score, groups = p.indexFour, groups/4
+		// 32 个线程各保存 128 个分数。旧模块或更长的上下文沿用逐次扫描。
+		if p.indexCached != 0 && stride <= 4096 {
+			selectFn = p.indexCached
+			if n%2 == 0 {
+				score, groups = p.indexPair, n*stride/32
+			}
+		}
 	}
 	if err := p.decodeKernel(score, uint32(groups), q, pooled, scores, uintptr(stride), uintptr(past)); err != nil {
 		return 0, err
 	}
-	return list, p.decodeKernel(p.indexSelect, uint32(n), scores, list, uintptr(stride), uintptr(past))
+	return list, p.decodeKernel(selectFn, uint32(n), scores, list, uintptr(stride), uintptr(past))
 }

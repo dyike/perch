@@ -79,9 +79,36 @@
 
 16K 预填充耗时减少 6.95%。英文复读接受数保持 52/56，吐字速度提高 7.00%。其他三档吐字速度变化均在 1% 内。以 Gufo 存档中开启 MTP 的 5722.497 ms 为参照，16K 预填充仍多用约 21.7%。本轮没有重跑 Gufo。
 
+## 复用相邻查询和缓存稀疏注意力分数
+
+超过 2048 个历史词元后，模型从每四个词元组成的历史块中选出 512 个。主要问题是如何避免每次调整筛选阈值时都从显存重读分数，同时保留原来的选块顺序。
+
+参考 Gufo 0.43.0 的 [SelectScoreWmmaKernel 和 SelectMarkKernel](https://github.com/gufo-org/gufo/blob/v0.43.0/src/families/qwen/qwen4exp_engine/rocm/kernels_attention.hip.cpp)，把打分和选块分开测量。Gufo 会对接近筛选阈值的部分重新打分。Perch 的[索引内核](../internal/compute/hip/kernels/index.ll)保留 FP32 计算顺序。
+
+- `index_pair` 让一个波前的 32 个线程同时计算两行查询和 16 个历史块。每 8 个线程负责其中 4 个块。每个线程先按原来的加法顺序合并四份局部点积，再和相邻线程交换结果。两行可以复用历史键，选块时各自只使用因果边界以内的分数。
+- `index_cached` 让每个线程最多保留 128 个分数，合起来覆盖 4096 个历史块。在寄存器里统计达到阈值的块数。恰好有 512 个时，可以直接收集这些块。若第 512 名有并列，按时间先后取满 512 个。末尾未成块的词元沿用原处理方式。
+- [Go 调度](../internal/compute/hip/context.go)在至少 64 个输入词元时启用缓存，偶数行使用成对打分，奇数行沿用单行打分。短请求、逐词元解码和 MTP 验证沿用原内核。
+
+[内核对照](benchmarks/p0-attention/index.csv)固定每批 4096 行，预热时逐项比较有效分数和所选块号。另用稳定排序检查全零、恰好 512 个并列、513 个并列及尾块。整模测试关闭 MTP，两条路径轮换，每次清空前缀，取三轮预填充中位数。低精度列开启 [FP16 路由和 BF16 投影](learn_82.md#可选的-fp16-路由与-bf16-投影)。各列只在同一精度下切换上述索引内核，Gufo 取[存档值](benchmarks/gufo-0.43.0/comparison.csv)。
+
+| 输入词元 | [默认精度 ms，前 → 后](benchmarks/p0-attention/index-default.csv) | [低精度投影 ms，前 → 后](benchmarks/p0-attention/index-narrow.csv) | Gufo 0.43.0 ms |
+|---|---:|---:|---:|
+| 4096 | 1498.206 → 1480.278 | 1440.763 → 1434.153 | 1343.227 |
+| 8192 | 3028.324 → 2991.652 | 2929.646 → 2911.106 | 3759.807 |
+| 16376 | 6276.604 → 6128.040 | 6056.051 → 5949.683 | 5803.810 |
+
+各精度内的生成结果一致。4096 和 8192 档检查首个词元，16376 档检查 8 个。16376 档在默认精度下减少了 148.6 ms，在低精度投影下减少了 106.4 ms。后者比 Gufo 存档多用 145.9 ms，差距 2.51%。4K 的变化较小，单轮波动会影响比较。
+
+已有 12288 个历史词元时，再输入 4096 个词元。按五轮内核测试中位数，打分从 6.750 降到 3.354 ms，选块从 3.252 降到 0.504 ms。16376 词元请求中，40 次打分和 40 次选块的 HIP 事件计时合计从[之前的 227.157 ms](benchmarks/qkv/recurrent-kernels.csv)降到[本轮的 80.971 ms](benchmarks/p0-attention/index-kernels.csv)。事件计时只用于定位开销。
+
+十个注意力层各处理四批，共调用 40 次打分和 40 次选块。运行 `./scripts/test-context --gufo`，复用 16128 个前缀词元后追加到 16376，MTP 生成的 8 个词元与无缓存的贪心参考全部一致。5253 词元的长文检索也返回了预期的 `ORCHID-729`。
+
 ## 复现
 
 ```bash
+./scripts/test-context --index
+./scripts/test-prefill --index
+PERCH_INDEX_NARROW=1 ./scripts/test-prefill --index
 ./scripts/test-prefill --kernel-compare
 ./scripts/profile-verify --q8
 PERCH_REFERENCE_KERNELS=1 ./scripts/test-prefill --long-profile

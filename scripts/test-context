@@ -6,12 +6,20 @@ export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4
 export PERCH_GUFO_ALIGNED=0
 case ${1:-} in
     --gufo|--attention) export PERCH_GUFO_ALIGNED=1 ;;
-    ""|--bench) ;;
-    *) echo "usage: $0 [--bench|--gufo|--attention]" >&2; exit 2 ;;
+    ""|--bench|--index) ;;
+    *) echo "usage: $0 [--index|--bench|--gufo|--attention]" >&2; exit 2 ;;
 esac
 ./scripts/build-quant
 out=$(mktemp -d build/context-XXXXXX)
 echo "Results: $out"
+if [[ ${1:-} == --index ]]; then
+    PERCH_INDEX_BENCH=1 PERCH_TEST_CONTEXT=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^(TestIndexBench|TestIndexSelection|TestVerifyAttention)$' | tee "$out/run.log"
+    {
+        echo 'past,stage,optimized,run,us'
+        sed -n 's/^INDEX,//p' "$out/run.log"
+    } > "$out/index.csv"
+    exit
+fi
 if [[ ${1:-} == --attention ]]; then
     PERCH_COMPARE_LONG=1 PERCH_CONTEXT_PROMPT="${prompts[3]}" PERCH_TEST_MTP=1 ./scripts/hip-go test -timeout 20m -v -count=1 ./internal/model/qwen4 -run '^TestLongAttentionComparison$' | tee "$out/run.log"
     {
