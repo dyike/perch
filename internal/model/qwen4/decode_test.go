@@ -123,8 +123,9 @@ func TestDeviceDecodeAndReuse(t *testing.T) {
 		}
 		t.Logf("reuse=256 first=%v id=%d, reuse=0 first=%v id=%d", warm.First, warm.IDs[0], cold.First, cold.IDs[0])
 	}
-	for _, depth := range []int{0, 1, 3} {
-		m.MTP, m.MTPDepth, m.ReusePrefix = depth > 0, depth, true
+	for _, depth := range []int{0, 1, 3, -1} {
+		m.GufoMTP = depth < 0
+		m.MTP, m.MTPDepth, m.ReusePrefix = depth != 0, max(0, depth), true
 		m.ClearPrefix()
 		first := run(ids, 8)
 		more := append(slices.Clone(ids), first.IDs...)
@@ -152,7 +153,9 @@ func TestDeviceDecodeAndReuse(t *testing.T) {
 	}
 	// 自动深度下，停止标记只能结束当前回答，下一轮必须继承正确的已确认前缀。
 	var expected []int
-	for _, enabled := range []bool{false, true} {
+	for _, mode := range []string{"off", "auto", "gufo"} {
+		enabled := mode != "off"
+		m.GufoMTP = mode == "gufo"
 		m.ClearPrefix()
 		m.MTP, m.MTPDepth, m.ReusePrefix = enabled, 0, true
 		messages := []Message{{"user", "我的代号是松树。只回复收到。"}}

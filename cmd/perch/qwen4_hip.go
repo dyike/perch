@@ -26,6 +26,7 @@ func runQwen4(command string, args []string) error {
 	warmup := flags.Bool("warmup", true, "warm interactive and server inference before reporting readiness")
 	whole := flags.Bool("decode-graph", false, "replay the full ordinary decode step as a HIP graph")
 	mtp := flags.Bool("mtp", true, "adaptive MTP on ordinary device decode")
+	policy := flags.String("mtp-policy", "auto", "MTP policy: auto or gufo (single-request greedy, up to 7 candidates)")
 	depth := flags.Int("mtp-depth", 0, "MTP candidate limit (0 automatic, 1-3 manual)")
 	device := flags.Bool("device-decode", true, "keep decode residuals and KV on GPU")
 	reuse := flags.Bool("reuse", true, "reuse exact token prefixes")
@@ -54,6 +55,12 @@ func runQwen4(command string, args []string) error {
 			*mtp = false
 		}
 	}
+	if *policy != "auto" && *policy != "gufo" {
+		return fmt.Errorf("-mtp-policy must be auto or gufo")
+	}
+	if *policy == "gufo" && (!*mtp || *depth != 0) {
+		return fmt.Errorf("-mtp-policy gufo requires -mtp and -mtp-depth 0")
+	}
 	if *depth < 0 || *depth > 3 || !*mtp && *depth != 0 {
 		return fmt.Errorf("-mtp-depth requires MTP and a value from 0 to 3")
 	}
@@ -70,9 +77,11 @@ func runQwen4(command string, args []string) error {
 		return err
 	}
 	defer m.Close()
-	m.MTP, m.MTPDepth = *mtp, *depth
+	m.MTP, m.MTPDepth, m.GufoMTP = *mtp, *depth, *policy == "gufo"
 	if m.MTP {
-		if m.MTPDepth == 0 {
+		if m.GufoMTP {
+			fmt.Fprintln(os.Stderr, "MTP Gufo · 每轮最多 7 个候选")
+		} else if m.MTPDepth == 0 {
 			fmt.Fprintln(os.Stderr, "MTP 自动 · 每轮最多 3 个候选")
 		} else {
 			fmt.Fprintf(os.Stderr, "MTP · 每轮最多 %d 个候选\n", m.MTPDepth)

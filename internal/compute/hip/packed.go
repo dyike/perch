@@ -50,9 +50,9 @@ type Packed struct {
 	fusedExpertCalls                                      uint64
 	step                                                  decodeGraph
 	decodeRoutes                                          uintptr
-	checkpoint                                            uintptr
+	checkpoint, extraCheckpoint                           uintptr
 	verifyRows                                            uint32
-	snapshots                                             [3]uintptr
+	snapshots                                             [7]uintptr
 	kv, draftKV                                           uintptr
 	*api
 	side                                sideQueue
@@ -178,12 +178,12 @@ func OpenPacked(path string) (*Packed, error) {
 		"mm_q6k_pair": &p.mmQ6Pair, "mm_q4k": &p.mmK[0], "mm_q5k": &p.mmK[1], "mm_q6k": &p.mmK[2],
 		"pack_q8": &p.packQ8, "pack_half": &p.packHalf, "wmma_q8": &p.wmmaQ8, "mm_q8_pair": &p.mmQ8Pair, "mm_q8": &p.mmQ8, "mm_f32": &p.mmF32, "mm_bf16": &p.mmBF16,
 		"argmax": &p.argmax, "draft_mass": &p.draftMass, "draft_probability": &p.draftProbability,
-		"causal_conv_slots": &p.conv, "normalize_head": &p.normalize,
+		"causal_conv_slots7": &p.conv, "normalize_head": &p.normalize,
 		"add_delta": &p.addDelta, "residual_norm": &p.residualNorm, "hc_activate": &p.activateHC, "hc_mix": &p.mixHC,
 		"mv_f32": &p.special[0],
 		"mv_q8":  &p.special[8], "mv_q4k": &p.special[12],
 		"mv_q5k": &p.special[13], "mv_q6k": &p.special[14],
-		"packed_mv": &p.fn, "delta_slots": &p.delta, "delta8": &p.delta8,
+		"packed_mv": &p.fn, "delta_slots7": &p.delta, "delta8": &p.delta8,
 		"swiglu": &p.swiglu, "mix_experts": &p.mix,
 	} {
 		if err := p.check("hipModuleGetFunction "+name, getFunction(fn, p.mod, name)); err != nil {
@@ -228,6 +228,10 @@ func (p *Packed) Close() error {
 	if p.checkpoint != 0 {
 		err = errors.Join(err, p.check("free checkpoint", p.free(p.checkpoint)))
 		p.checkpoint = 0
+	}
+	if p.extraCheckpoint != 0 {
+		err = errors.Join(err, p.check("free wide checkpoint", p.free(p.extraCheckpoint)))
+		p.extraCheckpoint = 0
 	}
 	if p.draftKV != 0 {
 		err = errors.Join(err, p.check("free draft KV", p.free(p.draftKV)))
@@ -505,7 +509,10 @@ func (p *Packed) launchDelta(fn uintptr, waves uint32, layer int, reset bool, x,
 		clearState = 1
 	}
 	backup := p.snapshotRows(tokens, uintptr(layer)*stateBytes)
-	args := [10]unsafe.Pointer{unsafe.Pointer(&state), unsafe.Pointer(&x), unsafe.Pointer(&y), unsafe.Pointer(&clearState), unsafe.Pointer(&params), unsafe.Pointer(&tokens), unsafe.Pointer(&backup[0]), unsafe.Pointer(&backup[1]), unsafe.Pointer(&backup[2])}
+	args := [6 + 7]unsafe.Pointer{unsafe.Pointer(&state), unsafe.Pointer(&x), unsafe.Pointer(&y), unsafe.Pointer(&clearState), unsafe.Pointer(&params), unsafe.Pointer(&tokens)}
+	for i := range backup {
+		args[len(args)-len(backup)+i] = unsafe.Pointer(&backup[i])
+	}
 	status := p.launch(fn, waves, 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
 	runtime.KeepAlive(args)
 	if err := p.check("delta", status); err != nil {
@@ -560,7 +567,7 @@ func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []flo
 			return err
 		}
 	}
-	if deviceRoute && tokens <= 4 && !p.SplitDecodeExperts && !p.Generic && p.Projections == nil && decodeExpertShape(w) {
+	if deviceRoute && tokens <= 8 && !p.SplitDecodeExperts && !p.Generic && p.Projections == nil && decodeExpertShape(w) {
 		if err := p.decodeExperts(w, gate, parts, tokens); err != nil {
 			return err
 		}
@@ -857,7 +864,7 @@ func (p *Packed) mixStreams(down, up, router compute.PackedMatrix, x, out []floa
 		return err
 	}
 	if state != nil {
-		state.DeviceRoute = state.DeviceRoute && keep && router.Rows == 256 && tokens <= 4 && p.decodeRoutes != 0 && p.mapped.active && (p.stream == 0 || p.step.recording) && !p.Graphs && len(p.resident.whole) >= 40*3
+		state.DeviceRoute = state.DeviceRoute && keep && router.Rows == 256 && tokens <= 8 && p.decodeRoutes != 0 && p.mapped.active && (p.stream == 0 || p.step.recording) && !p.Graphs && len(p.resident.whole) >= 40*3
 		if state.DeviceRoute {
 			p.mixedTokens, p.mixedRows = tokens, 256
 			state.DeviceScale = true
@@ -977,7 +984,10 @@ func (p *Packed) Recurrent(layer int, reset bool, w compute.RecurrentWeights, x,
 				clearState = 1
 			}
 			backup := p.snapshotRows(count, 30*stateBytes+uintptr(layer)*historyBytes)
-			args := [9]unsafe.Pointer{unsafe.Pointer(&qkv), unsafe.Pointer(&conv), unsafe.Pointer(&history), unsafe.Pointer(&clearState), unsafe.Pointer(&count), unsafe.Pointer(&backup[0]), unsafe.Pointer(&backup[1]), unsafe.Pointer(&backup[2])}
+			args := [5 + 7]unsafe.Pointer{unsafe.Pointer(&qkv), unsafe.Pointer(&conv), unsafe.Pointer(&history), unsafe.Pointer(&clearState), unsafe.Pointer(&count)}
+			for i := range backup {
+				args[len(args)-len(backup)+i] = unsafe.Pointer(&backup[i])
+			}
 			status := p.launch(p.conv, 8192/32, 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
 			runtime.KeepAlive(args)
 			if err := p.check("causal_conv", status); err != nil {
@@ -1122,7 +1132,7 @@ func (p *Packed) topExperts(scores, out uintptr, tokens int) error {
 
 const checkpointBytes = 30 * (stateBytes + historyBytes)
 
-func (p *Packed) snapshotRows(rows uint32, offset uintptr) (dst [3]uintptr) {
+func (p *Packed) snapshotRows(rows uint32, offset uintptr) (dst [7]uintptr) {
 	if rows == p.verifyRows && rows > 1 {
 		for i := range rows - 1 {
 			dst[i] = p.snapshots[i] + offset
@@ -1131,17 +1141,26 @@ func (p *Packed) snapshotRows(rows uint32, offset uintptr) (dst [3]uintptr) {
 	return dst
 }
 
-// BeginVerify 为最多三个候选各保留一份可恢复的主干状态。最后一行直接留在工作区。
+// BeginVerify 为最多七个候选各保留一份可恢复的主干状态。最后一行直接留在工作区。
 func (p *Packed) BeginVerify(rows int) error {
-	if p.verifyRows != 0 || p.Graphs || p.SerialState || rows < 2 || rows > 4 {
+	if p.verifyRows != 0 || p.Graphs || p.SerialState || rows < 2 || rows > 8 {
 		return errors.New("invalid MTP verification batch")
 	}
 	if p.checkpoint == 0 {
 		if err := p.check("allocate checkpoints", p.malloc(&p.checkpoint, 3*checkpointBytes)); err != nil {
 			return err
 		}
-		for i := range p.snapshots {
+		for i := range 3 {
 			p.snapshots[i] = p.checkpoint + uintptr(i)*checkpointBytes
+		}
+	}
+	// 第四到第七个候选按需分配，原有短批不增加常驻内存。
+	if rows > 4 && p.extraCheckpoint == 0 {
+		if err := p.check("allocate wide checkpoints", p.malloc(&p.extraCheckpoint, 4*checkpointBytes)); err != nil {
+			return err
+		}
+		for i := range 4 {
+			p.snapshots[3+i] = p.extraCheckpoint + uintptr(i)*checkpointBytes
 		}
 	}
 	p.verifyRows = uint32(rows)
@@ -1166,7 +1185,7 @@ func (p *Packed) EndVerify(keep int) error {
 // routeTables 只用于已完整预载的单步解码或多位置验证。三张表在同一条
 // GPU 队列中依次生成、消费，下一层写回前无需主机读取路由结果。
 func (p *Packed) routeTables(w compute.ExpertFFN, tokens int, weights uintptr) error {
-	if p.mixedTokens != tokens || p.mixedRows != 256 || tokens > 4 || p.decodeRoutes == 0 {
+	if p.mixedTokens != tokens || p.mixedRows != 256 || tokens > 8 || p.decodeRoutes == 0 {
 		return errors.New("missing device routes")
 	}
 	p.mixedTokens, p.mixedRows = 0, 0
@@ -1205,7 +1224,7 @@ func (p *Packed) argmaxBatch(rows, batch uint32, result uintptr) error {
 // GreedyBatch 对所有验证行共用一次词表读取，最后只取回每行胜出的 ID。
 func (p *Packed) GreedyBatch(w compute.PackedMatrix, x []float32) ([]int, error) {
 	n := len(x) / 2048
-	if p.mod == 0 || n < 2 || n > 4 || len(x) != n*2048 || w.Cols != 2048 || w.Rows != maxFloats || p.step.recording {
+	if p.mod == 0 || n < 2 || n > 8 || len(x) != n*2048 || w.Cols != 2048 || w.Rows != maxFloats || p.step.recording {
 		return nil, errors.New("invalid verification head")
 	}
 	if err := p.writeInput(p.x, x); err != nil {
@@ -1218,7 +1237,7 @@ func (p *Packed) GreedyBatch(w compute.PackedMatrix, x []float32) ([]int, error)
 	if err := p.argmaxBatch(maxFloats, uint32(n), result); err != nil {
 		return nil, err
 	}
-	var ids [4]int32
+	var ids [8]int32
 	if err := p.readOutput(result, unsafe.Slice((*float32)(unsafe.Pointer(&ids[0])), n)); err != nil {
 		return nil, err
 	}

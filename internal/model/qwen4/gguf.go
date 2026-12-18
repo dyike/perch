@@ -53,6 +53,7 @@ type Model struct {
 	legacyDraftPolicy bool    // 对照测试时仅按连续命中次数扩展候选。
 	decoder           stepDecoder
 	MTP               bool // 加载第 41 层并启用推测解码。
+	GufoMTP           bool // 使用 Gufo v0.40.0 单请求贪心候选策略。
 	MTPDepth          int  // 一轮最多提出 1 到 3 个候选，零值按命中情况和历史匹配自动选择。
 	ReusePrefix       bool // 单个活跃对话。只有输入完整包含已计算的 token 序列才命中。
 	cached            *session

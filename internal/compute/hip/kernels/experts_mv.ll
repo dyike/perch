@@ -17,7 +17,7 @@ define internal i32 @expert_row(i32 %raw, i32 %n, i32 %shift) alwaysinline {
   ret i32 %result
 }
 
-; One to four positions, each with eight routed FFNs and one shared FFN. Keep the exact
+; One to eight positions, each with eight routed FFNs and one shared FFN. Keep the exact
 ; lane-wise FP32 accumulation and butterfly order of the single GEMV.
 define internal float @mv_reduce(float %v, i32 %lane) alwaysinline {
   %a = call float @add_peer(float %v, i32 %lane, i32 16)

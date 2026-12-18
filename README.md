@@ -26,6 +26,8 @@ Perch 是用 Go 学习文本推理引擎构建的项目，目前在 AMD Strix Ha
 
 用 `./scripts/test-verify` 可固定相同的 token 序列，对照单行和双行计算成本，查看每个候选的置信度及回滚次数。详见[第 53 步](docs/learn_53.md)。
 
+在 `run` 或 `serve` 命令末尾加 `-mtp-policy gufo`，可试用 Gufo 单请求贪心策略，最多提出 7 个候选。该选项需要开启 MTP 并保持 `-mtp-depth 0`。默认仍为 `-mtp-policy auto`。运行 `./scripts/test-trajectory` 可对照固定文本回放和真实生成，见[第 54 步](docs/learn_54.md)。
+
 实验性整步 HIP Graph 可通过 `./scripts/perch run qwen4-35b-a3b -decode-graph` 启用，服务入口也支持这个参数。需要额外约 11 GiB 的统一内存，不能与 `-mtp` 同开。对照测试见[第 48 步](docs/learn_48.md)。
 
 ## 推理引擎目标
@@ -221,3 +223,4 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 51. [自动选择 MTP 候选数和部分回滚](docs/learn_51.md)
 52. [减少草稿重复计算，按语言缩小词表并控制验证成本](docs/learn_52.md)
 53. [固定序列回放、双行验证和免复制回滚](docs/learn_53.md)
+54. [Gufo 八次命中分析、历史文本回放与七候选验证](docs/learn_54.md)

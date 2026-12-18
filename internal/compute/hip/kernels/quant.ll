@@ -307,7 +307,7 @@ define internal float @dot128(<4 x float> %a, <4 x float> %b, i32 %lane) alwaysi
 }
 
 ; x = q[2048], k[2048], v[4096]. params = decay[32], beta[32].
-define amdgpu_kernel void @delta_slots(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens, ptr addrspace(1) %backup, ptr addrspace(1) %second, ptr addrspace(1) %third) #0 {
+define amdgpu_kernel void @delta_slots7(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens, ptr addrspace(1) %backup, ptr addrspace(1) %second, ptr addrspace(1) %third, ptr addrspace(1) %fourth, ptr addrspace(1) %fifth, ptr addrspace(1) %sixth, ptr addrspace(1) %seventh) #0 {
 entry:
   %r = call i32 @llvm.amdgcn.workgroup.id.x()
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
@@ -374,7 +374,15 @@ advance:
 snapshot:
   %firstSlot = icmp eq i32 %t, 0
   %secondSlot = icmp eq i32 %t, 1
-  %later = select i1 %secondSlot, ptr addrspace(1) %second, ptr addrspace(1) %third
+  %thirdSlot = icmp eq i32 %t, 2
+  %fourthSlot = icmp eq i32 %t, 3
+  %fifthSlot = icmp eq i32 %t, 4
+  %sixthSlot = icmp eq i32 %t, 5
+  %last2 = select i1 %sixthSlot, ptr addrspace(1) %sixth, ptr addrspace(1) %seventh
+  %last3 = select i1 %fifthSlot, ptr addrspace(1) %fifth, ptr addrspace(1) %last2
+  %last4 = select i1 %fourthSlot, ptr addrspace(1) %fourth, ptr addrspace(1) %last3
+  %last5 = select i1 %thirdSlot, ptr addrspace(1) %third, ptr addrspace(1) %last4
+  %later = select i1 %secondSlot, ptr addrspace(1) %second, ptr addrspace(1) %last5
   %slot = select i1 %firstSlot, ptr addrspace(1) %backup, ptr addrspace(1) %later
   %saved = getelementptr <4 x float>, ptr addrspace(1) %slot, i32 %col
   store <4 x float> %new, ptr addrspace(1) %saved
@@ -519,7 +527,7 @@ write:
 }
 
 ; Process one channel per thread. History is three vectors, oldest first.
-define amdgpu_kernel void @causal_conv_slots(ptr addrspace(1) %inputs, ptr addrspace(1) %w, ptr addrspace(1) %history, i32 %reset, i32 %tokens, ptr addrspace(1) %backup, ptr addrspace(1) %second, ptr addrspace(1) %third) #0 {
+define amdgpu_kernel void @causal_conv_slots7(ptr addrspace(1) %inputs, ptr addrspace(1) %w, ptr addrspace(1) %history, i32 %reset, i32 %tokens, ptr addrspace(1) %backup, ptr addrspace(1) %second, ptr addrspace(1) %third, ptr addrspace(1) %fourth, ptr addrspace(1) %fifth, ptr addrspace(1) %sixth, ptr addrspace(1) %seventh) #0 {
 entry:
   %i = call i32 @feature()
   %h0 = getelementptr float, ptr addrspace(1) %history, i32 %i
@@ -566,7 +574,15 @@ step:
 snapshot:
   %firstSlot = icmp eq i32 %t, 0
   %secondSlot = icmp eq i32 %t, 1
-  %later = select i1 %secondSlot, ptr addrspace(1) %second, ptr addrspace(1) %third
+  %thirdSlot = icmp eq i32 %t, 2
+  %fourthSlot = icmp eq i32 %t, 3
+  %fifthSlot = icmp eq i32 %t, 4
+  %sixthSlot = icmp eq i32 %t, 5
+  %last2 = select i1 %sixthSlot, ptr addrspace(1) %sixth, ptr addrspace(1) %seventh
+  %last3 = select i1 %fifthSlot, ptr addrspace(1) %fifth, ptr addrspace(1) %last2
+  %last4 = select i1 %fourthSlot, ptr addrspace(1) %fourth, ptr addrspace(1) %last3
+  %last5 = select i1 %thirdSlot, ptr addrspace(1) %third, ptr addrspace(1) %last4
+  %later = select i1 %secondSlot, ptr addrspace(1) %second, ptr addrspace(1) %last5
   %slot = select i1 %firstSlot, ptr addrspace(1) %backup, ptr addrspace(1) %later
   %s0p = getelementptr float, ptr addrspace(1) %slot, i32 %i
   %s1p = getelementptr float, ptr addrspace(1) %s0p, i32 8192

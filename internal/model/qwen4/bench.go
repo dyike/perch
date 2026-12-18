@@ -18,7 +18,7 @@ type Result struct {
 	ServerDecode                       time.Duration // 仅 Gufo 提供，包含首个 token 的选择。
 	Draft, Accepted, Skipped, Copied   int
 	VerifyBatches, Restores            int
-	Widths                             [4]int        // 各候选长度的验证轮数。
+	Widths                             [8]int        // 各候选长度的验证轮数。
 	DraftTime, VerifyTime, RestoreTime time.Duration // 草稿、主干批量验证及选词、拒绝后的状态恢复。
 }
 
@@ -42,7 +42,7 @@ func (m *Model) Generate(prompt []int, count int, emit func(string) error) (Resu
 		}
 	}
 	if m.MTP {
-		if m.MTPDepth < 0 || m.MTPDepth > 3 || m.decoder != nil {
+		if m.MTPDepth < 0 || m.MTPDepth > 3 || m.GufoMTP && m.MTPDepth != 0 || m.decoder != nil {
 			return Result{}, fmt.Errorf("invalid MTP depth or graph mode")
 		}
 		if _, ok := m.gpu.(checkpointer); !ok || !m.DeviceDecode || !m.gpu.DevicePrefill() || m.HostMix || m.SplitMix || m.SplitDelta || m.SplitMoE || m.ReadLogits {
@@ -52,6 +52,7 @@ func (m *Model) Generate(prompt []int, count int, emit func(string) error) (Resu
 	start := time.Now()
 	var result Result
 	streak := 0
+	var policy gufoPolicy
 	s := m.cached
 	if m.ReusePrefix && s != nil && (s.draft != nil) == m.MTP && len(prompt) > len(m.prefix) && slices.Equal(prompt[:len(m.prefix)], m.prefix) {
 		result.Cached = len(m.prefix)
@@ -80,7 +81,7 @@ func (m *Model) Generate(prompt []int, count int, emit func(string) error) (Resu
 				history = append(history, result.IDs[len(history)-len(prompt):]...)
 			}
 			before := result.Restores
-			x, err = s.step(id, count-i, history, streak, &result)
+			x, err = s.step(id, count-i, history, streak, &policy, &result)
 			if before == result.Restores && len(result.IDs) > i {
 				streak += len(result.IDs) - i
 			} else {

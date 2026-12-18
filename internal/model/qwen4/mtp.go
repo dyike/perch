@@ -12,6 +12,9 @@ import (
 const autoDraftThreshold = 0.35
 
 func (m *Model) draftFloor() float32 {
+	if m.GufoMTP {
+		return 0
+	}
 	if m.draftThreshold != 0 {
 		return m.draftThreshold
 	}
@@ -118,7 +121,7 @@ type checkpointer interface {
 }
 
 // step 最后一个输出留给 Generate 统一处理停止标记和流式回调。
-func (s *session) step(id, remaining int, history []int, streak int, r *Result) (vector, error) {
+func (s *session) step(id, remaining int, history []int, streak int, policy *gufoPolicy, r *Result) (vector, error) {
 	if s.draft == nil {
 		return s.hidden(id), s.err
 	}
@@ -132,6 +135,9 @@ func (s *session) step(id, remaining int, history []int, streak int, r *Result) 
 	}
 	if s.draft.pos != s.pos-1 {
 		return nil, fmt.Errorf("MTP position mismatch: %d vs %d", s.draft.pos, s.pos)
+	}
+	if s.GufoMTP {
+		return s.gufoStep(id, remaining, history, policy, r)
 	}
 	start := time.Now()
 	chain := []int{id}

@@ -1,0 +1,165 @@
+package qwen4
+
+import "time"
+
+// Gufo v0.40.0 单请求贪心模式。每个深度单独记录可观察的命中和首次拒绝。
+// 热身、后续请求和前缀复用均从新的统计开始。
+type gufoPolicy struct {
+	hits, misses [7]float32
+	rejected     [7]bool
+	retry        int
+	started      bool
+}
+
+func (p *gufoPolicy) observe(accepted, proposed, context int) {
+	if proposed == 0 {
+		return
+	}
+	for i := 0; i < min(proposed, accepted+1); i++ {
+		if p.hits[i]+p.misses[i] == 0 {
+			p.hits[i], p.misses[i] = 1.5, .5
+		}
+		p.hits[i] *= .75
+		p.misses[i] *= .75
+		if i < accepted {
+			p.hits[i]++
+		} else {
+			p.misses[i]++
+			p.rejected[i] = true
+		}
+	}
+	// 参照 mtp_costs.hpp 的单请求相对成本，仅用于决定是否暂停推测。
+	// Perch 上下文上限 2048，落在前两个测量点之间。
+	short := [8]float32{38.5, 47.3, 56.1, 65.7, 74.1, 82.2, 89.7, 96.8}
+	long := [8]float32{39.7, 49.3, 59.8, 69.7, 79.1, 89.1, 98.6, 108.8}
+	cost := func(i int) float32 { return short[i] + float32(context)/4096*(long[i]-short[i]) }
+	survival, expected := float32(1), float32(1)
+	for i, h := range p.hits {
+		prob := float32(.75)
+		if h > 0 {
+			prob = h / (h + p.misses[i])
+			// 只有命中时先保持乐观，直到见到该深度第一次拒绝。
+			if !p.rejected[i] {
+				prob = 1
+			}
+		}
+		survival *= prob
+		expected += survival
+		if expected*cost(0) > cost(i+1) {
+			return
+		}
+	}
+	p.retry = 16
+}
+
+// 已确认的历史才可作为复制源。允许先猜一个词，再用它和前文匹配。
+func gufoLookup(history, chain []int, room, minimum int) []int {
+	const match = 12
+	if room < minimum || len(history) == 0 || len(chain) == 0 || len(chain) > match {
+		return nil
+	}
+	// history 包含本轮起点，chain[0] 也是这个词。复制源不包含本轮起点。
+	source := history[:len(history)-1]
+	if len(source) < match+minimum {
+		return nil
+	}
+	var suffix [match]int
+	n := copy(suffix[:], source[len(source)-(match-len(chain)):])
+	copy(suffix[n:], chain)
+	longest, end := match-1, 0
+	for j := len(source) - minimum; j >= match; j-- {
+		k := 0
+		for k < match && source[j-1-k] == suffix[match-1-k] {
+			k++
+		}
+		if k < match {
+			continue
+		}
+		for k < j && k < 32 && source[j-1-k] == source[len(source)+len(chain)-1-k] {
+			k++
+		}
+		if k > longest {
+			longest, end = k, j
+		}
+	}
+	if end == 0 {
+		return nil
+	}
+	out := source[end:min(len(source), end+room)]
+	for i, id := range out {
+		if id >= 248044 {
+			out = out[:i]
+			break
+		}
+	}
+	if len(out) < minimum {
+		return nil
+	}
+	return out
+}
+
+func (s *session) gufoStep(id, remaining int, history []int, policy *gufoPolicy, r *Result) (vector, error) {
+	start := time.Now()
+	chain := []int{id}
+	limit := min(remaining-1, 7)
+	hidden := s.rows[len(s.rows)-wide:]
+	lookup := policy.started
+	policy.started = true
+	if policy.retry > 0 {
+		policy.retry--
+		h := s.consume(chain)
+		if s.err != nil {
+			return nil, s.err
+		}
+		x, _ := s.mix("output_hc", h)
+		return x, s.err
+	}
+	copied := 0
+	if lookup {
+		if tail := gufoLookup(history, chain, limit, 3); len(tail) > 0 {
+			if _, err := s.draft.predict(hidden, chain, true); err != nil {
+				return nil, err
+			}
+			copied = len(tail)
+			chain = append(chain, tail...)
+		}
+	}
+	for copied == 0 && len(chain) <= limit {
+		candidate, err := s.draft.predict(hidden, chain[len(chain)-1:], false, history[max(0, len(history)-4):]...)
+		if err != nil {
+			return nil, err
+		}
+		r.Draft++
+		if candidate < 0 || candidate == 248044 || candidate == 248046 {
+			r.Skipped++
+			break
+		}
+		chain = append(chain, candidate)
+		if lookup {
+			tail := gufoLookup(history, chain, limit+1-len(chain), 1)
+			copied = len(tail)
+			chain = append(chain, tail...)
+		}
+		// 先保留本次预测，再决定是否继续。后续预测使用草稿自己的隐藏向量。
+		if s.draft.confidence < .75 {
+			break
+		}
+		hidden = s.draft.rows
+	}
+	r.Copied += copied
+	r.Draft += copied
+	r.DraftTime += time.Since(start)
+	s.draft.pos = s.pos
+	if len(chain) == 1 {
+		return s.hidden(id), s.err
+	}
+	before, base := r.Accepted, s.pos
+	x, err := s.verify(chain, r)
+	if err == nil {
+		accepted := r.Accepted - before
+		neural := len(chain) - 1 - copied
+		// 复制失败不归因于神经预测，成功复制计入连续命中。
+		policy.observe(accepted, max(neural, accepted), base)
+	}
+	return x, err
+}

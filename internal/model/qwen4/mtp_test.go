@@ -138,17 +138,22 @@ func TestMTPDepth(t *testing.T) {
 // 命中个数不依赖草稿模型的准确率。继续算三行，检查被丢弃的状态没有泄漏。
 func checkRollback(t *testing.T, m *Model) {
 	t.Helper()
+	checkRollbackRows(t, m, 4)
+}
+
+func checkRollbackRows(t *testing.T, m *Model, maxRows int) {
+	t.Helper()
 	ids, err := m.Encode(os.Getenv("PERCH_RIVER"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	m.MTP = false
-	ref, err := m.RunIDs(ids, 10)
-	if err != nil || len(ref.IDs) != 10 {
+	ref, err := m.RunIDs(ids, maxRows+6)
+	if err != nil || len(ref.IDs) != maxRows+6 {
 		t.Fatalf("reference: %v %v", ref.IDs, err)
 	}
 	m.MTP = true
-	for rows := 2; rows <= 4; rows++ {
+	for rows := 2; rows <= maxRows; rows++ {
 		for keep := 1; keep <= rows; keep++ {
 			s := m.newSession()
 			s.draft = &session{Model: m}
@@ -193,5 +198,5 @@ func checkRollback(t *testing.T, m *Model) {
 			}
 		}
 	}
-	t.Log("all nine acceptance and rollback cases passed")
+	t.Logf("all %d acceptance and rollback cases passed", maxRows*(maxRows+1)/2-1)
 }

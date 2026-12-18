@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source scripts/prefill-prompts
+export PERCH_RIVER="$river" PERCH_BRIDGE="$bridge"
+export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"}
+./scripts/build-quant
+out=$(mktemp -d build/trajectory-XXXXXX)
+echo "Results: $out"
+PERCH_TEST_MTP=1 ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestDraftTrajectory$' | tee "$out/run.log"
+{
+ echo 'path,index,anchor,expected,trunk,draft,confidence,second,second_confidence,trunk_gap,draft_rank,draft_gap'
+ sed -n 's/^PATH,//p' "$out/run.log"
+} >"$out/path.csv"
+{
+ echo 'path,gufo_policy,index,verified,accepted,copied'
+ sed -n 's/^CYCLE,//p' "$out/run.log"
+} >"$out/cycle.csv"
+{
+ echo 'input,output,run,gufo_policy,first_ms,decode_tok_s,verified,accepted,copied,restores,batches'
+ sed -n 's/^LIVE,//p' "$out/run.log"
+} >"$out/live.csv"
+python3 - "$out" <<'PY'
+import csv
+import statistics
+import sys
+from pathlib import Path
+
+def load(name):
+    with (Path(sys.argv[1]) / name).open() as f:
+        return list(csv.DictReader(f))
+
+cycles = load("cycle.csv")
+print("Forced replay only (Perch weights)")
+for path, name in enumerate(("Perch", "Gufo historical text")):
+    for mode in ("false", "true"):
+        rows = [r for r in cycles if int(r["path"]) == path and r["gufo_policy"] == mode]
+        def total(key):
+            return sum(int(r[key]) for r in rows)
+        print(f'{name} gufo_policy={mode}: {total("accepted")}/{total("verified")} copied={total("copied")}')
+live = load("live.csv")
+print("Live Perch generation")
+print("input output gufo_policy first_ms decode_tok_s accepted/verified copied")
+for key in dict.fromkeys((r["input"], r["output"], r["gufo_policy"]) for r in live):
+    sample = [r for r in live if (r["input"], r["output"], r["gufo_policy"]) == key]
+    def median(field):
+        return statistics.median(float(r[field]) for r in sample)
+    print(*key, f'{median("first_ms"):.2f} {median("decode_tok_s"):.2f} {median("accepted"):.0f}/{median("verified"):.0f} {median("copied"):.0f}')
+PY
