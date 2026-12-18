@@ -42,6 +42,9 @@ const kvBytes = 2048 * 512 * 4
 
 // Packed 直接使用量化权重。单线程同步调用，模型的稠密矩阵常驻，专家按需上传。
 type Packed struct {
+	Probe                ActivationProbe
+	probeQ8, probeBuffer uintptr
+
 	draftHan                                              []float32
 	SplitDraft                                            bool // 数值、耗时对照时使用原来的主机拼接路径。
 	draftNorm, draftExtra, draftHalf, draftAdd, draftWMMA uintptr
@@ -154,6 +157,10 @@ func OpenPacked(path string) (*Packed, error) {
 	if err := p.check("hipModuleLoad", loadModule(&p.mod, path)); err != nil {
 		return nil, err
 	}
+	// 旧版内核包也能正常推理，只有精度实验需要 probe_q8。
+	if getFunction(&p.probeQ8, p.mod, "probe_q8") != 0 {
+		p.probeQ8 = 0
+	}
 	// 精简版 ROCm 可能不带双精度数学库，保留原有的主机计算路径。
 	if getFunction(&p.decodeRoutes, p.mod, "decode_routes") != 0 {
 		p.decodeRoutes = 0
@@ -225,6 +232,10 @@ func (p *Packed) Close() error {
 		err = errors.Join(err, p.check("hipFree", p.free(addr)))
 	}
 	p.cache = nil
+	if p.probeBuffer != 0 {
+		err = errors.Join(err, p.check("free probe", p.free(p.probeBuffer)))
+		p.probeBuffer = 0
+	}
 	if p.checkpoint != 0 {
 		err = errors.Join(err, p.check("free checkpoint", p.free(p.checkpoint)))
 		p.checkpoint = 0
@@ -432,6 +443,11 @@ func (p *Packed) projectInput(m compute.PackedMatrix, experts []int, x, y uintpt
 		}
 		addr, err = p.expertTable(ptrs[:batch])
 		if err != nil {
+			return err
+		}
+	}
+	if p.Probe != 0 && len(experts) == 0 {
+		if err := p.probeMatrix(&x, 1, cols, cols, rows, kind); err != nil {
 			return err
 		}
 	}

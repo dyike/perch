@@ -454,3 +454,35 @@ define amdgpu_kernel void @dot_14(ptr addrspace(1) %table, ptr addrspace(1) %x, 
   call void @dot_width(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 512, i32 %stride, i32 %rows, i32 0, i32 %n, ptr addrspace(1) %stats, i32 14)
   ret void
 }
+
+; Diagnostic: apply Q8_1 activation rounding but leave accumulation unchanged.
+declare float @llvm.round.f32(float)
+define amdgpu_kernel void @probe_q8(ptr addrspace(1) %src, ptr addrspace(1) %dst, i64 %cols, i64 %pitch) #0 {
+  %i = call i32 @feature()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %c = trunc i64 %cols to i32
+  %p = trunc i64 %pitch to i32
+  %row = udiv i32 %i, %c
+  %pad = sub i32 %p, %c
+  %skip = mul i32 %row, %pad
+  %j = add i32 %i, %skip
+  %xp = getelementptr float, ptr addrspace(1) %src, i32 %j
+  %x = load float, ptr addrspace(1) %xp
+  %m = call float @llvm.fabs.f32(float %x)
+  %a = call float @max_peer(float %m, i32 %lane, i32 16)
+  %b = call float @max_peer(float %a, i32 %lane, i32 8)
+  %e = call float @max_peer(float %b, i32 %lane, i32 4)
+  %f = call float @max_peer(float %e, i32 %lane, i32 2)
+  %peak = call float @max_peer(float %f, i32 %lane, i32 1)
+  %scale = fdiv float %peak, 127.0
+  %zero = fcmp oeq float %scale, 0.0
+  %safe = select i1 %zero, float 1.0, float %scale
+  %unit = fdiv float %x, %safe
+  %q = call float @llvm.round.f32(float %unit)
+  %h = fptrunc float %scale to half
+  %d = fpext half %h to float
+  %y = fmul float %q, %d
+  %yp = getelementptr float, ptr addrspace(1) %dst, i32 %j
+  store float %y, ptr addrspace(1) %yp
+  ret void
+}

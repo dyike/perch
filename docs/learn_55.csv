@@ -1,0 +1,22 @@
+mode,main,no_minus_you,first,comma_minus_that,second,comma_minus_period,after_no,comma_minus_one,forced_verified,forced_accepted,live_verified,live_accepted,text
+base,2523,-0.100964,421,-0.105146,13,-0.097853,11,0.242958,9,7,11,4," said, ""You can't go that way. There's a bear in the"
+head,2523,-0.067642,421,-0.132183,13,-0.071434,11,0.268694,9,7,11,4," said, ""You can't go that way. There's a bear in the"
+dense,2523,-0.088383,421,-0.097174,13,-0.037853,11,0.287216,9,7,11,4," said, ""You can't go that way. There's a bear in the"
+mix,2523,-0.042805,421,-0.048767,13,-0.122995,11,0.189478,9,7,11,4," said, ""You can't go that way. There's a bear in the"
+experts,2523,-0.065073,421,-0.105146,13,-0.079918,11,0.063707,9,7,11,4," said, ""You can't go that way. There's a bear in the"
+wide,2523,-0.140837,421,-0.115564,13,-0.094122,11,0.382618,9,7,10,5," said, ""You can't go that way. There's a train coming."""
+short,2665,0.007328,421,-0.071522,13,-0.177139,799,-0.003063,9,7,11,5," said, ""No one can cross the bridge today.""
+
+""What's the matter"
+decode,2523,-0.024542,421,-0.097403,13,-0.164257,799,-0.033232,9,7,11,4," said, ""You can't go that way. There's a bear in the"
+all,2523,-0.054237,421,-0.138687,13,-0.151093,11,0.504879,9,7,10,5," said, ""You can't go that way. There's a train coming."""
+q6_wide,2523,-0.100964,421,-0.105146,13,-0.097853,11,0.242958,9,7,11,4," said, ""You can't go that way. There's a bear in the"
+q4_small,2523,-0.100964,11,0.230047,11,0.001755,11,0.242958,8,8,11,4," said, ""You can't go that way. There's a bear in the"
+q4,2523,-0.100964,11,0.230047,11,0.001755,11,0.242958,8,8,11,4," said, ""You can't go that way. There's a bear in the"
+q4_head,2523,-0.067642,11,0.206944,11,0.031179,11,0.268694,8,8,11,4," said, ""You can't go that way. There's a bear in the"
+q4_short,2665,0.007328,11,0.262394,13,-0.080284,799,-0.003063,8,8,9,7," said, ""No one can cross the bridge today.""
+
+""What's the matter"
+q4_decode,2523,-0.024542,11,0.237202,13,-0.060495,799,-0.033232,8,8,11,4," said, ""You can't go that way. There's a bear in the"
+q4_all,2523,-0.054237,11,0.180872,13,-0.071486,11,0.504879,8,8,10,5," said, ""You can't go that way. There's a train coming."""
+reset,2523,-0.100964,421,-0.105146,13,-0.097853,11,0.242958,9,7,11,4," said, ""You can't go that way. There's a bear in the"

@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source scripts/prefill-prompts
+export PERCH_BRIDGE="$bridge"
+export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"}
+./scripts/build-quant
+out=$(mktemp -d build/precision-XXXXXX)
+echo "Results: $out"
+PERCH_TEST_MTP=1 ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestPrecision$' | tee "$out/run.log"
+python3 - "$out" <<'PY'
+import csv, json, pathlib, sys
+out = pathlib.Path(sys.argv[1])
+with (out / "precision.csv").open("w", newline="") as f:
+    writer = csv.writer(f, lineterminator="\n")
+    writer.writerow("mode main no_minus_you first comma_minus_that second comma_minus_period after_no comma_minus_one forced_verified forced_accepted live_verified live_accepted text".split())
+    for line in (out / "run.log").read_text().splitlines():
+        if line.startswith("PRECISION,"):
+            fields = line.split(",", 14)
+            writer.writerow(fields[1:-1] + [json.loads(fields[-1])])
+PY
+{
+    echo 'q4,gufo,index,verified,accepted,copied'
+    sed -n 's/^CYCLE,//p' "$out/run.log"
+} > "$out/cycles.csv"

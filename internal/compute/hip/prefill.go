@@ -75,6 +75,11 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 	if addr == 0 {
 		return errors.New("GEMM weight not resident")
 	}
+	if p.Probe != 0 {
+		if err := p.probeMatrix(&x, n, m.Cols, pitch, rows, m.Kind); err != nil {
+			return err
+		}
+	}
 	dims := [5]uint32{uint32(m.Cols), uint32(stride), uint32(rows), uint32(pitch), uint32(n)}
 	args := [8]unsafe.Pointer{unsafe.Pointer(&addr), unsafe.Pointer(&x), unsafe.Pointer(&y)}
 	for i := range dims {

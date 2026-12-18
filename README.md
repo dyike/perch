@@ -224,3 +224,4 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 52. [减少草稿重复计算，按语言缩小词表并控制验证成本](docs/learn_52.md)
 53. [固定序列回放、双行验证和免复制回滚](docs/learn_53.md)
 54. [Gufo 八次命中分析、历史文本回放与七候选验证](docs/learn_54.md)
+55. [分离草稿词表、权重量化与主干舍入对 MTP 命中的影响](docs/learn_55.md)

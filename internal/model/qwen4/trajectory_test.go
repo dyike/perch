@@ -98,41 +98,11 @@ func TestDraftTrajectory(t *testing.T) {
 	}
 
 	// 强制序列只用于诊断，绝不把这部分的时间或结果计为实际生成。
-	gpu := m.gpu.(*hip.Packed)
+	gpu := &headProbe{Packed: m.gpu.(*hip.Packed)}
 	for path, ids := range [][]int{r.IDs, other} {
 		for _, gufo := range []bool{false, true} {
 			m.GufoMTP = gufo
-			replay := &teacher{Packed: gpu}
-			m.gpu = replay
-			s := m.newSession()
-			s.draft = &session{Model: m}
-			s.prefill(prompt)
-			if s.err != nil {
-				t.Fatal(s.err)
-			}
-			var stats Result
-			var policy gufoPolicy
-			streak := 0
-			for i := 0; i < len(ids)-1; {
-				replay.next = ids[i+1:]
-				before := stats
-				_, err := s.step(ids[i], len(ids)-1-i, append(slices.Clone(prompt), ids[:i+1]...), streak, &policy, &stats)
-				if err != nil {
-					t.Fatal(err)
-				}
-				accepted := stats.Accepted - before.Accepted
-				if !slices.Equal(stats.IDs[len(before.IDs):], ids[i+1:i+1+accepted]) {
-					t.Fatal("bad replay")
-				}
-				if stats.Restores == before.Restores && accepted > 0 {
-					streak += accepted
-				} else {
-					streak = 0
-				}
-				fmt.Printf("CYCLE,%d,%t,%d,%d,%d,%d\n", path, gufo, i, stats.Draft-before.Draft-stats.Skipped+before.Skipped, accepted, stats.Copied-before.Copied)
-				i += accepted + 1
-			}
-			m.gpu = gpu
+			stats := replayDraft(t, m, gpu, prompt, ids, path)
 			if path == 1 && stats.Copied != 0 {
 				t.Fatal("unexpected lookup on short repetition")
 			}
@@ -176,10 +146,49 @@ func TestDraftTrajectory(t *testing.T) {
 
 // teacher 仅在测试中用固定后续词决定提交长度。主干仍须计算真实的隐藏向量。
 type teacher struct {
-	*hip.Packed
+	*headProbe
 	next []int
 }
 
 func (g *teacher) GreedyBatch(w compute.PackedMatrix, x []float32) ([]int, error) {
 	return g.next[:len(x)/width], nil
+}
+
+func replayDraft(t *testing.T, m *Model, gpu *headProbe, prompt, ids []int, path int) Result {
+	t.Helper()
+	prev := m.gpu
+	defer func() { m.gpu = prev }()
+	replay := &teacher{headProbe: gpu}
+	m.gpu = replay
+	s := m.newSession()
+	s.draft = &session{Model: m}
+	s.prefill(prompt)
+	if s.err != nil {
+		t.Fatal(s.err)
+	}
+	var stats Result
+	var policy gufoPolicy
+	streak := 0
+	for i := 0; i < len(ids)-1; {
+		replay.next = ids[i+1:]
+		before := stats
+		_, err := s.step(ids[i], len(ids)-1-i, append(slices.Clone(prompt), ids[:i+1]...), streak, &policy, &stats)
+		if err != nil {
+			t.Fatal(err)
+		}
+		accepted := stats.Accepted - before.Accepted
+		if !slices.Equal(stats.IDs[len(before.IDs):], ids[i+1:i+1+accepted]) {
+			t.Fatal("bad replay")
+		}
+		if stats.Restores == before.Restores && accepted > 0 {
+			streak += accepted
+		} else {
+			streak = 0
+		}
+		if path >= 0 {
+			fmt.Printf("CYCLE,%d,%t,%d,%d,%d,%d\n", path, m.GufoMTP, i, stats.Draft-before.Draft-stats.Skipped+before.Skipped, accepted, stats.Copied-before.Copied)
+		}
+		i += accepted + 1
+	}
+	return stats
 }
