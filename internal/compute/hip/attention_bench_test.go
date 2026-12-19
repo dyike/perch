@@ -100,6 +100,20 @@ func TestAttentionProfile(t *testing.T) {
 				if j == 0 {
 					ref = got
 				} else if j == 2 {
+					if n == 4096 && past == 0 {
+						fused := p.flash4096
+						if fused == 0 {
+							t.Fatal("rebuild 4K attention kernel")
+						}
+						p.flash4096 = 0
+						run()
+						baseline := make([]float32, len(got))
+						check(p.readOutput(p.y, baseline))
+						p.flash4096 = fused
+						if !slices.Equal(got, baseline) {
+							t.Fatal("4K fused attention differs from separate gate")
+						}
+					}
 					var diff, norm float64
 					for i, v := range got {
 						d := float64(v) - float64(ref[i])

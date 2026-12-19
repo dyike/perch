@@ -789,6 +789,10 @@ func (p *Packed) tiledAttention(q, keys, values, heads uintptr, n, history int, 
 	if err := pack(keys, pk, 512, 512, uint32(history)); err != nil {
 		return err
 	}
+	// 仅首个完整 4K 批次倒序分配工作组。直接从原始 Q 读取门控，省去独立的 flash_gate。
+	if n == 4096 && history == n && p.flash4096 != 0 {
+		return p.decodeKernel(p.flash4096, uint32(n), pq, pk, v, heads, 0, mask, q)
+	}
 	if err := p.decodeKernel(flash, uint32(n), pq, pk, v, heads, uintptr(history-n), mask); err != nil {
 		return err
 	}

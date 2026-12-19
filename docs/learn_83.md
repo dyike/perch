@@ -103,10 +103,26 @@
 
 十个注意力层各处理四批，共调用 40 次打分和 40 次选块。运行 `./scripts/test-context --gufo`，复用 16128 个前缀词元后追加到 16376，MTP 生成的 8 个词元与无缓存的贪心参考全部一致。5253 词元的长文检索也返回了预期的 `ORCHID-729`。
 
+## 4K 首批的注意力调度与门控融合
+
+因果注意力中，靠后的查询要扫描更长的历史。原来按位置从前往后分配工作组，最后只剩少数长任务，部分计算单元会提前空闲。[4K 内核](../internal/compute/hip/kernels/flash_prefill.ll)用 `4095 - 工作组编号` 分配查询，优先处理长任务。每个查询内部仍按原顺序计算。写回前直接读取门控值并完成缩放，省去每层一次 64 MiB 中间结果的写入和读回。[Go 调度](../internal/compute/hip/prefill.go)仅在无历史、恰好 4096 行且新内核可用时启用，长请求的首个完整批次也能受益。
+
+与 [Gufo 0.43.0 存档](benchmarks/gufo-0.43.0/comparison.csv)的 `off,prefill-4096` 使用相同输入，关闭 MTP，每次清空前缀。每种精度下，新旧路径在同一进程交替运行，预热核对 8 个输出词元，计时每次生成 1 个，取七轮预填充中位数。
+
+| 投影精度 | 原路径 ms | 新路径 ms | 同轮节省 ms | 与 Gufo 1343.227 ms 的差距 |
+|---|---:|---:|---:|---:|
+| [默认](benchmarks/p0-attention/4k-default.csv) | 1526.912 | 1454.209 | 72.703 | +8.26% |
+| [可选低精度](benchmarks/p0-attention/4k-narrow.csv) | 1420.776 | 1367.639 | 53.137 | +1.82% |
+
+两种精度各自的新旧输出均一致。合成测试中，融合与分开执行的 4096 × 4096 个输出逐项相等。[默认精度 HIP 事件](benchmarks/p0-attention/4k-kernels.csv)按轮合计十层注意力和门控，三轮中位数从 125.292 降至 70.038 ms。[Gufo 注意力内核](benchmarks/gufo-0.43.0/gufo-kernels.csv)记录为 70.900 ms。事件计时用于定位开销，不能据此判定整模胜负。
+
 ## 复现
 
 ```bash
 ./scripts/test-context --index
+./scripts/test-prefill --4k
+PERCH_4K_NARROW=1 ./scripts/test-prefill --4k
+./scripts/test-prefill --gufo-profile
 ./scripts/test-prefill --index
 PERCH_INDEX_NARROW=1 ./scripts/test-prefill --index
 ./scripts/test-prefill --kernel-compare

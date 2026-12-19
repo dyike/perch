@@ -89,23 +89,31 @@ done:
 }
 
 define amdgpu_kernel void @flash_prefill(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask) #0 {
-  call void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask, i32 10, i1 false)
+  call void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask, i32 10, i1 false, ptr addrspace(1) null, i1 false)
+  ret void
+}
+
+define amdgpu_kernel void @flash_prefill_4096(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask, ptr addrspace(1) %raw) #0 {
+  call void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask, i32 10, i1 true, ptr addrspace(1) %raw, i1 false)
   ret void
 }
 
 define amdgpu_kernel void @flash_prefill_long(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask) #0 {
-  call void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask, i32 12, i1 false)
+  call void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask, i32 12, i1 false, ptr addrspace(1) null, i1 false)
   ret void
 }
 
 define amdgpu_kernel void @flash_prefill_compact(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask) #0 {
-  call void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask, i32 12, i1 true)
+  call void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask, i32 12, i1 false, ptr addrspace(1) null, i1 true)
   ret void
 }
 
-define internal void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask, i32 %maskShift, i1 %packedKeys) alwaysinline {
+define internal void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask, i32 %maskShift, i1 %full4k, ptr addrspace(1) %raw, i1 %packedKeys) alwaysinline {
 entry:
-  %g = call i32 @llvm.amdgcn.workgroup.id.x()
+  ; Start long causal rows first. Only a full 4096-group grid reverses IDs.
+  %physical = call i32 @llvm.amdgcn.workgroup.id.x()
+  %reverse = select i1 %full4k, i32 4095, i32 0
+  %g = xor i32 %physical, %reverse
   %tid = call i32 @llvm.amdgcn.workitem.id.x()
   ; Lanes 0..15 map to two groups of eight heads. Lanes 16..31 hold the odd keys.
   %lane = and i32 %tid, 15
@@ -376,6 +384,26 @@ store:
   %dst = getelementptr float, ptr addrspace(1) %out, i32 %base
   %inv = fdiv float 1.0, %z
   %norm = call <8 x float> @broadcast8(float %inv)
+  br i1 %full4k, label %gated, label %plain
+gated:
+  call void @gated_tile(ptr addrspace(1) %raw, ptr addrspace(1) %out, i32 %r, i32 %parity, i32 0, float %z, <8 x float> %sum0)
+  call void @gated_tile(ptr addrspace(1) %raw, ptr addrspace(1) %out, i32 %r, i32 %parity, i32 2, float %z, <8 x float> %sum1)
+  call void @gated_tile(ptr addrspace(1) %raw, ptr addrspace(1) %out, i32 %r, i32 %parity, i32 4, float %z, <8 x float> %sum2)
+  call void @gated_tile(ptr addrspace(1) %raw, ptr addrspace(1) %out, i32 %r, i32 %parity, i32 6, float %z, <8 x float> %sum3)
+  call void @gated_tile(ptr addrspace(1) %raw, ptr addrspace(1) %out, i32 %r, i32 %parity, i32 8, float %z, <8 x float> %sum4)
+  call void @gated_tile(ptr addrspace(1) %raw, ptr addrspace(1) %out, i32 %r, i32 %parity, i32 10, float %z, <8 x float> %sum5)
+  call void @gated_tile(ptr addrspace(1) %raw, ptr addrspace(1) %out, i32 %r, i32 %parity, i32 12, float %z, <8 x float> %sum6)
+  call void @gated_tile(ptr addrspace(1) %raw, ptr addrspace(1) %out, i32 %r, i32 %parity, i32 14, float %z, <8 x float> %sum7)
+  call void @gated_tile(ptr addrspace(1) %raw, ptr addrspace(1) %out, i32 %r, i32 %parity, i32 16, float %z, <8 x float> %sum8)
+  call void @gated_tile(ptr addrspace(1) %raw, ptr addrspace(1) %out, i32 %r, i32 %parity, i32 18, float %z, <8 x float> %sum9)
+  call void @gated_tile(ptr addrspace(1) %raw, ptr addrspace(1) %out, i32 %r, i32 %parity, i32 20, float %z, <8 x float> %sum10)
+  call void @gated_tile(ptr addrspace(1) %raw, ptr addrspace(1) %out, i32 %r, i32 %parity, i32 22, float %z, <8 x float> %sum11)
+  call void @gated_tile(ptr addrspace(1) %raw, ptr addrspace(1) %out, i32 %r, i32 %parity, i32 24, float %z, <8 x float> %sum12)
+  call void @gated_tile(ptr addrspace(1) %raw, ptr addrspace(1) %out, i32 %r, i32 %parity, i32 26, float %z, <8 x float> %sum13)
+  call void @gated_tile(ptr addrspace(1) %raw, ptr addrspace(1) %out, i32 %r, i32 %parity, i32 28, float %z, <8 x float> %sum14)
+  call void @gated_tile(ptr addrspace(1) %raw, ptr addrspace(1) %out, i32 %r, i32 %parity, i32 30, float %z, <8 x float> %sum15)
+  ret void
+plain:
   %y0 = fmul <8 x float> %norm, %sum0
   call void @save_tile(ptr addrspace(1) %dst, i32 0, i32 %parity, i32 256, i32 1, i32 0, <8 x float> %y0)
   %y1 = fmul <8 x float> %norm, %sum1
@@ -521,5 +549,18 @@ write:
   store <3 x i32> zeroinitializer, ptr addrspace(1) %end, align 4
   br label %done
 done:
+  ret void
+}
+
+; Each raw head has 32 vectors of Q followed by 32 vectors of gate values.
+define internal void @gated_tile(ptr addrspace(1) %raw, ptr addrspace(1) %out, i32 %r, i32 %parity, i32 %column, float %z, <8 x float> %sum) alwaysinline {
+  %lane = add i32 %column, %parity
+  %row = shl i32 %r, 6
+  %start = add i32 %row, 32
+  %idx = add i32 %start, %lane
+  %gp = getelementptr <8 x float>, ptr addrspace(1) %raw, i32 %idx
+  %gate = load <8 x float>, ptr addrspace(1) %gp, align 16
+  %merged = call <8 x float> @merge_tile(<8 x float> %sum, i32 %parity)
+  call void @attention_store(ptr addrspace(1) %out, i32 %r, i32 %lane, <8 x float> %gate, float %z, <8 x float> %merged)
   ret void
 }

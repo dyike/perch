@@ -128,7 +128,7 @@ func TestPrefillComparison(t *testing.T) {
 		} else {
 			m.PrefillBatch = 1024
 		}
-		if os.Getenv("PERCH_COMPARE_INDEX") == "1" || os.Getenv("PERCH_COMPARE_NARROW") == "1" || os.Getenv("PERCH_COMPARE_QKV") == "1" || os.Getenv("PERCH_COMPARE_RECURRENT") == "1" {
+		if os.Getenv("PERCH_COMPARE_4K") == "1" || os.Getenv("PERCH_COMPARE_INDEX") == "1" || os.Getenv("PERCH_COMPARE_NARROW") == "1" || os.Getenv("PERCH_COMPARE_QKV") == "1" || os.Getenv("PERCH_COMPARE_RECURRENT") == "1" {
 			compareProjection(t, p, m, base)
 			return
 		}
@@ -335,9 +335,23 @@ func compareProjection(t *testing.T, p *Packed, m *qwen4.Model, base []int) {
 	recurrent := os.Getenv("PERCH_COMPARE_RECURRENT") == "1"
 	narrow := os.Getenv("PERCH_COMPARE_NARROW") == "1"
 	index := os.Getenv("PERCH_COMPARE_INDEX") == "1"
+	focus := os.Getenv("PERCH_COMPARE_4K") == "1"
+	flash := p.flash4096
+	rounds := 3
 	cached := p.indexCached
 	sizes := []int{512, 1024, 4096, 8192, 16376}
-	if index {
+	if focus {
+		if flash == 0 {
+			t.Fatal("rebuild 4K attention kernel")
+		}
+		sizes = []int{4096}
+		name, rounds = "FOCUS", 7
+		if os.Getenv("PERCH_4K_NARROW") == "1" {
+			if err := p.EnableNarrowProjections(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	} else if index {
 		name = "SPARSE"
 		sizes = []int{4096, 8192, 16376}
 		if cached == 0 || p.indexPair == 0 || p.indexFour == 0 {
@@ -366,10 +380,23 @@ func compareProjection(t *testing.T, p *Packed, m *qwen4.Model, base []int) {
 			count = 8
 		}
 		var ref []int
-		for run := 0; run <= 3; run++ {
+		for run := 0; run <= rounds; run++ {
+			// 预热核对八个词元，正式计时与 Gufo prefill-4096 一样只生成一个。
+			if focus && run == 0 {
+				count = 8
+			}
+			if focus && run == 1 {
+				count = 1
+				ref = ref[:1]
+			}
 			for _, path := range []int{run % 2, 1 - run%2} {
 				p.wideQKV, p.convHeads, p.headW8A8 = wide, conv, head
-				if index {
+				if focus {
+					p.flash4096 = flash
+					if path == 0 {
+						p.flash4096 = 0
+					}
+				} else if index {
 					p.indexCached = cached
 					if path == 0 {
 						p.indexCached = 0

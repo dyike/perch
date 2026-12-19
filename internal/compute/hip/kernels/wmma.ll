@@ -234,15 +234,7 @@ define internal <4 x float> @exchange4(<4 x float> %exchange) alwaysinline {
   ret <4 x float> %other3
 }
 
-define internal void @save_tile(ptr addrspace(1) %y, i32 %mb, i32 %parity, i32 %rows, i32 %n, i32 %t, <8 x float> %acc) alwaysinline {
-output:
-  %valid = icmp ult i32 %t, %n
-  %yi = mul i32 %t, %rows
-  %end = add i32 %mb, 16
-  %full = icmp ule i32 %end, %rows
-  %write = and i1 %valid, %full
-  br i1 %write, label %pack, label %partial
-pack:
+define internal <8 x float> @merge_tile(<8 x float> %acc, i32 %parity) alwaysinline {
   ; Exchange the middle halves of a 16-channel row. Each lane then
   ; writes eight contiguous channels instead of eight strided words.
   %upper = icmp ne i32 %parity, 0
@@ -253,6 +245,19 @@ pack:
   %even = select i1 %upper, <4 x float> %other3, <4 x float> %lo
   %odd = select i1 %upper, <4 x float> %hi, <4 x float> %other3
   %merged = shufflevector <4 x float> %even, <4 x float> %odd, <8 x i32> <i32 0,i32 4,i32 1,i32 5,i32 2,i32 6,i32 3,i32 7>
+  ret <8 x float> %merged
+}
+
+define internal void @save_tile(ptr addrspace(1) %y, i32 %mb, i32 %parity, i32 %rows, i32 %n, i32 %t, <8 x float> %acc) alwaysinline {
+output:
+  %valid = icmp ult i32 %t, %n
+  %yi = mul i32 %t, %rows
+  %end = add i32 %mb, 16
+  %full = icmp ule i32 %end, %rows
+  %write = and i1 %valid, %full
+  br i1 %write, label %pack, label %partial
+pack:
+  %merged = call <8 x float> @merge_tile(<8 x float> %acc, i32 %parity)
   %offset = shl i32 %parity, 3
   %base = add i32 %yi, %mb
   %pos = add i32 %base, %offset

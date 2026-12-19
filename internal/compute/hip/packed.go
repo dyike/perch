@@ -48,6 +48,7 @@ type Packed struct {
 	compactMasks, compactFlash, valueFour                   uintptr
 	indexPair, indexCached                                  uintptr
 	verifyAttention, mergeAttention, indexFour              uintptr
+	flash4096                                               uintptr
 	valueTiles, maskSet, maskClear, flashPrefill, flashGate uintptr
 	maskLong, flashLong                                     uintptr
 	bf16Block                                               uintptr
@@ -236,6 +237,9 @@ func OpenPacked(path string) (*Packed, error) {
 	}
 	if getFunction(&p.maskLong, p.mod, "mask_set_long") != 0 || getFunction(&p.flashLong, p.mod, "flash_prefill_long") != 0 {
 		p.maskLong, p.flashLong = 0, 0
+	}
+	if getFunction(&p.flash4096, p.mod, "flash_prefill_4096") != 0 {
+		p.flash4096 = 0
 	}
 	if getFunction(&p.valueTiles, p.mod, "pack_value_tiles") != 0 || getFunction(&p.maskSet, p.mod, "mask_set") != 0 || getFunction(&p.maskClear, p.mod, "mask_clear") != 0 || getFunction(&p.flashGate, p.mod, "flash_gate") != 0 || getFunction(&p.flashPrefill, p.mod, "flash_prefill") != 0 {
 		p.flashPrefill = 0
