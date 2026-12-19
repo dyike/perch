@@ -422,7 +422,12 @@ func (p *Packed) residual(b *compute.ResidualBatch, n int, normalized, fn uintpt
 		return errors.New("invalid residual batch")
 	}
 	res := p.x + 2*workspace
-	delta := normalized + uintptr(4*8192*n)
+	// 归一化输出可能在设备临时区，主机写入的增量、系数仍须放在映射区。
+	base := normalized
+	if p.mapped.active && base == p.scratch+scratchSize {
+		base = p.x + uintptr(4*2048*n)
+	}
+	delta := base + uintptr(4*8192*n)
 	coeff := delta + uintptr(4*len(b.Delta))
 	if weight == 0 {
 		weight = coeff + uintptr(4*len(b.Scale))
@@ -449,7 +454,12 @@ func (p *Packed) residual(b *compute.ResidualBatch, n int, normalized, fn uintpt
 				return err
 			}
 		}
-		if len(b.Initial) != 0 {
+		if len(b.PackedIQ4) != 0 {
+			if err := p.expandIQ4(b.PackedIQ4, res, n, 4); err != nil {
+				return err
+			}
+			b.PackedIQ4 = nil
+		} else if len(b.Initial) != 0 {
 			if err := p.writeInput(res, b.Initial); err != nil {
 				return err
 			}

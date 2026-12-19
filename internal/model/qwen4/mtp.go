@@ -2,6 +2,7 @@ package qwen4
 
 import (
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/dyike/perch/internal/compute"
@@ -97,6 +98,10 @@ func (s *session) consume(ids []int) vector {
 	var request *bool
 	if gpu, ok := s.gpu.(interface{ UseDraftMix() bool }); ok && len(ids) >= 96 && s.draft != nil && s.flash == nil && s.peers == nil && s.DeviceDecode && gpu.UseDraftMix() && s.tensors["blk.40.nextn.eh_proj.weight"].kind == q5k {
 		request = &ready
+		// 当前批可能复用主干输入缓冲区，先保留跨批的一行。
+		if len(prev) > 0 {
+			prev = slices.Clone(prev[len(prev)-wide:])
+		}
 	}
 	res := s.trunkRows(ids, request)
 	if s.flash != nil || s.draft == nil || s.err != nil {
@@ -108,9 +113,6 @@ func (s *session) consume(ids []int) vector {
 		start = 1
 	}
 	if ready {
-		if start == 0 {
-			prev = prev[len(prev)-wide:]
-		}
 		// 末层残差仍在 GPU，上一批的末行连接当前批的首个词元。
 		_, s.err = s.draft.predictRows(prev, ids[start:], true, true)
 		s.rows = res
@@ -372,6 +374,13 @@ func (s *session) draftInput(hidden vector, ids []int, kvOnly, device bool) (vec
 			Up:    s.matrix(p + "hc_attn_up"),
 			ENorm: s.values(p + "nextn.enorm"), HNorm: s.values(p + "nextn.hnorm"),
 			MixNorm: s.values(p + "hc_attn_norm"),
+		}
+		if device && len(s.buffers.tokensIQ4) > 0 {
+			// 首批跳过第一个词元，跨批时使用整批。两者都是主干输入的后缀。
+			packed := s.buffers.tokensIQ4
+			b.PackedIQ4 = packed[len(packed)-n*64*18:]
+			b.DeviceHidden, b.Previous = true, hidden
+			return nil, nil, nil, gpu.DraftMix(b, nil, nil, nil)
 		}
 		embeddings := make(vector, n*width)
 		t := s.tensors["token_embd.weight"]

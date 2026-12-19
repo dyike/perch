@@ -79,12 +79,18 @@ func (p *Packed) UseDraftMix() bool {
 func (p *Packed) DraftMix(b compute.DraftBatch, hidden, emb, out []float32) error {
 	const width, wide = 2048, 8192
 	n := len(emb) / width
+	if len(b.PackedIQ4) != 0 {
+		if !b.DeviceHidden || len(emb) != 0 {
+			return errors.New("invalid packed draft embedding")
+		}
+		n = len(b.PackedIQ4) / (64 * 18)
+	}
 	validRows := n <= maxTokens/4 && len(hidden) == n*wide && len(out) == n*(width+4)
 	if b.DeviceHidden {
 		validRows = n <= maxTokens && len(hidden) == 0 && len(out) == 0 &&
 			(len(b.Previous) == 0 || len(b.Previous) == wide)
 	}
-	if p.mod == 0 || !p.UseDraftMix() || !validRows || n < 8 || len(emb) != n*width ||
+	if p.mod == 0 || !p.UseDraftMix() || !validRows || n < 8 || len(b.PackedIQ4) == 0 && len(emb) != n*width ||
 		b.EH.Kind != 13 || b.EH.Cols != 4096 || b.EH.Rows != 2048 || len(b.EH.Data) != 2048*2816 ||
 		len(b.ENorm) != width || len(b.HNorm) != wide || len(b.MixNorm) != wide || b.Down.Rows != 260 || b.Up.Rows != wide {
 		return errors.New("invalid draft input")
@@ -112,7 +118,12 @@ func (p *Packed) DraftMix(b compute.DraftBatch, hidden, emb, out []float32) erro
 		// x 前 128 MiB 写归一化结果，接着为注意力参数和词嵌入留出空间。
 		e = p.x + workspace + (2 << 20)
 	}
-	ew := e + uintptr(4*len(emb))
+	if len(b.PackedIQ4) != 0 {
+		if err := p.expandIQ4(b.PackedIQ4, e, n, 1); err != nil {
+			return err
+		}
+	}
+	ew := e + uintptr(4*n*width)
 	hw := ew + width*4
 	mw := hw + wide*4
 	h := p.y + 2*workspace

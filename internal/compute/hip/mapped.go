@@ -212,3 +212,19 @@ func (p *Packed) stageMisses(w []byte, size int, ids []int) {
 		p.Timing.Copies += len(ids)
 	}
 }
+
+// UsePackedEmbedding 只允许单会话预填充使用映射区。短批和图捕获仍沿用原路径。
+func (p *Packed) UsePackedEmbedding() bool {
+	return !p.DisablePackedEmbedding && p.prefillIQ4 != 0 && p.GufoPrefill && p.mapped.active && !p.Graphs && !p.step.recording && p.stream == 0 && len(p.active) == 0
+}
+
+// 调用方已通过 beginInput 等待上一批。224 MiB 处在增量和系数之后、
+// 四流残差之前，最多暂存 4.5 MiB。每次写入都在不同的同步区间。
+func (p *Packed) expandIQ4(data []byte, dst uintptr, n, streams int) error {
+	if !p.UsePackedEmbedding() || !p.mapped.pending || n < 1 || n > maxTokens || len(data) != n*64*18 || (streams != 1 && streams != 4) {
+		return errors.New("invalid packed IQ4 input")
+	}
+	const offset = workspace + (96 << 20)
+	copy(unsafe.Slice((*byte)(unsafe.Add(p.mapped.host, offset)), len(data)), data)
+	return p.decodeKernel(p.prefillIQ4, uint32(n*64), p.x+offset, dst, uintptr(streams))
+}

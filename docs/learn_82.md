@@ -172,6 +172,32 @@ Radeon 8060S，Qwen4-35B-A3B UD-Q4_K_XL。两边都使用 gufo 配置，关闭 M
 
 运行 `./scripts/test-prefill --tails` 在同一进程交替切换。[七轮中位数](benchmarks/gufo-0.43.0/perch-tails.csv)在 1023 词元时从 525.113 降至 509.710 ms，1025 词元时从 532.854 降至 510.458 ms。1024 走同一路径，两组差 0.33%。这组数据单独采集，不能拿上表时间计算优化幅度。非整块长度仍会触发其他回退，例如奇数词元不能直接使用当前的双位置注意力内核。
 
+## 专家矩阵与稀疏 Flash Attention 的联合对照
+
+在 Radeon 8060S 上运行 Qwen4-35B-A3B UD-Q4_K_XL，启用 MTP、FP16 KV 和低精度投影。用当前编译器重建 `18adb23` 的两个内核文件，其余代码和权重一致。8192 词元分两批处理，清空前缀缓存，按旧、新、新、旧的顺序计时。[四轮原始记录](benchmarks/p0-attention/expert-attention.csv)中的专家矩阵覆盖两批，稀疏注意力只在第二批运行。
+
+| 8K 平均耗时 | 旧版 | 新版 | 降幅 |
+|---|---:|---:|---:|
+| 路由专家 Gate、Up 和 Down | 617.40 ms | 601.85 ms | 2.52% |
+| 稀疏 Flash Attention | 103.65 ms | 94.65 ms | 8.68% |
+| 整段 Prefill，含计时事件 | 2463.75 ms | 2433.76 ms | 1.22% |
+
+[pair.ll](../internal/compute/hip/kernels/pair.ll) 中的宽矩阵内核将归约循环展开四次，末轮跳过原本会绕回首块的输入和权重预取。[flash_prefill.ll](../internal/compute/hip/kernels/flash_prefill.ll) 中的 `sparse_load_v` 和 `sparse_stage_v` 共用相同的线程映射。一个波前的 32 个线程分为四组，每组连续读取 128 字节的 FP16 值向量片段，再写入片上共享内存。计算顺序和选块策略不变。真实输入下，历史越长，这项访存调整的收益越小，不能用 8K 的比例估计 128K 收益。
+
+[空缓存整模对照](benchmarks/p0-attention/expert-attention-scale.csv)使用同一个测试程序，先旧后新各一次。32K 首词延迟从 10.316 秒变为 10.311 秒，128K 从 43.826 秒变为 43.627 秒。差值都不到 0.5%，不足以认定长上下文有稳定提升。两种专家组合的 FP16 输出和 128K 合成稀疏注意力的 FP32 输出均逐位一致，8K 四轮生成的 8 个词元一致。
+
+运行 `./scripts/test-prefill --expert-attention` 检查输出并生成 `compare.csv`。运行 `./scripts/test-prefill --expert-attention-scale` 对照 32K 和 128K 空缓存首词延迟，查看 `scale.csv` 中 `index_optimized=true`、`turn=0`、`cached=0` 的行。两条命令均需要本地 Git 历史包含 `18adb23`。
+
+用 `./scripts/test-prefill --expert-attention-stages` 可以定位收益随历史长度的变化。[128K 逐批记录](benchmarks/p0-attention/expert-attention-stages.csv)取两次独立的 131072 词元请求，每批 4096 词元，两轮在相同位置交换新旧内核。每批统计 40 次 Gate + Up 和 40 次 Down，首批使用稠密注意力，之后每批统计 10 次稀疏注意力。两轮首词元一致。
+
+| 历史长度（批末） | 专家矩阵旧 → 新 | 稀疏注意力旧 → 新 |
+|---|---:|---:|
+| 4K–16K | 1222.83 → 1202.11 ms | 332.52 → 305.87 ms |
+| 20K–64K | 3639.91 → 3586.51 ms | 1836.18 → 1796.90 ms |
+| 68K–128K | 4906.31 → 4823.28 ms | 2994.41 → 2983.07 ms |
+
+专家矩阵在 32 批中有 31 批更快。稀疏注意力在最后 16 批累计仅省 11.34 ms（0.38%），长历史下的主要问题仍在。表内是主流 GPU 事件累计时间，不能直接当成整段首词延迟。
+
 ## 对照基线后的优化清单
 
 按 [92 组实测](benchmarks/gufo-0.43.0/comparison.csv)安排工作。每项先隔离变量，交替测量开关前后的耗时，再用 `./scripts/bench-reference --reuse-gufo` 复核整模。保留原始基线，分别报告预填充、首字和解码。目标是在相同输入和精度要求下追平或超过 Gufo。

@@ -48,7 +48,10 @@ type Accelerator interface {
 	Mul([]byte, int, int, int, []int, []float32, []float32) error
 }
 
-type prefillBuffers struct{ embedding, ple, initial, mix, delta vector }
+type prefillBuffers struct {
+	embedding, ple, initial, mix, delta vector
+	tokensIQ4, pleIQ4                   []byte
+}
 
 type Model struct {
 	disableShortBuffers bool // 仅用于固定验证轨迹的基准对照。

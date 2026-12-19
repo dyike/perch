@@ -63,6 +63,14 @@ func (s *session) deltaOutput(state *compute.ResidualBatch, n int) vector {
 	return batchBuffer(&s.deltaBuf, n*width)
 }
 
+func packedBuffer(buf *[]byte, n int) []byte {
+	if cap(*buf) < n {
+		*buf = make([]byte, n)
+	}
+	*buf = (*buf)[:n]
+	return *buf
+}
+
 func batchBuffer(buf *vector, n int) vector {
 	if n <= 8*width {
 		return make(vector, n)
@@ -203,8 +211,12 @@ func (s *session) ple(ids []int, res vector, state *compute.ResidualBatch) {
 	const prefix = "blk.1.ple_"
 	const eos = 248044
 	x := batchBuffer(&s.buffers.ple, len(ids)*width)
+	var packed []byte
 	if !s.recording {
 		emb := s.tensors["per_layer_token_embd.weight"]
+		if state != nil && len(s.buffers.tokensIQ4) > 0 && emb.kind == iq4 && emb.stride == 72 && emb.cols == 128 {
+			packed = packedBuffer(&s.buffers.pleIQ4, len(ids)*16*72)
+		}
 		dst := x
 		for j, id := range ids {
 			if s.peers != nil {
@@ -216,7 +228,11 @@ func (s *session) ple(ids []int, res vector, state *compute.ResidualBatch) {
 				for h := i * 8; h < (i+1)*8; h++ {
 					row := hash%s.mod[h] + s.offset[h]
 					offset := int(row) * emb.stride
-					unpack(emb.kind, emb.data[offset:offset+emb.stride], dst[:emb.cols])
+					if packed != nil {
+						copy(packed[(j*16+h)*72:], emb.data[offset:offset+72])
+					} else {
+						unpack(emb.kind, emb.data[offset:offset+emb.stride], dst[:emb.cols])
+					}
 					dst = dst[emb.cols:]
 				}
 			}
@@ -234,8 +250,9 @@ func (s *session) ple(ids []int, res vector, state *compute.ResidualBatch) {
 			s.pleHistory = make(vector, 9*wide)
 		}
 		w := compute.PLEBatch{
-			State: state,
-			Key:   s.matrix(prefix + "key"), Value: s.matrix(prefix + "value"),
+			PackedIQ4: packed,
+			State:     state,
+			Key:       s.matrix(prefix + "key"), Value: s.matrix(prefix + "value"),
 			KeyNorm: s.values(prefix + "norm_key"), QueryNorm: s.values(prefix + "norm_query"),
 			ConvNorm: s.values(prefix + "norm_conv"), Conv: s.values(prefix + "conv1d"),
 		}
@@ -637,8 +654,20 @@ func (s *session) trunk(ids ...int) vector {
 
 func (s *session) trunkRows(ids []int, draftReady *bool) vector {
 	var res vector
-	// MTP 和合批会保留整份输出，不能让下一批复用它。
-	if len(ids) > 8 && !s.MTP && s.peers == nil && !s.recording {
+	device := (len(ids) > 8 || s.DeviceDecode) && !s.SplitMix && !s.SplitMoE && !s.HostMix && s.gpu.DevicePrefill()
+	s.buffers.tokensIQ4 = s.buffers.tokensIQ4[:0]
+	table := s.tensors["token_embd.weight"]
+	gpu, canPack := s.gpu.(interface{ UsePackedEmbedding() bool })
+	if device && len(ids) >= 96 && s.peers == nil && !s.recording && s.flash == nil &&
+		(!s.MTP || draftReady != nil) && table.kind == iq4 && table.stride == 64*18 &&
+		canPack && gpu.UsePackedEmbedding() {
+		packed := packedBuffer(&s.buffers.tokensIQ4, len(ids)*table.stride)
+		for i, id := range ids {
+			copy(packed[i*table.stride:], table.data[id*table.stride:(id+1)*table.stride])
+		}
+	}
+	// 设备草稿预填充只保留最后一行。推测验证和合批的完整输出不能复用。
+	if len(ids) > 8 && (!s.MTP || len(s.buffers.tokensIQ4) > 0) && s.peers == nil && !s.recording {
 		res = batchBuffer(&s.buffers.embedding, len(ids)*wide)
 	} else {
 		res = make(vector, len(ids)*wide)
@@ -650,8 +679,7 @@ func (s *session) trunkRows(ids []int, draftReady *bool) vector {
 			s.mixBuf, s.deltaBuf = nil, nil
 		}()
 	}
-	if !s.recording {
-		table := s.tensors["token_embd.weight"]
+	if !s.recording && len(s.buffers.tokensIQ4) == 0 {
 		for t, id := range ids {
 			emb := res[t*wide : t*wide+width]
 			unpack(table.kind, table.data[id*table.stride:(id+1)*table.stride], emb)
@@ -662,9 +690,12 @@ func (s *session) trunkRows(ids []int, draftReady *bool) vector {
 	}
 	var state *compute.ResidualBatch
 	// 连续路径从首层开始保留残差。其他后端可在 PLE 之后再切换。
-	device := (len(ids) > 8 || s.DeviceDecode) && !s.SplitMix && !s.SplitMoE && !s.HostMix && s.gpu.DevicePrefill()
 	startResidual := func() *compute.ResidualBatch {
-		return &compute.ResidualBatch{Initial: res, Delta: batchBuffer(&s.buffers.initial, len(ids)*width), Scale: make(vector, len(ids)*streams)}
+		return &compute.ResidualBatch{
+			PackedIQ4: s.buffers.tokensIQ4, Initial: res,
+			Delta: batchBuffer(&s.buffers.initial, len(ids)*width),
+			Scale: make(vector, len(ids)*streams),
+		}
 	}
 	if device {
 		state = startResidual()

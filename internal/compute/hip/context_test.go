@@ -564,12 +564,94 @@ func TestSparseValueTraffic(t *testing.T) {
 		sel[row*513+512] = math.Float32frombits(uint32(count))
 	}
 	check(p.writeInput(list, sel))
+	kernels := []uintptr{p.flashSparse16}
+	if module := os.Getenv("PERCH_COMPARE_HOT"); module != "" {
+		old, err := OpenPacked(module)
+		check(err)
+		defer old.Close()
+		if old.flashSparse16 == 0 {
+			t.Fatal("missing baseline sparse kernel")
+		}
+		kernels = []uintptr{old.flashSparse16, p.flashSparse16}
+	}
+	var ref []float32
 	for i := 0; i < 6; i++ {
-		start := time.Now()
-		check(p.causalRows(q, k, v, p.y, n, end, list))
-		check(p.check("sync", p.mapped.sync(0)))
-		if i > 0 {
-			fmt.Printf("INDEX,%d,sparse_v,1,%d,%.3f\n", end-n, i, float64(time.Since(start))/1e3)
+		for j := range kernels {
+			path := (i + j) % len(kernels)
+			p.flashSparse16 = kernels[path]
+			start := time.Now()
+			check(p.causalRows(q, k, v, p.y, n, end, list))
+			check(p.check("sync", p.mapped.sync(0)))
+			if i > 0 {
+				variant := 1 // 只运行当前内核时沿用编号 1。
+				if len(kernels) == 2 {
+					variant = path
+				}
+				fmt.Printf("INDEX,%d,sparse_v,%d,%d,%.3f\n", end-n, variant, i, float64(time.Since(start))/1e3)
+			} else if len(kernels) == 2 {
+				got := make([]float32, n*4096)
+				check(p.readOutput(p.y, got))
+				if ref == nil {
+					ref = got
+					check(p.writeInput(p.y, make([]float32, len(got))))
+				} else {
+					for k, x := range got {
+						if math.Float32bits(x) != math.Float32bits(ref[k]) {
+							t.Fatalf("sparse attention at %d: got %g, want %g", k, x, ref[k])
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// 对照 IQ4_NL 的两组半字节、负缩放和跨行偏移。四流必须逐元素复制。
+func TestPrefillIQ4(t *testing.T) {
+	if os.Getenv("PERCH_TEST_CONTEXT") != "1" {
+		t.Skip("run scripts/test-context --embedding")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	check := func(e error) {
+		t.Helper()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	check(p.SetMapped(true))
+	check(p.EnableGufoPrefill())
+	code := [16]float32{-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113}
+	const n = 123
+	packed := make([]byte, n*64*18)
+	for i := range n * 64 {
+		packed[i*18+1] = 0x38 | byte(i%2)<<7
+		for j := range 16 {
+			packed[i*18+2+j] = byte(i*17 + j*29)
+		}
+	}
+	for _, streams := range []int{1, 4} {
+		dst := p.x
+		if streams == 4 {
+			dst += 2 * workspace
+		}
+		check(p.beginInput())
+		check(p.expandIQ4(packed, dst, n, streams))
+		got := make([]float32, n*streams*2048)
+		check(p.readOutput(dst, got))
+		for i, v := range got {
+			block := i/(streams*2048)*64 + i%2048/32
+			bits := packed[block*18+2+i%16]
+			want := code[(bits>>(i%32/16*4))&15] * 0.5
+			if block%2 != 0 {
+				want = -want
+			}
+			if v != want {
+				t.Fatalf("streams=%d i=%d got %g want %g", streams, i, v, want)
+			}
 		}
 	}
 }

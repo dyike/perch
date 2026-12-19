@@ -49,7 +49,16 @@ func (p *Packed) PLE(w compute.PLEBatch, x, res, history []float32) (bool, error
 		past = d.control + pleOffset
 		norm = past + 9*pleRow
 	} else {
-		if err := p.writeInput(p.x, x); err != nil {
+		if len(w.PackedIQ4) != 0 {
+			if err := p.beginInput(); err != nil {
+				return false, err
+			}
+			p.mixedTokens, p.mixedRows = 0, 0
+			p.hcReadyX, p.hcReadyN, p.hcHasBF16 = 0, 0, false
+			if err := p.expandIQ4(w.PackedIQ4, p.x, n, 1); err != nil {
+				return false, err
+			}
+		} else if err := p.writeInput(p.x, x); err != nil {
 			return false, err
 		}
 		for i, v := range [][]float32{w.KeyNorm, w.QueryNorm, w.ConvNorm, w.Conv} {

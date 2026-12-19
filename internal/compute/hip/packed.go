@@ -41,6 +41,8 @@ const kvBytes = 2048 * 512 * 4
 
 // Packed 直接使用量化权重。单线程同步调用，模型的稠密矩阵常驻，专家按需上传。
 type Packed struct {
+	prefillIQ4                                                       uintptr
+	DisablePackedEmbedding                                           bool
 	DisableVerifyProjections                                         bool
 	verifyRouter, verifyIndex                                        [2]uintptr
 	draftScripts                                                     *compute.DraftScripts
@@ -145,7 +147,7 @@ type Packed struct {
 	routerBlock, router8, bf16Block8    uintptr
 	dotDown, routeTop8                  uintptr
 	pleGate, pleConv                    uintptr
-	mixedTokens, mixedRows              int  // 上一次 MixStreams 留在输入区的批大小和附加投影行数。
+	mixedTokens, mixedRows              int // 上一次 MixStreams 留在输入区的批大小和附加投影行数。
 	hcReadyX                            uintptr
 	hcReadyN                            int
 	hcHasBF16                           bool
@@ -289,6 +291,9 @@ func OpenPacked(path string) (*Packed, error) {
 	}
 	if getFunction(&p.moeNorm, p.mod, "residual_moe") != 0 {
 		p.moeNorm = 0
+	}
+	if getFunction(&p.prefillIQ4, p.mod, "prefill_iq4") != 0 {
+		p.prefillIQ4 = 0
 	}
 	if getFunction(&p.defer16, p.mod, "residual_defer16") != 0 || getFunction(&p.moeDefer, p.mod, "residual_moe_defer") != 0 {
 		p.defer16, p.moeDefer = 0, 0

@@ -46,14 +46,15 @@ type RecurrentWeights struct {
 // ResidualBatch 由首层传入初值，后续子层只传增量和四路系数。
 // 最后一次写回仅需最后一个位置的残差。
 type ResidualBatch struct {
-	NextMixer                         bool // 下一步直接进入残差混合，无 PLE 插入。
-	PendingMix                        bool // GPU 暂存分专家结果，交给下一次归一化合并。
-	Deferred                          bool // 上一次子层增量暂存在设备，留给下一次专家归一化一并写回。
-	KeepDraft                         bool // 请求保留全部末层残差供紧接着的草稿预填充使用。
-	DraftReady                        bool // 后端已保留全部残差，Last 仅回传最后一行。
-	BF16                              bool // 上次专家增量写到设备 BF16 缓冲区，下一次归一化读回。
-	DeviceFinal                       bool // Experts 在设备合并末层增量后写回 Last，主机仍提供路由与 Scale。
-	DeviceRoute                       bool // 请求设备生成专家地址和权重，MixStreams 可回退到主机。
+	PackedIQ4                         []byte // 预填充时按词元连续排列的 2048 维 IQ4_NL 输入。
+	NextMixer                         bool   // 下一步直接进入残差混合，无 PLE 插入。
+	PendingMix                        bool   // GPU 暂存分专家结果，交给下一次归一化合并。
+	Deferred                          bool   // 上一次子层增量暂存在设备，留给下一次专家归一化一并写回。
+	KeepDraft                         bool   // 请求保留全部末层残差供紧接着的草稿预填充使用。
+	DraftReady                        bool   // 后端已保留全部残差，Last 仅回传最后一行。
+	BF16                              bool   // 上次专家增量写到设备 BF16 缓冲区，下一次归一化读回。
+	DeviceFinal                       bool   // Experts 在设备合并末层增量后写回 Last，主机仍提供路由与 Scale。
+	DeviceRoute                       bool   // 请求设备生成专家地址和权重，MixStreams 可回退到主机。
 	Initial, Delta, Scale, Norm, Last []float32
 	NormBytes                         []byte
 	// 后端可将增量留在工作区，紧接着的 MixStreams 消费后重置。
@@ -92,6 +93,7 @@ const (
 
 // PLEBatch 是首层按 token 引入额外信息时使用的投影、归一化和卷积权重。
 type PLEBatch struct {
+	PackedIQ4 []byte // 预填充时按词元连续排列的 2048 维 IQ4_NL 输入。
 	// State 非空时先合并首层专家增量，卷积结果保留在同一设备残差区。
 	State                              *ResidualBatch
 	Key, Value                         PackedMatrix
@@ -109,6 +111,7 @@ func MixProjectionSize(rows int, keep bool) int {
 
 // DraftBatch 是 MTP 预测层在注意力之前使用的投影和归一化权重。
 type DraftBatch struct {
+	PackedIQ4             []byte // 预填充时按词元连续排列的 2048 维 IQ4_NL 输入。
 	DeviceHidden          bool
 	Previous              []float32 // 跨批次时上一批最后一行
 	EH, Down, Up          PackedMatrix

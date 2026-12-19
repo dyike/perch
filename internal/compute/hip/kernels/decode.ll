@@ -126,3 +126,33 @@ advance:
 end:
   ret void
 }
+
+; One wave per IQ4_NL block. The trunk starts from four identical streams.
+; PLE and the draft projection consume only one copy of each vector.
+define amdgpu_kernel void @prefill_iq4(ptr addrspace(1) %packed, ptr addrspace(1) %out, i32 %streams) #0 {
+  %wave = call i32 @llvm.amdgcn.workgroup.id.x()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %block = zext i32 %wave to i64
+  %v = call float @iq4_value(ptr addrspace(1) %packed, i64 %block, i32 %lane)
+  %row = lshr i32 %wave, 6
+  %stride = shl i32 %streams, 11
+  %base = mul i32 %row, %stride
+  %sub = and i32 %wave, 63
+  %col = shl i32 %sub, 5
+  %i = add i32 %col, %lane
+  %idx = add i32 %base, %i
+  %p = getelementptr float, ptr addrspace(1) %out, i32 %idx
+  store float %v, ptr addrspace(1) %p
+  %four = icmp eq i32 %streams, 4
+  br i1 %four, label %repeat, label %done
+repeat:
+  %p1 = getelementptr float, ptr addrspace(1) %p, i32 2048
+  %p2 = getelementptr float, ptr addrspace(1) %p, i32 4096
+  %p3 = getelementptr float, ptr addrspace(1) %p, i32 6144
+  store float %v, ptr addrspace(1) %p1
+  store float %v, ptr addrspace(1) %p2
+  store float %v, ptr addrspace(1) %p3
+  br label %done
+done:
+  ret void
+}

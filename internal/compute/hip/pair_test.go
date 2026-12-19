@@ -211,13 +211,49 @@ func TestPairKernel(t *testing.T) {
 			if p.mixHalf == 0 {
 				t.Fatal("missing half output kernels")
 			}
-			if err := p.writeInput(p.y+n*2048*4, inject); err != nil {
-				t.Fatal(err)
-			}
-			p.mixedTokens, p.mixedRows = n, 256
 			coeff := p.x + n*2048*4
-			if err := p.devicePairs(f, n, coeff, p.y, dst, false, p.wideDown, 0, 0); err != nil {
-				t.Fatal(err)
+			runWide := func(kernels *Packed) {
+				t.Helper()
+				if err := p.writeInput(p.y+n*2048*4, inject); err != nil {
+					t.Fatal(err)
+				}
+				p.mixedTokens, p.mixedRows = n, 256
+				gate, down := p.wideGate, p.wideDown
+				p.wideGate, p.wideDown = kernels.wideGate, kernels.wideDown
+				err := p.devicePairs(f, n, coeff, p.y, dst, false, p.wideDown, 0, 0)
+				p.wideGate, p.wideDown = gate, down
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			// 两个 FP16 槽值打包在一个字里。复用 FP32 参考区的两半比较全部原始位。
+			before, after := ref[:len(ref)/2], ref[len(ref)/2:]
+			module := os.Getenv("PERCH_COMPARE_HOT")
+			if module != "" {
+				old, err := OpenPacked(module)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer old.Close()
+				runWide(old)
+				if err := p.readOutput(dst, before); err != nil {
+					t.Fatal(err)
+				}
+				clear(after)
+				if err := p.writeInput(dst, after); err != nil {
+					t.Fatal(err)
+				}
+			}
+			runWide(p)
+			if module != "" {
+				if err := p.readOutput(dst, after); err != nil {
+					t.Fatal(err)
+				}
+				for i, v := range after {
+					if math.Float32bits(v) != math.Float32bits(before[i]) {
+						t.Fatalf("wide projection word %d: got %08x want %08x", i, math.Float32bits(v), math.Float32bits(before[i]))
+					}
+				}
 			}
 			weights := make([]float32, len(ids))
 			for i := range weights {

@@ -56,7 +56,7 @@ func TestPrefillComparison(t *testing.T) {
 	}
 	p.WMMA, p.DotExperts, p.MMQ, p.PairExperts, p.HalfDown = true, true, true, true, true
 	m.DeviceDecode, m.ReusePrefix = true, true
-	if os.Getenv("PERCH_PROFILE_128K") == "1" {
+	if os.Getenv("PERCH_PROFILE_128K") == "1" || os.Getenv("PERCH_COMPARE_HOT") != "" {
 		if err := p.EnableHalfKV(); err != nil {
 			t.Fatal(err)
 		}

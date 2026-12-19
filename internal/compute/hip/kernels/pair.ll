@@ -1581,22 +1581,22 @@ init_done:
   br label %loop
 
 loop:
-  %k64 = phi i32 [0,%init_done],[%next_k64,%keep_sb_done]
-  %acc0 = phi <8 x float> [zeroinitializer,%init_done],[%n0,%keep_sb_done]
-  %acc1 = phi <8 x float> [zeroinitializer,%init_done],[%n1,%keep_sb_done]
-  %acc2 = phi <8 x float> [zeroinitializer,%init_done],[%n2,%keep_sb_done]
-  %acc3 = phi <8 x float> [zeroinitializer,%init_done],[%n3,%keep_sb_done]
-  %acc4 = phi <8 x float> [zeroinitializer,%init_done],[%n4,%keep_sb_done]
-  %acc5 = phi <8 x float> [zeroinitializer,%init_done],[%n5,%keep_sb_done]
-  %acc6 = phi <8 x float> [zeroinitializer,%init_done],[%n6,%keep_sb_done]
-  %acc7 = phi <8 x float> [zeroinitializer,%init_done],[%n7,%keep_sb_done]
-  %c0 = phi <8 x half> [%ic0,%init_done],[%nc0,%keep_sb_done]
-  %c1 = phi <8 x half> [%ic1,%init_done],[%nc1,%keep_sb_done]
-  %c2 = phi <8 x half> [%ic2,%init_done],[%nc2,%keep_sb_done]
-  %c3 = phi <8 x half> [%ic3,%init_done],[%nc3,%keep_sb_done]
-  %head_cur = phi <4 x i32> [%head_init,%init_done],[%head_next,%keep_sb_done]
-  %flags_cur = phi <4 x i32> [%flags_init,%init_done],[%flags_next,%keep_sb_done]
-  %bits_cur = phi <4 x i32> [%bits_init,%init_done],[%bits_next,%keep_sb_done]
+  %k64 = phi i32 [0,%init_done],[%next_k64,%compute]
+  %acc0 = phi <8 x float> [zeroinitializer,%init_done],[%n0,%compute]
+  %acc1 = phi <8 x float> [zeroinitializer,%init_done],[%n1,%compute]
+  %acc2 = phi <8 x float> [zeroinitializer,%init_done],[%n2,%compute]
+  %acc3 = phi <8 x float> [zeroinitializer,%init_done],[%n3,%compute]
+  %acc4 = phi <8 x float> [zeroinitializer,%init_done],[%n4,%compute]
+  %acc5 = phi <8 x float> [zeroinitializer,%init_done],[%n5,%compute]
+  %acc6 = phi <8 x float> [zeroinitializer,%init_done],[%n6,%compute]
+  %acc7 = phi <8 x float> [zeroinitializer,%init_done],[%n7,%compute]
+  %c0 = phi <8 x half> [%ic0,%init_done],[%nc0,%compute]
+  %c1 = phi <8 x half> [%ic1,%init_done],[%nc1,%compute]
+  %c2 = phi <8 x half> [%ic2,%init_done],[%nc2,%compute]
+  %c3 = phi <8 x half> [%ic3,%init_done],[%nc3,%compute]
+  %head_cur = phi <4 x i32> [%head_init,%init_done],[%head_next,%compute]
+  %flags_cur = phi <4 x i32> [%flags_init,%init_done],[%flags_next,%compute]
+  %bits_cur = phi <4 x i32> [%bits_init,%init_done],[%bits_next,%compute]
 
   %stage = lshr i32 %k64, 1
   %side = and i32 %stage, 1
@@ -1609,15 +1609,18 @@ loop:
 
   %next_k64 = add i32 %k64, 2
   %more = icmp ult i32 %next_k64, %groups
+  ; Do not reload the first activation and weight block on the final iteration.
+  br i1 %more, label %prefetch, label %compute
+prefetch:
   %bounded = and i32 %next_k64, %mask
   %colOff = shl i32 %bounded, 2
   %nextAct = call {<8 x half>,<8 x half>,<8 x half>,<8 x half>} @wide_fetch_act(
       ptr addrspace(1) %x, i32 %colOff, i1 %has3, i1 %has5, i1 %has7,
       i32 %rOff0, i32 %rOff1, i32 %rOff2, i32 %rOff3)
-  %nc0 = extractvalue {<8 x half>,<8 x half>,<8 x half>,<8 x half>} %nextAct, 0
-  %nc1 = extractvalue {<8 x half>,<8 x half>,<8 x half>,<8 x half>} %nextAct, 1
-  %nc2 = extractvalue {<8 x half>,<8 x half>,<8 x half>,<8 x half>} %nextAct, 2
-  %nc3 = extractvalue {<8 x half>,<8 x half>,<8 x half>,<8 x half>} %nextAct, 3
+  %nc0_pf = extractvalue {<8 x half>,<8 x half>,<8 x half>,<8 x half>} %nextAct, 0
+  %nc1_pf = extractvalue {<8 x half>,<8 x half>,<8 x half>,<8 x half>} %nextAct, 1
+  %nc2_pf = extractvalue {<8 x half>,<8 x half>,<8 x half>,<8 x half>} %nextAct, 2
+  %nc3_pf = extractvalue {<8 x half>,<8 x half>,<8 x half>,<8 x half>} %nextAct, 3
 
   %blk_next = lshr i32 %bounded, 3
   %bo_next = mul i32 %blk_next, %bs
@@ -1627,7 +1630,7 @@ loop:
   %pg_next = shl i32 %pair_next, 5
   %qoff_next = add i32 %pg_next, %qsChunk
   %qp_next = getelementptr i8, ptr addrspace(1) %p_next, i32 %qoff_next
-  %bits_next = load <4 x i32>, ptr addrspace(1) %qp_next, align 16
+  %bits_next_pf = load <4 x i32>, ptr addrspace(1) %qp_next, align 16
   %is_new_sb = icmp eq i32 %g_next, 0
   br i1 %is_new_sb, label %load_sb, label %keep_sb_done
 load_sb:
@@ -1641,8 +1644,17 @@ load_sb_join:
   %f_loaded = phi <4 x i32> [zeroinitializer,%load_sb],[%f_loaded_q5,%load_sb_q5]
   br label %keep_sb_done
 keep_sb_done:
-  %head_next = phi <4 x i32> [%head_cur,%loop],[%h_loaded,%load_sb_join]
-  %flags_next = phi <4 x i32> [%flags_cur,%loop],[%f_loaded,%load_sb_join]
+  %head_next_pf = phi <4 x i32> [%head_cur,%prefetch],[%h_loaded,%load_sb_join]
+  %flags_next_pf = phi <4 x i32> [%flags_cur,%prefetch],[%f_loaded,%load_sb_join]
+  br label %compute
+compute:
+  %nc0 = phi <8 x half> [poison,%loop],[%nc0_pf,%keep_sb_done]
+  %nc1 = phi <8 x half> [poison,%loop],[%nc1_pf,%keep_sb_done]
+  %nc2 = phi <8 x half> [poison,%loop],[%nc2_pf,%keep_sb_done]
+  %nc3 = phi <8 x half> [poison,%loop],[%nc3_pf,%keep_sb_done]
+  %head_next = phi <4 x i32> [poison,%loop],[%head_next_pf,%keep_sb_done]
+  %flags_next = phi <4 x i32> [poison,%loop],[%flags_next_pf,%keep_sb_done]
+  %bits_next = phi <4 x i32> [poison,%loop],[%bits_next_pf,%keep_sb_done]
   call void @llvm.amdgcn.sched.barrier(i32 0)
 
   %r0 = insertvalue %raw64 poison, <4 x i32> %head_cur, 0
@@ -1683,7 +1695,7 @@ keep_sb_done:
   %n6 = extractvalue {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %step1, 6
   %n7 = extractvalue {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %step1, 7
 
-  br i1 %more, label %loop, label %epilogue, !llvm.loop !725
+  br i1 %more, label %loop, label %epilogue, !llvm.loop !82
 
 epilogue:
   br i1 %down, label %ep_down, label %ep_gate
@@ -1809,24 +1821,24 @@ start:
   br label %loop
 
 loop:
-  %k64 = phi i32 [0,%start],[%next_k64,%pf_done]
-  %acc0 = phi <8 x float> [zeroinitializer,%start],[%n0,%pf_done]
-  %acc1 = phi <8 x float> [zeroinitializer,%start],[%n1,%pf_done]
-  %acc2 = phi <8 x float> [zeroinitializer,%start],[%n2,%pf_done]
-  %acc3 = phi <8 x float> [zeroinitializer,%start],[%n3,%pf_done]
-  %acc4 = phi <8 x float> [zeroinitializer,%start],[%n4,%pf_done]
-  %acc5 = phi <8 x float> [zeroinitializer,%start],[%n5,%pf_done]
-  %acc6 = phi <8 x float> [zeroinitializer,%start],[%n6,%pf_done]
-  %acc7 = phi <8 x float> [zeroinitializer,%start],[%n7,%pf_done]
-  %c0 = phi <8 x half> [%ic0,%start],[%nc0,%pf_done]
-  %c1 = phi <8 x half> [%ic1,%start],[%nc1,%pf_done]
-  %c2 = phi <8 x half> [%ic2,%start],[%nc2,%pf_done]
-  %c3 = phi <8 x half> [%ic3,%start],[%nc3,%pf_done]
-  %d6_cur = phi float [%d6_init,%start],[%d6_next,%pf_done]
-  %sc_cur = phi <4 x i32> [%sc_init,%start],[%sc_next,%pf_done]
-  %low0_cur = phi <4 x i32> [%low0_init,%start],[%low0_next,%pf_done]
-  %low1_cur = phi <4 x i32> [%low1_init,%start],[%low1_next,%pf_done]
-  %high_cur = phi <4 x i32> [%high_init,%start],[%high_next,%pf_done]
+  %k64 = phi i32 [0,%start],[%next_k64,%compute]
+  %acc0 = phi <8 x float> [zeroinitializer,%start],[%n0,%compute]
+  %acc1 = phi <8 x float> [zeroinitializer,%start],[%n1,%compute]
+  %acc2 = phi <8 x float> [zeroinitializer,%start],[%n2,%compute]
+  %acc3 = phi <8 x float> [zeroinitializer,%start],[%n3,%compute]
+  %acc4 = phi <8 x float> [zeroinitializer,%start],[%n4,%compute]
+  %acc5 = phi <8 x float> [zeroinitializer,%start],[%n5,%compute]
+  %acc6 = phi <8 x float> [zeroinitializer,%start],[%n6,%compute]
+  %acc7 = phi <8 x float> [zeroinitializer,%start],[%n7,%compute]
+  %c0 = phi <8 x half> [%ic0,%start],[%nc0,%compute]
+  %c1 = phi <8 x half> [%ic1,%start],[%nc1,%compute]
+  %c2 = phi <8 x half> [%ic2,%start],[%nc2,%compute]
+  %c3 = phi <8 x half> [%ic3,%start],[%nc3,%compute]
+  %d6_cur = phi float [%d6_init,%start],[%d6_next,%compute]
+  %sc_cur = phi <4 x i32> [%sc_init,%start],[%sc_next,%compute]
+  %low0_cur = phi <4 x i32> [%low0_init,%start],[%low0_next,%compute]
+  %low1_cur = phi <4 x i32> [%low1_init,%start],[%low1_next,%compute]
+  %high_cur = phi <4 x i32> [%high_init,%start],[%high_next,%compute]
 
   %stage = lshr i32 %k64, 1
   %side = and i32 %stage, 1
@@ -1839,15 +1851,18 @@ loop:
 
   %next_k64 = add i32 %k64, 2
   %more = icmp ult i32 %next_k64, 16
+  ; Do not reload the first activation and weight block on the final iteration.
+  br i1 %more, label %prefetch, label %compute
+prefetch:
   %bounded = and i32 %next_k64, 15
   %colOff = shl i32 %bounded, 2
   %nextAct = call {<8 x half>,<8 x half>,<8 x half>,<8 x half>} @wide_fetch_act(
       ptr addrspace(1) %x, i32 %colOff, i1 %has3, i1 %has5, i1 %has7,
       i32 %rOff0, i32 %rOff1, i32 %rOff2, i32 %rOff3)
-  %nc0 = extractvalue {<8 x half>,<8 x half>,<8 x half>,<8 x half>} %nextAct, 0
-  %nc1 = extractvalue {<8 x half>,<8 x half>,<8 x half>,<8 x half>} %nextAct, 1
-  %nc2 = extractvalue {<8 x half>,<8 x half>,<8 x half>,<8 x half>} %nextAct, 2
-  %nc3 = extractvalue {<8 x half>,<8 x half>,<8 x half>,<8 x half>} %nextAct, 3
+  %nc0_pf = extractvalue {<8 x half>,<8 x half>,<8 x half>,<8 x half>} %nextAct, 0
+  %nc1_pf = extractvalue {<8 x half>,<8 x half>,<8 x half>,<8 x half>} %nextAct, 1
+  %nc2_pf = extractvalue {<8 x half>,<8 x half>,<8 x half>,<8 x half>} %nextAct, 2
+  %nc3_pf = extractvalue {<8 x half>,<8 x half>,<8 x half>,<8 x half>} %nextAct, 3
 
   %rem4 = and i32 %bounded, 3
   %new_half = icmp eq i32 %rem4, 0
@@ -1877,11 +1892,22 @@ load_sb:
   %sc_loaded = load <4 x i32>, ptr addrspace(1) %sp_next, align 2
   br label %pf_done
 pf_done:
-  %d6_next = phi float [%d6_cur,%loop],[%d6_cur,%load_half],[%d6_loaded,%load_sb]
-  %sc_next = phi <4 x i32> [%sc_cur,%loop],[%sc_cur,%load_half],[%sc_loaded,%load_sb]
-  %low0_next = phi <4 x i32> [%low0_cur,%loop],[%l0_loaded,%load_half],[%l0_loaded,%load_sb]
-  %low1_next = phi <4 x i32> [%low1_cur,%loop],[%l1_loaded,%load_half],[%l1_loaded,%load_sb]
-  %high_next = phi <4 x i32> [%high_cur,%loop],[%hi_loaded,%load_half],[%hi_loaded,%load_sb]
+  %d6_next_pf = phi float [%d6_cur,%prefetch],[%d6_cur,%load_half],[%d6_loaded,%load_sb]
+  %sc_next_pf = phi <4 x i32> [%sc_cur,%prefetch],[%sc_cur,%load_half],[%sc_loaded,%load_sb]
+  %low0_next_pf = phi <4 x i32> [%low0_cur,%prefetch],[%l0_loaded,%load_half],[%l0_loaded,%load_sb]
+  %low1_next_pf = phi <4 x i32> [%low1_cur,%prefetch],[%l1_loaded,%load_half],[%l1_loaded,%load_sb]
+  %high_next_pf = phi <4 x i32> [%high_cur,%prefetch],[%hi_loaded,%load_half],[%hi_loaded,%load_sb]
+  br label %compute
+compute:
+  %nc0 = phi <8 x half> [poison,%loop],[%nc0_pf,%pf_done]
+  %nc1 = phi <8 x half> [poison,%loop],[%nc1_pf,%pf_done]
+  %nc2 = phi <8 x half> [poison,%loop],[%nc2_pf,%pf_done]
+  %nc3 = phi <8 x half> [poison,%loop],[%nc3_pf,%pf_done]
+  %d6_next = phi float [poison,%loop],[%d6_next_pf,%pf_done]
+  %sc_next = phi <4 x i32> [poison,%loop],[%sc_next_pf,%pf_done]
+  %low0_next = phi <4 x i32> [poison,%loop],[%low0_next_pf,%pf_done]
+  %low1_next = phi <4 x i32> [poison,%loop],[%low1_next_pf,%pf_done]
+  %high_next = phi <4 x i32> [poison,%loop],[%high_next_pf,%pf_done]
   call void @llvm.amdgcn.sched.barrier(i32 0)
 
   %g0 = and i32 %k64, 7
@@ -1919,7 +1945,7 @@ pf_done:
   %n6 = extractvalue {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %step1, 6
   %n7 = extractvalue {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %step1, 7
 
-  br i1 %more, label %loop, label %epilogue, !llvm.loop !725
+  br i1 %more, label %loop, label %epilogue, !llvm.loop !82
 
 epilogue:
   call void @wide_store_down(

@@ -273,23 +273,36 @@ func TestDeviceDraftPrefill(t *testing.T) {
 		t.Fatal(err, len(base))
 	}
 	gpu := m.gpu.(*hip.Packed)
+	embeddingOnly := os.Getenv("PERCH_TEST_EMBEDDING") == "1"
+	if embeddingOnly && !gpu.UsePackedEmbedding() {
+		t.Fatal("packed embedding unavailable")
+	}
+	paths := []bool{true, false}
+	if embeddingOnly {
+		// 两种顺序各跑一次，避免把第一轮分配缓存的时间都算在原路径上。
+		paths = []bool{true, false, false, true}
+	}
 	ids := slices.Repeat(base, 33)
 	for _, size := range []int{8192, 8192 + 123} {
 		var ref Result
-		for _, old := range []bool{true, false} {
+		for run, old := range paths {
 			m.ClearPrefix()
-			gpu.DisableDeviceDraft = old
-			gpu.DisableMoeNorm = old
+			if embeddingOnly {
+				gpu.DisablePackedEmbedding = old
+			} else {
+				gpu.DisableDeviceDraft = old
+				gpu.DisableMoeNorm = old
+			}
 			before := gpu.MappedSyncs
 			r, e := m.RunIDs(ids[:size], 32)
 			if e != nil || r.Cached != 0 || len(r.IDs) != 32 {
 				t.Fatal(size, e, r.IDs)
 			}
 			fmt.Printf("DEVICE_DRAFT,%d,%t,%.2f,%d,%d,%d\n", size, !old, r.Prefill.Seconds()*1000, gpu.MappedSyncs-before, r.Draft, r.Accepted)
-			if old {
+			if run == 0 {
 				ref = r
 			} else if !slices.Equal(ref.IDs, r.IDs) || ref.Accepted != r.Accepted || ref.Draft != r.Draft {
-				t.Fatalf("mismatch: %v vs %v", ref.IDs, r.IDs)
+				t.Fatalf("input %d: ids %v vs %v, accepted/drafted %d/%d vs %d/%d", size, ref.IDs, r.IDs, ref.Accepted, ref.Draft, r.Accepted, r.Draft)
 			}
 		}
 	}

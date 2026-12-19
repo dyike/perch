@@ -1091,11 +1091,16 @@ define internal {<8 x half>, <8 x half>} @sparse_load_k(ptr addrspace(1) %keys, 
 }
 
 define internal {<8 x half>, <8 x half>} @sparse_load_v(ptr addrspace(1) %values, i32 %kvOff, i32 %history, <4 x i32> %entries, i32 %tid, i1 %halfKV) alwaysinline {
-  ; Two contiguous 512-byte loads per wave, one full V head at a time.
-  %wave = lshr i32 %tid, 5
-  %vkey = shl i32 %wave, 1
-  %lane = and i32 %tid, 31
+  ; Four groups of eight lanes load four key pairs per wave. The four
+  ; pairs write different words in the same 16-byte LDS fragment.
+  %pairIdx = lshr i32 %tid, 3
+  %wave = and i32 %pairIdx, 7
+  %stripe = and i32 %tid, 7
+  %chunk = lshr i32 %tid, 6
+  %stripeBase = shl i32 %chunk, 3
+  %lane = or i32 %stripeBase, %stripe
   %vslice = shl i32 %lane, 3
+  %vkey = shl i32 %wave, 1
   %col0 = add i32 %kvOff, %vslice
   %col0_64 = zext i32 %col0 to i64
   %bi = lshr i32 %vkey, 2
@@ -1136,8 +1141,14 @@ define internal void @sparse_stage_k(ptr addrspace(3) %klds, i32 %tid, <8 x half
 
 define internal void @sparse_stage_v(ptr addrspace(3) %vlds, i32 %tid, <8 x half> %v0, <8 x half> %v1) alwaysinline {
 entry:
-  %wave = lshr i32 %tid, 5
-  %lane = and i32 %tid, 31
+  ; Four groups of eight lanes load four key pairs per wave. The four
+  ; pairs write different words in the same 16-byte LDS fragment.
+  %pairIdx = lshr i32 %tid, 3
+  %wave = and i32 %pairIdx, 7
+  %stripe = and i32 %tid, 7
+  %chunk = lshr i32 %tid, 6
+  %stripeBase = shl i32 %chunk, 3
+  %lane = or i32 %stripeBase, %stripe
   %vslice = shl i32 %lane, 3
   %kh = lshr i32 %wave, 2
   %k = and i32 %wave, 3

@@ -61,11 +61,11 @@ Radeon 8060S 上运行 Qwen4-35B-A3B UD-Q4_K_XL，使用单请求 MTP 和 FP16 K
 
 | 输入词元 | Gufo 预填充 | Gufo 首词 | Gufo 输入词元/秒 | Perch 首词或分段累计 |
 | ---: | ---: | ---: | ---: | ---: |
-| 32,704 | 9.55 秒 | 9.56 秒 | 3425 | 10.58 秒 |
-| 131,008 | 40.58 秒 | 40.62 秒 | 3229 | 44.54 秒 |
+| 32,704 | 9.55 秒 | 9.56 秒 | 3425 | 10.26 秒 |
+| 131,008 | 40.58 秒 | 40.62 秒 | 3229 | 43.69 秒 |
 | 1,048,512 | 478.45 秒 | 478.62 秒 | 2191 | 651.55 秒 |
 
-Perch 采用 FP16 KV，[32K 与 128K 实测](benchmarks/p0-attention/aligned-prefill.csv)由 `PERCH_KV_F16=1 ./scripts/test-context --scale` 从空缓存采集，1M 沿用上版数据。1M 时 Gufo 一次提交全部输入，Perch 从空缓存开始累计 16 段的首词时间，包含各段检查点选词。两者都处理了全部输入，测量边界不同。
+Perch 采用 FP16 KV，[32K 与 128K 实测](benchmarks/p0-attention/embedding-scale.csv)由 `PERCH_KV_F16=1 ./scripts/test-context --scale` 从空缓存采集，表中取 GPU 解包路径两轮均值。128K 两轮分别为 43.74 和 43.64 秒，平均比 Gufo 多 3.07 秒。原提交同机复测为 46.74 秒，高于其存档 44.54 秒，单次跨版本差值受运行波动影响。1M 沿用上版数据。1M 时 Gufo 一次提交全部输入，Perch 从空缓存开始累计 16 段的首词时间，包含各段检查点选词。两者都处理了全部输入，测量边界不同。
 
 ### 长上下文首次预填充
 
@@ -79,7 +79,11 @@ Perch 采用 FP16 KV，[32K 与 128K 实测](benchmarks/p0-attention/aligned-pre
 
 [128K 初筛开关对照](benchmarks/p0-attention/long-screen16-128k.csv)只切换矩阵初筛，首次等待从 59.22 秒降到 56.59 秒，首轮和续写共 32 个输出词元的 ID 一致。合并稀疏注意力、[专家矩阵投影](learn_82.md#八个波前如何共用输入)和 [QKV 投影](learn_74.md#让八个波前共用-128-个位置的输入)优化后，[同口径无缓存测试](benchmarks/p0-attention/long-local-32k.csv)中 32K 首词时间从 13.12 秒降至 12.46 秒，128K 从 56.59 秒降至 53.33 秒。1M 原测试核对了缓存长度和窗口边界，尚未重测整模。
 
-本轮在 `-profile gufo` 低精度投影与 GDN 融合乘加基础上，进一步合并了四流延迟残差、HC 升维激活直出分块、输出投影 FP16 8 波前矩阵乘与长上下文选块向量化，保留 FP16 KV 和 MTP。[整模实测](benchmarks/p0-attention/aligned-prefill.csv)中 32K 首词耗时从 12.46 秒（上一阶段 11.80 秒）降至 10.58 秒（3091.1 词元/秒），128K 从 53.33 秒（上一阶段 49.68 秒）降至 44.54 秒（2941.3 词元/秒），与 Gufo 的 128K 首词差距缩至 3.92 秒。每个长度各测一次，Gufo 沿用上表历史数据。设置 `PERCH_PREFILL_ALIGNED=0` 可关闭低精度路由/索引与 GDN FMA 两项精度调整（32K 仍降至 10.98 秒），其他内核使用当前版本。
+四流延迟残差、HC 升维直接打包、FP16 输出投影和选块向量化合并后，[原测量](benchmarks/p0-attention/aligned-prefill.csv)的 32K 和 128K 首词分别为 10.58 秒和 44.54 秒。该文件的 `optimized=false` 关闭长上下文索引优化，仍使用低精度投影和 GDN 融合乘加。单独关闭后两项要设置 `PERCH_PREFILL_ALIGNED=0`。在提交 `18adb23` 上用这个设置复测，保留索引优化的 32K 为 11.48 秒。
+
+[词嵌入解包](../internal/compute/hip/kernels/decode.ll)沿用模型原始 IQ4_NL 格式，即每 32 个值共用一个 FP16 缩放系数，每个值用 4 位查表。单会话大批预填充时，Go 只收集压缩行，GPU 解包后直接写入四流残差、PLE 和草稿输入。[草稿层](../internal/model/qwen4/mtp.go)复用主干取出的压缩行。4096 词元满批时，三处写入映射区的嵌入数据合计从 192 MiB 降到 13.5 MiB，未计入其他输入和 GPU 内部写回。
+
+用 `PERCH_KV_F16=1 ./scripts/test-context --embedding` 逐元素验证解包，并在同一进程内按关、开、开、关的顺序对照。[两次均值](benchmarks/p0-attention/embedding-iq4.csv)在 8192 词元下从 2526.40 降至 2446.16 毫秒，在 8315 词元下从 2604.30 降至 2547.40 毫秒。两组各生成 32 个词元，输出 ID、草稿数和接受数一致。给 `--scale` 设置 `PERCH_HOST_EMBEDDING=1` 可单独切回主机解包。
 
 用 `./scripts/test-prefill --128k-profile` 定位长历史下的热点。两轮均从空缓存处理 126,976 个词元，再追加 4096 个词元，核对复用长度和首个输出 ID。只给第二轮追加批次插入 GPU 计时事件。[原始内核计时](benchmarks/p0-attention/long-128k-kernels.csv)和[本轮计时](benchmarks/p0-attention/aligned-128k-kernels.csv)都只统计末批。下表为主队列 GPU 事件毫秒数，单列投影不含输入打包。各队列可能重叠，不能把差值乘 32 估算整段收益。Gufo 的 4096 词元短提示也没有这段历史。
 
@@ -95,7 +99,7 @@ Perch 采用 FP16 KV，[32K 与 128K 实测](benchmarks/p0-attention/aligned-pre
 | 初筛、阈值、收集和复核 | 136.71 | 124.72 | 101.88 |
 | 稀疏注意力 | 202.03 | 195.62 | 193.77 |
 
-[草稿预填充](../internal/model/qwen4/mtp.go)直接消费设备上的主干残差，首批处理 4095 行，后续整批处理 4096 行。每批仍向主机返回最后一行 32 KiB，下一批用它衔接历史，词嵌入仍由主机提供。`PERCH_KV_F16=1 ./scripts/test-context --draft` 同时对照设备草稿与专家合并融合，检查整批和非整批的输出 ID、草稿数与接受数。
+[草稿预填充](../internal/model/qwen4/mtp.go)直接消费设备上的主干残差，首批处理 4095 行，后续整批处理 4096 行。每批仍向主机返回最后一行 32 KiB，下一批用它衔接历史，主机提供压缩词嵌入。`PERCH_KV_F16=1 ./scripts/test-context --draft` 同时对照设备草稿与专家合并融合，检查整批和非整批的输出 ID、草稿数与接受数。
 
 [残差融合](../internal/compute/hip/kernels/residual.ll)去掉了 RDNA3.5 消费级显卡上 1/32 速率的 FP64 平方和归约，改用纯 FP32 FMA 与 DPP 蝶形归约，并在第 2 至 38 层（37 层）启用延迟残差：`residual_defer16` 通过异或混洗共享内存广播注意力或 GDN 增量并暂存四个流缩放系数，省去每层 128 MiB 中间残差写回，且将 FP16 归一化缓冲区迁移至设备常驻显存并按 8256 半精度跨度对齐以消除缓存组冲突；`residual_moe_defer` 在下一阶段把延迟的注意力/GDN 增量与专家合并增量一次性结算回 BF16 残差并归一化。[混合内核](../internal/compute/hip/kernels/wmma.ll)由 `hc_activate_pack` 融合激活与半精度分块，再由单波前四分块零屏障的 `wmma_hc_wide` 在写回主向量的同时通过 `v_permlanex16_b32` 直接输出后续 QKV、路由与索引投影所需的 16 行 FP16/BF16 面板，使主计算流独立 `pack_half`/`pack_bf16` 调用从每批 187 次降至 17 次。稀疏注意力保留连续读取每行 V 后在片上转置及 FP32 复核。
 

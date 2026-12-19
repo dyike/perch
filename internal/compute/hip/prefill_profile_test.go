@@ -80,6 +80,21 @@ func profilePrefill(t *testing.T, p *Packed, m *qwen4.Model, ids []int) {
 		}
 		return p.side.record(e.stop, stream)
 	}
+	var baseline *Packed
+	if module := os.Getenv("PERCH_COMPARE_HOT"); module != "" {
+		baseline, err = OpenPacked(module)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer baseline.Close()
+		if os.Getenv("PERCH_HOT_STAGES") == "1" {
+			p.launch = launch
+			profileExpertAttention(t, p, baseline, m, ids, elapsed)
+			return
+		}
+		ids = slices.Repeat(ids, 2)
+		output = 8
+	}
 	// 长窗口只采集最后一个批次。两轮均从空缓存建立相同历史，前缀不插入计时事件。
 	var prefix []int
 	if os.Getenv("PERCH_PROFILE_128K") == "1" {
@@ -192,7 +207,16 @@ func profilePrefill(t *testing.T, p *Packed, m *qwen4.Model, ids []int) {
 		}
 		rounds = 10
 	}
+	// ABBA 顺序，第 1、4 轮只替换专家矩阵和稀疏注意力，其他内核保持一致。
+	if baseline != nil {
+		rounds = 4
+	}
 	for round := 1; round <= rounds; round++ {
+		if baseline != nil && (round == 1 || round == 2 || round == 4) {
+			p.wideGate, baseline.wideGate = baseline.wideGate, p.wideGate
+			p.wideDown, baseline.wideDown = baseline.wideDown, p.wideDown
+			p.flashSparse16, baseline.flashSparse16 = baseline.flashSparse16, p.flashSparse16
+		}
 		if compareRouter {
 			p.router8, p.bf16Block8 = router, bf
 			if round%2 == 1 {
@@ -245,6 +269,114 @@ func profilePrefill(t *testing.T, p *Packed, m *qwen4.Model, ids []int) {
 		slices.SortFunc(rows, func(a, b cost) int { return cmp.Compare(b.ms, a.ms) })
 		for _, v := range rows {
 			fmt.Printf("KERNEL,%d,%d,%s,%s,%d,%.3f\n", len(ids)-len(prefix), round, v.queue, v.kernel, v.calls, v.ms)
+		}
+	}
+}
+
+// 用两轮独立请求交错交换每批的内核，避免重复读取刚刚访问过的权重和 KV。
+// 只给目标内核插入事件，不在批次之间同步 GPU。固定 Qwen4 的 40 层、10 个注意力层。
+func profileExpertAttention(t *testing.T, p, old *Packed, m *qwen4.Model, ids []int, elapsed func(*float32, uintptr, uintptr) int32) {
+	const batches = 32
+	const gate, down, flash = 0, 1, 2
+	type target struct {
+		kind  int
+		prior uintptr
+	}
+	targets := map[uintptr]target{p.flashSparse16: {flash, old.flashSparse16}}
+	for i := range p.wideGate {
+		targets[p.wideGate[i]] = target{gate, old.wideGate[i]}
+		targets[p.wideDown[i]] = target{down, old.wideDown[i]}
+	}
+	for fn, k := range targets {
+		if fn == 0 || k.prior == 0 {
+			t.Fatal("missing expert or attention kernel")
+		}
+	}
+	if len(ids) != 4096 {
+		t.Fatalf("expected 4096 tokens, got %d", len(ids))
+	}
+	ids = slices.Repeat(ids, batches)
+	launch := p.launch
+	type span struct {
+		start, stop uintptr
+		batch, kind int
+	}
+	events := make([]span, batches*(40+40+10))
+	defer func() {
+		p.launch = launch
+		for _, e := range events {
+			for _, ev := range []uintptr{e.start, e.stop} {
+				if ev != 0 {
+					if err := p.check("destroy event", p.side.destroy(ev)); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+		}
+	}()
+	for i := range events {
+		for _, ev := range []*uintptr{&events[i].start, &events[i].stop} {
+			if err := p.check("create event", p.side.newEvent(ev, 0)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	var ref []int
+	for pass := range 2 {
+		var calls [3]int
+		n := 0
+		p.launch = func(fn uintptr, gx, gy, gz, bx, by, bz, shared uint32, stream uintptr, args *unsafe.Pointer, extra uintptr) int32 {
+			k, ok := targets[fn]
+			if !ok {
+				return launch(fn, gx, gy, gz, bx, by, bz, shared, stream, args, extra)
+			}
+			if n >= len(events) {
+				t.Fatal("unexpected extra projections")
+			}
+			e := &events[n]
+			n++
+			e.kind = k.kind
+			e.batch = calls[k.kind] / 40
+			// 第一批没有历史，使用稠密注意力。
+			if k.kind == flash {
+				e.batch = 1 + calls[flash]/10
+			}
+			calls[k.kind]++
+			if (e.batch+pass)%2 == 0 {
+				fn = k.prior
+			}
+			if rc := p.side.record(e.start, stream); rc != 0 {
+				return rc
+			}
+			if rc := launch(fn, gx, gy, gz, bx, by, bz, shared, stream, args, extra); rc != 0 {
+				return rc
+			}
+			return p.side.record(e.stop, stream)
+		}
+		m.ClearPrefix()
+		r, err := m.RunIDs(ids, 1)
+		p.launch = launch
+		if err != nil || r.Cached != 0 || len(r.IDs) != 1 || calls != [3]int{40 * batches, 40 * batches, 10 * (batches - 1)} {
+			t.Fatalf("calls=%v cached=%d ids=%v err=%v", calls, r.Cached, r.IDs, err)
+		}
+		if pass == 0 {
+			ref = slices.Clone(r.IDs)
+		} else if !slices.Equal(ref, r.IDs) {
+			t.Fatalf("token mismatch: %v vs %v", ref, r.IDs)
+		}
+		if err := p.check("finish profile", p.mapped.sync(0)); err != nil {
+			t.Fatal(err)
+		}
+		var totals [batches][3]float64
+		for _, e := range events[:n] {
+			var ms float32
+			if err := p.check("elapsed GPU time", elapsed(&ms, e.start, e.stop)); err != nil {
+				t.Fatal(err)
+			}
+			totals[e.batch][e.kind] += float64(ms)
+		}
+		for batch, cost := range totals {
+			fmt.Printf("STAGE,%d,%d,%t,%.3f,%.3f,%.3f\n", pass+1, (batch+1)*4096, (batch+pass)%2 != 0, cost[gate], cost[down], cost[flash])
 		}
 	}
 }

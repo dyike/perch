@@ -18,33 +18,40 @@ case ${1:-} in
         python3 scripts/testdata/reference.py "$root" scale | tee "$out/run.log"
         exit ;;
     --extended) export PERCH_GUFO_ALIGNED=1 PERCH_EXTENDED_CONTEXT=1 ;;
-    --scale|--draft) export PERCH_GUFO_ALIGNED=1 PERCH_PREFILL_ALIGNED=${PERCH_PREFILL_ALIGNED:-1} ;;
+    --scale|--draft|--embedding) export PERCH_GUFO_ALIGNED=1 PERCH_PREFILL_ALIGNED=${PERCH_PREFILL_ALIGNED:-1} ;;
     --gufo|--attention) export PERCH_GUFO_ALIGNED=1 ;;
     ""|--bench|--index) ;;
-    *) echo "usage: $0 [--index|--bench|--gufo|--attention|--extended|--scale|--draft|--gufo-scale]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--index|--bench|--gufo|--attention|--extended|--scale|--draft|--embedding|--gufo-scale]" >&2; exit 2 ;;
 esac
 ./scripts/build-quant
 out=$(mktemp -d build/context-XXXXXX)
 echo "Results: $out"
-if [[ ${1:-} == --draft ]]; then
+if [[ ${1:-} == --draft || ${1:-} == --embedding ]]; then
+    comparison=device
+    if [[ $1 == --embedding ]]; then
+        export PERCH_TEST_EMBEDDING=1
+        comparison=packed_iq4
+        PERCH_TEST_CONTEXT=1 ./scripts/hip-go test -v -count=1 ./internal/compute/hip -run '^TestPrefillIQ4$'
+    fi
     PERCH_TEST_DEVICE_DRAFT=1 PERCH_CONTEXT_PROMPT="${prompts[3]}" PERCH_TEST_MTP=1 ./scripts/hip-go test -v -count=1 ./internal/model/qwen4 -run '^TestDeviceDraftPrefill$' | tee "$out/run.log"
-    { echo 'input,device,prefill_ms,syncs,drafted,accepted'; sed -n 's/^DEVICE_DRAFT,//p' "$out/run.log"; } > "$out/draft.csv"
+    { echo "input,$comparison,prefill_ms,syncs,drafted,accepted"; sed -n 's/^DEVICE_DRAFT,//p' "$out/run.log"; } > "$out/${1#--}.csv"
     exit
 fi
 if [[ ${1:-} == --scale ]]; then
     printf 'kv_f16=%s\nwindow=%s\nuntiled=%s\nbaseline=%s\n' "${PERCH_KV_F16:-0}" "${PERCH_CONTEXT_WINDOW:-131072}" "${PERCH_CONTEXT_UNTILED:-0}" "${PERCH_CONTEXT_BASELINE:-0}" >"$out/config.txt"
     echo "prefill_aligned=$PERCH_PREFILL_ALIGNED" >>"$out/config.txt"
+    echo "host_embedding=${PERCH_HOST_EMBEDDING:-0}" >>"$out/config.txt"
     echo "wide_int8=${PERCH_WIDE_INT8:-0}" >>"$out/config.txt"
     PERCH_CONTEXT_SCALE=1 PERCH_CONTEXT_PROMPT="${prompts[3]}" PERCH_TEST_MTP=1 ./scripts/hip-go test -timeout 4h -v -count=1 ./internal/model/qwen4 -run '^TestContextScale$' | tee "$out/run.log"
     {
-        echo 'window,optimized,turn,input,cached,ttft_ms,decode_ms,decode_tps,accepted'
-        sed -n 's/^SCALE,//p' "$out/run.log"
+        echo 'window,index_optimized,turn,input,cached,ttft_ms,decode_ms,decode_tps,accepted,prefill_aligned,kv_f16,host_embedding'
+        sed -n "/^SCALE,/ { s/^SCALE,//; s/\$/,$PERCH_PREFILL_ALIGNED,${PERCH_KV_F16:-0},${PERCH_HOST_EMBEDDING:-0}/; p; }" "$out/run.log"
     } > "$out/scale.csv"
     # 每个检查点都处理新输入。累计分段耗时，避免把末段误当成整段首词延迟。
     awk -F, 'NR>1 && $3<=0 {
         total+=$6
         if ($3==0) {
-            printf "Input %d · Optimized %s · Total to first token %.2f s · %.1f input tok/s\n",$4,$2,total/1000,1000*$4/total
+            printf "Input %d · Index optimized %s · Total to first token %.2f s · %.1f input tok/s\n",$4,$2,total/1000,1000*$4/total
             total=0
         }
     }' "$out/scale.csv"

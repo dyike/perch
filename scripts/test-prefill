@@ -6,6 +6,7 @@ export PERCH_COMPARE_TAILS=0 PERCH_COMPARE_ROUTER=0 PERCH_COMPARE_INPUT_REUSE=0 
 export PERCH_PROFILE_128K=0 PERCH_PROFILE_SLOTS=0 PERCH_COMPARE_EXPERTS=0 PERCH_GUFO_ALIGNED=0 PERCH_COMPARE_HALF=0 PERCH_COMPARE_FACTORS=0 PERCH_PROFILE_KERNELS=0 PERCH_COMPARE_WMMA=0 PERCH_COMPARE_BATCH=0
 export PERCH_COMPARE_GDN=0 PERCH_COMPARE_4K=0 PERCH_COMPARE_INDEX=0 PERCH_COMPARE_NARROW=0 PERCH_COMPARE_RECURRENT=0 PERCH_COMPARE_QKV=0 PERCH_COMPARE_KERNELS=0 PERCH_PROFILE_VERIFY=0 PERCH_PROFILE_LONG=0 PERCH_VERIFY_COMPARE=0
 case ${1:-} in
+    --expert-attention|--expert-attention-scale|--expert-attention-stages) export PERCH_GUFO_ALIGNED=1 PERCH_PREFILL_ALIGNED=1 PERCH_PROFILE_KERNELS=1 ;;
     --gdn) export PERCH_COMPARE_GDN=1 PERCH_COMPARE_4K=1 PERCH_GUFO_ALIGNED=1 PERCH_PROFILE_KERNELS=1 ;;
     --4k) export PERCH_COMPARE_4K=1 PERCH_GUFO_ALIGNED=1 PERCH_PROFILE_KERNELS=1 ;;
     --index) export PERCH_COMPARE_INDEX=1 PERCH_GUFO_ALIGNED=1 PERCH_PROFILE_KERNELS=1 ;;
@@ -51,12 +52,78 @@ case ${1:-} in
     --batch) export PERCH_COMPARE_BATCH=1 ;;
     --wmma) export PERCH_COMPARE_WMMA=1 ;;
     "") ;;
-    *) echo "usage: $0 [--gdn|--4k|--index|--narrow-check|--narrow|--recurrent|--qkv|--kernel-compare|--verify-compare|--verify-profile|--128k-profile|--long-profile|--serial-profile|--router-profile|--tails|--router|--reuse|--slots|--experts|--batch|--wmma|--profile|--factors|--half-output|--gufo|--gufo-profile]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--expert-attention|--expert-attention-scale|--expert-attention-stages|--gdn|--4k|--index|--narrow-check|--narrow|--recurrent|--qkv|--kernel-compare|--verify-compare|--verify-profile|--128k-profile|--long-profile|--serial-profile|--router-profile|--tails|--router|--reuse|--slots|--experts|--batch|--wmma|--profile|--factors|--half-output|--gufo|--gufo-profile]" >&2; exit 2 ;;
 esac
 export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"}
 ./scripts/build-quant
 out=$(mktemp -d build/prefill-XXXXXX)
 echo "Results: $out"
+if [[ ${1:-} == --expert-attention* ]]; then
+    # Keep the current module ABI and build both variants with the same compiler.
+    kernels=internal/compute/hip/kernels
+    mkdir -p "$out/base/scripts" "$out/base/$kernels"
+    cp scripts/build-quant "$out/base/scripts/"
+    cp "$kernels"/*.ll "$out/base/$kernels/"
+    for file in pair.ll flash_prefill.ll; do
+        git show "18adb2379a44ffd3800f13240408cd247560a9a3:$kernels/$file" >"$out/base/$kernels/$file"
+    done
+    (cd "$out/base" && ./scripts/build-quant)
+    if [[ $1 == --expert-attention-scale ]]; then
+        # The same test binary resolves ../../../build/quant.hsaco from each working directory.
+        source scripts/hip-env
+        export PERCH_KV_F16=1 PERCH_CONTEXT_SCALE=1 PERCH_CONTEXT_PROMPT="${prompts[3]}" PERCH_TEST_MTP=1
+        binary="$PWD/$out/scale.test"
+        ./scripts/hip-go test -c -o "$binary" ./internal/model/qwen4
+        mkdir -p "$out/base/internal/model/qwen4"
+        echo 'optimized,window,index_optimized,turn,input,cached,ttft_ms,decode_ms,decode_tps,accepted' >"$out/scale.csv"
+        for optimized in false true; do
+            dir=internal/model/qwen4
+            if [[ $optimized == false ]]; then dir="$out/base/$dir"; fi
+            (cd "$dir" && "$binary" -test.v -test.timeout 4h -test.run '^TestContextScale$') | tee "$out/$optimized.log"
+            grep "^SCALE," "$out/$optimized.log" | sed "s/^SCALE,/$optimized,/" >>"$out/scale.csv"
+        done
+        exit
+    fi
+    export PERCH_COMPARE_HOT="$PWD/$out/base/build/quant.hsaco"
+    if [[ $1 == --expert-attention-stages ]]; then
+        export PERCH_HOT_STAGES=1
+    else
+        PERCH_INDEX_BENCH=1 ./scripts/hip-go test -v -count=1 ./internal/compute/hip -run '^Test(SparseValueTraffic|PairKernel)$' | tee "$out/check.log"
+    fi
+    PERCH_CONTEXT_PROMPT="${prompts[3]}" PERCH_PREFILL_COMPARE=1 ./scripts/hip-go test -timeout 20m -v -count=1 ./internal/compute/hip -run '^TestPrefillComparison$' | tee "$out/run.log"
+    if [[ $1 == --expert-attention-stages ]]; then
+        {
+            echo 'pass,history_end,optimized,gate_up_ms,down_ms,flash_ms'
+            grep '^STAGE,' "$out/run.log" | cut -d, -f2-
+        } >"$out/stages.csv"
+        awk -F, '
+            NR>1 { n[$3]++; gate[$3]+=$4; down[$3]+=$5; flash[$3]+=$6 }
+            END {
+                print "optimized,batches,gate_up_ms,down_ms,flash_ms"
+                for(i=0;i<2;i++) {
+                    key=i?"true":"false"
+                    if(n[key]!=32) exit 1
+                    printf "%s,%d,%.3f,%.3f,%.3f\n", key,n[key],gate[key],down[key],flash[key]
+                }
+            }' "$out/stages.csv" | tee "$out/totals.csv"
+        exit
+    fi
+    awk -F, '
+        /^PROFILE,/ {total[$3]=$5}
+        /^KERNEL,/ && $4=="main" {
+            if ($5~/^wide_gate_/) gate[$3]+=$7
+            if ($5~/^wide_down_/) down[$3]+=$7
+            if ($5=="flash_sparse_f16") flash[$3]+=$7
+        }
+        END {
+            print "run,optimized,gate_up_ms,down_ms,flash_ms,prefill_ms"
+            for(i=1;i<=4;i++){
+                if (!gate[i] || !down[i] || !flash[i] || !total[i]) exit 1
+                printf "%d,%s,%.3f,%.3f,%.3f,%.3f\n",i,(i==2||i==3?"true":"false"),gate[i],down[i],flash[i],total[i]
+            }
+        }' "$out/run.log" | tee "$out/compare.csv"
+    exit
+fi
 sizes=(64 128 256 4096)
 if [[ $PERCH_PROFILE_KERNELS == 1 ]]; then
     if [[ $PERCH_PROFILE_SLOTS == 1 ]]; then
