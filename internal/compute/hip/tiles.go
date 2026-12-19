@@ -15,7 +15,7 @@ type tileKey struct {
 	rows, cols int
 }
 
-type q8Tiles struct {
+type matrixTiles struct {
 	pool    uintptr
 	weights map[tileKey]uintptr
 }
@@ -73,4 +73,55 @@ func (p *Packed) PrepareTiles(ms []compute.PackedMatrix) (uintptr, error) {
 	}
 	p.tiles.weights = weights
 	return total, nil
+}
+
+// PrepareNarrow 仅缓存大批预填充的路由和 BF16 矩阵。单词解码仍读原权重。
+func (p *Packed) PrepareNarrow(ms []compute.PackedMatrix) error {
+	if !p.narrowProjections || p.narrow.pool != 0 {
+		return nil
+	}
+	var total uintptr
+	var keys []tileKey
+	for _, m := range ms {
+		if m.Cols != 2048 || !(m.Kind == 0 && m.Rows == 256 || m.Kind == 30 && (m.Rows == 128 || m.Rows == 512 || m.Rows == 2048 || m.Rows == 8192)) {
+			continue
+		}
+		size := 2
+		if m.Kind == 0 {
+			size = 4
+		}
+		if len(m.Data) < m.Rows*m.Cols*size {
+			return errors.New("short narrow matrix")
+		}
+		addr := p.cache[&m.Data[0]]
+		if addr == 0 {
+			return errors.New("narrow matrix not resident")
+		}
+		keys = append(keys, tileKey{addr, m.Rows, m.Cols})
+		total += uintptr(m.Rows * m.Cols * 2)
+	}
+	if total == 0 {
+		return nil
+	}
+	free, err := p.available(0)
+	if err != nil || free < total {
+		return err
+	}
+	if err := p.check("allocate narrow panels", p.malloc(&p.narrow.pool, total)); err != nil {
+		return err
+	}
+	dst := p.narrow.pool
+	panels := make(map[tileKey]uintptr, len(keys))
+	for _, k := range keys {
+		if err := p.packNarrow(k.src, dst, k.rows, k.rows != 256, true); err != nil {
+			return err
+		}
+		panels[k] = dst
+		dst += uintptr(k.rows * k.cols * 2)
+	}
+	if err := p.check("sync narrow panels", p.mapped.sync(0)); err != nil {
+		return err
+	}
+	p.narrow.weights = panels
+	return nil
 }

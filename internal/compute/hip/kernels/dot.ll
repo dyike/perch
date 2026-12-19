@@ -4,11 +4,7 @@ declare i32 @llvm.amdgcn.workgroup.id.z()
 declare i32 @llvm.amdgcn.sudot4(i1, i32, i1, i32, i32, i1)
 declare float @llvm.rint.f32(float)
 define internal float @max_peer(float %s, i32 %lane, i32 %mask) alwaysinline {
-  %peer = xor i32 %lane, %mask
-  %addr = shl i32 %peer, 2
-  %bits = bitcast float %s to i32
-  %other = call i32 @llvm.amdgcn.ds.bpermute(i32 %addr, i32 %bits)
-  %val = bitcast i32 %other to float
+  %val = call float @xor_peer(float %s, i32 %mask)
   %peak = call float @llvm.maxnum.f32(float %s, float %val)
   ret float %peak
 }

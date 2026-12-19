@@ -156,7 +156,7 @@ write:
 advance:
   %next = add i32 %t, 1
   %more = icmp ult i32 %next, %tokens
-  br i1 %more, label %steps, label %done
+  br i1 %more, label %steps, label %done, !llvm.loop !9680
 done:
   store <4 x float> %new0, ptr addrspace(1) %sp0
   store <4 x float> %new1, ptr addrspace(1) %sp1
@@ -176,3 +176,6 @@ fast:
   %sum = fadd contract <4 x float> %row, %p
   ret <4 x float> %sum
 }
+
+!9680 = distinct !{!9680,!9681}
+!9681 = !{!"llvm.loop.unroll.count", i32 4}

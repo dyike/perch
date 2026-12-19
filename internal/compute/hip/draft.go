@@ -18,6 +18,27 @@ func (p *Packed) draftMM(x, y uintptr, n, cols, rows, pitch, stride int, w uintp
 	for i := range dims {
 		args[3+i] = unsafe.Pointer(&dims[i])
 	}
+	// 草稿矩阵是 Q5_K 解量化后的 FP16，复用 QKV 的 8 波前输入分块，
+	// 不能直接把半精度权重交给 Q8_0 的解码逻辑。
+	if !p.DisableDeviceDraft && p.wideDraft != 0 && p.pack16 != 0 && cols == 2048 && rows%512 == 0 && rows <= 2048 && n >= 512 && n <= 4*maxTokens && p.stream == 0 {
+		pack := func(fn, src, dst uintptr, step, count, tiles uint32) error {
+			args := [5]unsafe.Pointer{unsafe.Pointer(&src), unsafe.Pointer(&dst), unsafe.Pointer(&dims[0]), unsafe.Pointer(&step), unsafe.Pointer(&count)}
+			status := p.launch(fn, 64, tiles, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+			runtime.KeepAlive(args)
+			return p.check("draft panel", status)
+		}
+		pw, px := p.halfWorkspace+workspace, p.halfWorkspace
+		if err := pack(p.pack16, w, pw, uint32(stride/2), uint32(rows), uint32(rows/16)); err != nil {
+			return err
+		}
+		if err := pack(p.packHalf, x, px, uint32(pitch), uint32(n), uint32((n+127)/128*8)); err != nil {
+			return err
+		}
+		w, x, dims[1] = pw, px, uint32(cols*2)
+		status := p.launch(p.wideDraft, 2, uint32((n+127)/128), uint32(rows/512), 256, 1, 1, 0, p.stream, &args[0], 0)
+		runtime.KeepAlive(args)
+		return p.check("wide draft projection", status)
+	}
 	status := p.launch(p.draftWMMA, uint32((rows+15)/16), uint32((n+15)/16), 1, 32, 1, 1, 0, p.stream, &args[0], 0)
 	runtime.KeepAlive(args)
 	return p.check("draft WMMA", status)
@@ -54,11 +75,18 @@ func (p *Packed) UseDraftMix() bool {
 	return p.mapped.active && p.WMMA && !p.Generic && !p.Graphs && p.stream == 0 && !p.SplitDraft
 }
 
-// DraftMix 只上传一份词嵌入以及四条主干残差。投影、归一化、四路混合在同一条流上连续执行。
+// DraftMix 在设备路径只上传词嵌入和可选的跨批残差末行。投影、归一化、四路混合在同一条流上连续执行。
 func (p *Packed) DraftMix(b compute.DraftBatch, hidden, emb, out []float32) error {
 	const width, wide = 2048, 8192
 	n := len(emb) / width
-	if p.mod == 0 || !p.UseDraftMix() || b.EH.Kind != 13 || n < 8 || n > maxTokens/4 || len(emb) != n*width || len(hidden) != n*wide || len(out) != n*(width+4) || b.EH.Cols != 4096 || b.EH.Rows != 2048 || len(b.EH.Data) != 2048*2816 || len(b.ENorm) != width || len(b.HNorm) != wide || len(b.MixNorm) != wide || b.Down.Rows != 260 || b.Up.Rows != wide {
+	validRows := n <= maxTokens/4 && len(hidden) == n*wide && len(out) == n*(width+4)
+	if b.DeviceHidden {
+		validRows = n <= maxTokens && len(hidden) == 0 && len(out) == 0 &&
+			(len(b.Previous) == 0 || len(b.Previous) == wide)
+	}
+	if p.mod == 0 || !p.UseDraftMix() || !validRows || n < 8 || len(emb) != n*width ||
+		b.EH.Kind != 13 || b.EH.Cols != 4096 || b.EH.Rows != 2048 || len(b.EH.Data) != 2048*2816 ||
+		len(b.ENorm) != width || len(b.HNorm) != wide || len(b.MixNorm) != wide || b.Down.Rows != 260 || b.Up.Rows != wide {
 		return errors.New("invalid draft input")
 	}
 	w := p.cache[&b.EH.Data[0]]
@@ -67,6 +95,23 @@ func (p *Packed) DraftMix(b compute.DraftBatch, hidden, emb, out []float32) erro
 	}
 	// x 的前半段可由混合层覆盖。y 的后半段保留四路投影结果。
 	e := p.x + 2*workspace
+	src := p.x
+	rows := 0
+	if b.DeviceHidden {
+		if err := p.beginInput(); err != nil {
+			return err
+		}
+		rows = n
+		src = e
+		if len(b.Previous) > 0 {
+			src -= wide * 4
+			if err := p.writeInput(src, b.Previous); err != nil {
+				return err
+			}
+		}
+		// x 前 128 MiB 写归一化结果，接着为注意力参数和词嵌入留出空间。
+		e = p.x + workspace + (2 << 20)
+	}
 	ew := e + uintptr(4*len(emb))
 	hw := ew + width*4
 	mw := hw + wide*4
@@ -75,6 +120,9 @@ func (p *Packed) DraftMix(b compute.DraftBatch, hidden, emb, out []float32) erro
 		addr uintptr
 		data []float32
 	}{{p.x, hidden}, {e, emb}, {ew, b.ENorm}, {hw, b.HNorm}, {mw, b.MixNorm}} {
+		if len(in.data) == 0 {
+			continue
+		}
 		if err := p.writeInput(in.addr, in.data); err != nil {
 			return err
 		}
@@ -82,7 +130,7 @@ func (p *Packed) DraftMix(b compute.DraftBatch, hidden, emb, out []float32) erro
 	if err := p.decodeKernel(p.draftNorm, uint32(n), e, e, ew, width, 0); err != nil {
 		return err
 	}
-	if err := p.decodeKernel(p.draftNorm, uint32(n), p.x, p.x, hw, wide, 0); err != nil {
+	if err := p.decodeKernel(p.draftNorm, uint32(n), src, p.x, hw, wide, 0); err != nil {
 		return err
 	}
 	// 一行 4096 个权重，左右两半分别对应词嵌入和隐藏向量。
@@ -101,7 +149,7 @@ func (p *Packed) DraftMix(b compute.DraftBatch, hidden, emb, out []float32) erro
 	if err := p.decodeKernel(p.draftNorm, uint32(n*4), h, p.x, mw, width, 3); err != nil {
 		return err
 	}
-	return p.mixStreams(b.Down, b.Up, compute.PackedMatrix{}, hidden, out, nil, true)
+	return p.mixStreams(b.Down, b.Up, compute.PackedMatrix{}, hidden, out, nil, true, rows)
 }
 
 // 单请求的补充词表只接收已提交的 token。草稿被拒绝时不会污染下次预测。

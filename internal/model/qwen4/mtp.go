@@ -26,12 +26,16 @@ func (m *Model) draftFloor() float32 {
 // MTP 的第 i 行由主干第 i 行残差与第 i+1 个 token 组成。
 // 两者先分别归一化，四条流共用同一个词嵌入，隐藏向量按整行归一化。
 func (s *session) predict(hidden vector, ids []int, kvOnly bool, recent ...int) (int, error) {
+	return s.predictRows(hidden, ids, kvOnly, false, recent...)
+}
+
+func (s *session) predictRows(hidden vector, ids []int, kvOnly, device bool, recent ...int) (int, error) {
 	const p = "blk.40."
 	n := len(ids)
-	if n < 1 || n > compute.MaxPrefillBatch/streams || len(hidden) != n*wide || !kvOnly && n != 1 {
+	if n < 1 || n > compute.MaxPrefillBatch || !device && (n > compute.MaxPrefillBatch/streams || len(hidden) != n*wide) || device && !kvOnly || !kvOnly && n != 1 {
 		return 0, fmt.Errorf("invalid draft batch %d", n)
 	}
-	res, x, g, err := s.draftInput(hidden, ids, kvOnly)
+	res, x, g, err := s.draftInput(hidden, ids, kvOnly, device)
 	if err != nil {
 		return 0, err
 	}
@@ -40,6 +44,9 @@ func (s *session) predict(hidden vector, ids []int, kvOnly bool, recent ...int) 
 	batch := compute.AttentionBatch{Index: s.attentionIndex(p, angles), Draft: true, Past: s.pos,
 		Query: s.matrix(p + "attn_q"), Key: s.matrix(p + "attn_k"), Value: s.matrix(p + "attn_v"), Output: s.matrix(p + "attn_output"),
 		QNorm: s.values(p + "attn_q_norm"), KNorm: s.values(p + "attn_k_norm"), Angles: angles[s.pos*64 : (s.pos+n)*64],
+	}
+	if device {
+		batch.DraftRows = n
 	}
 	var y vector
 	if !kvOnly {
@@ -86,7 +93,12 @@ func (s *session) predict(hidden vector, ids []int, kvOnly bool, recent ...int) 
 // 消费输入，补齐草稿层历史。首行没有前一个隐藏向量。
 func (s *session) consume(ids []int) vector {
 	prev := s.rows
-	res := s.trunk(ids...)
+	var ready bool
+	var request *bool
+	if gpu, ok := s.gpu.(interface{ UseDraftMix() bool }); ok && len(ids) >= 96 && s.draft != nil && s.flash == nil && s.peers == nil && s.DeviceDecode && gpu.UseDraftMix() && s.tensors["blk.40.nextn.eh_proj.weight"].kind == q5k {
+		request = &ready
+	}
+	res := s.trunkRows(ids, request)
 	if s.flash != nil || s.draft == nil || s.err != nil {
 		return res
 	}
@@ -94,6 +106,15 @@ func (s *session) consume(ids []int) vector {
 	start := 0
 	if len(prev) == 0 {
 		start = 1
+	}
+	if ready {
+		if start == 0 {
+			prev = prev[len(prev)-wide:]
+		}
+		// 末层残差仍在 GPU，上一批的末行连接当前批的首个词元。
+		_, s.err = s.draft.predictRows(prev, ids[start:], true, true)
+		s.rows = res
+		return res
 	}
 	for start < len(ids) {
 		end := min(len(ids), start+compute.MaxPrefillBatch/streams)
@@ -338,7 +359,7 @@ func lookupDraft(history []int, limit int) ([]int, int) {
 	return out, longest
 }
 
-func (s *session) draftInput(hidden vector, ids []int, kvOnly bool) (vector, vector, vector, error) {
+func (s *session) draftInput(hidden vector, ids []int, kvOnly, device bool) (vector, vector, vector, error) {
 	const p = "blk.40."
 	n := len(ids)
 	if gpu, ok := s.gpu.(interface {
@@ -357,9 +378,16 @@ func (s *session) draftInput(hidden vector, ids []int, kvOnly bool) (vector, vec
 		for i, id := range ids {
 			unpack(t.kind, t.data[id*t.stride:(id+1)*t.stride], embeddings[i*width:(i+1)*width])
 		}
+		if device {
+			b.DeviceHidden, b.Previous = true, hidden
+			return nil, nil, nil, gpu.DraftMix(b, nil, embeddings, nil)
+		}
 		out := make(vector, n*(width+streams))
 		err := gpu.DraftMix(b, hidden, embeddings, out)
 		return nil, out[:n*width], out[n*width:], err
+	}
+	if device {
+		return nil, nil, nil, fmt.Errorf("missing device draft input")
 	}
 	ew, hw := s.values(p+"nextn.enorm"), s.values(p+"nextn.hnorm")
 	input := make(vector, n*wide*2)

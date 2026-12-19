@@ -475,6 +475,16 @@ entry:
   %i = call i32 @feature()
   %base = shl i32 %t, 7
   %dst = add i32 %base, %i
+  %sp = getelementptr <16 x float>, ptr addrspace(1) %shared, i32 %dst
+  %result = call <16 x float> @mix_half_value(ptr addrspace(1) %parts, ptr addrspace(1) %weights, ptr addrspace(1) %shared, ptr addrspace(1) %gate, i32 %t, i32 %i)
+  store <16 x float> %result, ptr addrspace(1) %sp, align 16
+  ret void
+}
+
+define internal <16 x float> @mix_half_value(ptr addrspace(1) %parts, ptr addrspace(1) %weights, ptr addrspace(1) %shared, ptr addrspace(1) %gate, i32 %t, i32 %i) alwaysinline {
+entry:
+  %base = shl i32 %t, 7
+  %dst = add i32 %base, %i
   %gptr = getelementptr float, ptr addrspace(1) %gate, i32 %t
   %slots = shl i32 %t, 3
   br label %loop
@@ -506,8 +516,7 @@ write:
   %scaled = fmul <16 x float> %gv, %s
   %ordered = shufflevector <16 x float> %sum, <16 x float> poison, <16 x i32> <i32 0,i32 8,i32 1,i32 9,i32 2,i32 10,i32 3,i32 11,i32 4,i32 12,i32 5,i32 13,i32 6,i32 14,i32 7,i32 15>
   %result = fadd <16 x float> %ordered, %scaled
-  store <16 x float> %result, ptr addrspace(1) %sp, align 16
-  ret void
+  ret <16 x float> %result
 }
 
 ; Hyper-connection bottleneck. Only the first 256 outputs are activated.
@@ -673,16 +682,21 @@ define internal <4 x float> @head_norm(<4 x float> %v, i32 %lane, i1 %gated) alw
 }
 
 define amdgpu_kernel void @normalize_head(ptr addrspace(1) %x, ptr addrspace(1) %gate, ptr addrspace(1) %weight) #0 {
-  call void @head_body(ptr addrspace(1) %x, ptr addrspace(1) %gate, ptr addrspace(1) %weight, ptr addrspace(1) null, i32 0)
+  call void @head_body(ptr addrspace(1) %x, ptr addrspace(1) %gate, ptr addrspace(1) %weight, ptr addrspace(1) null, i32 0, i1 false)
   ret void
 }
 
 define amdgpu_kernel void @head_w8a8(ptr addrspace(1) %x, ptr addrspace(1) %gate, ptr addrspace(1) %weight, ptr addrspace(1) %dst, i32 %n) #0 {
-  call void @head_body(ptr addrspace(1) %x, ptr addrspace(1) %gate, ptr addrspace(1) %weight, ptr addrspace(1) %dst, i32 %n)
+  call void @head_body(ptr addrspace(1) %x, ptr addrspace(1) %gate, ptr addrspace(1) %weight, ptr addrspace(1) %dst, i32 %n, i1 false)
   ret void
 }
 
-define internal void @head_body(ptr addrspace(1) %x, ptr addrspace(1) %gate, ptr addrspace(1) %weight, ptr addrspace(1) %dst, i32 %n) alwaysinline {
+define amdgpu_kernel void @head_half(ptr addrspace(1) %x, ptr addrspace(1) %gate, ptr addrspace(1) %weight, ptr addrspace(1) %dst, i32 %n) #0 {
+  call void @head_body(ptr addrspace(1) %x, ptr addrspace(1) %gate, ptr addrspace(1) %weight, ptr addrspace(1) %dst, i32 %n, i1 true)
+  ret void
+}
+
+define internal void @head_body(ptr addrspace(1) %x, ptr addrspace(1) %gate, ptr addrspace(1) %weight, ptr addrspace(1) %dst, i32 %n, i1 %halfPack) alwaysinline {
 entry:
   %i = call i32 @feature()
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
@@ -715,6 +729,28 @@ apply:
   br label %write
 write:
   %value = phi <4 x float> [%normalized,%entry],[%out,%apply]
+  br i1 %halfPack, label %pack_fp16, label %check_quant
+pack_fp16:
+  %validTok = icmp ult i32 %token, %n
+  %hraw = fptrunc <4 x float> %value to <4 x half>
+  %hout = select i1 %validTok, <4 x half> %hraw, <4 x half> zeroinitializer
+  %b16 = lshr i32 %token, 4
+  %tok16 = and i32 %token, 15
+  %k32 = lshr i32 %i, 3
+  %i4 = shl i32 %i, 2
+  %half16 = and i32 %i4, 16
+  %sub4 = and i32 %i, 3
+  %bOff = shl i32 %b16, 12
+  %kOff = shl i32 %k32, 5
+  %bk = add i32 %bOff, %kOff
+  %bkh = add i32 %bk, %half16
+  %vec16 = add i32 %bkh, %tok16
+  %vec4Base = shl i32 %vec16, 2
+  %vec4Idx = add i32 %vec4Base, %sub4
+  %hp = getelementptr <4 x half>, ptr addrspace(1) %dst, i32 %vec4Idx
+  store <4 x half> %hout, ptr addrspace(1) %hp, align 8
+  ret void
+check_quant:
   br i1 %pack, label %quantize, label %plain
 quantize:
   %k = shl i32 %i, 2
@@ -728,11 +764,22 @@ plain:
 ; One wave owns a 128-channel head for 32 tokens. Only tile zero
 ; consumes and replaces history. Other tiles read immutable raw QKV.
 define amdgpu_kernel void @conv_heads(ptr addrspace(1) %x, ptr addrspace(1) %w, ptr addrspace(1) %history, i32 %reset, i32 %n, ptr addrspace(1) %dst) #0 {
+  call void @conv_heads_impl(ptr addrspace(1) %x, ptr addrspace(1) %w, ptr addrspace(1) %history, i32 %reset, i32 %n, ptr addrspace(1) %dst, i1 false)
+  ret void
+}
+
+define amdgpu_kernel void @conv_boundary(ptr addrspace(1) %x, ptr addrspace(1) %w, ptr addrspace(1) %history, i32 %reset, i32 %n, ptr addrspace(1) %dst) #0 {
+  call void @conv_heads_impl(ptr addrspace(1) %x, ptr addrspace(1) %w, ptr addrspace(1) %history, i32 %reset, i32 %n, ptr addrspace(1) %dst, i1 true)
+  ret void
+}
+
+define internal void @conv_heads_impl(ptr addrspace(1) %x, ptr addrspace(1) %w, ptr addrspace(1) %history, i32 %reset, i32 %n, ptr addrspace(1) %dst, i1 %boundary) alwaysinline {
 entry:
   %i = call i32 @feature()
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
   %tile = call i32 @llvm.amdgcn.workgroup.id.y()
-  %start = shl i32 %tile, 5
+  %shift = select i1 %boundary, i32 7, i32 5
+  %start = shl i32 %tile, %shift
   %base = mul i32 %start, 3072
   %offset = add i32 %base, %i
   %xp = getelementptr <4 x float>, ptr addrspace(1) %x, i32 %offset
@@ -779,7 +826,8 @@ save:
   br label %begin
 begin:
   %left = sub i32 %n, %start
-  %steps = call i32 @llvm.umin.i32(i32 %left, i32 32)
+  %limit = select i1 %boundary, i32 3, i32 32
+  %steps = call i32 @llvm.umin.i32(i32 %left, i32 %limit)
   br label %loop
 loop:
   %t = phi i32 [0,%begin],[%next,%store]

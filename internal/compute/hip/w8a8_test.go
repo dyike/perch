@@ -4,9 +4,11 @@ package hip
 
 import (
 	"encoding/binary"
+	"fmt"
 	"math"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/dyike/perch/internal/compute"
 )
@@ -241,11 +243,15 @@ func TestRecurrentPrefill(t *testing.T) {
 	w := compute.RecurrentWeights{QKV: matrix(12288, 2048), Out: matrix(2048, 4096), Conv: weights(8192 * 4), Norm: weights(128)}
 	_, err = p.PrepareTiles([]compute.PackedMatrix{w.QKV, w.Out})
 	check(err)
+	fused := p.convQKV
+	if fused == 0 {
+		t.Fatal("missing conv QKV")
+	}
 	conv, head := p.convHeads, p.headW8A8
 	if conv == 0 || !p.canPackHeads(w.Out, 96) {
 		t.Fatal("missing fused prefill kernels")
 	}
-	for i, n := range []int{96, 97, 127, 128, 513, 1} {
+	for i, n := range []int{96, 97, 127, 128, 513, 512, 4096, 1} {
 		x := make([]float32, n*2048)
 		ab := make([]float32, n*64)
 		for j := range x {
@@ -256,6 +262,10 @@ func TestRecurrentPrefill(t *testing.T) {
 		}
 		var ref []float32
 		for layer := range 3 {
+			p.convQKV = fused
+			if layer != 2 {
+				p.convQKV = 0
+			}
 			p.convHeads, p.headW8A8 = conv, head
 			if layer == 0 {
 				p.convHeads = 0
@@ -276,6 +286,105 @@ func TestRecurrentPrefill(t *testing.T) {
 				if v != ref[j] {
 					t.Fatalf("tokens=%d path=%d index=%d got=%g want=%g", n, layer, j, v, ref[j])
 				}
+			}
+		}
+	}
+
+	input := make([]float32, 4096*2048)
+	for i := range input {
+		input[i] = float32(i*17%131-65) / 71
+	}
+	check(p.writeInput(p.x, input))
+	for run := 0; run <= 5; run++ {
+		for _, path := range []int{run % 2, 1 - run%2} {
+			panel := p.tiles.weights[tileKey{p.cache[&w.QKV.Data[0]], 12288, 2048}]
+			filter := p.cache[&w.Conv[0]]
+			start := time.Now()
+			for layer := range 30 {
+				if path == 1 {
+					check(p.projectConv(panel, filter, 4096))
+				} else {
+					check(p.dense(w.QKV, p.x, p.y, 4096, 2048, 12288))
+				}
+				check(p.convPrefill(p.y, filter, p.state+30*stateBytes+uintptr(layer)*historyBytes, p.y+2*workspace, 1, 4096, path == 1))
+			}
+			check(p.check("conv sync", p.mapped.sync(0)))
+			if run > 0 {
+				fmt.Printf("QCONV,%d,%d,%.3f\n", path, run, time.Since(start).Seconds()*1000)
+			}
+		}
+	}
+}
+
+func TestWideInt8(t *testing.T) {
+	if os.Getenv("PERCH_TEST_MTP") != "1" {
+		t.Skip("run scripts/test-prefill --recurrent")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	check := func(e error) {
+		t.Helper()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	check(err)
+	defer p.Close()
+	check(p.EnableMixed(compute.PackedMatrix{}))
+	check(p.allocateProjectionBuffer())
+	wide := p.w8wide
+	if wide == 0 {
+		t.Fatal("missing w8a8_wide")
+	}
+	const rows, cols = 2048, 4096
+	data := make([]byte, rows*cols/32*34)
+	for i := 0; i < len(data); i += 34 {
+		binary.LittleEndian.PutUint16(data[i:], uint16(0x1500+i%512))
+		for j := range 32 {
+			data[i+2+j] = byte((3*i + j*7 + i/31) % 255)
+		}
+	}
+	check(p.PreparePacked(data))
+	_, err = p.PrepareTiles([]compute.PackedMatrix{{Rows: rows, Cols: cols, Kind: 8, Data: data}})
+	check(err)
+	panel := p.tiles.weights[tileKey{p.cache[&data[0]], rows, cols}]
+	if panel == 0 {
+		t.Fatal("missing W8A8 panel")
+	}
+	for _, n := range []int{640, 4096} {
+		in := make([]float32, n*cols)
+		for i := range in {
+			in[i] = float32(i*71%517-260) / 256
+		}
+		check(p.writeInput(p.x, in))
+		check(p.decodeKernel(p.packW8A8, uint32(n*cols/128), p.x, p.projectionBuffer, uintptr(cols), uintptr(cols), uintptr(n)))
+		var ref []float32
+		for run := range 6 {
+			for _, path := range []int{run % 2, 1 - run%2} {
+				p.WideInt8 = path == 1
+				start := time.Now()
+				for range 5 {
+					check(p.projectInt8(p.w8a8, panel, p.projectionBuffer, p.y, n, cols, rows))
+				}
+				check(p.check("sync int8", p.mapped.sync(0)))
+				if run > 0 {
+					fmt.Printf("INT8,%d,%d,%d,%d,%.3f\n", rows, n, path, run, time.Since(start).Seconds()*2e5)
+					continue
+				}
+				got := make([]float32, n*rows)
+				check(p.readOutput(p.y, got))
+				if ref == nil {
+					ref = got
+					check(p.writeInput(p.y, make([]float32, len(got))))
+					continue
+				}
+				for i, v := range got {
+					if v != ref[i] {
+						t.Fatalf("rows=%d n=%d idx=%d got %g want %g", rows, n, i, v, ref[i])
+					}
+				}
+			}
+			if n != 4096 {
+				break
 			}
 		}
 	}

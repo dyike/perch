@@ -29,8 +29,11 @@ define amdgpu_kernel void @pair_input(ptr addrspace(1) %x, ptr addrspace(1) %hal
   ret void
 }
 
+@pair_gate_lds = internal unnamed_addr addrspace(3) global [128 x half] poison, align 16
+
 ; A wave converts one FP32 token to pair_input's 0,2,1,3 layout.
-; In the same pass, accumulate the scalar shared gate in mm_f32 order.
+; In the same pass, accumulate the scalar shared gate in mm_f32 order,
+; coalescing four 32-lane steps into a single 256-byte <4 x half> store.
 define amdgpu_kernel void @pair_input_gate(ptr addrspace(1) %x, ptr addrspace(1) %half, ptr addrspace(1) %w, ptr addrspace(1) %scalar) #0 {
 entry:
   %t = call i32 @llvm.amdgcn.workgroup.id.x()
@@ -43,28 +46,62 @@ entry:
   %upper = and i32 %lane, 28
   %low = or i32 %shifted, %back
   %permuted = or i32 %upper, %low
+  %lp0 = getelementptr half, ptr addrspace(3) @pair_gate_lds, i32 %permuted
+  %lp1 = getelementptr half, ptr addrspace(3) %lp0, i32 32
+  %lp2 = getelementptr half, ptr addrspace(3) %lp0, i32 64
+  %lp3 = getelementptr half, ptr addrspace(3) %lp0, i32 96
+  %rp = getelementptr <4 x half>, ptr addrspace(3) @pair_gate_lds, i32 %lane
   br label %loop
 loop:
   %k = phi i32 [0,%entry],[%next,%loop]
-  %sum = phi float [0.0,%entry],[%acc,%loop]
+  %sum = phi float [0.0,%entry],[%acc3,%loop]
   %col = add i32 %k, %lane
-  %wp = getelementptr float, ptr addrspace(1) %w, i32 %col
-  %weight = load float, ptr addrspace(1) %wp
+  %wp0 = getelementptr float, ptr addrspace(1) %w, i32 %col
+  %wp1 = getelementptr float, ptr addrspace(1) %wp0, i32 32
+  %wp2 = getelementptr float, ptr addrspace(1) %wp0, i32 64
+  %wp3 = getelementptr float, ptr addrspace(1) %wp0, i32 96
+  %w0 = load float, ptr addrspace(1) %wp0, align 4
+  %w1 = load float, ptr addrspace(1) %wp1, align 4
+  %w2 = load float, ptr addrspace(1) %wp2, align 4
+  %w3 = load float, ptr addrspace(1) %wp3, align 4
   %pos = add i32 %offset, %k
   %xi = add i32 %pos, %lane
-  %xp = getelementptr float, ptr addrspace(1) %x, i32 %xi
-  %v = load float, ptr addrspace(1) %xp
-  %mul = fmul contract float %v, %weight
-  %acc = fadd contract float %sum, %mul
-  %h = fptrunc float %v to half
-  %dest = add i32 %pos, %permuted
-  %hp = getelementptr half, ptr addrspace(1) %half, i32 %dest
-  store half %h, ptr addrspace(1) %hp
-  %next = add i32 %k, 32
+  %xp0 = getelementptr float, ptr addrspace(1) %x, i32 %xi
+  %xp1 = getelementptr float, ptr addrspace(1) %xp0, i32 32
+  %xp2 = getelementptr float, ptr addrspace(1) %xp0, i32 64
+  %xp3 = getelementptr float, ptr addrspace(1) %xp0, i32 96
+  %v0 = load float, ptr addrspace(1) %xp0, align 4
+  %v1 = load float, ptr addrspace(1) %xp1, align 4
+  %v2 = load float, ptr addrspace(1) %xp2, align 4
+  %v3 = load float, ptr addrspace(1) %xp3, align 4
+  %m0 = fmul contract float %v0, %w0
+  %acc0 = fadd contract float %sum, %m0
+  %m1 = fmul contract float %v1, %w1
+  %acc1 = fadd contract float %acc0, %m1
+  %m2 = fmul contract float %v2, %w2
+  %acc2 = fadd contract float %acc1, %m2
+  %m3 = fmul contract float %v3, %w3
+  %acc3 = fadd contract float %acc2, %m3
+  %h0 = fptrunc float %v0 to half
+  %h1 = fptrunc float %v1 to half
+  %h2 = fptrunc float %v2 to half
+  %h3 = fptrunc float %v3 to half
+  store half %h0, ptr addrspace(3) %lp0, align 2
+  store half %h1, ptr addrspace(3) %lp1, align 2
+  store half %h2, ptr addrspace(3) %lp2, align 2
+  store half %h3, ptr addrspace(3) %lp3, align 2
+  call void asm sideeffect "s_waitcnt lgkmcnt(0)", "~{memory}"()
+  %out4 = load <4 x half>, ptr addrspace(3) %rp, align 8
+  call void asm sideeffect "s_waitcnt lgkmcnt(0)", "~{memory}"()
+  %vecBase = lshr i32 %pos, 2
+  %vecIdx = add i32 %vecBase, %lane
+  %dp = getelementptr <4 x half>, ptr addrspace(1) %half, i32 %vecIdx
+  store <4 x half> %out4, ptr addrspace(1) %dp, align 8
+  %next = add i32 %k, 128
   %more = icmp ult i32 %next, 2048
-  br i1 %more, label %loop, label %save, !llvm.loop !82
+  br i1 %more, label %loop, label %save, !llvm.loop !4
 save:
-  call void @save_row(ptr addrspace(1) %scalar, i32 0, i32 1, i32 %t, i32 4096, i32 %lane, float %acc)
+  call void @save_row(ptr addrspace(1) %scalar, i32 0, i32 1, i32 %t, i32 4096, i32 %lane, float %acc3)
   ret void
 }
 

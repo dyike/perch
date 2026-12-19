@@ -158,7 +158,8 @@ func (p *Packed) indexBlocks(bank *attentionBank, b compute.AttentionBatch, n in
 		return 0, err
 	}
 	raw, pooled := bank.raw(), bank.pooled()
-	if err := p.dense(idx.Key, input, raw+uintptr((past-bank.rawBase)*128*4), n, 2048, 128); err != nil {
+	var indexPacking densePacking
+	if err := p.denseWith(idx.Key, input, raw+uintptr((past-bank.rawBase)*128*4), n, 2048, 128, &indexPacking); err != nil {
 		return 0, err
 	}
 	if blocks := end/4 - past/4; blocks > 0 {
@@ -172,7 +173,7 @@ func (p *Packed) indexBlocks(bank *attentionBank, b compute.AttentionBatch, n in
 	}
 	// 查询、分数、按时间排序的块号分开，选块之后的 QKV 投影不使用这段空间。
 	q := p.scratch + (128 << 20)
-	if err := p.dense(idx.Query, input, q, n, 2048, 512); err != nil {
+	if err := p.denseWith(idx.Query, input, q, n, 2048, 512, &indexPacking); err != nil {
 		return 0, err
 	}
 	if err := p.decodeKernel(p.indexNorm, uint32(n*4), q, q, qn, angles, 0); err != nil {
@@ -190,10 +191,12 @@ func (p *Packed) selectIndexBlocks(q, pooled uintptr, past, n int) (uintptr, err
 	rows := indexScoreBytes / (stride * 4)
 	// 保证满批能两两共用同一键。即便分数区只能容纳奇数行也不拆散查询对。
 	tiled := stride > 4096 && p.indexTiled != 0 && !p.DisableLongIndex && !p.DisableIndexTiles
-	// 查询和键每层只打包一次。至少 16K 个键时，分数区每批至多 1024 行。
+	// 查询和键每层只打包一次。至少 16K 个键时，高位编码每批至多 2048 行。
 	screen := tiled && p.screenScore != 0 && p.maskClear != 0 && !p.DisableIndexScreen && stride >= 16384 && n >= 256
 	if screen {
-		rows &^= 7
+		// 将 64 MiB 分数区用于高位编码。精确复核复用投影临时区的前 128 MiB。
+		scores = p.halfWorkspace
+		rows = (indexScoreBytes / (stride * 2)) &^ 7
 		if err := p.prepareScreen(q, pooled, stride, (past+n)/4, n); err != nil {
 			return 0, err
 		}
@@ -259,14 +262,14 @@ func (p *Packed) tiledIndexScores(q, pooled, scores uintptr, stride, past, count
 }
 
 // 复用索引查询向量之前的 128 MiB 工作区。按半精度存放 262144 个键和
-// 4096 个四头查询。掩码最多 2 MiB，候选表最多 1024 行，每行 4128 个 32 位字。
+// 4096 个四头查询。掩码最多 4 MiB，候选表最多 2048 行，每行 4128 个 32 位字。
 const (
 	screenQOffset     = 64 << 20
 	screenMaxOffset   = screenQOffset + maxTokens*512*2
-	screenBoundOffset = screenMaxOffset + 128*4
+	screenBoundOffset = screenMaxOffset + 256*4
 	screenMaskOffset  = 69 << 20
-	screenListOffset  = 72 << 20
-	screenCodeOffset  = 96 << 20 // 64 MiB 分数区对应 32 MiB 高位编码，恰好位于查询区前。
+	screenListOffset  = 74 << 20
+	screenCodeOffset  = indexListOffset - indexScoreBytes
 )
 
 func (p *Packed) prepareScreen(q, pooled uintptr, keys, valid, n int) error {
@@ -274,7 +277,7 @@ func (p *Packed) prepareScreen(q, pooled uintptr, keys, valid, n int) error {
 	q16 := k16 + screenQOffset
 	maxima := k16 + screenMaxOffset
 	bounds := k16 + screenBoundOffset
-	if err := p.decodeKernel(p.maskClear, 1, maxima); err != nil {
+	if err := p.decodeKernel(p.maskClear, 2, maxima); err != nil {
 		return err
 	}
 	if err := p.decodeKernel(p.screenPack, uint32((keys+63)/64), pooled, k16, maxima, uintptr(keys), uintptr(valid)); err != nil {
@@ -293,8 +296,9 @@ func (p *Packed) screenedScores(q, pooled, scores uintptr, stride, past, offset,
 	floors := bounds + maxTokens*4
 	qrows := n * 4
 	codes := p.scratch + screenCodeOffset
-	args := [5]unsafe.Pointer{unsafe.Pointer(&q16), unsafe.Pointer(&k16), unsafe.Pointer(&codes), unsafe.Pointer(&stride), unsafe.Pointer(&qrows)}
-	status := p.launch(p.screenScore, uint32(count/8*32), uint32((stride+1023)/1024), 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+	nrows := uintptr(count)
+	args := [6]unsafe.Pointer{unsafe.Pointer(&q16), unsafe.Pointer(&k16), unsafe.Pointer(&codes), unsafe.Pointer(&stride), unsafe.Pointer(&qrows), unsafe.Pointer(&nrows)}
+	status := p.launch(p.screenScore, uint32(((count+15)/16)*16), uint32((stride+1023)/1024), 1, 32, 1, 1, 0, p.stream, &args[0], 0)
 	runtime.KeepAlive(args)
 	if err := p.check("screen index scores", status); err != nil {
 		return err
@@ -302,7 +306,16 @@ func (p *Packed) screenedScores(q, pooled, scores uintptr, stride, past, offset,
 	if err := p.kernelThreads(p.screenFloor, uint32(count), 256, codes, bounds, floors, uintptr(stride), uintptr(past)); err != nil {
 		return err
 	}
-	return p.decodeKernel(p.screenRepair, uint32(count*stride/32), q, pooled, scores, floors, uintptr(stride), uintptr(past), p.scratch+screenMaskOffset, codes)
+	masks := p.scratch + screenMaskOffset
+	words := uint32(stride / 32)
+	repairArgs := [8]unsafe.Pointer{
+		unsafe.Pointer(&q), unsafe.Pointer(&pooled), unsafe.Pointer(&scores),
+		unsafe.Pointer(&floors), unsafe.Pointer(&stride), unsafe.Pointer(&past),
+		unsafe.Pointer(&masks), unsafe.Pointer(&codes),
+	}
+	status = p.launch(p.screenRepair, (words+7)/8, uint32(count), 1, 32, 1, 1, 0, p.stream, &repairArgs[0], 0)
+	runtime.KeepAlive(repairArgs)
+	return p.check("repair index scores", status)
 }
 
 // 每 32 个分数用一个掩码。按原位置压缩，分数完全相同时仍选较早的块。

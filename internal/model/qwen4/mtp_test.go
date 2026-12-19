@@ -50,6 +50,15 @@ func openMTP(t *testing.T) *Model {
 	m.MTP, m.DeviceDecode = true, true
 	m.PrefillBatch = 1024
 	if os.Getenv("PERCH_GUFO_ALIGNED") == "1" {
+		p.WideInt8 = os.Getenv("PERCH_WIDE_INT8") == "1"
+		if os.Getenv("PERCH_PREFILL_ALIGNED") == "1" {
+			if err := p.EnableNarrowProjections(); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.EnableGDNFMA(); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if err := p.EnableGufoPrefill(); err != nil {
 			t.Fatal(err)
 		}

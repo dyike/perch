@@ -2,7 +2,7 @@
 ; every possible top-512 key using the same dot product as index_score.
 ; The key side of index_norm has already rounded to half. Pack by 16-column
 ; panels so a WMMA wave can load 16 neighboring vectors contiguously.
-define amdgpu_kernel void @index_pack(ptr addrspace(1) %src, ptr addrspace(1) %out, ptr addrspace(1) %maxima, i64 %rows, i64 %valid) #0 {
+define amdgpu_kernel void @index_pack_l2(ptr addrspace(1) %src, ptr addrspace(1) %out, ptr addrspace(1) %maxima, i64 %rows, i64 %valid) #0 {
 entry:
   %g = call i32 @llvm.amdgcn.workgroup.id.x()
   %tid = call i32 @llvm.amdgcn.workitem.id.x()
@@ -20,6 +20,7 @@ entry:
   br label %loop
 loop:
   %r = phi i32 [%start,%entry],[%next,%loop]
+  %max2 = phi float [0.0,%entry],[%nextMax,%loop]
   %mx = phi <4 x float> [zeroinitializer,%entry],[%new,%loop]
   %i = shl i32 %r, 7
   %idx = add i32 %i, %col
@@ -39,6 +40,18 @@ loop:
   %back = fpext <4 x half> %half to <4 x float>
   %exact = fcmp oeq <4 x float> %back, %x
   %safe = select <4 x i1> %exact, <4 x float> %mag, <4 x float> <float 0x7FF0000000000000, float 0x7FF0000000000000, float 0x7FF0000000000000, float 0x7FF0000000000000>
+  ; The maximum norm of an actual key bounds the dot product without
+  ; assuming that every dimension reaches its maximum on the same key.
+  %squares = fmul <4 x float> %safe, %safe
+  %v0 = extractelement <4 x float> %squares, i32 0
+  %v1 = extractelement <4 x float> %squares, i32 1
+  %v2 = extractelement <4 x float> %squares, i32 2
+  %v3 = extractelement <4 x float> %squares, i32 3
+  %p0 = fadd float %v0, %v1
+  %p1 = fadd float %v2, %v3
+  %part = fadd float %p0, %p1
+  %norm2 = call float @mv_reduce(float %part, i32 %tid)
+  %nextMax = call float @llvm.maxnum.f32(float %max2, float %norm2)
   %gt = fcmp ogt <4 x float> %safe, %mx
   %new = select <4 x i1> %gt, <4 x float> %safe, <4 x float> %mx
   %next = add i32 %r, 1
@@ -56,7 +69,15 @@ publish:
   %unused = atomicrmw umax ptr addrspace(1) %mp, i32 %v monotonic
   %inc = add i32 %j, 1
   %again = icmp ult i32 %inc, 4
-  br i1 %again, label %publish, label %done
+  br i1 %again, label %publish, label %reduce
+reduce:
+  %leader = icmp eq i32 %tid, 0
+  br i1 %leader, label %norm, label %done
+norm:
+  %np = getelementptr i32, ptr addrspace(1) %maxima, i32 128
+  %nb = bitcast float %nextMax to i32
+  %ignored = atomicrmw umax ptr addrspace(1) %np, i32 %nb monotonic
+  br label %done
 done:
   ret void
 }
@@ -74,6 +95,7 @@ entry:
 loop:
   %i = phi i32 [%lane,%entry],[%next,%loop]
   %acc = phi float [0.0,%entry],[%sum,%loop]
+  %acc2 = phi float [0.0,%entry],[%sum2,%loop]
   %j = add i32 %base, %i
   %dim = and i32 %i, 127
   %qp = getelementptr float, ptr addrspace(1) %q, i32 %j
@@ -89,6 +111,9 @@ loop:
   %eps = fadd float %rel, 0x3E70000000000000
   %bound = fadd float %err, %eps
   %finite = fcmp olt float %abs, 65504.0
+  %safe = select i1 %finite, float %bound, float 0x7FF0000000000000
+  %sq = fmul float %safe, %safe
+  %sum2 = fadd float %acc2, %sq
   %product = fmul float %bound, %m
   %term = select i1 %finite, float %product, float 0x7FF0000000000000
   %sum = fadd float %acc, %term
@@ -97,7 +122,17 @@ loop:
   br i1 %more, label %loop, label %finish
 finish:
   %total = call float @mv_reduce(float %sum, i32 %lane)
-  %wide = fmul float %total, 2.125
+  ; Cauchy-Schwarz over four concatenated heads repeats the key four
+  ; times, hence 2 * ||key||. Retain the original safety margin.
+  %qp2 = call float @mv_reduce(float %sum2, i32 %lane)
+  %np = getelementptr float, ptr addrspace(1) %maxima, i32 128
+  %k2 = load float, ptr addrspace(1) %np
+  %prod = fmul float %qp2, %k2
+  %root = call float @llvm.sqrt.f32(float %prod)
+  %l2 = fmul float %root, 2.0
+  %better = fcmp olt float %l2, %total
+  %tight = select i1 %better, float %l2, float %total
+  %wide = fmul float %tight, 2.125
   %leader = icmp eq i32 %lane, 0
   br i1 %leader, label %write, label %done
 write:
@@ -119,231 +154,187 @@ define internal void @screen_store(ptr addrspace(1) %out, i32 %idx, float %value
   ret void
 }
 
-; A wave covers 8 tokens x 32 keys. Both half waves see identical
-; operands. Each lane receives two out of four heads of each token.
-define amdgpu_kernel void @index_screen(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %out, i64 %pitch, i64 %qrows) #0 {
+declare <8 x i32> @llvm.umin.v8i32(<8 x i32>, <8 x i32>)
+declare i32 @llvm.vector.reduce.or.v8i32(<8 x i32>)
+
+define internal float @screen_relu_pair(<8 x float> %acc, i32 %i0, i32 %i1) alwaysinline {
+  %a0 = extractelement <8 x float> %acc, i32 %i0
+  %a1 = extractelement <8 x float> %acc, i32 %i1
+  %h0 = call float @llvm.maxnum.f32(float %a0, float 0.0)
+  %h1 = call float @llvm.maxnum.f32(float %a1, float 0.0)
+  %p = fadd float %h0, %h1
+  ret float %p
+}
+
+define internal void @screen_emit_quad(ptr addrspace(1) %out, i32 %outBase, i32 %stride, i1 %hasK23, i32 %tid, <8 x float> %s0, <8 x float> %s1, <8 x float> %s2, <8 x float> %s3) alwaysinline {
+entry:
+  %p00 = call float @screen_relu_pair(<8 x float> %s0, i32 0, i32 1)
+  %p10 = call float @screen_relu_pair(<8 x float> %s1, i32 0, i32 1)
+  %v0 = call float @fold_rows(float %p00, float %p10, i32 %tid, i32 16)
+  %p01 = call float @screen_relu_pair(<8 x float> %s0, i32 2, i32 3)
+  %p11 = call float @screen_relu_pair(<8 x float> %s1, i32 2, i32 3)
+  %v1 = call float @fold_rows(float %p01, float %p11, i32 %tid, i32 16)
+  %p02 = call float @screen_relu_pair(<8 x float> %s0, i32 4, i32 5)
+  %p12 = call float @screen_relu_pair(<8 x float> %s1, i32 4, i32 5)
+  %v2 = call float @fold_rows(float %p02, float %p12, i32 %tid, i32 16)
+  %p03 = call float @screen_relu_pair(<8 x float> %s0, i32 6, i32 7)
+  %p13 = call float @screen_relu_pair(<8 x float> %s1, i32 6, i32 7)
+  %v3 = call float @fold_rows(float %p03, float %p13, i32 %tid, i32 16)
+  %idx0 = add i32 %outBase, %tid
+  %idx1 = add i32 %idx0, %stride
+  %idx2 = add i32 %idx1, %stride
+  %idx3 = add i32 %idx2, %stride
+  call void @screen_store(ptr addrspace(1) %out, i32 %idx0, float %v0)
+  call void @screen_store(ptr addrspace(1) %out, i32 %idx1, float %v1)
+  call void @screen_store(ptr addrspace(1) %out, i32 %idx2, float %v2)
+  call void @screen_store(ptr addrspace(1) %out, i32 %idx3, float %v3)
+  br i1 %hasK23, label %upper_k, label %done
+upper_k:
+  %p20 = call float @screen_relu_pair(<8 x float> %s2, i32 0, i32 1)
+  %p30 = call float @screen_relu_pair(<8 x float> %s3, i32 0, i32 1)
+  %u0 = call float @fold_rows(float %p20, float %p30, i32 %tid, i32 16)
+  %p21 = call float @screen_relu_pair(<8 x float> %s2, i32 2, i32 3)
+  %p31 = call float @screen_relu_pair(<8 x float> %s3, i32 2, i32 3)
+  %u1 = call float @fold_rows(float %p21, float %p31, i32 %tid, i32 16)
+  %p22 = call float @screen_relu_pair(<8 x float> %s2, i32 4, i32 5)
+  %p32 = call float @screen_relu_pair(<8 x float> %s3, i32 4, i32 5)
+  %u2 = call float @fold_rows(float %p22, float %p32, i32 %tid, i32 16)
+  %p23 = call float @screen_relu_pair(<8 x float> %s2, i32 6, i32 7)
+  %p33 = call float @screen_relu_pair(<8 x float> %s3, i32 6, i32 7)
+  %u3 = call float @fold_rows(float %p23, float %p33, i32 %tid, i32 16)
+  %uidx0 = add i32 %idx0, 32
+  %uidx1 = add i32 %idx1, 32
+  %uidx2 = add i32 %idx2, 32
+  %uidx3 = add i32 %idx3, 32
+  call void @screen_store(ptr addrspace(1) %out, i32 %uidx0, float %u0)
+  call void @screen_store(ptr addrspace(1) %out, i32 %uidx1, float %u1)
+  call void @screen_store(ptr addrspace(1) %out, i32 %uidx2, float %u2)
+  call void @screen_store(ptr addrspace(1) %out, i32 %uidx3, float %u3)
+  br label %done
+done:
+  ret void
+}
+
+; A wave covers 16 tokens x 64 keys (4x4 WMMA tiles), cutting global Q/K
+; bandwidth in half and coalescing all 32 lanes on 64-byte i16 stores.
+define amdgpu_kernel void @index_screen(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %out, i64 %pitch, i64 %qrows, i64 %nrows) #0 {
 entry:
   %g = call i32 @llvm.amdgcn.workgroup.id.x()
   %y = call i32 @llvm.amdgcn.workgroup.id.y()
   %tid = call i32 @llvm.amdgcn.workitem.id.x()
   %sub = and i32 %tid, 15
   %tile = shl i32 %y, 10
-  %within = and i32 %g, 31
-  %b = shl i32 %within, 5
+  %within = and i32 %g, 15
+  %b = shl i32 %within, 6
   %first = add i32 %tile, %b
   %stride = trunc i64 %pitch to i32
   %live = icmp ult i32 %first, %stride
   br i1 %live, label %setup, label %done
 setup:
-  %batch = lshr i32 %g, 5
-  %t = shl i32 %batch, 3
-  %head = shl i32 %t, 2
+  %first32 = add i32 %first, 32
+  %hasK23 = icmp ult i32 %first32, %stride
+  %batch = lshr i32 %g, 4
+  %t0 = shl i32 %batch, 4
+  %t8 = add i32 %t0, 8
+  %cnt = trunc i64 %nrows to i32
+  %hasQ23 = icmp ult i32 %t8, %cnt
+  %head = shl i32 %t0, 2
   %qi = add i32 %head, %sub
+  %qUpperDelta = select i1 %hasQ23, i32 32, i32 0
   %ki = add i32 %first, %sub
+  %kUpperDelta = select i1 %hasK23, i32 32, i32 0
   %qn = trunc i64 %qrows to i32
   br label %loop
 loop:
   %acc00 = phi <8 x float> [zeroinitializer,%setup],[%sum00,%loop]
   %acc01 = phi <8 x float> [zeroinitializer,%setup],[%sum01,%loop]
+  %acc02 = phi <8 x float> [zeroinitializer,%setup],[%sum02,%loop]
+  %acc03 = phi <8 x float> [zeroinitializer,%setup],[%sum03,%loop]
   %acc10 = phi <8 x float> [zeroinitializer,%setup],[%sum10,%loop]
   %acc11 = phi <8 x float> [zeroinitializer,%setup],[%sum11,%loop]
+  %acc12 = phi <8 x float> [zeroinitializer,%setup],[%sum12,%loop]
+  %acc13 = phi <8 x float> [zeroinitializer,%setup],[%sum13,%loop]
+  %acc20 = phi <8 x float> [zeroinitializer,%setup],[%sum20,%loop]
+  %acc21 = phi <8 x float> [zeroinitializer,%setup],[%sum21,%loop]
+  %acc22 = phi <8 x float> [zeroinitializer,%setup],[%sum22,%loop]
+  %acc23 = phi <8 x float> [zeroinitializer,%setup],[%sum23,%loop]
+  %acc30 = phi <8 x float> [zeroinitializer,%setup],[%sum30,%loop]
+  %acc31 = phi <8 x float> [zeroinitializer,%setup],[%sum31,%loop]
+  %acc32 = phi <8 x float> [zeroinitializer,%setup],[%sum32,%loop]
+  %acc33 = phi <8 x float> [zeroinitializer,%setup],[%sum33,%loop]
   %s = phi i32 [0,%setup],[%next,%loop]
   %qoff = mul i32 %s, %qn
-  %qbase = add i32 %qoff, %qi
-  %qidx0 = add i32 %qbase, 0
-  %qp0 = getelementptr <16 x half>, ptr addrspace(1) %q, i32 %qidx0
+  %qbase0 = add i32 %qoff, %qi
+  %qbase2 = add i32 %qbase0, %qUpperDelta
+  %qp0 = getelementptr <16 x half>, ptr addrspace(1) %q, i32 %qbase0
+  %qp1 = getelementptr <16 x half>, ptr addrspace(1) %qp0, i32 16
+  %qp2 = getelementptr <16 x half>, ptr addrspace(1) %q, i32 %qbase2
+  %qp3 = getelementptr <16 x half>, ptr addrspace(1) %qp2, i32 16
   %q0 = load <16 x half>, ptr addrspace(1) %qp0, align 16
-  %qidx1 = add i32 %qbase, 16
-  %qp1 = getelementptr <16 x half>, ptr addrspace(1) %q, i32 %qidx1
   %q1 = load <16 x half>, ptr addrspace(1) %qp1, align 16
+  %q2 = load <16 x half>, ptr addrspace(1) %qp2, align 16
+  %q3 = load <16 x half>, ptr addrspace(1) %qp3, align 16
   %koff = mul i32 %s, %stride
-  %kbase = add i32 %koff, %ki
-  %kidx0 = add i32 %kbase, 0
-  %kp0 = getelementptr <16 x half>, ptr addrspace(1) %k, i32 %kidx0
+  %kbase0 = add i32 %koff, %ki
+  %kbase2 = add i32 %kbase0, %kUpperDelta
+  %kp0 = getelementptr <16 x half>, ptr addrspace(1) %k, i32 %kbase0
+  %kp1 = getelementptr <16 x half>, ptr addrspace(1) %kp0, i32 16
+  %kp2 = getelementptr <16 x half>, ptr addrspace(1) %k, i32 %kbase2
+  %kp3 = getelementptr <16 x half>, ptr addrspace(1) %kp2, i32 16
   %k0 = load <16 x half>, ptr addrspace(1) %kp0, align 16
-  %kidx1 = add i32 %kbase, 16
-  %kp1 = getelementptr <16 x half>, ptr addrspace(1) %k, i32 %kidx1
   %k1 = load <16 x half>, ptr addrspace(1) %kp1, align 16
   %sum00 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %q0, <16 x half> %k0, <8 x float> %acc00)
   %sum01 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %q0, <16 x half> %k1, <8 x float> %acc01)
   %sum10 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %q1, <16 x half> %k0, <8 x float> %acc10)
   %sum11 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %q1, <16 x half> %k1, <8 x float> %acc11)
+  %sum20 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %q2, <16 x half> %k0, <8 x float> %acc20)
+  %sum21 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %q2, <16 x half> %k1, <8 x float> %acc21)
+  %sum30 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %q3, <16 x half> %k0, <8 x float> %acc30)
+  %sum31 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %q3, <16 x half> %k1, <8 x float> %acc31)
+  %k2 = load <16 x half>, ptr addrspace(1) %kp2, align 16
+  %k3 = load <16 x half>, ptr addrspace(1) %kp3, align 16
+  %sum02 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %q0, <16 x half> %k2, <8 x float> %acc02)
+  %sum03 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %q0, <16 x half> %k3, <8 x float> %acc03)
+  %sum12 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %q1, <16 x half> %k2, <8 x float> %acc12)
+  %sum13 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %q1, <16 x half> %k3, <8 x float> %acc13)
+  %sum22 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %q2, <16 x half> %k2, <8 x float> %acc22)
+  %sum23 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %q2, <16 x half> %k3, <8 x float> %acc23)
+  %sum32 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %q3, <16 x half> %k2, <8 x float> %acc32)
+  %sum33 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %q3, <16 x half> %k3, <8 x float> %acc33)
   %next = add i32 %s, 1
   %more = icmp ult i32 %next, 8
   br i1 %more, label %loop, label %merge
 merge:
-  %a000 = extractelement <8 x float> %sum00, i32 0
-  %h000 = call float @llvm.maxnum.f32(float %a000, float 0.0)
-  %a001 = extractelement <8 x float> %sum00, i32 1
-  %h001 = call float @llvm.maxnum.f32(float %a001, float 0.0)
-  %a002 = extractelement <8 x float> %sum00, i32 2
-  %h002 = call float @llvm.maxnum.f32(float %a002, float 0.0)
-  %a003 = extractelement <8 x float> %sum00, i32 3
-  %h003 = call float @llvm.maxnum.f32(float %a003, float 0.0)
-  %a004 = extractelement <8 x float> %sum00, i32 4
-  %h004 = call float @llvm.maxnum.f32(float %a004, float 0.0)
-  %a005 = extractelement <8 x float> %sum00, i32 5
-  %h005 = call float @llvm.maxnum.f32(float %a005, float 0.0)
-  %a006 = extractelement <8 x float> %sum00, i32 6
-  %h006 = call float @llvm.maxnum.f32(float %a006, float 0.0)
-  %a007 = extractelement <8 x float> %sum00, i32 7
-  %h007 = call float @llvm.maxnum.f32(float %a007, float 0.0)
-  %pair000 = fadd float %h000, %h001
-  %value000 = call float @add_peer(float %pair000, i32 %tid, i32 16)
-  %pair001 = fadd float %h002, %h003
-  %value001 = call float @add_peer(float %pair001, i32 %tid, i32 16)
-  %pair002 = fadd float %h004, %h005
-  %value002 = call float @add_peer(float %pair002, i32 %tid, i32 16)
-  %pair003 = fadd float %h006, %h007
-  %value003 = call float @add_peer(float %pair003, i32 %tid, i32 16)
-  %a010 = extractelement <8 x float> %sum01, i32 0
-  %h010 = call float @llvm.maxnum.f32(float %a010, float 0.0)
-  %a011 = extractelement <8 x float> %sum01, i32 1
-  %h011 = call float @llvm.maxnum.f32(float %a011, float 0.0)
-  %a012 = extractelement <8 x float> %sum01, i32 2
-  %h012 = call float @llvm.maxnum.f32(float %a012, float 0.0)
-  %a013 = extractelement <8 x float> %sum01, i32 3
-  %h013 = call float @llvm.maxnum.f32(float %a013, float 0.0)
-  %a014 = extractelement <8 x float> %sum01, i32 4
-  %h014 = call float @llvm.maxnum.f32(float %a014, float 0.0)
-  %a015 = extractelement <8 x float> %sum01, i32 5
-  %h015 = call float @llvm.maxnum.f32(float %a015, float 0.0)
-  %a016 = extractelement <8 x float> %sum01, i32 6
-  %h016 = call float @llvm.maxnum.f32(float %a016, float 0.0)
-  %a017 = extractelement <8 x float> %sum01, i32 7
-  %h017 = call float @llvm.maxnum.f32(float %a017, float 0.0)
-  %pair010 = fadd float %h010, %h011
-  %value010 = call float @add_peer(float %pair010, i32 %tid, i32 16)
-  %pair011 = fadd float %h012, %h013
-  %value011 = call float @add_peer(float %pair011, i32 %tid, i32 16)
-  %pair012 = fadd float %h014, %h015
-  %value012 = call float @add_peer(float %pair012, i32 %tid, i32 16)
-  %pair013 = fadd float %h016, %h017
-  %value013 = call float @add_peer(float %pair013, i32 %tid, i32 16)
-  %a100 = extractelement <8 x float> %sum10, i32 0
-  %h100 = call float @llvm.maxnum.f32(float %a100, float 0.0)
-  %a101 = extractelement <8 x float> %sum10, i32 1
-  %h101 = call float @llvm.maxnum.f32(float %a101, float 0.0)
-  %a102 = extractelement <8 x float> %sum10, i32 2
-  %h102 = call float @llvm.maxnum.f32(float %a102, float 0.0)
-  %a103 = extractelement <8 x float> %sum10, i32 3
-  %h103 = call float @llvm.maxnum.f32(float %a103, float 0.0)
-  %a104 = extractelement <8 x float> %sum10, i32 4
-  %h104 = call float @llvm.maxnum.f32(float %a104, float 0.0)
-  %a105 = extractelement <8 x float> %sum10, i32 5
-  %h105 = call float @llvm.maxnum.f32(float %a105, float 0.0)
-  %a106 = extractelement <8 x float> %sum10, i32 6
-  %h106 = call float @llvm.maxnum.f32(float %a106, float 0.0)
-  %a107 = extractelement <8 x float> %sum10, i32 7
-  %h107 = call float @llvm.maxnum.f32(float %a107, float 0.0)
-  %pair100 = fadd float %h100, %h101
-  %value100 = call float @add_peer(float %pair100, i32 %tid, i32 16)
-  %pair101 = fadd float %h102, %h103
-  %value101 = call float @add_peer(float %pair101, i32 %tid, i32 16)
-  %pair102 = fadd float %h104, %h105
-  %value102 = call float @add_peer(float %pair102, i32 %tid, i32 16)
-  %pair103 = fadd float %h106, %h107
-  %value103 = call float @add_peer(float %pair103, i32 %tid, i32 16)
-  %a110 = extractelement <8 x float> %sum11, i32 0
-  %h110 = call float @llvm.maxnum.f32(float %a110, float 0.0)
-  %a111 = extractelement <8 x float> %sum11, i32 1
-  %h111 = call float @llvm.maxnum.f32(float %a111, float 0.0)
-  %a112 = extractelement <8 x float> %sum11, i32 2
-  %h112 = call float @llvm.maxnum.f32(float %a112, float 0.0)
-  %a113 = extractelement <8 x float> %sum11, i32 3
-  %h113 = call float @llvm.maxnum.f32(float %a113, float 0.0)
-  %a114 = extractelement <8 x float> %sum11, i32 4
-  %h114 = call float @llvm.maxnum.f32(float %a114, float 0.0)
-  %a115 = extractelement <8 x float> %sum11, i32 5
-  %h115 = call float @llvm.maxnum.f32(float %a115, float 0.0)
-  %a116 = extractelement <8 x float> %sum11, i32 6
-  %h116 = call float @llvm.maxnum.f32(float %a116, float 0.0)
-  %a117 = extractelement <8 x float> %sum11, i32 7
-  %h117 = call float @llvm.maxnum.f32(float %a117, float 0.0)
-  %pair110 = fadd float %h110, %h111
-  %value110 = call float @add_peer(float %pair110, i32 %tid, i32 16)
-  %pair111 = fadd float %h112, %h113
-  %value111 = call float @add_peer(float %pair111, i32 %tid, i32 16)
-  %pair112 = fadd float %h114, %h115
-  %value112 = call float @add_peer(float %pair112, i32 %tid, i32 16)
-  %pair113 = fadd float %h116, %h117
-  %value113 = call float @add_peer(float %pair113, i32 %tid, i32 16)
-  %low = icmp ult i32 %tid, 16
-  br i1 %low, label %write, label %done
-write:
-  %rowbase = mul i32 %t, %stride
-  %outbase = add i32 %rowbase, %ki
-  %r000 = mul i32 %stride, 0
-  %v000 = add i32 %outbase, %r000
-  %idx000 = add i32 %v000, 0
-  call void @screen_store(ptr addrspace(1) %out, i32 %idx000, float %value000)
-  %r001 = mul i32 %stride, 1
-  %v001 = add i32 %outbase, %r001
-  %idx001 = add i32 %v001, 0
-  call void @screen_store(ptr addrspace(1) %out, i32 %idx001, float %value001)
-  %r002 = mul i32 %stride, 2
-  %v002 = add i32 %outbase, %r002
-  %idx002 = add i32 %v002, 0
-  call void @screen_store(ptr addrspace(1) %out, i32 %idx002, float %value002)
-  %r003 = mul i32 %stride, 3
-  %v003 = add i32 %outbase, %r003
-  %idx003 = add i32 %v003, 0
-  call void @screen_store(ptr addrspace(1) %out, i32 %idx003, float %value003)
-  %r010 = mul i32 %stride, 0
-  %v010 = add i32 %outbase, %r010
-  %idx010 = add i32 %v010, 16
-  call void @screen_store(ptr addrspace(1) %out, i32 %idx010, float %value010)
-  %r011 = mul i32 %stride, 1
-  %v011 = add i32 %outbase, %r011
-  %idx011 = add i32 %v011, 16
-  call void @screen_store(ptr addrspace(1) %out, i32 %idx011, float %value011)
-  %r012 = mul i32 %stride, 2
-  %v012 = add i32 %outbase, %r012
-  %idx012 = add i32 %v012, 16
-  call void @screen_store(ptr addrspace(1) %out, i32 %idx012, float %value012)
-  %r013 = mul i32 %stride, 3
-  %v013 = add i32 %outbase, %r013
-  %idx013 = add i32 %v013, 16
-  call void @screen_store(ptr addrspace(1) %out, i32 %idx013, float %value013)
-  %r100 = mul i32 %stride, 4
-  %v100 = add i32 %outbase, %r100
-  %idx100 = add i32 %v100, 0
-  call void @screen_store(ptr addrspace(1) %out, i32 %idx100, float %value100)
-  %r101 = mul i32 %stride, 5
-  %v101 = add i32 %outbase, %r101
-  %idx101 = add i32 %v101, 0
-  call void @screen_store(ptr addrspace(1) %out, i32 %idx101, float %value101)
-  %r102 = mul i32 %stride, 6
-  %v102 = add i32 %outbase, %r102
-  %idx102 = add i32 %v102, 0
-  call void @screen_store(ptr addrspace(1) %out, i32 %idx102, float %value102)
-  %r103 = mul i32 %stride, 7
-  %v103 = add i32 %outbase, %r103
-  %idx103 = add i32 %v103, 0
-  call void @screen_store(ptr addrspace(1) %out, i32 %idx103, float %value103)
-  %r110 = mul i32 %stride, 4
-  %v110 = add i32 %outbase, %r110
-  %idx110 = add i32 %v110, 16
-  call void @screen_store(ptr addrspace(1) %out, i32 %idx110, float %value110)
-  %r111 = mul i32 %stride, 5
-  %v111 = add i32 %outbase, %r111
-  %idx111 = add i32 %v111, 16
-  call void @screen_store(ptr addrspace(1) %out, i32 %idx111, float %value111)
-  %r112 = mul i32 %stride, 6
-  %v112 = add i32 %outbase, %r112
-  %idx112 = add i32 %v112, 16
-  call void @screen_store(ptr addrspace(1) %out, i32 %idx112, float %value112)
-  %r113 = mul i32 %stride, 7
-  %v113 = add i32 %outbase, %r113
-  %idx113 = add i32 %v113, 16
-  call void @screen_store(ptr addrspace(1) %out, i32 %idx113, float %value113)
+  %stride4 = shl i32 %stride, 2
+  %rowbase0 = mul i32 %t0, %stride
+  %outbase0 = add i32 %rowbase0, %first
+  %outbase1 = add i32 %outbase0, %stride4
+  call void @screen_emit_quad(ptr addrspace(1) %out, i32 %outbase0, i32 %stride, i1 %hasK23, i32 %tid, <8 x float> %sum00, <8 x float> %sum01, <8 x float> %sum02, <8 x float> %sum03)
+  call void @screen_emit_quad(ptr addrspace(1) %out, i32 %outbase1, i32 %stride, i1 %hasK23, i32 %tid, <8 x float> %sum10, <8 x float> %sum11, <8 x float> %sum12, <8 x float> %sum13)
+  br i1 %hasQ23, label %emit_upper_q, label %done
+emit_upper_q:
+  %outbase2 = add i32 %outbase1, %stride4
+  %outbase3 = add i32 %outbase2, %stride4
+  call void @screen_emit_quad(ptr addrspace(1) %out, i32 %outbase2, i32 %stride, i1 %hasK23, i32 %tid, <8 x float> %sum20, <8 x float> %sum21, <8 x float> %sum22, <8 x float> %sum23)
+  call void @screen_emit_quad(ptr addrspace(1) %out, i32 %outbase3, i32 %stride, i1 %hasK23, i32 %tid, <8 x float> %sum30, <8 x float> %sum31, <8 x float> %sum32, <8 x float> %sum33)
   br label %done
 done:
   ret void
 }
 
-; Coarse lower bound L on the approximate 512th score. All scores vote.
-; 64 bins per exponent, with both tails clipped into the edge bins.
+define internal void @floor_vote_bin(i32 %bin) alwaysinline {
+  %nz = icmp ne i32 %bin, 0
+  br i1 %nz, label %vote, label %done
+vote:
+  %bp = getelementptr i32, ptr addrspace(3) @radix_bins, i32 %bin
+  %unused = atomicrmw add ptr addrspace(3) %bp, i32 1 monotonic
+  br label %done
+done:
+  ret void
+}
+
+; Coarse lower bound L on the approximate 512th score. Vectorize <8 x i16>
+; reads and skip bin 0 LDS atomics to eliminate bank-0 serialization.
 define amdgpu_kernel void @index_floor(ptr addrspace(1) %scores, ptr addrspace(1) %bounds, ptr addrspace(1) %floors, i64 %pitch, i64 %past) #93 {
 entry:
   %row = call i32 @llvm.amdgcn.workgroup.id.x()
@@ -360,25 +351,63 @@ entry:
   %hist = getelementptr i32, ptr addrspace(3) @radix_bins, i32 %block
   store <8 x i32> zeroinitializer, ptr addrspace(3) %hist, align 16
   call void @index_sync()
-  br label %count
+  %comp0 = insertelement <8 x i32> poison, i32 %complete, i32 0
+  %compv = shufflevector <8 x i32> %comp0, <8 x i32> poison, <8 x i32> zeroinitializer
+  %inRange0 = icmp ult i32 %block, %complete
+  br i1 %inRange0, label %count, label %reduce
 count:
-  %i = phi i32 [%tid,%entry],[%next,%count]
+  %i = phi i32 [%block,%entry],[%next,%count_next]
   %p = getelementptr i16, ptr addrspace(1) %src, i32 %i
-  %code = load i16, ptr addrspace(1) %p
-  %score = zext i16 %code to i32
-  %key = lshr i32 %score, 1
-  %diff = sub i32 %key, 7168
-  %small = icmp ult i32 %key, 7168
-  %lo = select i1 %small, i32 0, i32 %diff
-  %bin = call i32 @llvm.umin.i32(i32 %lo, i32 2047)
-  %bp = getelementptr i32, ptr addrspace(3) @radix_bins, i32 %bin
-  %unused = atomicrmw add ptr addrspace(3) %bp, i32 1 monotonic
-  %next = add i32 %i, 256
+  %raw8 = load <8 x i16>, ptr addrspace(1) %p, align 16
+  %iEnd = add i32 %i, 8
+  %full = icmp ule i32 %iEnd, %complete
+  br i1 %full, label %decode, label %mask_tail
+mask_tail:
+  %iv0 = insertelement <8 x i32> poison, i32 %i, i32 0
+  %iv = shufflevector <8 x i32> %iv0, <8 x i32> poison, <8 x i32> zeroinitializer
+  %offs = add <8 x i32> %iv, <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>
+  %inb = icmp ult <8 x i32> %offs, %compv
+  %tail8 = select <8 x i1> %inb, <8 x i16> %raw8, <8 x i16> zeroinitializer
+  br label %decode
+decode:
+  %codes8 = phi <8 x i16> [%raw8,%count],[%tail8,%mask_tail]
+  %scores8 = zext <8 x i16> %codes8 to <8 x i32>
+  %keys8 = lshr <8 x i32> %scores8, splat (i32 1)
+  %diffs8 = sub <8 x i32> %keys8, splat (i32 7168)
+  %small8 = icmp ult <8 x i32> %keys8, splat (i32 7168)
+  %lo8 = select <8 x i1> %small8, <8 x i32> zeroinitializer, <8 x i32> %diffs8
+  %bins8 = call <8 x i32> @llvm.umin.v8i32(<8 x i32> %lo8, <8 x i32> splat (i32 2047))
+  %orBins = call i32 @llvm.vector.reduce.or.v8i32(<8 x i32> %bins8)
+  %hasNZ = icmp ne i32 %orBins, 0
+  br i1 %hasNZ, label %vote_bins, label %count_next
+vote_bins:
+  %b0 = extractelement <8 x i32> %bins8, i32 0
+  %b1 = extractelement <8 x i32> %bins8, i32 1
+  %b2 = extractelement <8 x i32> %bins8, i32 2
+  %b3 = extractelement <8 x i32> %bins8, i32 3
+  %b4 = extractelement <8 x i32> %bins8, i32 4
+  %b5 = extractelement <8 x i32> %bins8, i32 5
+  %b6 = extractelement <8 x i32> %bins8, i32 6
+  %b7 = extractelement <8 x i32> %bins8, i32 7
+  call void @floor_vote_bin(i32 %b0)
+  call void @floor_vote_bin(i32 %b1)
+  call void @floor_vote_bin(i32 %b2)
+  call void @floor_vote_bin(i32 %b3)
+  call void @floor_vote_bin(i32 %b4)
+  call void @floor_vote_bin(i32 %b5)
+  call void @floor_vote_bin(i32 %b6)
+  call void @floor_vote_bin(i32 %b7)
+  br label %count_next
+count_next:
+  %next = add i32 %i, 2048
   %again = icmp ult i32 %next, %complete
   br i1 %again, label %count, label %reduce
 reduce:
   call void @index_sync()
-  %counts = load <8 x i32>, ptr addrspace(3) %hist, align 16
+  %rawCounts = load <8 x i32>, ptr addrspace(3) %hist, align 16
+  %isTid0 = icmp eq i32 %tid, 0
+  %patched0 = insertelement <8 x i32> %rawCounts, i32 512, i32 0
+  %counts = select i1 %isTid0, <8 x i32> %patched0, <8 x i32> %rawCounts
   %own = call i32 @llvm.vector.reduce.add.v8i32(<8 x i32> %counts)
   call void @index_sync()
   %total = call i32 @index_suffix(i32 %own, i32 %tid, i32 %tid, ptr addrspace(3) %slot)
@@ -412,69 +441,229 @@ done:
   ret void
 }
 
-; At least 512 true scores reach L-E. A score below L-2E cannot win.
-; Equality and non-finite bounds force exact computation. Rejected
-; scores are never read by the shortlist. Clear them on overflow.
-define amdgpu_kernel void @index_repair16(ptr addrspace(1) %q, ptr addrspace(1) %pooled, ptr addrspace(1) %scores, ptr addrspace(1) %floors, i64 %pitch, i64 %past, ptr addrspace(1) %masks, ptr addrspace(1) %codes) #0 {
+define internal i32 @repair_ballot32(ptr addrspace(1) %codes, i32 %rowOff, i32 %keyStart, i32 %complete, i32 %stride, float %cut, i32 %lane) alwaysinline {
 entry:
-  %g = call i32 @llvm.amdgcn.workgroup.id.x()
-  %lane = call i32 @llvm.amdgcn.workitem.id.x()
-  %stride = trunc i64 %pitch to i32
-  %first = shl i32 %g, 5
-  %row = udiv i32 %first, %stride
-  %key = urem i32 %first, %stride
-  %start = trunc i64 %past to i32
-  %at = add i32 %start, %row
-  %end = add i32 %at, 1
-  %complete = lshr i32 %end, 2
-  %b = add i32 %key, %lane
+  %inStride = icmp ult i32 %keyStart, %stride
+  br i1 %inStride, label %eval, label %out_zero
+eval:
+  %b = add i32 %keyStart, %lane
   %ok = icmp ult i32 %b, %complete
-  %src = getelementptr float, ptr addrspace(1) %scores, i32 %first
-  ; Upper endpoint of the interval encoded by the high 16 score bits.
-  %ci = add i32 %first, %lane
+  %ci = add i32 %rowOff, %b
   %ip = getelementptr i16, ptr addrspace(1) %codes, i32 %ci
-  %code = load i16, ptr addrspace(1) %ip
+  %code = load i16, ptr addrspace(1) %ip, align 2
   %hi = zext i16 %code to i32
   %top = shl i32 %hi, 16
   %upper = or i32 %top, 65535
   %score = bitcast i32 %upper to float
-  %fp = getelementptr float, ptr addrspace(1) %floors, i32 %row
-  %cut = load float, ptr addrspace(1) %fp
   %possible = fcmp uge float %score, %cut
   %take = and i1 %ok, %possible
   %bits = call i32 @llvm.amdgcn.ballot.i32(i1 %take)
+  ret i32 %bits
+out_zero:
+  ret i32 0
+}
+
+define internal float @index_dot_reg(
+    float %q0, float %q1, float %q2, float %q3,
+    float %q4, float %q5, float %q6, float %q7,
+    float %q8, float %q9, float %q10, float %q11,
+    float %q12, float %q13, float %q14, float %q15,
+    ptr addrspace(1) %pooled, i32 %b, i32 %lane) alwaysinline {
+  %k0 = shl i32 %b, 7
+  %ki = add i32 %k0, %lane
+  %kb = getelementptr float, ptr addrspace(1) %pooled, i32 %ki
+  %kp0 = getelementptr float, ptr addrspace(1) %kb, i32 0
+  %key0 = load float, ptr addrspace(1) %kp0
+  %kp1 = getelementptr float, ptr addrspace(1) %kb, i32 32
+  %key1 = load float, ptr addrspace(1) %kp1
+  %kp2 = getelementptr float, ptr addrspace(1) %kb, i32 64
+  %key2 = load float, ptr addrspace(1) %kp2
+  %kp3 = getelementptr float, ptr addrspace(1) %kb, i32 96
+  %key3 = load float, ptr addrspace(1) %kp3
+  %mul0 = fmul contract float %q0, %key0
+  %acc0 = fadd contract float %mul0, 0.0
+  %mul1 = fmul contract float %q1, %key1
+  %acc1 = fadd contract float %mul1, %acc0
+  %mul2 = fmul contract float %q2, %key2
+  %acc2 = fadd contract float %mul2, %acc1
+  %mul3 = fmul contract float %q3, %key3
+  %acc3 = fadd contract float %mul3, %acc2
+  %dot0 = call float @mv_reduce(float %acc3, i32 %lane)
+  %relu0 = call float @llvm.maxnum.f32(float %dot0, float 0.0)
+  %sum0 = fadd float %relu0, 0.0
+  %mul4 = fmul contract float %q4, %key0
+  %acc4 = fadd contract float %mul4, 0.0
+  %mul5 = fmul contract float %q5, %key1
+  %acc5 = fadd contract float %mul5, %acc4
+  %mul6 = fmul contract float %q6, %key2
+  %acc6 = fadd contract float %mul6, %acc5
+  %mul7 = fmul contract float %q7, %key3
+  %acc7 = fadd contract float %mul7, %acc6
+  %dot1 = call float @mv_reduce(float %acc7, i32 %lane)
+  %relu1 = call float @llvm.maxnum.f32(float %dot1, float 0.0)
+  %sum1 = fadd float %relu1, %sum0
+  %mul8 = fmul contract float %q8, %key0
+  %acc8 = fadd contract float %mul8, 0.0
+  %mul9 = fmul contract float %q9, %key1
+  %acc9 = fadd contract float %mul9, %acc8
+  %mul10 = fmul contract float %q10, %key2
+  %acc10 = fadd contract float %mul10, %acc9
+  %mul11 = fmul contract float %q11, %key3
+  %acc11 = fadd contract float %mul11, %acc10
+  %dot2 = call float @mv_reduce(float %acc11, i32 %lane)
+  %relu2 = call float @llvm.maxnum.f32(float %dot2, float 0.0)
+  %sum2 = fadd float %relu2, %sum1
+  %mul12 = fmul contract float %q12, %key0
+  %acc12 = fadd contract float %mul12, 0.0
+  %mul13 = fmul contract float %q13, %key1
+  %acc13 = fadd contract float %mul13, %acc12
+  %mul14 = fmul contract float %q14, %key2
+  %acc14 = fadd contract float %mul14, %acc13
+  %mul15 = fmul contract float %q15, %key3
+  %acc15 = fadd contract float %mul15, %acc14
+  %dot3 = call float @mv_reduce(float %acc15, i32 %lane)
+  %relu3 = call float @llvm.maxnum.f32(float %dot3, float 0.0)
+  %sum3 = fadd float %relu3, %sum2
+  ret float %sum3
+}
+
+; One wave screens 256 keys (8 x 32-key mask words) on a 2D (keyBlock, row)
+; grid: eliminates udiv/urem, coalesces 8 mask writes, skips >85% empty
+; 256-key windows, and caches the 16 query floats in registers across 256 keys.
+define amdgpu_kernel void @index_repair16(ptr addrspace(1) %q, ptr addrspace(1) %pooled, ptr addrspace(1) %scores, ptr addrspace(1) %floors, i64 %pitch, i64 %past, ptr addrspace(1) %masks, ptr addrspace(1) %codes) #0 {
+entry:
+  %g8 = call i32 @llvm.amdgcn.workgroup.id.x()
+  %row = call i32 @llvm.amdgcn.workgroup.id.y()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %stride = trunc i64 %pitch to i32
+  %words = lshr i32 %stride, 5
+  %wordBase = shl i32 %g8, 3
+  %keyBase = shl i32 %wordBase, 5
+  %rowOff = mul i32 %row, %stride
+  %rowWordOff = lshr i32 %rowOff, 5
+  %start = trunc i64 %past to i32
+  %at = add i32 %start, %row
+  %end = add i32 %at, 1
+  %complete = lshr i32 %end, 2
+  %fp = getelementptr float, ptr addrspace(1) %floors, i32 %row
+  %cut = load float, ptr addrspace(1) %fp
+  %ks0 = add i32 %keyBase, 0
+  %ks1 = add i32 %keyBase, 32
+  %ks2 = add i32 %keyBase, 64
+  %ks3 = add i32 %keyBase, 96
+  %ks4 = add i32 %keyBase, 128
+  %ks5 = add i32 %keyBase, 160
+  %ks6 = add i32 %keyBase, 192
+  %ks7 = add i32 %keyBase, 224
+  %m0 = call i32 @repair_ballot32(ptr addrspace(1) %codes, i32 %rowOff, i32 %ks0, i32 %complete, i32 %stride, float %cut, i32 %lane)
+  %m1 = call i32 @repair_ballot32(ptr addrspace(1) %codes, i32 %rowOff, i32 %ks1, i32 %complete, i32 %stride, float %cut, i32 %lane)
+  %m2 = call i32 @repair_ballot32(ptr addrspace(1) %codes, i32 %rowOff, i32 %ks2, i32 %complete, i32 %stride, float %cut, i32 %lane)
+  %m3 = call i32 @repair_ballot32(ptr addrspace(1) %codes, i32 %rowOff, i32 %ks3, i32 %complete, i32 %stride, float %cut, i32 %lane)
+  %m4 = call i32 @repair_ballot32(ptr addrspace(1) %codes, i32 %rowOff, i32 %ks4, i32 %complete, i32 %stride, float %cut, i32 %lane)
+  %m5 = call i32 @repair_ballot32(ptr addrspace(1) %codes, i32 %rowOff, i32 %ks5, i32 %complete, i32 %stride, float %cut, i32 %lane)
+  %m6 = call i32 @repair_ballot32(ptr addrspace(1) %codes, i32 %rowOff, i32 %ks6, i32 %complete, i32 %stride, float %cut, i32 %lane)
+  %m7 = call i32 @repair_ballot32(ptr addrspace(1) %codes, i32 %rowOff, i32 %ks7, i32 %complete, i32 %stride, float %cut, i32 %lane)
+  %mv0 = insertelement <8 x i32> poison, i32 %m0, i32 0
+  %mv1 = insertelement <8 x i32> %mv0, i32 %m1, i32 1
+  %mv2 = insertelement <8 x i32> %mv1, i32 %m2, i32 2
+  %mv3 = insertelement <8 x i32> %mv2, i32 %m3, i32 3
+  %mv4 = insertelement <8 x i32> %mv3, i32 %m4, i32 4
+  %mv5 = insertelement <8 x i32> %mv4, i32 %m5, i32 5
+  %mv6 = insertelement <8 x i32> %mv5, i32 %m6, i32 6
+  %mv7 = insertelement <8 x i32> %mv6, i32 %m7, i32 7
+  %isLow8 = icmp ult i32 %lane, 8
+  %myWord = add i32 %wordBase, %lane
+  %validWord = icmp ult i32 %myWord, %words
+  %writeMask = and i1 %isLow8, %validWord
+  br i1 %writeMask, label %emit_masks, label %check_any
+emit_masks:
+  %lane7 = and i32 %lane, 7
+  %myMask = extractelement <8 x i32> %mv7, i32 %lane7
+  %maskIdx = add i32 %rowWordOff, %myWord
+  %mp = getelementptr i32, ptr addrspace(1) %masks, i32 %maskIdx
+  store i32 %myMask, ptr addrspace(1) %mp, align 4
+  br label %check_any
+check_any:
+  %anyBits = call i32 @llvm.vector.reduce.or.v8i32(<8 x i32> %mv7)
+  %hasAny = icmp ne i32 %anyBits, 0
+  br i1 %hasAny, label %load_q, label %done
+load_q:
   %qi = shl i32 %row, 9
-  %idx = add i32 %qi, %lane
-  %qb = getelementptr float, ptr addrspace(1) %q, i32 %idx
+  %qidx = add i32 %qi, %lane
+  %qb = getelementptr float, ptr addrspace(1) %q, i32 %qidx
+  %qp0 = getelementptr float, ptr addrspace(1) %qb, i32 0
+  %qp1 = getelementptr float, ptr addrspace(1) %qb, i32 32
+  %qp2 = getelementptr float, ptr addrspace(1) %qb, i32 64
+  %qp3 = getelementptr float, ptr addrspace(1) %qb, i32 96
+  %qp4 = getelementptr float, ptr addrspace(1) %qb, i32 128
+  %qp5 = getelementptr float, ptr addrspace(1) %qb, i32 160
+  %qp6 = getelementptr float, ptr addrspace(1) %qb, i32 192
+  %qp7 = getelementptr float, ptr addrspace(1) %qb, i32 224
+  %qp8 = getelementptr float, ptr addrspace(1) %qb, i32 256
+  %qp9 = getelementptr float, ptr addrspace(1) %qb, i32 288
+  %qp10 = getelementptr float, ptr addrspace(1) %qb, i32 320
+  %qp11 = getelementptr float, ptr addrspace(1) %qb, i32 352
+  %qp12 = getelementptr float, ptr addrspace(1) %qb, i32 384
+  %qp13 = getelementptr float, ptr addrspace(1) %qb, i32 416
+  %qp14 = getelementptr float, ptr addrspace(1) %qb, i32 448
+  %qp15 = getelementptr float, ptr addrspace(1) %qb, i32 480
+  %q0 = load float, ptr addrspace(1) %qp0
+  %q1 = load float, ptr addrspace(1) %qp1
+  %q2 = load float, ptr addrspace(1) %qp2
+  %q3 = load float, ptr addrspace(1) %qp3
+  %q4 = load float, ptr addrspace(1) %qp4
+  %q5 = load float, ptr addrspace(1) %qp5
+  %q6 = load float, ptr addrspace(1) %qp6
+  %q7 = load float, ptr addrspace(1) %qp7
+  %q8 = load float, ptr addrspace(1) %qp8
+  %q9 = load float, ptr addrspace(1) %qp9
+  %q10 = load float, ptr addrspace(1) %qp10
+  %q11 = load float, ptr addrspace(1) %qp11
+  %q12 = load float, ptr addrspace(1) %qp12
+  %q13 = load float, ptr addrspace(1) %qp13
+  %q14 = load float, ptr addrspace(1) %qp14
+  %q15 = load float, ptr addrspace(1) %qp15
   %leader = icmp eq i32 %lane, 0
-  br i1 %leader, label %mark, label %next
-mark:
-  %mp = getelementptr i32, ptr addrspace(1) %masks, i32 %g
-  store i32 %bits, ptr addrspace(1) %mp
-  br label %next
-next:
-  %mask = phi i32 [%bits,%entry],[%bits,%mark],[%rest,%advance]
+  %rowSrc = getelementptr float, ptr addrspace(1) %scores, i32 %rowOff
+  br label %sub_loop
+sub_loop:
+  %subIdx = phi i32 [0,%load_q],[%subNext,%sub_advance]
+  %curMask = extractelement <8 x i32> %mv7, i32 %subIdx
+  %subOff = shl i32 %subIdx, 5
+  %subKey = add i32 %keyBase, %subOff
+  br label %bit_loop
+bit_loop:
+  %mask = phi i32 [%curMask,%sub_loop],[%rest,%bit_advance]
   %more = icmp ne i32 %mask, 0
-  br i1 %more, label %dot, label %done
+  br i1 %more, label %dot, label %sub_advance
 dot:
   %offset = call i32 @llvm.cttz.i32(i32 %mask, i1 false)
-  %id = add i32 %key, %offset
-  %v = call float @index_dot(ptr addrspace(1) %qb, ptr addrspace(1) %pooled, i32 %id, i32 %lane)
-  br i1 %leader, label %store, label %advance
+  %id = add i32 %subKey, %offset
+  %v = call float @index_dot_reg(
+      float %q0, float %q1, float %q2, float %q3,
+      float %q4, float %q5, float %q6, float %q7,
+      float %q8, float %q9, float %q10, float %q11,
+      float %q12, float %q13, float %q14, float %q15,
+      ptr addrspace(1) %pooled, i32 %id, i32 %lane)
+  br i1 %leader, label %store, label %bit_advance
 store:
-  %op = getelementptr float, ptr addrspace(1) %src, i32 %offset
+  %op = getelementptr float, ptr addrspace(1) %rowSrc, i32 %id
   store float %v, ptr addrspace(1) %op
-  br label %advance
-advance:
+  br label %bit_advance
+bit_advance:
   %dec = sub i32 %mask, 1
   %rest = and i32 %mask, %dec
-  br label %next
+  br label %bit_loop
+sub_advance:
+  %subNext = add i32 %subIdx, 1
+  %moreSub = icmp ult i32 %subNext, 8
+  br i1 %moreSub, label %sub_loop, label %done
 done:
   ret void
 }
 
-; Compact the repair ballots in absolute key order. On overflow the
-; selector consumes the original repaired row, without dropping any key.
+; Compact the repair ballots in absolute key order. Vectorize <4 x i32>
+; mask scans and cache exact 4-word slices in registers (128K fast path).
 define amdgpu_kernel void @index_collect(ptr addrspace(1) %scores, ptr addrspace(1) %masks, ptr addrspace(1) %compact, i64 %pitch) #93 {
 entry:
   %row = call i32 @llvm.amdgcn.workgroup.id.x()
@@ -493,18 +682,49 @@ entry:
   %limit = add i32 %product, %words
   %begin = lshr i32 %product, 8
   %end = lshr i32 %limit, 8
-  br label %count
-count:
-  %i = phi i32 [%begin,%entry],[%next,%count]
-  %sum = phi i32 [0,%entry],[%own,%count]
+  %span = sub i32 %end, %begin
+  %exact4 = icmp eq i32 %span, 4
+  br i1 %exact4, label %count_fast4, label %count_vec_check
+count_fast4:
+  %fp0 = getelementptr i32, ptr addrspace(1) %mask, i32 %begin
+  %fvec = load <4 x i32>, ptr addrspace(1) %fp0, align 4
+  %fpopv = call <4 x i32> @llvm.ctpop.v4i32(<4 x i32> %fvec)
+  %fown = call i32 @llvm.vector.reduce.add.v4i32(<4 x i32> %fpopv)
+  br label %scan
+count_vec_check:
+  %i4_init = add i32 %begin, 4
+  %hasVec4 = icmp ule i32 %i4_init, %end
+  br i1 %hasVec4, label %count_vec, label %count_tail_check
+count_vec:
+  %iv = phi i32 [%begin,%count_vec_check],[%iv_next,%count_vec]
+  %vsum = phi i32 [0,%count_vec_check],[%vsum_next,%count_vec]
+  %vp = getelementptr i32, ptr addrspace(1) %mask, i32 %iv
+  %mv = load <4 x i32>, ptr addrspace(1) %vp, align 4
+  %popv = call <4 x i32> @llvm.ctpop.v4i32(<4 x i32> %mv)
+  %pop4 = call i32 @llvm.vector.reduce.add.v4i32(<4 x i32> %popv)
+  %vsum_next = add i32 %vsum, %pop4
+  %iv_next = add i32 %iv, 4
+  %iv_end4 = add i32 %iv_next, 4
+  %moreVec4 = icmp ule i32 %iv_end4, %end
+  br i1 %moreVec4, label %count_vec, label %count_tail_check
+count_tail_check:
+  %ti_start = phi i32 [%begin,%count_vec_check],[%iv_next,%count_vec]
+  %tsum_start = phi i32 [0,%count_vec_check],[%vsum_next,%count_vec]
+  %hasTail = icmp ult i32 %ti_start, %end
+  br i1 %hasTail, label %count_tail, label %scan
+count_tail:
+  %i = phi i32 [%ti_start,%count_tail_check],[%next,%count_tail]
+  %sum = phi i32 [%tsum_start,%count_tail_check],[%own_tail,%count_tail]
   %p = getelementptr i32, ptr addrspace(1) %mask, i32 %i
   %m = load i32, ptr addrspace(1) %p
   %pop = call i32 @llvm.ctpop.i32(i32 %m)
-  %own = add i32 %sum, %pop
+  %own_tail = add i32 %sum, %pop
   %next = add i32 %i, 1
   %more = icmp ult i32 %next, %end
-  br i1 %more, label %count, label %scan
+  br i1 %more, label %count_tail, label %scan
 scan:
+  %own = phi i32 [%fown,%count_fast4],[%tsum_start,%count_tail_check],[%own_tail,%count_tail]
+  %cachedVec = phi <4 x i32> [%fvec,%count_fast4],[zeroinitializer,%count_tail_check],[zeroinitializer,%count_tail]
   %rev = sub i32 255, %tid
   %slot = getelementptr i32, ptr addrspace(3) @radix_bins, i32 %rev
   %total = call i32 @index_suffix(i32 %own, i32 %rev, i32 %rev, ptr addrspace(3) %slot)
@@ -546,13 +766,22 @@ fit:
 word:
   %j = phi i32 [%begin,%fit],[%inc,%advance]
   %start = phi i32 [%before,%fit],[%index,%advance]
+  br i1 %exact4, label %from_cache, label %from_mem
+from_cache:
+  %cidx = sub i32 %j, %begin
+  %cbits = extractelement <4 x i32> %cachedVec, i32 %cidx
+  br label %got_bits
+from_mem:
   %wp = getelementptr i32, ptr addrspace(1) %mask, i32 %j
-  %bits = load i32, ptr addrspace(1) %wp
+  %mbits = load i32, ptr addrspace(1) %wp
+  br label %got_bits
+got_bits:
+  %bits = phi i32 [%cbits,%from_cache],[%mbits,%from_mem]
   %offset = shl i32 %j, 5
   br label %test
 test:
-  %remaining = phi i32 [%bits,%word],[%rest,%write]
-  %index = phi i32 [%start,%word],[%plus,%write]
+  %remaining = phi i32 [%bits,%got_bits],[%rest,%write]
+  %index = phi i32 [%start,%got_bits],[%plus,%write]
   %any = icmp ne i32 %remaining, 0
   br i1 %any, label %write, label %advance
 write:

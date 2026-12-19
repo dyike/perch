@@ -258,3 +258,39 @@ func TestContextScale(t *testing.T) {
 		}
 	}
 }
+
+func TestDeviceDraftPrefill(t *testing.T) {
+	if os.Getenv("PERCH_TEST_DEVICE_DRAFT") != "1" {
+		t.Skip("run scripts/test-context --draft")
+	}
+	m := openMTP(t)
+	m.GufoMTP, m.ReusePrefix = true, true
+	if err := m.PrepareMixed(); err != nil {
+		t.Fatal(err)
+	}
+	base, err := m.Encode(os.Getenv("PERCH_CONTEXT_PROMPT"))
+	if err != nil || len(base) != 256 {
+		t.Fatal(err, len(base))
+	}
+	gpu := m.gpu.(*hip.Packed)
+	ids := slices.Repeat(base, 33)
+	for _, size := range []int{8192, 8192 + 123} {
+		var ref Result
+		for _, old := range []bool{true, false} {
+			m.ClearPrefix()
+			gpu.DisableDeviceDraft = old
+			gpu.DisableMoeNorm = old
+			before := gpu.MappedSyncs
+			r, e := m.RunIDs(ids[:size], 32)
+			if e != nil || r.Cached != 0 || len(r.IDs) != 32 {
+				t.Fatal(size, e, r.IDs)
+			}
+			fmt.Printf("DEVICE_DRAFT,%d,%t,%.2f,%d,%d,%d\n", size, !old, r.Prefill.Seconds()*1000, gpu.MappedSyncs-before, r.Draft, r.Accepted)
+			if old {
+				ref = r
+			} else if !slices.Equal(ref.IDs, r.IDs) || ref.Accepted != r.Accepted || ref.Draft != r.Draft {
+				t.Fatalf("mismatch: %v vs %v", ref.IDs, r.IDs)
+			}
+		}
+	}
+}

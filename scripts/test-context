@@ -18,15 +18,23 @@ case ${1:-} in
         python3 scripts/testdata/reference.py "$root" scale | tee "$out/run.log"
         exit ;;
     --extended) export PERCH_GUFO_ALIGNED=1 PERCH_EXTENDED_CONTEXT=1 ;;
-    --gufo|--attention|--scale) export PERCH_GUFO_ALIGNED=1 ;;
+    --scale|--draft) export PERCH_GUFO_ALIGNED=1 PERCH_PREFILL_ALIGNED=${PERCH_PREFILL_ALIGNED:-1} ;;
+    --gufo|--attention) export PERCH_GUFO_ALIGNED=1 ;;
     ""|--bench|--index) ;;
-    *) echo "usage: $0 [--index|--bench|--gufo|--attention|--extended|--scale|--gufo-scale]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--index|--bench|--gufo|--attention|--extended|--scale|--draft|--gufo-scale]" >&2; exit 2 ;;
 esac
 ./scripts/build-quant
 out=$(mktemp -d build/context-XXXXXX)
 echo "Results: $out"
+if [[ ${1:-} == --draft ]]; then
+    PERCH_TEST_DEVICE_DRAFT=1 PERCH_CONTEXT_PROMPT="${prompts[3]}" PERCH_TEST_MTP=1 ./scripts/hip-go test -v -count=1 ./internal/model/qwen4 -run '^TestDeviceDraftPrefill$' | tee "$out/run.log"
+    { echo 'input,device,prefill_ms,syncs,drafted,accepted'; sed -n 's/^DEVICE_DRAFT,//p' "$out/run.log"; } > "$out/draft.csv"
+    exit
+fi
 if [[ ${1:-} == --scale ]]; then
     printf 'kv_f16=%s\nwindow=%s\nuntiled=%s\nbaseline=%s\n' "${PERCH_KV_F16:-0}" "${PERCH_CONTEXT_WINDOW:-131072}" "${PERCH_CONTEXT_UNTILED:-0}" "${PERCH_CONTEXT_BASELINE:-0}" >"$out/config.txt"
+    echo "prefill_aligned=$PERCH_PREFILL_ALIGNED" >>"$out/config.txt"
+    echo "wide_int8=${PERCH_WIDE_INT8:-0}" >>"$out/config.txt"
     PERCH_CONTEXT_SCALE=1 PERCH_CONTEXT_PROMPT="${prompts[3]}" PERCH_TEST_MTP=1 ./scripts/hip-go test -timeout 4h -v -count=1 ./internal/model/qwen4 -run '^TestContextScale$' | tee "$out/run.log"
     {
         echo 'window,optimized,turn,input,cached,ttft_ms,decode_ms,decode_tps,accepted'
@@ -43,7 +51,7 @@ if [[ ${1:-} == --scale ]]; then
     exit
 fi
 if [[ ${1:-} == --index ]]; then
-    PERCH_INDEX_BENCH=1 PERCH_TEST_CONTEXT=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^(TestLocalMasks|TestIndexBench|TestIndexTiles|TestIndexScreen|TestIndexScreenEdges|TestLongIndexBench|TestIndexSelection|TestVerifyAttention)$' | tee "$out/run.log"
+    PERCH_INDEX_BENCH=1 PERCH_TEST_CONTEXT=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^(TestSparseValueTraffic|TestLocalMasks|TestIndexBench|TestIndexTiles|TestIndexScreen|TestIndexScreenEdges|TestLongIndexBench|TestIndexSelection|TestVerifyAttention)$' | tee "$out/run.log"
     {
         echo 'past,stage,optimized,run,us'
         sed -n 's/^INDEX,//p' "$out/run.log"

@@ -109,7 +109,7 @@ func TestIndexScreenEdges(t *testing.T) {
 	if p.screenScore == 0 {
 		t.Fatal("missing screen")
 	}
-	const n = 1043
+	const n = 2067
 	const past = 65536 - 35
 	q := make([]float32, n*512)
 	k := make([]float32, ((past+n)/4+32)*128)
@@ -155,11 +155,11 @@ func TestIndexScreenEdges(t *testing.T) {
 		for _, old := range []bool{true, false} {
 			p.DisableIndexScreen = old
 			if !old && test == "partial-overflow" {
-				stale := make([]float32, indexScoreBytes/4)
+				stale := make([]float32, indexScoreBytes/2)
 				for i := range stale {
 					stale[i] = 100
 				}
-				check(p.writeInput(p.scratch+indexListOffset-indexScoreBytes, stale))
+				check(p.writeInput(p.halfWorkspace, stale))
 			}
 			list, e := p.selectIndexBlocks(p.x, p.y, past, n)
 			check(e)

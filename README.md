@@ -30,7 +30,7 @@ Perch 是用 Go 学习文本推理引擎构建的项目，目前在 AMD Strix Ha
 
 普通 `run` 和 `serve` 的 HIP 设备解码默认使用 `-profile gufo`。参照 Gufo 0.43.0，预填充最大分块为 4096，每块最多 128 个专家槽，宽批使用 FP16 专家输出和 BF16 残差。单请求贪心 MTP 的继续预测阈值为 0.75。运行 `./scripts/test-prefill --gufo` 对照两套参数，使用 `./scripts/test-prefill --experts` 单独对比专家内核改动，4K Prefill 实测耗时缩短 6.49%，见[第 82 步](docs/learn_82.md)。
 
-长提示可在 `run` 或 `serve` 后追加 `-narrow-projections`，使用 [FP16 专家路由和 BF16 索引、PLE 投影](docs/learn_82.md#可选的-fp16-路由与-bf16-投影)。舍入可能改变生成内容，默认关闭。运行 `./scripts/test-prefill --narrow` 对比开关前后的耗时与生成结果。
+`run` 和 `serve` 的默认配置 `-profile gufo` 在大批预填充时启用 [FP16 专家路由和 BF16 索引、PLE 投影](docs/learn_82.md#可选的-fp16-路由与-bf16-投影)和 GDN 融合乘加。舍入可能改变生成内容。可用 `-narrow-projections=false -gdn-fma=false` 恢复原有精度设置。运行 `./scripts/test-prefill --narrow` 对比开关前后的耗时与生成结果。
 
 [Gufo 0.43.0 性能对照](docs/benchmarks/gufo-0.43.0/comparison.csv)覆盖预填充、解码、MTP、DFlash2、上下文复用和并发。用 `./scripts/bench-reference --mtp-alignment` 单独复测[单请求 MTP](docs/learn_83.md#单请求-mtp-与-gufo-0430-对照)，核对输出、命中率和验证吞吐量。用 `./scripts/bench-reference --reuse-gufo` 读取已保存的 Gufo 结果，只重测 Perch。用 `./scripts/bench-reference` 重新采集两端。
 

@@ -53,12 +53,13 @@ QKV 投影把每个位置的隐藏向量转成查询、键和值。对 12288 × 
 
 Gufo 0.43.0 的 `DenseF16GEMMKernel` 为循环层提供了卷积融合路径。这里要解决的问题是，QKV 投影完成后，如何在保留原有数值精度和跨批历史的同时减少显存读写？
 
-[循环层调度](../internal/compute/hip/packed.go)在整批至少 96 个词元时启用[两个内核](../internal/compute/hip/kernels/quant.ll)。
+[循环层调度](../internal/compute/hip/packed.go)在整批至少 96 个词元时启用[卷积和门控内核](../internal/compute/hip/kernels/quant.ll)。当批量至少 512 且是 128 的倍数时，预排布 Q8 权重走 [`wmma_qkv_conv`](../internal/compute/hip/kernels/wmma.ll)。每组在片上处理 128 个位置，直接计算卷积、SiLU 和归一化。每组开头三行依赖上一组的末三行，交给 `conv_boundary` 补算。其余批量沿用下列路径。
 
 - `conv_heads` 将因果卷积、SiLU 激活和查询、键的 L2 归一化合并。因果卷积的每个输出只依赖当前和之前三个位置。每个波前处理一个头的 32 个位置（早期版本为 8 个位置），从只读的投影结果取相邻块所需的前三行。只有第一块读取旧历史并保存整批最后三行。结果写到已有工作区后半段，供 DeltaNet 更新循环状态，避免并行读写同一行。
-- `head_w8a8` 在门控归一化后直接按 [W8A8 格式](../internal/compute/hip/kernels/w8a8.ll)量化。W8A8 表示权重和输入均用 8 位整数。它省去了把归一化后的 4096 维浮点向量写回再读出的步骤。末块不足 32 个词元时复制最后一行。没有预排布权重时，仍然先写浮点结果再做投影。
+- `head_w8a8` 在门控归一化后直接按 [W8A8 格式](../internal/compute/hip/kernels/w8a8.ll)量化。W8A8 表示权重和输入均用 8 位整数。它省去了把归一化后的 4096 维浮点向量写回再读出的步骤。末块不足 32 个词元时复制最后一行。没有预排布权重时，仍然先写浮点结果再做投影。`w8a8_quant` 将最大值归约改为单周期 DPP / `v_permlanex16_b32` 并将四次向量除法收敛为一次标量倒数乘法，`pack_w8a8` 对 2 的幂次列宽改用移位掩码替代整除取模，使共享专家流上的 `pack_w8a8` 在 128K 末批从 27.65 ms 降至 22.06 ms。
+- 在 `-profile gufo` 的大批量预填充（至少 512 行且为 128 的倍数）下，[混合精度调度](../internal/compute/hip/mixed.go)将 30 层 GDN 输出投影和 10 层注意力输出投影（均为 4096→2048 的 Q8_0 矩阵）切换到八波前 [`wmma_qkv`](../internal/compute/hip/kernels/wmma.ll)，循环层由 [`head_half`](../internal/compute/hip/kernels/quant.ll) 在门控 RMSNorm 后直接写出 16 行 FP16 WMMA 面板；[128K 末批剖析](benchmarks/p0-attention/aligned-128k-kernels.csv)中主计算流 `w8a8` 从 140 次（170.25 ms）减至 100 次（60.94 ms），合计 40 层输出投影加头归一化从 191.44 ms 降至 134.52 ms。4 波前零屏障 `w8a8_wide`（片上 9 KiB 面板重用）保留在 `WideInt8` 实验开关下，避免与并发专家内核争用片上共享内存。
 
-运行 `./scripts/test-prefill --recurrent`。脚本先用[逐元素测试](../internal/compute/hip/w8a8_test.go)比较旧路径、仅合并卷积和两处都合并的结果。连续输入 96、97、127、128、513、1 个词元，在 96 和 128 处重置，检查每个输出、卷积历史和循环状态。再跑与上节相同的五档整模对照，仅切换循环层优化。用 `./scripts/test-prefill --long-profile` 单独采集内核耗时。
+运行 `./scripts/test-prefill --recurrent`。脚本先用[逐元素测试](../internal/compute/hip/w8a8_test.go)比较旧路径、仅合并卷积和两处都合并的结果。连续输入 96、97、127、128、513、512、4096、1 个词元，在 96 和 128 处重置，检查每个输出、卷积历史和循环状态。再跑与上节相同的五档整模对照，仅切换循环层优化。用 `./scripts/test-prefill --long-profile` 单独采集内核耗时。
 
 [整模测试原始数据](benchmarks/qkv/recurrent.csv)取三轮预填充中位数，单位为毫秒，关闭 MTP。
 
@@ -74,13 +75,13 @@ Gufo 0.43.0 的 `DenseF16GEMMKernel` 为循环层提供了卷积融合路径。�
 
 ## GDN 预填充的 FP32 融合乘加
 
-GDN（门控增量网络）逐词元更新循环状态。[Gufo 0.43.0](https://github.com/gufo-org/gufo/blob/v0.43.0/src/families/qwen/qwen4exp_engine/rocm/kernels_gdn.hip.cpp) 用 FP32 融合乘加计算点积和状态更新。[Perch 的实现](../internal/compute/hip/kernels/delta.ll)保留每行八个线程的归并顺序，把共享查询和键的两个头安排到相邻工作组。加上 `-gdn-fma` 后，至少 512 个词元的预填充批次使用这条路径。乘加只舍入一次，状态仍是 FP32，但数值可能变化，所以默认关闭。该开关独立于 `-narrow-projections`。
+GDN（门控增量网络）逐词元更新循环状态。[Gufo 0.43.0](https://github.com/gufo-org/gufo/blob/v0.43.0/src/families/qwen/qwen4exp_engine/rocm/kernels_gdn.hip.cpp) 用 FP32 融合乘加计算点积和状态更新。[Perch 的实现](../internal/compute/hip/kernels/delta.ll)保留每行八个线程的归并顺序，把共享查询和键的两个头安排到相邻工作组。`-profile gufo` 下至少 512 个词元的预填充批次默认使用这条路径，循环按四个词元展开，保持逐词元依赖顺序。乘加只舍入一次，状态仍是 FP32，数值可能变化，可用 `-gdn-fma=false` 关闭。该开关独立于 `-narrow-projections`。
 
 运行 `./scripts/test-prefill --gdn` 和 `PERCH_4K_NARROW=1 ./scripts/test-prefill --gdn`，固定投影精度，交替切换 GDN，关闭 MTP，清空前缀。[4K 七轮中位数](benchmarks/qkv/gdn-4k.csv)如下。30 层合成测试和整模分别计时。采样期间另一个交互会话驻留，整模有明显波动，不能直接与独占 GPU 的 Gufo 存档比较。
 
 | 投影 | 30 层递归内核 ms | 整模预填充 ms |
 |---|---:|---:|
-| 默认 | 144.006 → 128.919 | 1500.556 → 1469.470 |
+| 关闭低精度投影 | 144.006 → 128.919 | 1500.556 → 1469.470 |
 | FP16 路由及 BF16 投影 | 147.229 → 129.943 | 1414.642 → 1384.065 |
 
 [数值测试](../internal/compute/hip/delta_test.go)覆盖 511、512、513、4096 个词元。4K 输出、最终状态和下一步解码向量相对原路径的 L2 误差分别为 1.01×10⁻⁷、4.22×10⁻⁸、7.87×10⁻⁸。另用低精度投影核对 4K 提示的 16 个贪心输出词元，两条路径 ID 相同，文本与 Gufo 的 `off/decode-4096` 存档一致。单个样本不能证明所有输入的输出一致。

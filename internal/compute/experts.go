@@ -46,6 +46,11 @@ type RecurrentWeights struct {
 // ResidualBatch 由首层传入初值，后续子层只传增量和四路系数。
 // 最后一次写回仅需最后一个位置的残差。
 type ResidualBatch struct {
+	NextMixer                         bool // 下一步直接进入残差混合，无 PLE 插入。
+	PendingMix                        bool // GPU 暂存分专家结果，交给下一次归一化合并。
+	Deferred                          bool // 上一次子层增量暂存在设备，留给下一次专家归一化一并写回。
+	KeepDraft                         bool // 请求保留全部末层残差供紧接着的草稿预填充使用。
+	DraftReady                        bool // 后端已保留全部残差，Last 仅回传最后一行。
 	BF16                              bool // 上次专家增量写到设备 BF16 缓冲区，下一次归一化读回。
 	DeviceFinal                       bool // Experts 在设备合并末层增量后写回 Last，主机仍提供路由与 Scale。
 	DeviceRoute                       bool // 请求设备生成专家地址和权重，MixStreams 可回退到主机。
@@ -64,7 +69,8 @@ type ResidualBatch struct {
 
 // AttentionBatch 的 K、V 包含历史前缀，并给这批新位置预留了尾部。
 type AttentionBatch struct {
-	Index AttentionIndex
+	DraftRows int // 直接消费设备上的草稿混合输出，省略主机输入。
+	Index     AttentionIndex
 	// Slot 为 1..10 时，在设备上按层保存历史，Past 是已写位置数。
 	Slot, Past int
 	Draft      bool // 使用独立的 MTP 设备历史。输出为空时仅追加 K/V。
@@ -81,6 +87,7 @@ const (
 	HostDelta DeltaSource = iota
 	RecurrentDelta
 	ExpertDelta
+	SavedDelta
 )
 
 // PLEBatch 是首层按 token 引入额外信息时使用的投影、归一化和卷积权重。
@@ -102,6 +109,8 @@ func MixProjectionSize(rows int, keep bool) int {
 
 // DraftBatch 是 MTP 预测层在注意力之前使用的投影和归一化权重。
 type DraftBatch struct {
+	DeviceHidden          bool
+	Previous              []float32 // 跨批次时上一批最后一行
 	EH, Down, Up          PackedMatrix
 	ENorm, HNorm, MixNorm []float32
 }

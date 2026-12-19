@@ -14,7 +14,7 @@ import (
 const maxTokens = compute.MaxPrefillBatch
 
 // EnableNarrowProjections 对齐 Gufo 的路由和索引投影精度。输入舍入可能改变
-// 专家选择或稀疏注意力选中的键，因此仅在调用方显式选择时启用。
+// 专家选择或稀疏注意力选中的键，由调用方按推理配置启用。
 func (p *Packed) EnableNarrowProjections() error {
 	if p.projectRouter == 0 || p.projectIndex == 0 || p.packBF16 == 0 {
 		return errors.New("missing narrow projection kernels, run scripts/build-quant")
@@ -72,6 +72,7 @@ const (
 	unpackedInput densePacking = iota
 	packedFP16
 	packedW8A8
+	packedBF16
 )
 
 func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows int, packing *densePacking) error {
@@ -117,7 +118,7 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 	if addr == 0 {
 		return errors.New("GEMM weight not resident")
 	}
-	if p.verifyRows == 0 && p.mixed && n > 8 && m.Kind == 8 && !useHalfProjection(rows, m.Cols) {
+	if p.verifyRows == 0 && p.mixed && n > 8 && m.Kind == 8 && !p.useHalfOut(rows, m.Cols, n) {
 		if panel := p.tiles.weights[tileKey{addr, rows, m.Cols}]; panel != 0 && p.useWideInt8(n) && m.Cols%128 == 0 {
 			if err := p.wideInt8(panel, x, y, n, m.Cols, pitch, rows, previous == packedW8A8 && !p.disableInputReuse); err != nil {
 				return err
@@ -169,11 +170,24 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 		if bf16 {
 			fn = p.projectIndex
 		}
-		if err := p.packNarrow(addr, pw, rows, bf16, true); err != nil {
+		if panel := p.narrow.weights[tileKey{addr, rows, m.Cols}]; panel != 0 {
+			pw = panel
+		} else if err := p.packNarrow(addr, pw, rows, bf16, true); err != nil {
 			return err
 		}
-		if err := p.packNarrow(x, px, n, bf16, false); err != nil {
-			return err
+		if !bf16 && !p.disableInputReuse && p.hasHCPackedFP16(x, n, pitch) {
+			px = p.hcPackedFP16()
+		} else if bf16 && !p.disableInputReuse && p.hasHCPackedBF16(x, n, pitch) {
+			px = p.hcPackedBF16()
+		} else {
+			if !(bf16 && previous == packedBF16 && !p.disableInputReuse) {
+				if err := p.packNarrow(x, px, n, bf16, false); err != nil {
+					return err
+				}
+			}
+			if bf16 && packing != nil {
+				*packing = packedBF16
+			}
 		}
 		addr, x = pw, px
 	} else if m.Kind == 0 && rows == 256 && m.Cols == 2048 && n >= 32 {
@@ -211,21 +225,25 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 			if p.stream != 0 && p.stream == p.side.stream {
 				tmp += workspace + workspace/2
 			}
-			if previous != packedFP16 {
-				pack := [5]unsafe.Pointer{unsafe.Pointer(&x), unsafe.Pointer(&tmp), unsafe.Pointer(&dims[0]), unsafe.Pointer(&dims[3]), unsafe.Pointer(&dims[4])}
-				result := p.launch(p.packHalf, uint32(m.Cols/32), uint32(gy*tiles), 1, 32, 1, 1, 0, p.stream, &pack[0], 0)
-				runtime.KeepAlive(pack)
-				if err := p.check("pack WMMA input", result); err != nil {
-					return err
+			if p.stream == 0 && m.Cols == 2048 && !p.disableInputReuse && p.hasHCPackedFP16(x, n, pitch) {
+				tmp = p.hcPackedFP16()
+			} else {
+				if previous != packedFP16 {
+					pack := [5]unsafe.Pointer{unsafe.Pointer(&x), unsafe.Pointer(&tmp), unsafe.Pointer(&dims[0]), unsafe.Pointer(&dims[3]), unsafe.Pointer(&dims[4])}
+					result := p.launch(p.packHalf, uint32(m.Cols/32), uint32(gy*tiles), 1, 32, 1, 1, 0, p.stream, &pack[0], 0)
+					runtime.KeepAlive(pack)
+					if err := p.check("pack WMMA input", result); err != nil {
+						return err
+					}
 				}
-			}
-			if packing != nil {
-				*packing = packedFP16
+				if packing != nil {
+					*packing = packedFP16
+				}
 			}
 			addr, x, fn = panel, tmp, p.tileMM[tiles/2]
 			// 复用原有 64 词元分块的输入。两块拼成 128，奇数块仍走原内核，
 			// 避免额外填充和跨投影复用时读到未初始化的行。
-			if p.wideQKV != 0 && tiles == 4 && n >= 512 && m.Cols == 2048 && rows%512 == 0 && gy%2 == 0 && y%16 == 0 {
+			if p.wideQKV != 0 && tiles == 4 && n >= 512 && (m.Cols == 2048 || m.Cols == 4096) && rows%512 == 0 && gy%2 == 0 && y%16 == 0 {
 				gx, gy, threads, fn = gx/16, gy/2, 256, p.wideQKV
 			} else if tiles == 4 && gx%4 == 0 && p.group4 != 0 {
 				gx, threads, fn = gx/4, 128, p.group4
@@ -388,6 +406,10 @@ func (p *Packed) deviceCoefficients() uintptr {
 	return p.x + 2*workspace - maxTokens*4*4
 }
 
+func (p *Packed) savedDelta() uintptr {
+	return p.scratch + scratchSize + workspace
+}
+
 // 输入区后半段保留四条残差流；前半段按顺序存归一化输出、增量、系数和权重。
 // 其他层只使用前半段，中间结果在各次 MixStreams 之间保持有效。
 func (p *Packed) residual(b *compute.ResidualBatch, n int, normalized, fn uintptr) error {
@@ -437,6 +459,8 @@ func (p *Packed) residual(b *compute.ResidualBatch, n int, normalized, fn uintpt
 			delta = p.y + uintptr(4*len(b.Delta)*8)
 		case compute.RecurrentDelta:
 			delta = p.y
+		case compute.SavedDelta:
+			delta = p.savedDelta()
 		case compute.HostDelta:
 			if err := p.writeInput(delta, b.Delta); err != nil {
 				return err
@@ -463,6 +487,16 @@ func (p *Packed) residual(b *compute.ResidualBatch, n int, normalized, fn uintpt
 	}
 	// 映射模式下原设备输入区空闲，BF16 与当前的 FP32 残差不能原地互相覆盖。
 	bf := p.scratch + scratchSize + 2*workspace
+	if fn == p.defer16 && fn != 0 {
+		return p.kernelThreads(fn, uint32(n), 128, delta, coeff, weight, normalized, p.projectionBuffer, bf, p.savedDelta()+maxTokens*2048*4)
+	}
+	if fn == p.moeDefer && fn != 0 {
+		prior := p.savedDelta()
+		return p.kernelThreads(fn, uint32(n), 128, prior, prior+maxTokens*2048*4, coeff, weight, normalized, p.projectionBuffer, bf, p.y, p.x+uintptr(n*2048*4), delta, delta+uintptr(n*2048*4))
+	}
+	if fn == p.moeNorm && fn != 0 {
+		return p.kernelThreads(fn, uint32(n), 128, res, delta, coeff, weight, normalized, p.projectionBuffer, bf, p.y, p.x+uintptr(n*2048*4), delta+uintptr(n*2048*4))
+	}
 	args := [7]unsafe.Pointer{unsafe.Pointer(&res), unsafe.Pointer(&delta), unsafe.Pointer(&coeff), unsafe.Pointer(&weight), unsafe.Pointer(&normalized), unsafe.Pointer(&p.projectionBuffer), unsafe.Pointer(&bf)}
 	status := p.launch(fn, uint32(n*4), 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
 	runtime.KeepAlive(args)
@@ -492,27 +526,34 @@ func (p *Packed) PrefillAttention(proj compute.PackedMatrix, qg, k, v, out []flo
 	if err := p.writeInput(values, v); err != nil {
 		return false, err
 	}
-	return p.causalProject(proj, p.x, keys, values, heads, n, history, out, 0)
+	return p.causalProject(proj, p.x, keys, values, heads, p.y, n, history, out, 0)
 }
 
-func (p *Packed) causalProject(proj compute.PackedMatrix, q, keys, values, heads uintptr, n, history int, out []float32, selection uintptr) (bool, error) {
+func (p *Packed) causalProject(proj compute.PackedMatrix, q, keys, values, heads, dst uintptr, n, history int, out []float32, selection uintptr) (bool, error) {
 	if err := p.causalRows(q, keys, values, heads, n, history, selection); err != nil {
 		return false, err
 	}
-	if err := p.dense(proj, heads, p.y, n, 4096, 2048); err != nil {
+	if err := p.dense(proj, heads, dst, n, 4096, 2048); err != nil {
 		return false, err
 	}
 	if out == nil {
 		return true, nil
 	}
-	return true, p.readOutput(p.y, out)
+	return true, p.readOutput(dst, out)
 }
 
 // Attention 将 Q/K/V 投影、归一化和旋转留在设备，只回传新 K/V 供后续解码。
 func (p *Packed) Attention(b compute.AttentionBatch, x, out []float32) (bool, error) {
 	n := len(out) / 2048
 	kvOnly := b.Draft && out == nil
-	if kvOnly {
+	input := p.x
+	if b.DraftRows != 0 {
+		if !kvOnly || !p.UseDraftMix() || len(x) != 0 || b.DraftRows < 8 || b.DraftRows > maxTokens || !p.mapped.pending {
+			return false, errors.New("invalid device draft rows")
+		}
+		n = b.DraftRows
+		input = p.y
+	} else if kvOnly {
 		n = len(x) / 2048
 	}
 	if !p.WMMA || (n <= 8 && b.Next == nil && !b.Draft) || n < 1 {
@@ -537,11 +578,14 @@ func (p *Packed) Attention(b compute.AttentionBatch, x, out []float32) (bool, er
 		}
 		history = b.Past + n
 	}
-	if n > maxTokens || (!kvOnly && len(out) != n*2048) || (b.Next == nil && len(x) != n*2048) || (b.Next != nil && x != nil) || (!b.Draft && b.Slot == 0 && len(b.K) != history*512) || len(b.V) != len(b.K) || history < n || history > maxHistory || len(b.QNorm) != 256 || len(b.KNorm) != 256 || len(b.Angles) != 64*n || b.Output.Cols != 4096 || b.Query.Cols != 2048 || b.Key.Cols != 2048 || b.Value.Cols != 2048 {
+	if n > maxTokens || (!kvOnly && len(out) != n*2048) || (b.Next == nil && b.DraftRows == 0 && len(x) != n*2048) || (b.Next != nil && x != nil) || (!b.Draft && b.Slot == 0 && len(b.K) != history*512) || len(b.V) != len(b.K) || history < n || history > maxHistory || len(b.QNorm) != 256 || len(b.KNorm) != 256 || len(b.Angles) != 64*n || b.Output.Cols != 4096 || b.Query.Cols != 2048 || b.Key.Cols != 2048 || b.Value.Cols != 2048 {
 		return false, errors.New("invalid attention batch")
 	}
 	// x 的后半段保存跨层残差。y 开头的查询在输出投影时即可覆盖。
 	w := p.x + uintptr(n*2048*4)
+	if b.DraftRows != 0 {
+		w = p.x + workspace
+	}
 	if b.Next != nil {
 		// 每层使用独立的归一化参数和旋转角度，流同步后才允许主机覆盖。
 		const inputStride = (512 + maxTokens*64) * 4
@@ -612,7 +656,7 @@ func (p *Packed) Attention(b compute.AttentionBatch, x, out []float32) (bool, er
 	var selection uintptr
 	if bank != nil && b.Index.Key.Rows != 0 {
 		var err error
-		selection, err = p.indexBlocks(bank, b, n, kvOnly, angles, p.x)
+		selection, err = p.indexBlocks(bank, b, n, kvOnly, angles, input)
 		if err != nil {
 			return false, err
 		}
@@ -624,11 +668,12 @@ func (p *Packed) Attention(b compute.AttentionBatch, x, out []float32) (bool, er
 	} else if err := p.denseWith(b.Query, p.x, p.y, n, 2048, 8192, &packing); err != nil {
 		return false, err
 	}
+	p.hcReadyX, p.hcReadyN, p.hcHasBF16 = 0, 0, false
 	projectKV := func(m compute.PackedMatrix, dst uintptr) error {
 		if b.Draft && kvOnly && n >= 8 && p.UseDraftMix() {
-			return p.draftDense(m, p.x, dst, n, 2048, 512)
+			return p.draftDense(m, input, dst, n, 2048, 512)
 		}
-		return p.denseWith(m, p.x, dst, n, 2048, 512, &packing)
+		return p.denseWith(m, input, dst, n, 2048, 512, &packing)
 	}
 	if err := projectKV(b.Key, kp); err != nil {
 		return false, err
@@ -650,7 +695,12 @@ func (p *Packed) Attention(b compute.AttentionBatch, x, out []float32) (bool, er
 	if kvOnly {
 		return true, p.finishMapped()
 	}
-	if _, err := p.causalProject(b.Output, p.y, keys, values, heads, n, history, out, selection); err != nil {
+	outDst := p.y
+	saved := b.Slot != 0 && !b.Draft && b.Next != nil && p.mapped.active && !p.step.recording && n >= 96
+	if saved {
+		outDst = p.savedDelta()
+	}
+	if _, err := p.causalProject(b.Output, p.y, keys, values, heads, outDst, n, history, out, selection); err != nil {
 		return false, err
 	}
 	if b.Draft {
@@ -658,6 +708,9 @@ func (p *Packed) Attention(b compute.AttentionBatch, x, out []float32) (bool, er
 	}
 	if b.Slot != 0 {
 		b.Next.Source = compute.RecurrentDelta
+		if saved {
+			b.Next.Source = compute.SavedDelta
+		}
 		return true, p.deferDelta()
 	}
 	if err := p.readOutput(kp, b.K[past:]); err != nil {

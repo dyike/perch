@@ -3,6 +3,7 @@
 package hip
 
 import (
+	"fmt"
 	"math"
 	"math/rand/v2"
 	"os"
@@ -515,6 +516,60 @@ func TestLocalMasks(t *testing.T) {
 					t.Fatalf("history=%d pair=%d", history, i/1032)
 				}
 			}
+		}
+	}
+}
+
+func TestSparseValueTraffic(t *testing.T) {
+	if os.Getenv("PERCH_INDEX_BENCH") != "1" {
+		t.Skip("run scripts/test-context --index")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	check := func(e error) {
+		t.Helper()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	check(err)
+	defer p.Close()
+	p.mixed, p.halfKV = true, true
+	if p.flashSparse16 == 0 {
+		t.Fatal("rebuild sparse attention")
+	}
+	const n, end = 4096, 131072
+	q, k, v, list := p.x, p.x+workspace, p.y+workspace, p.scratch+indexListOffset
+	rng := rand.New(rand.NewPCG(140, 9))
+	fill := make([]float32, workspace/4)
+	for i := range fill {
+		fill[i] = 2*rng.Float32() - 1
+	}
+	check(p.writeInput(q, fill))
+	// 用两组有限的 FP16 位模式填充每个字，避免随机 FP32 的低半字产生 NaN。
+	for i := range fill {
+		fill[i] = math.Float32frombits(0x34003400 | rng.Uint32()&0x83ff83ff)
+	}
+	check(p.writeInput(k, fill))
+	check(p.writeInput(v, fill))
+	sel := make([]float32, n*513)
+	for row := range n {
+		count := (end - n + row + 1) / 4
+		for j := range 512 {
+			block := j*count/512 + rng.IntN(count/512)
+			if j%2 == 0 {
+				block = j * count / 512
+			}
+			sel[row*513+j] = math.Float32frombits(uint32(block))
+		}
+		sel[row*513+512] = math.Float32frombits(uint32(count))
+	}
+	check(p.writeInput(list, sel))
+	for i := 0; i < 6; i++ {
+		start := time.Now()
+		check(p.causalRows(q, k, v, p.y, n, end, list))
+		check(p.check("sync", p.mapped.sync(0)))
+		if i > 0 {
+			fmt.Printf("INDEX,%d,sparse_v,1,%d,%.3f\n", end-n, i, float64(time.Since(start))/1e3)
 		}
 	}
 }

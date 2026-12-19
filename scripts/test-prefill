@@ -34,7 +34,7 @@ case ${1:-} in
     --kernel-compare) export PERCH_COMPARE_KERNELS=1 PERCH_VERIFY_COMPARE=1 PERCH_GUFO_ALIGNED=1 PERCH_PROFILE_KERNELS=1 ;;
     --verify-compare) export PERCH_VERIFY_COMPARE=1 PERCH_GUFO_ALIGNED=1 PERCH_PROFILE_KERNELS=1 ;;
     --verify-profile) export PERCH_PROFILE_VERIFY=1 PERCH_GUFO_ALIGNED=1 PERCH_PROFILE_KERNELS=1 ;;
-    --128k-profile) export PERCH_PROFILE_128K=1 PERCH_GUFO_ALIGNED=1 PERCH_PROFILE_KERNELS=1 ;;
+    --128k-profile) export PERCH_PREFILL_ALIGNED=${PERCH_PREFILL_ALIGNED:-1} PERCH_PROFILE_128K=1 PERCH_GUFO_ALIGNED=1 PERCH_PROFILE_KERNELS=1 ;;
     --long-profile) export PERCH_PROFILE_LONG=1 PERCH_GUFO_ALIGNED=1 PERCH_PROFILE_KERNELS=1 ;;
     --serial-profile) export PERCH_SERIAL_PROFILE=1 PERCH_GUFO_ALIGNED=1 PERCH_PROFILE_KERNELS=1 ;;
     --router-profile) export PERCH_COMPARE_ROUTER=1 PERCH_GUFO_ALIGNED=1 PERCH_PROFILE_KERNELS=1 ;;
@@ -79,7 +79,7 @@ if [[ $PERCH_PROFILE_KERNELS == 1 ]]; then
     elif [[ $PERCH_PROFILE_VERIFY == 1 ]]; then
         echo "Verification kernels only, 256 input tokens, 16 output tokens"
     elif [[ $PERCH_PROFILE_128K == 1 ]]; then
-        echo "4096-token prefill kernel profile after 126976 tokens, FP16 KV, MTP"
+        echo "4096-token prefill kernel profile after 126976 tokens, FP16 KV, MTP, aligned=$PERCH_PREFILL_ALIGNED"
     elif [[ $PERCH_PROFILE_LONG == 1 ]]; then
         echo "16376-token prefill kernel profile"
     elif [[ $PERCH_SERIAL_PROFILE == 1 ]]; then
@@ -135,7 +135,9 @@ fi
 if [[ $PERCH_COMPARE_NARROW == 1 ]]; then
     PERCH_TEST_MTP=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run "^TestNarrowProjections$"
 elif [[ $PERCH_COMPARE_RECURRENT == 1 ]]; then
-    PERCH_TEST_MTP=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run "^TestRecurrentPrefill$"
+    PERCH_TEST_MTP=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run "^Test(RecurrentPrefill|WideInt8)$" | tee "$out/recurrent.log"
+    { echo 'fused,run,thirty_layers_ms'; sed -n 's/^QCONV,//p' "$out/recurrent.log"; } >"$out/conv.csv"
+    { echo 'rows,tokens,wide,run,us'; sed -n 's/^INT8,//p' "$out/recurrent.log"; } >"$out/int8.csv"
 fi
 PERCH_PREFILL_COMPARE=1 PERCH_CONTEXT_PROMPT="${prompts[3]}" ./scripts/hip-go test -timeout 20m -v -count=1 ./internal/compute/hip -run '^TestPrefillComparison$' | tee "$out/run.log"
 if [[ $PERCH_COMPARE_4K == 1 || $PERCH_COMPARE_INDEX == 1 || $PERCH_COMPARE_NARROW == 1 || $PERCH_COMPARE_QKV == 1 || $PERCH_COMPARE_RECURRENT == 1 ]]; then

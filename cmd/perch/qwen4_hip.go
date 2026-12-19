@@ -30,8 +30,8 @@ func runQwen4(command string, args []string) error {
 	whole := flags.Bool("decode-graph", false, "replay the full ordinary decode step as a HIP graph")
 	flash := flags.String("dflash-model", "", "optional Qwen4 DFlash2 Q4_K_M GGUF for mixed GPU decode")
 	mtp := flags.Bool("mtp", true, "MTP on ordinary device decode")
-	gdnFMA := flags.Bool("gdn-fma", false, "use FP32 fused multiply-add for GDN prefill batches of 512 or more (may change generated tokens)")
-	narrow := flags.Bool("narrow-projections", false, "use FP16 routing and BF16 index and PLE projections during prefill (may change generated tokens)")
+	gdnFMA := flags.Bool("gdn-fma", false, "use FP32 fused multiply-add for GDN prefill batches of 512 or more (default on for gufo, may change generated tokens)")
+	narrow := flags.Bool("narrow-projections", false, "use FP16 routing and BF16 index and PLE projections during prefill (default on for gufo, may change generated tokens)")
 	halfOutput := flags.Bool("half-output", false, "use FP16 expert output with -profile mixed (may change generated tokens)")
 	profile := flags.String("profile", "gufo", "GPU inference profile: gufo, mixed or legacy")
 	policy := flags.String("mtp-policy", "default", "MTP policy: default (gufo on gufo and mixed profiles, auto on legacy), auto or gufo")
@@ -60,8 +60,14 @@ func runQwen4(command string, args []string) error {
 	} else if *flash != "" {
 		supported = compute.QwenDFlashContext
 	}
-	explicitWindow := false
+	explicitWindow, explicitNarrow, explicitFMA := false, false, false
 	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "gdn-fma" {
+			explicitFMA = true
+		}
+		if f.Name == "narrow-projections" {
+			explicitNarrow = true
+		}
 		if f.Name == "context" || f.Name == "c" {
 			explicitWindow = true
 		}
@@ -151,6 +157,14 @@ func runQwen4(command string, args []string) error {
 		fmt.Fprintln(os.Stderr, "KV cache · FP16")
 		if err := p.EnableHalfKV(); err != nil {
 			return err
+		}
+	}
+	if mixed && *profile == "gufo" {
+		if !explicitNarrow {
+			*narrow = true
+		}
+		if !explicitFMA {
+			*gdnFMA = true
 		}
 	}
 	if *gdnFMA {

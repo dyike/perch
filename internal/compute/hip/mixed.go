@@ -34,6 +34,13 @@ func (p *Packed) EnableMixed(prefix compute.PackedMatrix) error {
 
 func useHalfProjection(rows, cols int) bool { return rows >= 2048 && cols <= 2560 }
 
+func (p *Packed) useHalfOut(rows, cols, n int) bool {
+	if useHalfProjection(rows, cols) {
+		return true
+	}
+	return p.GufoPrefill && p.wideQKV != 0 && p.WMMA && p.stream == 0 && rows == 2048 && cols == 4096 && n >= 512 && n%128 == 0
+}
+
 func (p *Packed) allocateProjectionBuffer() error {
 	if p.projectionBuffer != 0 {
 		return nil
@@ -111,10 +118,19 @@ func (p *Packed) wideInt8(panel, x, y uintptr, n, cols, pitch, rows int, reuse b
 			return err
 		}
 	}
-	return p.decodeKernel(p.w8a8, uint32(tiles*((rows+15)/16)), panel, dst, y, uintptr(cols), uintptr(rows), uintptr(n))
+	return p.projectInt8(p.w8a8, panel, dst, y, n, cols, rows)
 }
 
 // 短输入沿用原点积顺序，避免矩阵指令改变短提示的草稿命中率。
 func (p *Packed) useWideInt8(n int) bool {
 	return p.mixed && !p.DisableW8A8 && p.w8a8 != 0 && n >= 96
+}
+
+// 4 个独立波前分担 128×64 的输出块，零屏障重用 2×4 分块并合并 128B 写回。
+func (p *Packed) projectInt8(fn, w, x, y uintptr, n, cols, rows int) error {
+	if p.WideInt8 && p.w8wide != 0 && fn == p.w8a8 && n >= 64 && n%64 == 0 && rows >= 512 && rows%128 == 0 && p.stream == 0 {
+		groups := (n / 64) * ((rows + 127) / 128)
+		return p.kernelThreads(p.w8wide, uint32(groups), 128, w, x, y, uintptr(cols), uintptr(rows), uintptr(n))
+	}
+	return p.decodeKernel(fn, uint32((n+31)/32*((rows+15)/16)), w, x, y, uintptr(cols), uintptr(rows), uintptr(n))
 }

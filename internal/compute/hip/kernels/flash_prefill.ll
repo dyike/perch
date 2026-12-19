@@ -1091,9 +1091,11 @@ define internal {<8 x half>, <8 x half>} @sparse_load_k(ptr addrspace(1) %keys, 
 }
 
 define internal {<8 x half>, <8 x half>} @sparse_load_v(ptr addrspace(1) %values, i32 %kvOff, i32 %history, <4 x i32> %entries, i32 %tid, i1 %halfKV) alwaysinline {
-  %vkey = and i32 %tid, 15
-  %vgrp = lshr i32 %tid, 4
-  %vslice = shl i32 %vgrp, 4
+  ; Two contiguous 512-byte loads per wave, one full V head at a time.
+  %wave = lshr i32 %tid, 5
+  %vkey = shl i32 %wave, 1
+  %lane = and i32 %tid, 31
+  %vslice = shl i32 %lane, 3
   %col0 = add i32 %kvOff, %vslice
   %col0_64 = zext i32 %col0 to i64
   %bi = lshr i32 %vkey, 2
@@ -1106,9 +1108,11 @@ define internal {<8 x half>, <8 x half>} @sparse_load_v(ptr addrspace(1) %values
   %kp64 = zext i32 %kp to i64
   %row = shl i64 %kp64, 9
   %off0 = add i64 %row, %col0_64
-  %off1 = add i64 %off0, 8
+  %off1 = add i64 %off0, 512
+  %kp1 = add i32 %kp, 1
+  %ok1 = icmp ult i32 %kp1, %history
   %v0 = call <8 x half> @sparse_load_vec8(ptr addrspace(1) %values, i64 %off0, i1 %ok, i1 %halfKV)
-  %v1 = call <8 x half> @sparse_load_vec8(ptr addrspace(1) %values, i64 %off1, i1 %ok, i1 %halfKV)
+  %v1 = call <8 x half> @sparse_load_vec8(ptr addrspace(1) %values, i64 %off1, i1 %ok1, i1 %halfKV)
   %res0 = insertvalue {<8 x half>, <8 x half>} poison, <8 x half> %v0, 0
   %res1 = insertvalue {<8 x half>, <8 x half>} %res0, <8 x half> %v1, 1
   ret {<8 x half>, <8 x half>} %res1
@@ -1132,27 +1136,23 @@ define internal void @sparse_stage_k(ptr addrspace(3) %klds, i32 %tid, <8 x half
 
 define internal void @sparse_stage_v(ptr addrspace(3) %vlds, i32 %tid, <8 x half> %v0, <8 x half> %v1) alwaysinline {
 entry:
-  %vkey = and i32 %tid, 15
-  %vgrp = lshr i32 %tid, 4
-  %vslice = shl i32 %vgrp, 4
-  %oddBit = and i32 %vkey, 1
-  %isOdd = icmp ne i32 %oddBit, 0
-  %kh = lshr i32 %vkey, 3
-  %keyInHalf = and i32 %vkey, 6
-  %w0 = bitcast <8 x half> %v0 to <4 x i32>
-  %w1 = bitcast <8 x half> %v1 to <4 x i32>
-  %words = shufflevector <4 x i32> %w0, <4 x i32> %w1, <8 x i32> <i32 0,i32 1,i32 2,i32 3,i32 4,i32 5,i32 6,i32 7>
+  %wave = lshr i32 %tid, 5
+  %lane = and i32 %tid, 31
+  %vslice = shl i32 %lane, 3
+  %kh = lshr i32 %wave, 2
+  %k = and i32 %wave, 3
+  %keyInHalf = shl i32 %k, 1
   br label %loop
 loop:
   %w = phi i32 [0,%entry],[%wnext,%loop]
-  %own = extractelement <8 x i32> %words, i32 %w
-  %partner = call i32 @llvm.amdgcn.update.dpp.i32(i32 %own, i32 %own, i32 177, i32 15, i32 15, i1 false)
-  %pOdd = call i32 @llvm.amdgcn.perm(i32 %partner, i32 %own, i32 50464518)
-  %pEven = call i32 @llvm.amdgcn.perm(i32 %partner, i32 %own, i32 84148480)
-  %pair = select i1 %isOdd, i32 %pOdd, i32 %pEven
-  %w2 = shl i32 %w, 1
-  %d0 = add i32 %vslice, %w2
-  %dim = add i32 %d0, %oddBit
+  %a = extractelement <8 x half> %v0, i32 %w
+  %b = extractelement <8 x half> %v1, i32 %w
+  %lo = insertelement <2 x half> poison, half %a, i32 0
+  %both = insertelement <2 x half> %lo, half %b, i32 1
+  %pair = bitcast <2 x half> %both to i32
+  %d = add i32 %vslice, %w
+  %shift = lshr i32 %d, 3
+  %dim = xor i32 %d, %shift
   %dimShr2 = lshr i32 %dim, 2
   %swzBit = and i32 %dimShr2, 1
   %khSwz = xor i32 %kh, %swzBit
@@ -1490,7 +1490,9 @@ pre_sync2:
   %sub16 = add i32 %sub, 16
   %pOff1 = mul i32 %sub16, 24
   %w16 = shl i32 %wave, 4
-  %vRow0 = add i32 %w16, %sub
+  %vRowRaw = add i32 %w16, %sub
+  %vShift = lshr i32 %vRowRaw, 3
+  %vRow0 = xor i32 %vRowRaw, %vShift
   %vSwzR = lshr i32 %vRow0, 2
   %vSwzB = and i32 %vSwzR, 1
   %vSwzB1 = xor i32 %vSwzB, 1
@@ -1499,7 +1501,7 @@ pre_sync2:
   %vSlot01 = or i32 %vRow0_2, %vSwzB1
   %vOff00 = shl i32 %vSlot00, 3
   %vOff01 = shl i32 %vSlot01, 3
-  %vRow1 = add i32 %vRow0, 128
+  %vRow1 = xor i32 %vRow0, 144
   %vRow1_2 = shl i32 %vRow1, 1
   %vSlot10 = or i32 %vRow1_2, %vSwzB
   %vSlot11 = or i32 %vRow1_2, %vSwzB1

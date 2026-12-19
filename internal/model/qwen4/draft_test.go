@@ -48,12 +48,12 @@ func TestDraftPipeline(t *testing.T) {
 	}
 	for _, n := range []int{1, 2, 3, 7, 8, 9, 31, 64} {
 		p.SplitDraft = true
-		_, want, _, err := s.draftInput(hidden[:n*wide], ids[:n], true)
+		_, want, _, err := s.draftInput(hidden[:n*wide], ids[:n], true, false)
 		if err != nil {
 			t.Fatal(err)
 		}
 		p.SplitDraft = false
-		_, got, _, err := s.draftInput(hidden[:n*wide], ids[:n], true)
+		_, got, _, err := s.draftInput(hidden[:n*wide], ids[:n], true, false)
 		if err != nil {
 			t.Fatal(err)
 		}

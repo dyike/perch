@@ -49,6 +49,7 @@ type Packed struct {
 	storeKV16, sparse16, paired16, verify16, tiles16, four16, pack16 uintptr
 	projectRouter, projectIndex, packBF16                            uintptr
 	narrowProjections                                                bool
+	narrow                                                           matrixTiles
 	verifyQ8                                                         [7]uintptr
 	maskExtended, compactExtended, compactLocal                      uintptr
 	compactMasks, compactFlash, valueFour                            uintptr
@@ -61,7 +62,8 @@ type Packed struct {
 	valueTiles, maskSet, maskClear, flashPrefill, flashGate          uintptr
 	maskLong, flashLong                                              uintptr
 	bf16Block                                                        uintptr
-	group4, wideQKV                                                  uintptr
+	convQKV, convBoundary                                            uintptr
+	group4, wideQKV, wideDraft                                       uintptr
 	DisableAsyncAttention                                            bool // 对照测试时每层读回注意力写入系数。
 	DisableIndexScreen                                               bool // 对照原始 FP32 打分和选块。
 	DisableIndexTiles                                                bool // 对照按查询顺序扫描全部历史键。
@@ -83,7 +85,8 @@ type Packed struct {
 	MappedSyncs                                                      uint64 // 主机等待映射缓冲区可读写的次数，不含设备流之间的事件。
 
 	clearBins, prefillRoutes, lastRoutes, compactPairs uintptr
-	save16, load16, norm16, hcHalf                     uintptr
+	save16, load16, norm16, hcHalf, moeNorm            uintptr
+	defer16, moeDefer, activatePack, hcWide            uintptr
 	wideGate, wideDown                                 [2]uintptr
 	compactWide                                        uintptr
 	GufoPrefill                                        bool // 128 个专家槽共用一组权重。
@@ -94,7 +97,8 @@ type Packed struct {
 	w8a8Partial                                        uintptr
 	residualWide, residualFactors, hcFactors           uintptr
 	DisableW8A8                                        bool
-	packW8A8, w8a8                                     uintptr
+	WideInt8                                           bool // 仅对照 8 波前输出投影，整模长上下文暂未获益。
+	packW8A8, w8a8, w8wide                             uintptr
 	DisableInt8Tile                                    bool // 性能对照时退回每个波前处理 4 个位置、1 行权重。
 	mixed                                              bool
 	draftQ4                                            compute.PackedMatrix
@@ -105,6 +109,8 @@ type Packed struct {
 
 	draftHan                                              []float32
 	SplitDraft                                            bool // 数值、耗时对照时使用原来的主机拼接路径。
+	DisableMoeNorm                                        bool
+	DisableDeviceDraft                                    bool // 用于对照分批上传草稿残差。
 	draftNorm, draftExtra, draftHalf, draftAdd, draftWMMA uintptr
 	SplitDecodeExperts                                    bool // 单位置解码及多位置验证时保留分开投影，用于数值与性能对照。
 	mvGate, mvDown                                        [2]uintptr
@@ -140,6 +146,9 @@ type Packed struct {
 	dotDown, routeTop8                  uintptr
 	pleGate, pleConv                    uintptr
 	mixedTokens, mixedRows              int  // 上一次 MixStreams 留在输入区的批大小和附加投影行数。
+	hcReadyX                            uintptr
+	hcReadyN                            int
+	hcHasBF16                           bool
 	HostPLE                             bool // 对照实验保留原有的主机门控与卷积。
 	MMQ                                 bool // 试验 16 个路由槽共用一块整数矩阵。
 	mmq                                 [14]uintptr
@@ -148,7 +157,7 @@ type Packed struct {
 	packHalf, packQ8                    uintptr
 	tileMM                              [3]uintptr
 	wmmaHCMix                           uintptr
-	tiles                               q8Tiles
+	tiles                               matrixTiles
 	wmmaQ8, causalHeads                 uintptr
 	mmQ8Pair, mmQ6Pair                  uintptr
 	mmK                                 [3]uintptr
@@ -164,7 +173,7 @@ type Packed struct {
 	routed                              [15]uintptr
 	argmax, draftMass, draftProbability uintptr
 	Generic                             bool // 仅用于对照通用投影内核。
-	convHeads, headW8A8                 uintptr
+	convHeads, headW8A8, headHalf       uintptr
 	conv, normalize, halfWorkspace      uintptr
 	residualNorm, addDelta              uintptr
 	activateHC, mixHC                   uintptr
@@ -240,7 +249,7 @@ func OpenPacked(path string) (*Packed, error) {
 	if getFunction(&p.indexPair, p.mod, "index_pair") != 0 || getFunction(&p.indexCached, p.mod, "index_cached") != 0 {
 		p.indexPair, p.indexCached = 0, 0
 	}
-	if getFunction(&p.screenPack, p.mod, "index_pack") != 0 ||
+	if getFunction(&p.screenPack, p.mod, "index_pack_l2") != 0 ||
 		getFunction(&p.screenBound, p.mod, "index_bound") != 0 ||
 		getFunction(&p.screenScore, p.mod, "index_screen") != 0 ||
 		getFunction(&p.screenFloor, p.mod, "index_floor") != 0 ||
@@ -278,6 +287,18 @@ func OpenPacked(path string) (*Packed, error) {
 	if getFunction(&p.maskLong, p.mod, "mask_set_long") != 0 || getFunction(&p.flashLong, p.mod, "flash_prefill_long") != 0 {
 		p.maskLong, p.flashLong = 0, 0
 	}
+	if getFunction(&p.moeNorm, p.mod, "residual_moe") != 0 {
+		p.moeNorm = 0
+	}
+	if getFunction(&p.defer16, p.mod, "residual_defer16") != 0 || getFunction(&p.moeDefer, p.mod, "residual_moe_defer") != 0 {
+		p.defer16, p.moeDefer = 0, 0
+	}
+	if getFunction(&p.activatePack, p.mod, "hc_activate_pack") != 0 {
+		p.activatePack = 0
+	}
+	if getFunction(&p.hcWide, p.mod, "wmma_hc_wide") != 0 {
+		p.hcWide = 0
+	}
 	if getFunction(&p.deltaFMA, p.mod, "delta8_fma") != 0 {
 		p.deltaFMA = 0
 	}
@@ -298,6 +319,12 @@ func OpenPacked(path string) (*Packed, error) {
 	}
 	if getFunction(&p.bf16Block, p.mod, "bf16_block") != 0 {
 		p.bf16Block = 0
+	}
+	if getFunction(&p.convQKV, p.mod, "wmma_qkv_conv") != 0 || getFunction(&p.convBoundary, p.mod, "conv_boundary") != 0 {
+		p.convQKV = 0
+	}
+	if getFunction(&p.wideDraft, p.mod, "wmma_draft_wide") != 0 {
+		p.wideDraft = 0
 	}
 	if getFunction(&p.wideQKV, p.mod, "wmma_qkv") != 0 {
 		p.wideQKV = 0
@@ -337,6 +364,12 @@ func OpenPacked(path string) (*Packed, error) {
 	}
 	if getFunction(&p.headW8A8, p.mod, "head_w8a8") != 0 {
 		p.headW8A8 = 0
+	}
+	if getFunction(&p.headHalf, p.mod, "head_half") != 0 {
+		p.headHalf = 0
+	}
+	if getFunction(&p.w8wide, p.mod, "w8a8_wide") != 0 {
+		p.w8wide = 0
 	}
 	if getFunction(&p.w8a8Partial, p.mod, "w8a8_partial") != 0 {
 		p.w8a8Partial = 0
@@ -493,10 +526,14 @@ func (p *Packed) Close() error {
 		err = errors.Join(err, p.check("free KV", p.free(p.kv)))
 		p.kv = 0
 	}
+	if p.narrow.pool != 0 {
+		err = errors.Join(err, p.check("free narrow panels", p.free(p.narrow.pool)))
+		p.narrow = matrixTiles{}
+	}
 	if p.tiles.pool != 0 {
 		err = errors.Join(err, p.check("free Q8 tiles", p.free(p.tiles.pool)))
 	}
-	p.tiles = q8Tiles{}
+	p.tiles = matrixTiles{}
 	if p.pool != 0 {
 		err = errors.Join(err, p.check("free experts", p.free(p.pool)))
 		p.pool = 0
@@ -1046,6 +1083,11 @@ func (p *Packed) finishExperts(w compute.ExpertWeights, y []float32, sharedStart
 	}
 	mix, groups := p.mix, uint32(width/32)
 	if deviceRoute && p.useHalfOutput(tokens, lastOnly) {
+		if p.GufoPrefill && p.moeNorm != 0 && !p.DisableMoeNorm && tokens%32 == 0 && w.Next.NextMixer && len(w.Next.Last) == 0 && p.Projections == nil && p.stream == 0 && !p.Graphs && w.Next.DeviceScale {
+			w.Next.PendingMix = true
+			w.Next.Source = compute.ExpertDelta
+			return p.deferDelta()
+		}
 		mix, groups = p.mixHalf, width/32/16
 	}
 	if err := p.launchPairMix(mix, groups, tokens, parts, coeff, shared, scalar); err != nil {
@@ -1073,7 +1115,12 @@ func (p *Packed) finishExperts(w compute.ExpertWeights, y []float32, sharedStart
 		if err := p.check("final residual", status); err != nil {
 			return err
 		}
-		return p.readOutput(residual+uintptr((tokens*8192-len(w.Next.Last))*4), w.Next.Last)
+		last := w.Next.Last
+		if w.Next.KeepDraft && !p.DisableDeviceDraft && deviceRoute && skip == 0 && len(last) == tokens*8192 && p.UseDraftMix() {
+			last = last[len(last)-8192:]
+			w.Next.DraftReady = true
+		}
+		return p.readOutput(residual+uintptr((tokens*8192-len(last))*4), last)
 	}
 	if w.Next != nil {
 		w.Next.Source = compute.ExpertDelta
@@ -1084,10 +1131,10 @@ func (p *Packed) finishExperts(w compute.ExpertWeights, y []float32, sharedStart
 
 // MixStreams 把四路归一化后的残差合成一条。输出层不需要额外的四个写回系数。
 func (p *Packed) MixStreams(down, up, router compute.PackedMatrix, x, out []float32, state *compute.ResidualBatch) error {
-	return p.mixStreams(down, up, router, x, out, state, false)
+	return p.mixStreams(down, up, router, x, out, state, false, 0)
 }
 
-func (p *Packed) mixStreams(down, up, router compute.PackedMatrix, x, out []float32, state *compute.ResidualBatch, draft bool) error {
+func (p *Packed) mixStreams(down, up, router compute.PackedMatrix, x, out []float32, state *compute.ResidualBatch, draft bool, deviceRows int) error {
 	dense := p.dense
 	if draft {
 		dense = p.draftDense
@@ -1095,14 +1142,18 @@ func (p *Packed) mixStreams(down, up, router compute.PackedMatrix, x, out []floa
 	const width = 2048
 	const bottleneck = 256
 	tokens := len(x) / (4 * width)
+	if deviceRows > 0 {
+		tokens = deviceRows
+	}
 	keep := state != nil && state.KeepInput
 	projected := compute.MixProjectionSize(router.Rows, keep)
 	// 主干输出头只有 256 行，不产生写回系数。允许一次验证最多 8 行。
 	invalidHead := down.Rows == bottleneck && tokens > 1 && (tokens > 8 && uint32(tokens) != p.verifyRows || state != nil || draft || router.Rows != 0)
-	if p.mod == 0 || tokens < 1 || tokens > maxTokens || len(x) != 4*width*tokens || down.Cols != 4*width || up.Cols != bottleneck || invalidHead || (down.Rows != bottleneck && down.Rows != bottleneck+4) || len(out) != (width+down.Rows-bottleneck+projected)*tokens {
+	if p.mod == 0 || tokens < 1 || tokens > maxTokens || deviceRows == 0 && len(x) != 4*width*tokens || down.Cols != 4*width || up.Cols != bottleneck || invalidHead || (down.Rows != bottleneck && down.Rows != bottleneck+4) || deviceRows == 0 && len(out) != (width+down.Rows-bottleneck+projected)*tokens {
 		return errors.New("invalid residual mix dimensions")
 	}
 	p.mixedTokens, p.mixedRows = 0, 0
+	p.hcReadyX, p.hcReadyN, p.hcHasBF16 = 0, 0, false
 	if keep && router.Rows == 0 && !p.DevicePrefill() {
 		return errors.New("missing projection for device mix input")
 	}
@@ -1125,7 +1176,7 @@ func (p *Packed) mixStreams(down, up, router compute.PackedMatrix, x, out []floa
 	if len(down.Data) == 0 || len(up.Data) == 0 {
 		return errors.New("empty mix weight")
 	}
-	z := p.y + uintptr(4*(len(out)-tokens*projected))
+	z := p.y + uintptr(4*tokens*(width+down.Rows-bottleneck))
 	upPanel := p.tiles.weights[tileKey{p.cache[&up.Data[0]], 4 * width, bottleneck}]
 	tiledMix := p.verifyRows == 0 && p.WMMA && p.wmmaHCMix != 0 && up.Kind == 8 && tokens > 8 && upPanel != 0 && down.Rows%4 == 0 && z%16 == 0
 	var fusedPanel, normWeight uintptr
@@ -1157,6 +1208,7 @@ func (p *Packed) mixStreams(down, up, router compute.PackedMatrix, x, out []floa
 	halfNorm := tokens%32 == 0 && p.GufoPrefill && p.mapped.active && fusedPanel != 0 && tiledMix
 	if halfNorm {
 		normWeight = 0
+		normalized = p.scratch + scratchSize
 		fn = p.norm16
 		if state.BF16 {
 			fn = p.load16
@@ -1165,13 +1217,37 @@ func (p *Packed) mixStreams(down, up, router compute.PackedMatrix, x, out []floa
 		}
 	}
 	if state != nil {
+		wideRoute := tokens > 8 && p.mixed && p.WMMA && p.HalfDown && p.DotExperts &&
+			!p.Generic && !p.DisableDevicePairs && p.prefillRoutes != 0 && p.stream == 0 &&
+			!p.step.recording && p.Projections == nil && p.mapped.active && !p.Graphs && len(p.resident.whole) >= 40*3
+		canDefer := halfNorm && state.BF16 && !state.PendingMix && state.Source == compute.SavedDelta &&
+			state.DeviceRoute && keep && router.Rows == 256 && state.NextMixer && len(state.Last) == 0 &&
+			wideRoute && p.useHalfOutput(tokens, false) && !p.DisableMoeNorm &&
+			p.moeNorm != 0 && p.defer16 != 0 && p.moeDefer != 0
+		if state.PendingMix {
+			state.PendingMix = false
+			if state.Deferred {
+				state.Deferred = false
+				fn = p.moeDefer
+			} else if fn == p.save16 {
+				fn = p.moeNorm
+			} else {
+				shared := p.y + uintptr(tokens*8*2048*4)
+				if err := p.launchPairMix(p.mixHalf, 4, tokens, p.y, p.x+uintptr(tokens*2048*4), shared, shared+uintptr(tokens*2048*4)); err != nil {
+					return err
+				}
+			}
+		} else if canDefer {
+			fn = p.defer16
+		}
 		if state.BF16 && !halfNorm {
 			return errors.New("inconsistent BF16 residual path")
 		}
 		if err := p.residual(state, tokens, normalized, fn); err != nil {
 			return err
 		}
-		state.BF16 = halfNorm && fn == p.save16
+		state.Deferred = halfNorm && fn == p.defer16
+		state.BF16 = halfNorm && (fn == p.save16 || fn == p.moeNorm || fn == p.defer16 || fn == p.moeDefer)
 	} else if !draft {
 		if err := p.writeInput(p.x, x); err != nil {
 			return err
@@ -1185,7 +1261,7 @@ func (p *Packed) mixStreams(down, up, router compute.PackedMatrix, x, out []floa
 		// 工作区按批次分成输出、降维和门控三个互不重叠的区域。
 		gate := z + uintptr(4*tokens*down.Rows)
 		if fusedPanel != 0 {
-			if err := p.decodeKernel(projection, uint32(((tokens+31)/32)*((down.Rows+15)/16)), fusedPanel, p.projectionBuffer, z, uintptr(down.Cols), uintptr(down.Rows), uintptr(tokens)); err != nil {
+			if err := p.projectInt8(projection, fusedPanel, p.projectionBuffer, z, tokens, down.Cols, down.Rows); err != nil {
 				return err
 			}
 		} else if err := dense(down, normalized, z, tokens, 4*width, down.Rows); err != nil {
@@ -1194,41 +1270,74 @@ func (p *Packed) mixStreams(down, up, router compute.PackedMatrix, x, out []floa
 		rows := uint32(down.Rows)
 		// 先排所有位置的主向量，再排所有系数，Go 侧只需切片。
 		inject := p.y + uintptr(4*tokens*width)
-		act := [3]unsafe.Pointer{unsafe.Pointer(&z), unsafe.Pointer(&inject), unsafe.Pointer(&rows)}
-		status := p.launch(p.activateHC, bottleneck/32, uint32(tokens), 1, 32, 1, 1, 0, p.stream, &act[0], 0)
-		runtime.KeepAlive(act)
-		if err := p.check("hc_activate", status); err != nil {
-			return err
-		}
 		if tiledMix {
 			tmp := p.halfWorkspace
 			cols, pitch, n := uint32(bottleneck), uint32(down.Rows), uint32(tokens)
 			gy := uint32((tokens + 31) / 32)
-			pack := [5]unsafe.Pointer{unsafe.Pointer(&z), unsafe.Pointer(&tmp), unsafe.Pointer(&cols), unsafe.Pointer(&pitch), unsafe.Pointer(&n)}
-			status = p.launch(p.packHalf, cols/32, gy*2, 1, 32, 1, 1, 0, p.stream, &pack[0], 0)
-			runtime.KeepAlive(pack)
-			if err := p.check("pack HC up input", status); err != nil {
-				return err
+			if p.activatePack != 0 {
+				pack := [5]unsafe.Pointer{unsafe.Pointer(&z), unsafe.Pointer(&inject), unsafe.Pointer(&tmp), unsafe.Pointer(&rows), unsafe.Pointer(&n)}
+				status := p.launch(p.activatePack, cols/32, gy*2, 1, 32, 1, 1, 0, p.stream, &pack[0], 0)
+				runtime.KeepAlive(pack)
+				if err := p.check("hc_activate_pack", status); err != nil {
+					return err
+				}
+			} else {
+				act := [3]unsafe.Pointer{unsafe.Pointer(&z), unsafe.Pointer(&inject), unsafe.Pointer(&rows)}
+				status := p.launch(p.activateHC, bottleneck/32, uint32(tokens), 1, 32, 1, 1, 0, p.stream, &act[0], 0)
+				runtime.KeepAlive(act)
+				if err := p.check("hc_activate", status); err != nil {
+					return err
+				}
+				pack := [5]unsafe.Pointer{unsafe.Pointer(&z), unsafe.Pointer(&tmp), unsafe.Pointer(&cols), unsafe.Pointer(&pitch), unsafe.Pointer(&n)}
+				status = p.launch(p.packHalf, cols/32, gy*2, 1, 32, 1, 1, 0, p.stream, &pack[0], 0)
+				runtime.KeepAlive(pack)
+				if err := p.check("pack HC up input", status); err != nil {
+					return err
+				}
 			}
 			mixFn := p.wmmaHCMix
+			gx, mixGy, mixThreads := uint32(width/16), gy, uint32(32)
+			var fp16Out, bf16Out uintptr
 			if halfNorm {
 				mixFn = p.hcHalf
+				if p.hcWide != 0 && tokens >= 32 && tokens%32 == 0 {
+					mixFn, gx, mixGy, mixThreads = p.hcWide, width/16, uint32((tokens+63)/64), 32
+					if keep && !draft && normWeight == 0 && p.stream == 0 && !p.Graphs && !p.step.recording && !p.disableInputReuse {
+						fp16Out = p.hcPackedFP16()
+						if p.narrowProjections && router.Rows == 0 {
+							bf16Out = p.hcPackedBF16()
+						}
+					}
+				}
 			}
-			args := [7]unsafe.Pointer{unsafe.Pointer(&upPanel), unsafe.Pointer(&tmp), unsafe.Pointer(&normalized), unsafe.Pointer(&mixed), unsafe.Pointer(&n)}
+			args := [7]unsafe.Pointer{
+				unsafe.Pointer(&upPanel), unsafe.Pointer(&tmp), unsafe.Pointer(&normalized),
+				unsafe.Pointer(&mixed), unsafe.Pointer(&n), unsafe.Pointer(&fp16Out), unsafe.Pointer(&bf16Out),
+			}
 			if normWeight != 0 {
 				res := p.x + 2*workspace
 				mixFn = p.hcFactors
+				fp16Out, bf16Out = 0, 0
 				args = [7]unsafe.Pointer{
 					unsafe.Pointer(&upPanel), unsafe.Pointer(&tmp), unsafe.Pointer(&res),
 					unsafe.Pointer(&normalized), unsafe.Pointer(&normWeight), unsafe.Pointer(&mixed), unsafe.Pointer(&n),
 				}
 			}
-			status = p.launch(mixFn, width/16, gy, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+			status := p.launch(mixFn, gx, mixGy, 1, mixThreads, 1, 1, 0, p.stream, &args[0], 0)
 			runtime.KeepAlive(args)
 			if err := p.check("wmma_hc_mix", status); err != nil {
 				return err
 			}
+			if fp16Out != 0 {
+				p.hcReadyX, p.hcReadyN, p.hcHasBF16 = mixed, tokens, bf16Out != 0
+			}
 		} else {
+			act := [3]unsafe.Pointer{unsafe.Pointer(&z), unsafe.Pointer(&inject), unsafe.Pointer(&rows)}
+			status := p.launch(p.activateHC, bottleneck/32, uint32(tokens), 1, 32, 1, 1, 0, p.stream, &act[0], 0)
+			runtime.KeepAlive(act)
+			if err := p.check("hc_activate", status); err != nil {
+				return err
+			}
 			if err := dense(up, z, gate, tokens, down.Rows, 4*width); err != nil {
 				return err
 			}
@@ -1241,7 +1350,9 @@ func (p *Packed) mixStreams(down, up, router compute.PackedMatrix, x, out []floa
 		}
 		// 路由分数复用已消费的降维区域。
 		if keep && router.Rows == 256 {
-			if err := p.dense(router, mixed, gate, tokens, width, router.Rows); err != nil {
+			err := p.dense(router, mixed, gate, tokens, width, router.Rows)
+			p.hcReadyX, p.hcReadyN, p.hcHasBF16 = 0, 0, false
+			if err != nil {
 				return err
 			}
 			return p.topExperts(gate, z, tokens)
@@ -1296,7 +1407,7 @@ func (p *Packed) mixStreams(down, up, router compute.PackedMatrix, x, out []floa
 		p.mixedTokens, p.mixedRows = tokens, router.Rows
 		return nil
 	}
-	if p.step.recording {
+	if p.step.recording || deviceRows > 0 {
 		return nil
 	}
 	return p.readOutput(p.y, out)
@@ -1306,9 +1417,13 @@ const historyBytes = 3 * 8192 * 4
 
 // 卷积读取相邻块的原始输入，因此结果写在 y 后半区。前半区恰好容纳
 // 每个位置 12288 个投影值和 4096 个 DeltaNet 输出。
-func (p *Packed) convPrefill(qkv, conv, history, dst uintptr, reset, count uint32) error {
+func (p *Packed) convPrefill(qkv, conv, history, dst uintptr, reset, count uint32, fused bool) error {
+	fn, groups := p.convHeads, (count+31)/32
+	if fused {
+		fn, groups = p.convBoundary, count/128
+	}
 	args := [6]unsafe.Pointer{unsafe.Pointer(&qkv), unsafe.Pointer(&conv), unsafe.Pointer(&history), unsafe.Pointer(&reset), unsafe.Pointer(&count), unsafe.Pointer(&dst)}
-	status := p.launch(p.convHeads, 64, (count+31)/32, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+	status := p.launch(fn, 64, groups, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
 	runtime.KeepAlive(args)
 	return p.check("conv_heads", status)
 }
@@ -1387,7 +1502,13 @@ func (p *Packed) Recurrent(layer int, reset bool, w compute.RecurrentWeights, x,
 		return errors.New("empty recurrent weight")
 	}
 	if err := p.replay(graphKey{serial: p.SerialState, tokens: tokens, first: p.cache[&w.QKV.Data[0]], second: p.cache[&w.Out.Data[0]], conv: conv, norm: norm, layer: layer, reset: reset}, func() error {
-		if err := p.dense(w.QKV, p.x, p.y, tokens, 2048, 12288); err != nil {
+		panel := p.tiles.weights[tileKey{p.cache[&w.QKV.Data[0]], 12288, 2048}]
+		fused := p.convQKV != 0 && p.convHeads != 0 && tokens >= 512 && tokens%128 == 0 && p.wideQKV != 0 && p.WMMA && !p.SerialState && p.stream == 0 && len(p.active) == 0 && p.verifyRows == 0 && w.QKV.Kind == 8 && panel != 0
+		if fused {
+			if err := p.projectConv(panel, conv, uint32(tokens)); err != nil {
+				return err
+			}
+		} else if err := p.dense(w.QKV, p.x, p.y, tokens, 2048, 12288); err != nil {
 			return err
 		}
 		original := p.state
@@ -1396,6 +1517,10 @@ func (p *Packed) Recurrent(layer int, reset bool, w compute.RecurrentWeights, x,
 		}
 		deltaBatch := p.y + uintptr(12288*4*tokens)
 		// 同一层的位置按顺序读写历史。两端的投影可并行处理整批。
+		outDst := p.y
+		if w.Next != nil && p.mapped.active && !p.step.recording && tokens >= 96 {
+			outDst = p.savedDelta()
+		}
 		step := tokens
 		if p.SerialState || len(p.active) > 1 {
 			step = 1
@@ -1416,7 +1541,7 @@ func (p *Packed) Recurrent(layer int, reset bool, w compute.RecurrentWeights, x,
 			input := qkv
 			if p.convHeads != 0 && count >= 96 {
 				input = p.y + 2*workspace
-				if err := p.convPrefill(qkv, conv, history, input, clearState, count); err != nil {
+				if err := p.convPrefill(qkv, conv, history, input, clearState, count, fused); err != nil {
 					return err
 				}
 			} else {
@@ -1436,18 +1561,29 @@ func (p *Packed) Recurrent(layer int, reset bool, w compute.RecurrentWeights, x,
 				return err
 			}
 			gate := qkv + 8192*4
+			if count >= 512 && count%128 == 0 && p.headHalf != 0 && !p.disableInputReuse && p.useHalfOut(2048, 4096, tokens) && w.Out.Kind == 8 && p.tiles.weights[tileKey{p.cache[&w.Out.Data[0]], 2048, 4096}] != 0 {
+				packed := p.halfWorkspace
+				head := [5]unsafe.Pointer{unsafe.Pointer(&deltaOut), unsafe.Pointer(&gate), unsafe.Pointer(&norm), unsafe.Pointer(&packed), unsafe.Pointer(&count)}
+				status := p.launch(p.headHalf, 32, (count+15)/16*16, 1, 32, 1, 1, 0, p.stream, &head[0], 0)
+				runtime.KeepAlive(head)
+				if err := p.check("head_half", status); err != nil {
+					return err
+				}
+				packing := packedFP16
+				return p.denseWith(w.Out, deltaOut, outDst, tokens, 4096, 2048, &packing)
+			}
 			if count >= 96 && p.canPackHeads(w.Out, tokens) {
 				if err := p.packHeads(deltaOut, gate, norm, count); err != nil {
 					return err
 				}
 				packing := packedW8A8
-				return p.denseWith(w.Out, deltaOut, p.y, tokens, 4096, 2048, &packing)
+				return p.denseWith(w.Out, deltaOut, outDst, tokens, 4096, 2048, &packing)
 			}
 			if err := p.normalizeHeads(deltaOut, gate, norm, count); err != nil {
 				return err
 			}
 		}
-		if err := p.dense(w.Out, deltaBatch, p.y, tokens, 4096, 2048); err != nil {
+		if err := p.dense(w.Out, deltaBatch, outDst, tokens, 4096, 2048); err != nil {
 			return err
 		}
 		return nil
@@ -1456,6 +1592,9 @@ func (p *Packed) Recurrent(layer int, reset bool, w compute.RecurrentWeights, x,
 	}
 	if w.Next != nil {
 		w.Next.Source = compute.RecurrentDelta
+		if p.mapped.active && !p.step.recording && tokens >= 96 {
+			w.Next.Source = compute.SavedDelta
+		}
 		return p.deferDelta()
 	}
 	return p.readOutput(p.y, out)
@@ -1738,4 +1877,36 @@ func (p *Packed) launchPairMix(mix uintptr, groups uint32, tokens int, parts, co
 	status := p.launch(mix, groups, uint32(tokens), 1, 32, 1, 1, 0, p.stream, &args[0], 0)
 	runtime.KeepAlive(args)
 	return p.check("mix_experts", status)
+}
+
+func (p *Packed) hcPackedFP16() uintptr { return p.halfWorkspace + workspace + (16 << 20) }
+func (p *Packed) hcPackedBF16() uintptr { return p.halfWorkspace + workspace + (32 << 20) }
+
+func (p *Packed) hasHCPackedFP16(x uintptr, n, pitch int) bool {
+	return p.hcReadyN == n && p.hcReadyX == x && pitch == 2048 && p.stream == 0
+}
+
+func (p *Packed) hasHCPackedBF16(x uintptr, n, pitch int) bool {
+	return p.hcHasBF16 && p.hasHCPackedFP16(x, n, pitch)
+}
+
+// 每组处理 128 个位置。前 3 行单独连接上一组的卷积历史。
+func (p *Packed) projectConv(panel, conv uintptr, n uint32) error {
+	cols, stride, rows := uint32(2048), uint32(2048/32*34), uint32(12288)
+	tmp, x, y, dst := p.halfWorkspace, p.x, p.y, p.y+2*workspace
+	if !p.disableInputReuse && p.hasHCPackedFP16(x, int(n), 2048) {
+		tmp = p.hcPackedFP16()
+		p.hcReadyX, p.hcReadyN, p.hcHasBF16 = 0, 0, false
+	} else {
+		args := [10]unsafe.Pointer{unsafe.Pointer(&x), unsafe.Pointer(&tmp), unsafe.Pointer(&cols), unsafe.Pointer(&cols), unsafe.Pointer(&n)}
+		rc := p.launch(p.packHalf, 64, n/16, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+		runtime.KeepAlive(args)
+		if err := p.check("pack conv", rc); err != nil {
+			return err
+		}
+	}
+	args := [10]unsafe.Pointer{unsafe.Pointer(&panel), unsafe.Pointer(&tmp), unsafe.Pointer(&y), unsafe.Pointer(&cols), unsafe.Pointer(&stride), unsafe.Pointer(&rows), unsafe.Pointer(&cols), unsafe.Pointer(&n), unsafe.Pointer(&conv), unsafe.Pointer(&dst)}
+	rc := p.launch(p.convQKV, 2, n/128, 24, 256, 1, 1, 0, p.stream, &args[0], 0)
+	runtime.KeepAlive(args)
+	return p.check("QKV conv", rc)
 }

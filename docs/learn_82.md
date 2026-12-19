@@ -76,7 +76,7 @@ Radeon 8060S，Qwen4-35B-A3B UD-Q4_K_XL。两边都使用 gufo 配置，关闭 M
 
 串行时路由投影少计了约 45 ms，整段请求反而多用约 26 ms。因此保留双队列。比较两个引擎时，要检查并发工作，不能将全部差距归因于矩阵乘法。
 
-[输入打包](../internal/compute/hip/prefill.go)现在允许同一输入的连续投影复用 W8A8 数据。W8A8 表示权重和输入均用 8 位整数参与矩阵计算。Gate 和 Up 共用一次打包，注意力中的 Key 和 Value 也共用一次。切换到 Down 前清除标记，它的输入已经变成激活结果。[pair_input_gate](../internal/compute/hip/kernels/pair.ll) 在准备路由专家的 FP16 输入时，用原始 FP32 数据同时算出共享门标量。
+[输入打包](../internal/compute/hip/prefill.go)现在允许同一输入的连续投影复用 W8A8 数据。W8A8 表示权重和输入均用 8 位整数参与矩阵计算。Gate 和 Up 共用一次打包，注意力中的 Key 和 Value 也共用一次。切换到 Down 前清除标记，它的输入已经变成激活结果。[pair_input_gate](../internal/compute/hip/kernels/pair.ll) 在准备路由专家的 FP16 输入时，用原始 FP32 数据按四步循环展开保持 `mm_f32` 逐位一致的共享门标量累加顺序，并通过 256 字节波前本地共享内存将原先乱序的 2 字节存储合并成 256 字节连续 `<4 x half>` 写回，[128K 末批剖析](benchmarks/p0-attention/aligned-128k-kernels.csv)中 40 次调用从 19.53 ms 降至 14.34 ms，40 层宽批专家矩阵投影降至 304.61 ms（测试过在 `wide_dispatch` 中继续拆出 3、5、7 块特化，但八份内联副本超出 WGP 32 KiB 指令缓存导致回退，因此保留 1、2、4、6、8 五档分发）。
 
 4K 请求减少了 40 次共享门提交和 50 次重复打包，总提交数从 1653 降至 1563。单独切换这两项时，七轮 Prefill 中位数为 1791.267 和 1781.427 ms，差 0.55%，小于轮间波动。
 
@@ -117,11 +117,11 @@ Radeon 8060S，Qwen4-35B-A3B UD-Q4_K_XL。两边都使用 gufo 配置，关闭 M
 
 [Perch 的调度](../internal/compute/hip/prefill.go)保留原始常驻权重，只在主计算流上用已有临时区转换数据。输入至少 96 个词元，列数和输入行跨度均为 2048 时，[投影内核](../internal/compute/hip/kernels/wmma.ll)的每个波前计算 16 行和 64 个位置。路由分两路累加，每路独立处理每组 32 列的前半或后半，最后相加。BF16 投影则按列顺序累加。累加器均为 FP32。
 
-在 `run` 或 `serve` 加上 `-narrow-projections` 启用。低精度舍入可能影响相近分数的排序，改变专家或注意力块的选择，所以默认关闭。解码和 MTP 验证的小批次仍用原路径。
+`-profile gufo` 默认开启，加载时预排布路由和 BF16 投影权重，复用[设备端矩阵面板](../internal/compute/hip/tiles.go)。低精度舍入可能影响相近分数的排序，改变专家或注意力块的选择，可用 `-narrow-projections=false` 关闭。解码和 MTP 验证的小批次仍用原路径。
 
 `./scripts/test-prefill --narrow` 先用 5 种矩阵形状和 4 种批次检查舍入、补零及输出位置。对照旧路径计算小整数点积，绝对误差上限为 0.001。给输入加入舍入后会消失的扰动，两次 WMMA 结果必须逐元素相同。随后运行[整模对照](benchmarks/qkv/narrow.csv)，沿用[循环层融合](learn_74.md)且只切换上述投影，关闭 MTP，交替三轮取预填充毫秒中位数。Gufo 列取自[同机历史数据](benchmarks/gufo-0.43.0/comparison.csv)。
 
-| 输入词元 | 默认 | 开启低精度投影 | 耗时减少 | Gufo 0.43.0 |
+| 输入词元 | 关闭低精度投影 | 开启低精度投影 | 耗时减少 | Gufo 0.43.0 |
 |---:|---:|---:|---:|---:|
 | 512 | 209.097 | 203.551 | 2.65% | 216.289 |
 | 1024 | 372.382 | 359.885 | 3.36% | 364.861 |

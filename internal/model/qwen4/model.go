@@ -632,6 +632,10 @@ func (s *session) hidden(id int) vector {
 
 // trunk 按层处理一批连续位置。调用方只取最后一个位置做词表预测。
 func (s *session) trunk(ids ...int) vector {
+	return s.trunkRows(ids, nil)
+}
+
+func (s *session) trunkRows(ids []int, draftReady *bool) vector {
 	var res vector
 	// MTP 和合批会保留整份输出，不能让下一批复用它。
 	if len(ids) > 8 && !s.MTP && s.peers == nil && !s.recording {
@@ -730,6 +734,7 @@ func (s *session) trunk(ids ...int) vector {
 		}
 		update(y, inject, false)
 		if state != nil && i == layers-1 {
+			state.KeepDraft = draftReady != nil
 			state.Last = res[len(res)-wide:]
 			if s.MTP || s.peers != nil {
 				state.Last = res
@@ -740,6 +745,7 @@ func (s *session) trunk(ids ...int) vector {
 			router = s.matrix(p + "ffn_gate_inp")
 		}
 		if state != nil {
+			state.NextMixer = i > 0 && i < layers-1
 			state.DeviceRoute = s.DeviceDecode && router.Rows == 256
 		}
 		x, inject, scores := s.mixRoute(p+"hc_ffn", res, router, state, false)
@@ -760,6 +766,9 @@ func (s *session) trunk(ids ...int) vector {
 		if s.err != nil {
 			return nil
 		}
+	}
+	if draftReady != nil && state != nil {
+		*draftReady = state.DraftReady
 	}
 	if s.MTP || s.peers != nil {
 		s.rows = res
