@@ -119,3 +119,53 @@ func TestGufo043Lookup(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestLookupLongMatchBehindCommonSuffix(t *testing.T) {
+	for _, size := range []int{0, 8192} {
+		key := []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
+		prompt := append(make([]int, size), key...)
+		prompt = append(prompt, 13, 14, 15)
+		prompt = append(prompt, slices.Repeat([]int{0, 10, 11, 12}, 32)...)
+		p := gufoPolicy{requestStart: len(prompt)}
+		history := append(prompt, key...)
+		for i := 0; i < 2; i++ {
+			if got := p.lookup043(history, []int{12}, 3, 3); !slices.Equal(got, []int{13, 14, 15}) {
+				t.Fatalf("size=%d copy=%v", size, got)
+			}
+			history = append(history, 13, 14, 15)
+			history = append(history, key...)
+		}
+	}
+}
+
+func TestCopyWidth(t *testing.T) {
+	var p gufoPolicy
+	for _, n := range []int{8, 16, 32, 64} {
+		p.observeWidth(n, n-1)
+		if max(8, p.copyRows) != n {
+			t.Fatal("premature expansion", p.copyRows)
+		}
+		p.observeWidth(n, n-1)
+		if p.copyRows != min(64, 2*n) {
+			t.Fatal("unexpected width", p.copyRows)
+		}
+	}
+	p.observeWidth(60, 58)
+	if p.copyRows != 8 || p.copyStreak != 0 {
+		t.Fatal("partial rejection did not reset width")
+	}
+}
+
+func TestDraftScripts(t *testing.T) {
+	for _, tt := range []struct {
+		text           string
+		trigger, group uint16
+	}{
+		{" hello", 0, 1}, {" café", 1, 1}, {"  hello", 0, 0}, {"é!", 1, 0}, {"漢かな", 3072, 1024}, {"Я", 4, 4}, {"中\xe8", 2048, 2048}, {"أ", 32, 32}, {"한", 512, 512},
+	} {
+		a, b := draftScript(tt.text)
+		if a != tt.trigger || b != tt.group {
+			t.Errorf("%q: %d %d", tt.text, a, b)
+		}
+	}
+}

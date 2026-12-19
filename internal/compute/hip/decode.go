@@ -84,11 +84,15 @@ func (p *Packed) PrepareDecode(embedding, ple []byte, mult, mod, offset []uint64
 }
 
 func (p *Packed) decodeKernel(fn uintptr, groups uint32, values ...uintptr) error {
+	return p.kernelThreads(fn, groups, 32, values...)
+}
+
+func (p *Packed) kernelThreads(fn uintptr, groups, threads uint32, values ...uintptr) error {
 	args := make([]unsafe.Pointer, len(values))
 	for i := range values {
 		args[i] = unsafe.Pointer(&values[i])
 	}
-	status := p.launch(fn, groups, 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+	status := p.launch(fn, groups, 1, 1, threads, 1, 1, 0, p.stream, &args[0], 0)
 	runtime.KeepAlive(args)
 	return p.check("decode kernel", status)
 }

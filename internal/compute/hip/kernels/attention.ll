@@ -11,24 +11,34 @@ define internal <8 x float> @broadcast8(float %v) alwaysinline {
 }
 
 define amdgpu_kernel void @causal_heads(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past) #0 {
-  call void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) null, i1 false, i1 false)
+  call void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) null, i1 false, i1 false, i1 false)
   ret void
 }
 
 define amdgpu_kernel void @decode_causal_heads(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, ptr addrspace(1) %control) #0 {
   %pp = getelementptr i32, ptr addrspace(1) %control, i32 3
   %past = load i32, ptr addrspace(1) %pp
-  call void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) null, i1 false, i1 false)
+  call void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) null, i1 false, i1 false, i1 false)
   ret void
 }
 
 define amdgpu_kernel void @sparse_heads(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %list) #0 {
-  call void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %list, i1 false, i1 false)
+  call void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %list, i1 false, i1 false, i1 false)
+  ret void
+}
+
+define amdgpu_kernel void @sparse_heads_f16(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %list) #0 {
+  call void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %list, i1 false, i1 false, i1 true)
   ret void
 }
 
 define amdgpu_kernel void @paired_heads(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %list) #60 {
-  call void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %list, i1 true, i1 false)
+  call void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %list, i1 true, i1 false, i1 false)
+  ret void
+}
+
+define amdgpu_kernel void @paired_heads_f16(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %list) #60 {
+  call void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %list, i1 true, i1 false, i1 true)
   ret void
 }
 
@@ -76,7 +86,7 @@ define internal void @attention_store(ptr addrspace(1) %out, i32 %r, i32 %lane, 
   ret void
 }
 
-define internal void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %list, i1 %pair, i1 %split) alwaysinline {
+define internal void @causal_heads_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %list, i1 %pair, i1 %split, i1 %halfKV) alwaysinline {
 entry:
   %raw = call i32 @llvm.amdgcn.workgroup.id.x()
   %segment = and i32 %raw, 15
@@ -149,10 +159,8 @@ attend:
   %position = phi i32 [%selected,%lookup],[%j,%step]
   %offset = shl i32 %position, 6
   %ki = add i32 %offset, %idx
-  %kp = getelementptr <8 x float>, ptr addrspace(1) %keys, i32 %ki
-  %vp = getelementptr <8 x float>, ptr addrspace(1) %values, i32 %ki
-  %k = load <8 x float>, ptr addrspace(1) %kp, align 16
-  %v = load <8 x float>, ptr addrspace(1) %vp, align 16
+  %k = call <8 x float> @load_kv(ptr addrspace(1) %keys, i32 %ki, i1 %halfKV)
+  %v = call <8 x float> @load_kv(ptr addrspace(1) %values, i32 %ki, i1 %halfKV)
   %result = call {float, float, <8 x float>} @attention_step(<8 x float> %q, <8 x float> %k, <8 x float> %v, i32 %lane, float %peak, float %z, <8 x float> %acc)
   %high = extractvalue {float, float, <8 x float>} %result, 0
   %den = extractvalue {float, float, <8 x float>} %result, 1
@@ -194,7 +202,12 @@ done:
 ; Query rows are interleaved with gate rows, keys are contiguous.
 
 define amdgpu_kernel void @verify_attention(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %v, ptr addrspace(1) %scratch, i32 %past, ptr addrspace(1) %list) #0 {
-  call void @causal_heads_impl(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %v, ptr addrspace(1) %scratch, i32 %past, ptr addrspace(1) %list, i1 false, i1 true)
+  call void @causal_heads_impl(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %v, ptr addrspace(1) %scratch, i32 %past, ptr addrspace(1) %list, i1 false, i1 true, i1 false)
+  ret void
+}
+
+define amdgpu_kernel void @verify_attention_f16(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %v, ptr addrspace(1) %scratch, i32 %past, ptr addrspace(1) %list) #0 {
+  call void @causal_heads_impl(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %v, ptr addrspace(1) %scratch, i32 %past, ptr addrspace(1) %list, i1 false, i1 true, i1 true)
   ret void
 }
 
@@ -349,5 +362,33 @@ pair:
   %again = icmp ult i32 %inc, 256
   br i1 %again, label %pair, label %done, !llvm.loop !0
 done:
+  ret void
+}
+
+define internal <8 x float> @load_kv(ptr addrspace(1) %src, i32 %idx, i1 %compact) alwaysinline {
+  br i1 %compact, label %small, label %large
+small:
+  %h = getelementptr <8 x half>, ptr addrspace(1) %src, i32 %idx
+  %a = load <8 x half>, ptr addrspace(1) %h, align 16
+  %v = fpext <8 x half> %a to <8 x float>
+  ret <8 x float> %v
+large:
+  %p = getelementptr <8 x float>, ptr addrspace(1) %src, i32 %idx
+  %b = load <8 x float>, ptr addrspace(1) %p, align 16
+  ret <8 x float> %b
+}
+
+define amdgpu_kernel void @store_kv_f16(ptr addrspace(1) %k, ptr addrspace(1) %v, ptr addrspace(1) %keys, ptr addrspace(1) %values) #0 {
+  %i = call i32 @feature()
+  %a = getelementptr <8 x float>, ptr addrspace(1) %k, i32 %i
+  %b = getelementptr <8 x float>, ptr addrspace(1) %v, i32 %i
+  %x = load <8 x float>, ptr addrspace(1) %a, align 16
+  %y = load <8 x float>, ptr addrspace(1) %b, align 16
+  %hx = fptrunc <8 x float> %x to <8 x half>
+  %hy = fptrunc <8 x float> %y to <8 x half>
+  %dstk = getelementptr <8 x half>, ptr addrspace(1) %keys, i32 %i
+  %dstv = getelementptr <8 x half>, ptr addrspace(1) %values, i32 %i
+  store <8 x half> %hx, ptr addrspace(1) %dstk, align 16
+  store <8 x half> %hy, ptr addrspace(1) %dstv, align 16
   ret void
 }

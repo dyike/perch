@@ -51,6 +51,8 @@ type Accelerator interface {
 type prefillBuffers struct{ embedding, ple, initial, mix, delta vector }
 
 type Model struct {
+	disableShortBuffers bool // 仅用于固定验证轨迹的基准对照。
+	fixedDraftVocab     bool // 对照固定前缀和最近四词的汉字回退。
 	// 同一模型的 GPU 工作区串行使用。只复用单次 trunk 内消费完的临时向量。
 	buffers prefillBuffers
 

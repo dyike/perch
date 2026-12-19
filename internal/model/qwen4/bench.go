@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/dyike/perch/internal/compute"
@@ -19,8 +20,8 @@ type Result struct {
 	ServerDecode                       time.Duration // 仅 Gufo 提供，包含首个 token 的选择。
 	Draft, Accepted, Skipped, Copied   int
 	VerifyBatches, Restores            int
-	Widths                             [8]int        // 各候选长度的验证轮数。
-	DraftTime, VerifyTime, RestoreTime time.Duration // 草稿、主干批量验证及选词、拒绝后的状态恢复。
+	Widths                             [compute.MaxCopyRows]int // 各候选长度的验证轮数。
+	DraftTime, VerifyTime, RestoreTime time.Duration            // 草稿、主干批量验证及选词、拒绝后的状态恢复。
 }
 
 func (m *Model) Run(prompt, count int) (Result, error) {
@@ -50,13 +51,26 @@ func (m *Model) Generate(prompt []int, count int, emit func(string) error) (Resu
 			return Result{}, fmt.Errorf("MTP requires device decode with fused layers")
 		}
 	}
-	if err := m.configureIndex(len(prompt) + count - 1); err != nil {
+	// 在上下文可容纳时，最后一个输出也可以来自已验证的候选。
+	verifyLast := m.MTP && m.Gufo043 && m.GufoMTP && m.flash == nil && len(prompt)+count <= MaxContext
+	positions := len(prompt) + count - 1
+	if verifyLast {
+		positions++
+	}
+	if err := m.configureIndex(positions); err != nil {
 		return Result{}, err
 	}
 	start := time.Now()
 	result := Result{DFlash: m.flash != nil && m.MTP}
 	streak := 0
 	var policy gufoPolicy
+	var vocab interface{ SyncDraftHistory([]int) }
+	if m.Gufo043 && m.MTP && m.GufoMTP && m.flash == nil && !m.fixedDraftVocab {
+		vocab, _ = m.gpu.(interface{ SyncDraftHistory([]int) })
+		if vocab != nil {
+			defer vocab.SyncDraftHistory(nil)
+		}
+	}
 	s := m.cached
 	if m.ReusePrefix && s != nil && (s.draft != nil) == m.MTP && len(prompt) > len(m.prefix) && slices.Equal(prompt[:len(m.prefix)], m.prefix) {
 		result.Cached = len(m.prefix)
@@ -72,9 +86,10 @@ func (m *Model) Generate(prompt []int, count int, emit func(string) error) (Resu
 	var id int
 	var first time.Time
 	var graphSteps int
+	var text strings.Builder
 	var history []int
 	if m.MTP && m.MTPDepth != 1 {
-		history = make([]int, len(prompt), len(prompt)+count)
+		history = make([]int, len(prompt), len(prompt)+min(count, 1024))
 		copy(history, prompt)
 	}
 	for len(result.IDs) < count {
@@ -84,8 +99,15 @@ func (m *Model) Generate(prompt []int, count int, emit func(string) error) (Resu
 			if history != nil {
 				history = append(history, result.IDs[len(history)-len(prompt):]...)
 			}
+			if vocab != nil {
+				vocab.SyncDraftHistory(history)
+			}
 			before := result.Restores
-			x, err = s.step(id, count-i, history, streak, &policy, &result)
+			budget := count - i
+			if verifyLast {
+				budget++
+			} // step 的预算包含本轮锚点。
+			x, err = s.step(id, budget, history, streak, &policy, &result)
 			if before == result.Restores && len(result.IDs) > i {
 				streak += len(result.IDs) - i
 			} else {
@@ -96,7 +118,7 @@ func (m *Model) Generate(prompt []int, count int, emit func(string) error) (Resu
 			}
 			for _, accepted := range result.IDs[i:] {
 				piece := m.Decode([]int{accepted})
-				result.Text += piece
+				text.WriteString(piece)
 				if emit != nil {
 					if err := emit(piece); err != nil {
 						return Result{}, err
@@ -108,6 +130,9 @@ func (m *Model) Generate(prompt []int, count int, emit func(string) error) (Resu
 			return Result{}, s.err
 		}
 		var err error
+		if len(result.IDs) == count {
+			break
+		}
 		if i > 0 && m.decoder != nil {
 			var initial vector
 			if graphSteps == 0 {
@@ -140,7 +165,7 @@ func (m *Model) Generate(prompt []int, count int, emit func(string) error) (Resu
 		}
 		result.IDs = append(result.IDs, id)
 		piece := m.Decode([]int{id})
-		result.Text += piece
+		text.WriteString(piece)
 		if i == 0 {
 			first = time.Now()
 			result.First = first.Sub(start)
@@ -162,10 +187,11 @@ func (m *Model) Generate(prompt []int, count int, emit func(string) error) (Resu
 		if graphSteps > 0 {
 			m.decoder.DecodeHistory(s.pleHistory)
 		}
-		// 最后选出的 token 尚未送回主干。下次连同新问题一起消费。
-		m.prefix = append(slices.Clone(prompt), result.IDs[:len(result.IDs)-1]...)
+		// 只缓存主干实际消费的位置。末词可能已经验证，也可能仅由输出头选出。
+		m.prefix = append(slices.Clone(prompt), result.IDs[:s.pos-len(prompt)]...)
 		m.cached = s
 	}
+	result.Text = text.String()
 	return result, nil
 }
 

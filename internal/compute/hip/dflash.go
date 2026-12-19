@@ -10,7 +10,7 @@ import (
 	"github.com/dyike/perch/internal/compute"
 )
 
-const flashRows = compute.QwenContext + 8
+const flashRows = compute.QwenDFlashContext + 8
 const flashPlane = flashRows * 256 * 4
 
 type flashState struct {
@@ -96,7 +96,7 @@ func (d *flashState) kv(layer, pos int) (uintptr, uintptr) {
 
 // 验证写入的每个位置在下一轮只有确认的前缀可读。下一次草稿会重写尾部。
 func (p *Packed) CommitFlash(pos, n int) error {
-	if p.flash.pool == 0 || n < 1 || n > maxTokens || pos < 0 || pos > compute.QwenContext-n {
+	if p.flash.pool == 0 || n < 1 || n > maxTokens || pos < 0 || pos > compute.QwenDFlashContext-n {
 		return errors.New("invalid DFlash2 commit")
 	}
 	f := flashOps{p: p}
@@ -117,7 +117,7 @@ func (p *Packed) CommitFlash(pos, n int) error {
 // 读回的只有最终候选 ID 和候选集合内的置信度。
 func (p *Packed) ProposeFlash(pos, id, n int, embedding, mask []float32) ([]int, []float32, error) {
 	d := &p.flash
-	if d.pool == 0 || n < 1 || n > 7 || pos < 1 || pos >= compute.QwenContext || id < 0 || id >= maxFloats || len(embedding) != 2048 || len(mask) != 2048 {
+	if d.pool == 0 || n < 1 || n > 7 || pos < 1 || pos >= compute.QwenDFlashContext || id < 0 || id >= maxFloats || len(embedding) != 2048 || len(mask) != 2048 {
 		return nil, nil, errors.New("invalid DFlash2 block")
 	}
 	input := make([]float32, 8*2048)

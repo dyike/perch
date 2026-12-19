@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,6 +22,7 @@ type request struct {
 	prompt       []int
 	limit        int
 	pieces       chan string
+	text         strings.Builder
 	result       Result
 	err          error
 	start, first time.Time
@@ -160,6 +162,7 @@ func (b *Batcher) finish(i int, err error) {
 		err = errors.Join(err, b.gpu.ReleaseSequence(i))
 	}
 	j.err = err
+	j.result.Text = j.text.String()
 	close(j.pieces)
 }
 
@@ -175,7 +178,7 @@ func (b *Batcher) publish(i, id int) {
 	}
 	r.IDs = append(r.IDs, id)
 	piece := b.m.Decode([]int{id})
-	r.Text += piece
+	j.text.WriteString(piece)
 	r.Stopped = id == 248044 || id == 248046
 	if !r.Stopped {
 		j.pieces <- piece

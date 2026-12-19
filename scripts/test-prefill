@@ -4,8 +4,9 @@ cd "$(dirname "$0")/.."
 source scripts/prefill-prompts
 export PERCH_COMPARE_TAILS=0 PERCH_COMPARE_ROUTER=0 PERCH_COMPARE_INPUT_REUSE=0 PERCH_SERIAL_PROFILE=0
 export PERCH_PROFILE_SLOTS=0 PERCH_COMPARE_EXPERTS=0 PERCH_GUFO_ALIGNED=0 PERCH_COMPARE_HALF=0 PERCH_COMPARE_FACTORS=0 PERCH_PROFILE_KERNELS=0 PERCH_COMPARE_WMMA=0 PERCH_COMPARE_BATCH=0
-export PERCH_COMPARE_4K=0 PERCH_COMPARE_INDEX=0 PERCH_COMPARE_NARROW=0 PERCH_COMPARE_RECURRENT=0 PERCH_COMPARE_QKV=0 PERCH_COMPARE_KERNELS=0 PERCH_PROFILE_VERIFY=0 PERCH_PROFILE_LONG=0 PERCH_VERIFY_COMPARE=0
+export PERCH_COMPARE_GDN=0 PERCH_COMPARE_4K=0 PERCH_COMPARE_INDEX=0 PERCH_COMPARE_NARROW=0 PERCH_COMPARE_RECURRENT=0 PERCH_COMPARE_QKV=0 PERCH_COMPARE_KERNELS=0 PERCH_PROFILE_VERIFY=0 PERCH_PROFILE_LONG=0 PERCH_VERIFY_COMPARE=0
 case ${1:-} in
+    --gdn) export PERCH_COMPARE_GDN=1 PERCH_COMPARE_4K=1 PERCH_GUFO_ALIGNED=1 PERCH_PROFILE_KERNELS=1 ;;
     --4k) export PERCH_COMPARE_4K=1 PERCH_GUFO_ALIGNED=1 PERCH_PROFILE_KERNELS=1 ;;
     --index) export PERCH_COMPARE_INDEX=1 PERCH_GUFO_ALIGNED=1 PERCH_PROFILE_KERNELS=1 ;;
     --narrow-check)
@@ -49,7 +50,7 @@ case ${1:-} in
     --batch) export PERCH_COMPARE_BATCH=1 ;;
     --wmma) export PERCH_COMPARE_WMMA=1 ;;
     "") ;;
-    *) echo "usage: $0 [--4k|--index|--narrow-check|--narrow|--recurrent|--qkv|--kernel-compare|--verify-compare|--verify-profile|--long-profile|--serial-profile|--router-profile|--tails|--router|--reuse|--slots|--experts|--batch|--wmma|--profile|--factors|--half-output|--gufo|--gufo-profile]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--gdn|--4k|--index|--narrow-check|--narrow|--recurrent|--qkv|--kernel-compare|--verify-compare|--verify-profile|--long-profile|--serial-profile|--router-profile|--tails|--router|--reuse|--slots|--experts|--batch|--wmma|--profile|--factors|--half-output|--gufo|--gufo-profile]" >&2; exit 2 ;;
 esac
 export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"}
 ./scripts/build-quant
@@ -61,7 +62,7 @@ if [[ $PERCH_PROFILE_KERNELS == 1 ]]; then
         echo "Diagnostic only. Five filtered Gate + Up launches per wide layer include launch and filter overhead."
     fi
     if [[ $PERCH_COMPARE_4K == 1 ]]; then
-        echo "4K prefill, narrow=${PERCH_4K_NARROW:-0}"
+        echo "4K prefill, GDN comparison=$PERCH_COMPARE_GDN, narrow=${PERCH_4K_NARROW:-0}"
     elif [[ $PERCH_COMPARE_INDEX == 1 ]]; then
         echo "Sparse attention scoring and selection, narrow=${PERCH_INDEX_NARROW:-0}"
     elif [[ $PERCH_COMPARE_NARROW == 1 ]]; then
@@ -120,6 +121,13 @@ else
     git archive "$base" scripts/build-quant internal/compute/hip/kernels | tar -x -C "$out/base"
     (cd "$out/base" && ./scripts/build-quant)
     export PERCH_BASE_KERNEL="$PWD/$out/base/build/quant.hsaco"
+fi
+if [[ $PERCH_COMPARE_GDN == 1 ]]; then
+    PERCH_TEST_GDN=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run "^(TestDeltaPrefill|TestGDNFMA)$" | tee "$out/gdn.log"
+    {
+        echo 'optimized,run,thirty_layers_ms'
+        sed -n 's/^GDN,//p' "$out/gdn.log"
+    } >"$out/gdn.csv"
 fi
 if [[ $PERCH_COMPARE_NARROW == 1 ]]; then
     PERCH_TEST_MTP=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run "^TestNarrowProjections$"

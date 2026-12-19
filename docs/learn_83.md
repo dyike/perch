@@ -66,7 +66,7 @@
 
 [旧版](benchmarks/p0-attention/long-after.csv)和[新版](benchmarks/p0-attention/compact-kernels.csv)的单次事件计时中，16376 词元的 30 次长上下文主内核合计从 1011.330 降到 458.937 ms，块合并另用 3.300 ms。分组变化会改变浮点舍入，合成测试相对 FP32 最大相对 L2 误差为 0.00029319，覆盖两个查询的选块完全不重叠、奇数起点和 16K 边界。
 
-[Q8 投影](../internal/compute/hip/kernels/quant.ll)由一个波前处理四个输出行，每行分配八个线程，每线程连续读取四列。先跨线程归并，再在线程内相加，保留原有浮点求和顺序。只对满足对齐条件且输出至少 2048 行的验证投影启用。2、3、4 个候选行直接计算，6、8 行均分成两组，5、7 行保留旧路径。[五种矩阵形状和七种验证宽度](benchmarks/p0-attention/verify-q8.csv)的输出逐项相等。12288×2048 投影的 2 行耗时从 78.11 降到 60.91 微秒，8 行从 327.57 降到 170.94 微秒。短提示下，整模[两行投影](benchmarks/p0-attention/verify-q8-kernels.csv)仍是主要开销。
+[Q8 投影](../internal/compute/hip/kernels/quant.ll)由一个波前处理四个输出行，每行分配八个线程，每线程连续读取四列。先跨线程归并，再在线程内相加，保留原有浮点求和顺序。只对满足对齐条件且输出至少 2048 行的验证投影启用。2、3、4 个候选行直接计算，6、8 行均分成两组，5、7 行分别拆成 3+2 和 4+3。[12288×2048 实测](benchmarks/p0-attention/verify-odd.csv)的 5 行中位数从 329.06 降至 130.94 微秒，7 行从 332.70 降至 156.32 微秒。用 `./scripts/profile-verify --q8` 复现。[五种矩阵形状和七种验证宽度](benchmarks/p0-attention/verify-q8.csv)的输出逐项相等。12288×2048 投影的 2 行耗时从 78.11 降到 60.91 微秒，8 行从 327.57 降到 170.94 微秒。短提示下，整模[两行投影](benchmarks/p0-attention/verify-q8-kernels.csv)仍是主要开销。
 
 [整模交替对照](benchmarks/p0-attention/compact-q8.csv)两侧都启用上一节的分段验证和四块打分，只切换本节两项。各路径预热一次，表中取三轮中位数，所有词元 ID 与旧路径的贪心参考相同。
 
@@ -143,3 +143,40 @@ PERCH_ATTN_LONG=1 ./scripts/profile-attention
 ```
 
 最后一条命令保留 Gufo 和旧 Perch 存档，在新的 results 目录生成 comparison.csv 和 perch-delta.csv。后者按模式、场景和轮次核对两版 Perch，排除预热，分别比较原文、输出长度、缓存命中量和各阶段中位数。
+
+## 验证与回滚
+
+[短批卷积](../internal/compute/hip/kernels/quant.ll)每个线程处理四个通道，同一波前直接归一化 Q/K，并保留七份原始历史快照。每个循环层少一次内核启动。[路由](../internal/compute/hip/kernels/gates.ll)按专家出现顺序两两配对，非相邻位置也可共用一次权重解包。[验证子图](../internal/compute/hip/graph.go)只录制固定地址的混合与路由，动态变化的 KV、循环状态和回滚快照留在图外。`PERCH_VERIFY_GRAPH=1 ./scripts/test-verify --head` 通过 2 到 8 行全部 35 种接受和回滚组合。专家输出用 `./scripts/profile-verify` 逐项检查。
+
+[同模型三组短对话](benchmarks/p0-attention/verify-graph.csv)每组输出 48 个词元。运行 `./scripts/test-verify --graph`，第 0 轮预热，后续交替测量。旧版 a696510 移植同一测试的无图分支，每组 3 次，新版两次启动共 6 次。下表为吐字速度中位数，单位为词元/秒。不同进程间的时钟波动会影响结果。
+
+| 对话 | a696510 | 当前默认 | 验证子图 | 接受 / 验证 |
+|---|---:|---:|---:|---:|
+| 英文故事 | 58.36 | 64.35 | 63.33 | 19 / 39 |
+| Python 链表 | 72.63 | 76.25 | 75.32 | 28 / 38 |
+| 中文问答 | 56.74 | 58.81 | 58.53 | 19 / 38 |
+
+子图未显示稳定收益，默认关闭。[历史复制](../internal/model/qwen4/gufo.go)对长输入增量索引五词后缀，避免常见的三词组合挤掉较早的有效匹配。专门的重复后缀测试能找回旧路径遗漏的候选。这三组对话的接受数均未改变。
+
+### 单请求 MTP 与 Gufo 0.43.0 对照
+
+`./scripts/bench-reference --mtp-alignment` 校验模型和题集，读取已归档的 Gufo 0.43.0 单卡成绩，只重测 Perch。查看[逐题结果](benchmarks/p0-attention/mtp-alignment.csv)。主表取 5 组阶段测试、8 组不同输入长度和 8 组任务，不把多轮对话和扩展上下文混入统计。每题预热后跑 3 或 5 次，取中位数。吐字速度用首词之后的输出数除以首末词间隔。
+
+21 题中有 15 题每轮输出文本完全一致。对这 15 题分别加总各题命中数和送验数的中位数，Perch 为 186/222（83.8%），Gufo 为 185/228（81.1%）。按题计算 Perch 与 Gufo 的吐字速度比值，中位数为 89.9%。其余 6 题生成了不同的文本，不能用命中数直接判断草稿优劣。
+
+| 任务 | Gufo 命中/送验 | Perch 命中/送验 | Gufo 词元/秒 | Perch 词元/秒 | Perch 验证行/秒 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 英文复读 | 55/55 | 55/56 | 206.94 | 134.40 | 146.23 |
+| 数学 | 30/43 | 30/44 | 124.96 | 82.80 | 134.30 |
+| 代码 | 24/36 | 24/28 | 97.20 | 87.34 | 108.72 |
+| 16376 词元上下文 | 5/5 | 5/5 | 82.07 | 68.89 | 93.76 |
+
+验证行数包含每个批次的起始词和送验候选。验证耗时包括主干、完整输出头和选词，不含回滚与草稿补齐。英文复读的 65 行验证就用了 445 毫秒，已超过 Gufo 输出首词后 63 个词元的总耗时约 304 毫秒。Gufo 存档没有单独的验证计时。
+
+- [草稿词表](../internal/compute/hip/draft.go)按 [Gufo DraftVocab](https://github.com/gufo-org/gufo/blob/v0.43.0/src/families/qwen/draft_vocab/draft_vocab.hpp)选择 98304 行 Q4_K 前缀和[按文字系统启用的 12 组词元](../internal/model/qwen4/draft_scripts.go)。特殊词和低频词共用 1024 行额度。补充词用原始 Q6_K 权重。只扫描已提交的历史，最近 32 个位置遇到两个新低频词或本轮起始词未收录时，整轮使用完整词表。
+- [复制策略](../internal/model/qwen4/gufo.go)在两轮纯复制填满且全部命中后将验证宽度从 8 行逐级翻倍到 64 行。出现拒绝就退回 8 行。神经预测仍最多 7 个候选。超过 8 行只保存一份起点状态，拒绝后按短批重放正确前缀。
+- `./scripts/test-verify --head` 检查 54 组接受与回滚，再用 202 个输出触发 64 行验证。最后一个输出已经验证时，缓存包含该词。续写结果和从头运行的贪心输出逐词一致。
+
+`./scripts/test-verify --mtp` 用[六组交错测试](benchmarks/p0-attention/mtp-request.csv)检查请求词表和短批优化开关，两种模式都逐词核对关闭 MTP 的贪心结果。
+
+用 `./scripts/test-verify --trunk` 单独对照[短批路由与索引投影](../internal/compute/hip/kernels/quant.ll)和[会话工作区复用](../internal/model/qwen4/model.go)。[三组固定候选对照](benchmarks/p0-attention/verify-trunk.csv)两条路径各验证 184 行，合计吞吐量从 103.23 到 103.63 行/秒，变化不足 1%。用 `./scripts/profile-verify --q8` 对照通用矩阵乘法，检查两行和三行投影的每个输出值。

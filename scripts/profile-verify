@@ -7,11 +7,15 @@ export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4
 out=$(mktemp -d build/verify-XXXXXX)
 echo "Results: $out"
 if [[ ${1:-} == --q8 ]]; then
-    PERCH_VERIFY_Q8=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestVerifyQ8$' | tee "$out/run.log"
+    PERCH_VERIFY_Q8=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^(TestVerifyQ8|TestVerifyProjections)$' | tee "$out/run.log"
     {
         echo 'rows,cols,tokens,optimized,run,us'
         sed -n 's/^VERIFYQ8,//p' "$out/run.log"
     } > "$out/q8.csv"
+    {
+        echo 'kind,rows,tokens,optimized,run,us'
+        sed -n 's/^PROJ,//p' "$out/run.log"
+    } > "$out/projections.csv"
     exit
 fi
 PERCH_VERIFY_PROMPT="${prompts[3]}" ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestVerifyKernels$' | tee "$out/run.log"

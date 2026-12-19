@@ -117,7 +117,7 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 	if addr == 0 {
 		return errors.New("GEMM weight not resident")
 	}
-	if p.mixed && n > 8 && m.Kind == 8 && !useHalfProjection(rows, m.Cols) {
+	if p.verifyRows == 0 && p.mixed && n > 8 && m.Kind == 8 && !useHalfProjection(rows, m.Cols) {
 		if panel := p.tiles.weights[tileKey{addr, rows, m.Cols}]; panel != 0 && p.useWideInt8(n) && m.Cols%128 == 0 {
 			if err := p.wideInt8(panel, x, y, n, m.Cols, pitch, rows, previous == packedW8A8 && !p.disableInputReuse); err != nil {
 				return err
@@ -145,10 +145,19 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 	if pitch == m.Cols {
 		fn = p.shortProjection(fn, m.Kind, m.Cols, rows, n)
 	}
+	// 验证短批固定输入宽度和累加器数，避免通用内核补算到四行。
+	if !p.DisableVerifyProjections && n >= 2 && n <= 3 && p.verifyRows == uint32(n) && m.Cols == 2048 && pitch == 2048 && !p.DisableShortMM {
+		switch m.Kind {
+		case 0:
+			fn = p.verifyRouter[n-2]
+		case 30:
+			fn = p.verifyIndex[n-2]
+		}
+	}
 	// 大矩阵每个波前处理四个输出行，六行和八行验证在第二维均分。
-	// 五行、七行无法均分，小矩阵拆分后并行度不足，沿用原路径。
-	if m.Kind == 8 && p.verifyRows == uint32(n) && n >= 2 && n <= 8 && n%gy == 0 && rows >= 2048 && rows%4 == 0 && pitch%4 == 0 && x%16 == 0 && !p.DisableShortMM {
-		if fast := p.verifyQ8[n/gy-2]; fast != 0 {
+	// 五行拆成 3+2，七行拆成 4+3，每行只写一次。
+	if m.Kind == 8 && p.verifyRows == uint32(n) && n >= 2 && (n <= 8 || n%4 == 0) && rows >= 2048 && rows%4 == 0 && pitch%4 == 0 && x%16 == 0 && !p.DisableShortMM {
+		if fast := p.verifyQ8[min(n, 8)-2]; fast != 0 {
 			fn, gx = fast, rows/4
 		}
 	}
@@ -179,7 +188,7 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 			fn, gx, gy = p.bf16Block8, rows/8, (n+7)/8
 		}
 	}
-	if p.WMMA && m.Kind == 8 && n > 8 && rows >= 256 && pitch%4 == 0 && x%16 == 0 {
+	if p.verifyRows == 0 && p.WMMA && m.Kind == 8 && n > 8 && rows >= 256 && pitch%4 == 0 && x%16 == 0 {
 		fn = p.wmmaQ8
 		gx, gy = (rows+15)/16, (n+15)/16
 		if panel := p.tiles.weights[tileKey{addr, rows, m.Cols}]; panel != 0 {
@@ -552,6 +561,9 @@ func (p *Packed) Attention(b compute.AttentionBatch, x, out []float32) (bool, er
 	keys := p.y + uintptr(n*8192*4)
 	values := keys + uintptr(len(b.K)*4)
 	past := (history - n) * 512
+	if p.halfKV && (!device || len(p.active) > 0 || p.step.host != nil) {
+		return false, errors.New("FP16 KV requires single-session device attention")
+	}
 	var bank *attentionBank
 	if len(p.active) > 1 {
 		if !device || b.Draft || len(p.active) != n {
@@ -573,10 +585,15 @@ func (p *Packed) Attention(b compute.AttentionBatch, x, out []float32) (bool, er
 				return false, err
 			}
 			keys = bank.ptr
-			values = keys + uintptr(bank.rows*512*4)
+			values = keys + bank.planeBytes()
 		}
 	}
 	kp, vp := keys+uintptr(past*4), values+uintptr(past*4)
+	if p.halfKV {
+		// 先按原精度投影和旋转，再把本批 K/V 一次性写入缓存。
+		kp = p.y + 2*workspace
+		vp = kp + maxTokens*512*4
+	}
 	for _, in := range []struct {
 		addr uintptr
 		data []float32
@@ -624,6 +641,11 @@ func (p *Packed) Attention(b compute.AttentionBatch, x, out []float32) (bool, er
 	runtime.KeepAlive(args)
 	if err := p.check("rotate attention heads", status); err != nil {
 		return false, err
+	}
+	if p.halfKV {
+		if err := p.decodeKernel(p.storeKV16, uint32(n*2), kp, vp, keys+uintptr(past*2), values+uintptr(past*2)); err != nil {
+			return false, err
+		}
 	}
 	if kvOnly {
 		return true, p.finishMapped()
@@ -685,8 +707,12 @@ func (p *Packed) shortProjection(fallback uintptr, kind, cols, rows, n int) uint
 
 func (p *Packed) causalRows(q, keys, values, heads uintptr, n, history int, selection uintptr) error {
 	// 短批验证并行扫描 16 段历史，每个头写 16 份 264 个浮点数，最多使用 2112 KiB。
-	if p.mixed && n >= 2 && n <= 8 && p.verifyRows == uint32(n) && history-n >= 128 && p.verifyAttention != 0 {
-		if err := p.decodeKernel(p.verifyAttention, uint32(n*16*16), q, keys, values, p.scratch, uintptr(history-n), selection); err != nil {
+	if p.mixed && n >= 2 && n <= compute.MaxCopyRows && p.verifyRows == uint32(n) && history-n >= 128 && p.verifyAttention != 0 {
+		verify := p.verifyAttention
+		if p.halfKV {
+			verify = p.verify16
+		}
+		if err := p.decodeKernel(verify, uint32(n*16*16), q, keys, values, p.scratch, uintptr(history-n), selection); err != nil {
 			return err
 		}
 		return p.decodeKernel(p.mergeAttention, uint32(n*16), q, p.scratch, heads)
@@ -696,7 +722,8 @@ func (p *Packed) causalRows(q, keys, values, heads uintptr, n, history int, sele
 		if history <= 4096 && n%2 == 0 && history%16 == 0 {
 			return p.tiledAttention(q, keys, values, heads, n, history, selection)
 		}
-		if !p.DisableLongAttention && history > 4096 && history <= compute.QwenContext && selection != 0 && p.flashLong != 0 {
+		extended := history <= extendedFlashContext && p.compactExtended != 0 && p.compactFlash != 0
+		if !p.DisableLongAttention && history > 4096 && (history <= flashMaskContext || extended) && selection != 0 && p.flashLong != 0 {
 			// 续写可能从奇数位置开始。至多一个开头和 15 个结尾走 FP32，
 			// 中间段使用原始 K/V，查询、输出、索引列表同步移动。
 			lead := (history - n) & 1
@@ -732,6 +759,12 @@ func (p *Packed) attentionRowsFP32(q, keys, values, heads uintptr, n, history in
 	if !p.DisablePairedHeads && p.pairedHeads != 0 && n >= 64 && history >= 256 {
 		fn, groups, threads = p.pairedHeads, uint32(n*2), 128
 	}
+	if p.halfKV {
+		fn = p.sparse16
+		if threads == 128 {
+			fn = p.paired16
+		}
+	}
 	status := p.launch(fn, groups, 1, 1, threads, 1, 1, 0, p.stream, &args[0], 0)
 	runtime.KeepAlive(args)
 	if err := p.check("causal attention", status); err != nil {
@@ -740,21 +773,38 @@ func (p *Packed) attentionRowsFP32(q, keys, values, heads uintptr, n, history in
 	return nil
 }
 
-// 把 Q、K 转成 WMMA 输入格式，V 按 16 行或 4 行转置。KV 缓存保持 FP32。
+// 每个块对应四个位置。新模块为块号留出 15 位，超出范围时直接读取稀疏块列表。
+const flashMaskContext = 4096 * 4
+const extendedFlashContext = 32768 * 4
+
+// 把 Q、K 转成 WMMA 输入格式，V 按 16 行或 4 行转置。只转换本次计算所需的布局。
 func (p *Packed) tiledAttention(q, keys, values, heads uintptr, n, history int, selection uintptr) error {
-	// 16K 历史按每四个位置一字节标记。V、掩码、Q、K 合计最多 80 MiB，
-	// 不覆盖 scratch 从 128 MiB 开始的稀疏索引工作区。
-	capacity, scatter, flash := 4096, p.maskSet, p.flashPrefill
-	if history > 4096 {
-		capacity, scatter, flash = compute.QwenContext, p.maskLong, p.flashLong
+	capacity, scatter, flash, compact := 4096, p.maskSet, p.flashPrefill, p.compactMasks
+	if history > flashMaskContext {
+		capacity, scatter, compact = extendedFlashContext, p.maskExtended, p.compactExtended
+	} else if history > 4096 {
+		capacity, scatter, flash = flashMaskContext, p.maskLong, p.flashLong
 	}
 	valueBytes := uintptr(capacity * 512 * 2)
 	maskBytes := uintptr(maxTokens * capacity / 4)
 	const queryBytes = maxTokens * 16 * 256 * 2
 	v := p.scratch
+	maskBase := v + valueBytes
+	pq := maskBase + maskBytes
+	pk := pq + queryBytes
+	table := pk + valueBytes
+	if history > flashMaskContext {
+		// QKV 投影结束后复用 256 MiB 输入打包区存放 K/V。掩码、Q、合并表
+		// 最多 169 MiB，可覆盖已消费的索引分数，但不能覆盖 200 MiB 处的选块列表。
+		v = p.halfWorkspace
+		pk = v + valueBytes
+		maskBase = p.scratch
+		pq = maskBase + maskBytes
+		table = pq + queryBytes
+	}
 	var mask uintptr
 	if selection != 0 {
-		mask = v + valueBytes
+		mask = maskBase
 		if err := p.decodeKernel(p.maskClear, uint32(n*capacity/(4*32*16)), mask); err != nil {
 			return err
 		}
@@ -766,20 +816,28 @@ func (p *Packed) tiledAttention(q, keys, values, heads uintptr, n, history int, 
 	if p.compactFlash != 0 && history-n >= 4096 && mask != 0 {
 		// 一对查询最多有 2×512 个不同历史块和一个尾块。每对占 1032 个
 		// uint32（4 个表头、1025 个块和 3 个补齐位），总计最多 8.063 MiB。
-		table := mask + maskBytes + queryBytes + valueBytes
-		if err := p.decodeKernel(p.compactMasks, uint32(n/2), mask, table, uintptr(history-n)); err != nil {
+		if err := p.decodeKernel(compact, uint32(n/2), mask, table, uintptr(history-n)); err != nil {
 			return err
 		}
 		mask, flash, packV, groups = table, p.compactFlash, p.valueFour, groups*4
 	}
+	if p.halfKV {
+		if packV == p.valueFour {
+			packV = p.four16
+		} else {
+			packV = p.tiles16
+		}
+	}
 	if err := p.decodeKernel(packV, groups, values, v); err != nil {
 		return err
 	}
-	pq := v + valueBytes + maskBytes
-	pk := pq + queryBytes
 	pack := func(x, y uintptr, cols, pitch, rows uint32) error {
 		args := [5]unsafe.Pointer{unsafe.Pointer(&x), unsafe.Pointer(&y), unsafe.Pointer(&cols), unsafe.Pointer(&pitch), unsafe.Pointer(&rows)}
-		code := p.launch(p.packHalf, cols/32, rows/16, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+		fn := p.packHalf
+		if p.halfKV && x == keys {
+			fn = p.pack16
+		}
+		code := p.launch(fn, cols/32, rows/16, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
 		runtime.KeepAlive(args)
 		return p.check("pack attention", code)
 	}

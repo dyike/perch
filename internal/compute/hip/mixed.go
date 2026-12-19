@@ -20,7 +20,7 @@ func (p *Packed) EnableMixed(prefix compute.PackedMatrix) error {
 		return err
 	}
 	if prefix.Rows != 0 {
-		if prefix.Kind != 12 || prefix.Rows != 32768 || prefix.Cols != 2048 || len(prefix.Data) != prefix.Rows*1152 {
+		if prefix.Kind != 12 || (prefix.Rows != 32768 && prefix.Rows != compute.QwenDraftPrefix) || prefix.Cols != 2048 || len(prefix.Data) != prefix.Rows*1152 {
 			return errors.New("invalid Q4_K draft prefix")
 		}
 		if err := p.PreparePacked(prefix.Data); err != nil {

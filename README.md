@@ -16,9 +16,13 @@ Perch 是用 Go 学习文本推理引擎构建的项目，目前在 AMD Strix Ha
 ./scripts/perch serve qwen4-35b-a3b
 ```
 
+`run` 和 `serve` 默认生成到模型给出结束标记或上下文用完。用 `-c 32768`（`--context`）指定输入、历史和输出共享的窗口，用 `-n 1024`（`--max-tokens` 或 `-tokens`）单独限制每次回答。HTTP 请求可以用 `max_completion_tokens` 或 `max_tokens` 覆盖服务的默认输出长度。
+
+单请求可以加 `-kv-f16` 压缩键值缓存，可能改变输出。加 `-verify-graph` 可试用 MTP 验证子图，默认关闭。用 `./scripts/test-verify --graph` 对比两条路径的输出、接受数和吐字速度。
+
 交互模式用 `/clear` 清空历史、`/exit` 退出。服务默认地址为 `http://127.0.0.1:8080/v1`，支持模型列表和文本聊天。要在任意目录使用 `perch`，可在项目根目录执行 `ln -s "$PWD/scripts/perch" ~/.local/bin/perch`，确保该目录已在 PATH 中。
 
-默认 HIP 路径支持 16,384 个词元的上下文，输入和输出共享额度。整步 HIP Graph 和拆分算子调试模式仍限 2,048。运行 `./scripts/test-context` 验证稀疏选块、前缀扩容、长输入和跨段问答。
+普通 HIP 融合路径按本地模型的原生窗口设置上限（1,048,576 个词元），缓存按需扩容，实际可用长度取决于内存。默认 FP32 KV 整模验证到 128K。用 `-kv-f16` 已跑通 1M 整模，重复输入分段读入累计约 16 分 24 秒，缓存后追加一个词元的首词等待约 37 毫秒。DFlash2 模式仍限 16K，整步 HIP Graph 和主机解码仍限 2K。运行 `./scripts/test-context --extended` 检查 32K 整模推理、缓存复用和 MTP。见[长上下文验证范围](docs/learn_66.md#原生窗口与验证范围)。
 
 多人服务可用 `./scripts/perch serve qwen4-35b-a3b -batch-size 4` 开启[连续合批](docs/learn_68.md)和[多会话缓存](docs/learn_69.md)。2 到 8 路使用贪心解码。个人聊天默认仍使用原生 MTP。可选 [DFlash2 草稿模型](docs/learn_67.md)用 `./scripts/download-dflash` 下载，运行时通过 `-dflash-model` 指定 GGUF 文件。
 
@@ -28,7 +32,7 @@ Perch 是用 Go 学习文本推理引擎构建的项目，目前在 AMD Strix Ha
 
 长提示可在 `run` 或 `serve` 后追加 `-narrow-projections`，使用 [FP16 专家路由和 BF16 索引、PLE 投影](docs/learn_82.md#可选的-fp16-路由与-bf16-投影)。舍入可能改变生成内容，默认关闭。运行 `./scripts/test-prefill --narrow` 对比开关前后的耗时与生成结果。
 
-[Gufo 0.43.0 性能对照](docs/benchmarks/gufo-0.43.0/comparison.csv)覆盖预填充、解码、MTP、DFlash2、上下文复用和并发。用 `./scripts/bench-reference --reuse-gufo` 读取已保存的 Gufo 结果，只重测 Perch。用 `./scripts/bench-reference` 重新采集两端。
+[Gufo 0.43.0 性能对照](docs/benchmarks/gufo-0.43.0/comparison.csv)覆盖预填充、解码、MTP、DFlash2、上下文复用和并发。用 `./scripts/bench-reference --mtp-alignment` 单独复测[单请求 MTP](docs/learn_83.md#单请求-mtp-与-gufo-0430-对照)，核对输出、命中率和验证吞吐量。用 `./scripts/bench-reference --reuse-gufo` 读取已保存的 Gufo 结果，只重测 Perch。用 `./scripts/bench-reference` 重新采集两端。
 
 用 `-profile mixed` 切回 1024 分块和原有精度，启用 GPU 解码、前缀复用和 Gufo 风格的 MTP 推测解码，每轮最多提出 7 个候选。预填充按矩阵形状选择 FP16 或 INT8，整数投影在 96 个位置起对适配的矩阵使用 AMD 整数矩阵指令，每块覆盖 32 个位置和 16 行权重。短输入继续使用原有点积路径。草稿使用 Q4_K 常用词表并补查汉字，主干验证仍使用完整词表。混合精度可能改变输出。用 `-profile legacy` 恢复上一版精度和自动策略。运行 `./scripts/test-mixed` 可验证 mixed 路径，追加 `--gufo` 验证默认路径，使用 `--compare` 可复现[第 58 步](docs/learn_58.md)的新旧分块对照。使用 `--wide` 可复现[第 59 步](docs/learn_59.md)的长输入对照。完整预载专家后，默认混合精度路径支持在 GPU 上完成预填充的专家分组。用 `./scripts/test-mixed --moe` 对照耗时和主机同步次数。
 
@@ -253,7 +257,7 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 63. [复用相邻词元的专家权重，加速 Q8 主干与 Q6_K 词表投影](docs/learn_63.md)
 64. [根据近期命中情况调整 MTP 草稿长度和验证门槛](docs/learn_64.md)
 65. [读懂英文聊天指标，核对 Perch 与 Gufo 的性能和服务能力](docs/learn_65.md)
-66. [从 2K 扩展到 16K，GPU 稀疏注意力和逐层 KV 扩容](docs/learn_66.md)
+66. [长上下文、GPU 稀疏注意力和逐层 KV 扩容](docs/learn_66.md)
 67. [DFlash2 并行草稿和六组逐词对照](docs/learn_67.md)
 68. [连续合批，比较 1、2、4、8 路 GPU 解码](docs/learn_68.md)
 69. [多会话 KV 缓存、动态扩容和淘汰](docs/learn_69.md)

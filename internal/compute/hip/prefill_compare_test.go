@@ -71,6 +71,23 @@ func TestPrefillComparison(t *testing.T) {
 	if err = p.SetMapped(true); err != nil {
 		t.Fatal(err)
 	}
+	// 先预留两条路径共用的流和缓存，避免专家全部驻留后再申请 GPU 内存。
+	if os.Getenv("PERCH_COMPARE_4K") == "1" {
+		if err := p.startSide(true, func() error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.joinSide(); err != nil {
+			t.Fatal(err)
+		}
+		for i := 1; i < len(p.banks); i++ {
+			if err := p.growBank(&p.banks[i], 0, 4096+16); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := p.reserveIndexAngles(8192); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if _, ok, err := p.PrepareExperts(m.RoutedMatrices(), 256); err != nil || !ok {
 		t.Fatalf("preload %t %v", ok, err)
 	}
@@ -140,7 +157,7 @@ func TestPrefillComparison(t *testing.T) {
 			p.indexFour, p.verifyAttention = 0, 0
 		}
 		if os.Getenv("PERCH_REFERENCE_ATTENTION") == "1" || os.Getenv("PERCH_REFERENCE_KERNELS") == "1" {
-			p.compactFlash, p.verifyQ8 = 0, [3]uintptr{}
+			p.compactFlash, p.verifyQ8 = 0, [7]uintptr{}
 		}
 		profilePrefill(t, p, m, ids)
 		return
@@ -279,7 +296,7 @@ func compareVerifyAttention(t *testing.T, p *Packed, m *qwen4.Model, base []int)
 	}
 	choose := func(on bool) {
 		p.verifyAttention, p.indexFour = split, four
-		p.compactFlash, p.verifyQ8 = 0, [3]uintptr{}
+		p.compactFlash, p.verifyQ8 = 0, [7]uintptr{}
 		if kernels && on {
 			p.compactFlash, p.verifyQ8 = flash, q8
 		}
@@ -336,6 +353,7 @@ func compareProjection(t *testing.T, p *Packed, m *qwen4.Model, base []int) {
 	narrow := os.Getenv("PERCH_COMPARE_NARROW") == "1"
 	index := os.Getenv("PERCH_COMPARE_INDEX") == "1"
 	focus := os.Getenv("PERCH_COMPARE_4K") == "1"
+	gdn := os.Getenv("PERCH_COMPARE_GDN") == "1"
 	flash := p.flash4096
 	rounds := 3
 	cached := p.indexCached
@@ -346,6 +364,11 @@ func compareProjection(t *testing.T, p *Packed, m *qwen4.Model, base []int) {
 		}
 		sizes = []int{4096}
 		name, rounds = "FOCUS", 7
+		if gdn {
+			if err := p.EnableGDNFMA(); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if os.Getenv("PERCH_4K_NARROW") == "1" {
 			if err := p.EnableNarrowProjections(); err != nil {
 				t.Fatal(err)
@@ -381,9 +404,12 @@ func compareProjection(t *testing.T, p *Packed, m *qwen4.Model, base []int) {
 		}
 		var ref []int
 		for run := 0; run <= rounds; run++ {
-			// 预热核对八个词元，正式计时与 Gufo prefill-4096 一样只生成一个。
+			// 预热核对输出，正式计时与 Gufo prefill-4096 一样只生成一个。
 			if focus && run == 0 {
 				count = 8
+				if gdn {
+					count = 16
+				}
 			}
 			if focus && run == 1 {
 				count = 1
@@ -391,7 +417,9 @@ func compareProjection(t *testing.T, p *Packed, m *qwen4.Model, base []int) {
 			}
 			for _, path := range []int{run % 2, 1 - run%2} {
 				p.wideQKV, p.convHeads, p.headW8A8 = wide, conv, head
-				if focus {
+				if focus && gdn {
+					p.gdnFMA = path == 1
+				} else if focus {
 					p.flash4096 = flash
 					if path == 0 {
 						p.flash4096 = 0
@@ -414,6 +442,14 @@ func compareProjection(t *testing.T, p *Packed, m *qwen4.Model, base []int) {
 				r, err := m.RunIDs(ids[:n], count)
 				if err != nil || r.Cached != 0 || len(r.IDs) != count {
 					t.Fatal(n, path, r.IDs, err)
+				}
+				if gdn && run == 0 {
+					// Gufo v0.43.0 的 requests.jsonl.gz 中，off/decode-4096 各轮文本相同。
+					const gufo = "When the sun came up over the hills we could see the river from our house"
+					if r.Text != gufo {
+						t.Fatalf("GDN path=%d Gufo text mismatch: %q", path, r.Text)
+					}
+					t.Logf("GDN path=%d matches Gufo decode-4096: %q", path, r.Text)
 				}
 				if ref == nil {
 					ref = r.IDs

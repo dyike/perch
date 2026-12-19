@@ -5,6 +5,7 @@ package hip
 import (
 	"errors"
 	"runtime"
+	"slices"
 	"unsafe"
 
 	"github.com/dyike/perch/internal/compute"
@@ -101,4 +102,140 @@ func (p *Packed) DraftMix(b compute.DraftBatch, hidden, emb, out []float32) erro
 		return err
 	}
 	return p.mixStreams(b.Down, b.Up, compute.PackedMatrix{}, hidden, out, nil, true)
+}
+
+// 单请求的补充词表只接收已提交的 token。草稿被拒绝时不会污染下次预测。
+type draftVocabulary struct {
+	active                       uint16
+	cycle, compact               bool
+	scanned, lastMiss, priorMiss int
+	known                        map[int]bool
+	rare, combined               []float32
+	han                          bool
+}
+
+const draftExtraLimit = 1024
+
+// SyncDraftHistory 接收本次请求不断增长的前缀。传入 nil 释放请求状态。
+// 多语种词表在扫描提示时就开始计数，旧词表从首轮结束后开始计数。
+func (p *Packed) SyncDraftHistory(history []int) {
+	v := &p.draftVocab
+	if len(history) == 0 || len(history) < v.scanned || v.cycle && len(history) == v.scanned {
+		*v = draftVocabulary{}
+	}
+	if len(history) == 0 || p.SplitDraft {
+		return
+	}
+	if p.draftScripts != nil {
+		v.syncScripts(p.draftScripts, history)
+		return
+	}
+	if v.known == nil {
+		v.known = make(map[int]bool)
+	}
+	initial := v.scanned == 0
+	for _, id := range history[v.scanned:] {
+		v.scanned++
+		if id < 32768 || id >= maxFloats || v.known[id] {
+			continue
+		}
+		if _, ok := slices.BinarySearch(p.draftHan, float32(id)); ok {
+			if !v.han {
+				v.han = true
+				v.combined = append(v.combined, p.draftHan...)
+			}
+			continue
+		}
+		if !initial && id < 248044 {
+			v.priorMiss, v.lastMiss = v.lastMiss, v.scanned
+		}
+		if len(v.rare) >= draftExtraLimit {
+			continue
+		}
+		v.known[id] = true
+		v.rare = append(v.rare, float32(id))
+		v.combined = append(v.combined, float32(id))
+	}
+}
+
+func (p *Packed) draftSubset(anchor int, recent []int) ([]float32, bool) {
+	v := &p.draftVocab
+	if v.cycle {
+		if !v.compact {
+			return nil, false
+		}
+		return v.combined, true
+	}
+	_, han := slices.BinarySearch(p.draftHan, float32(anchor))
+	if v.scanned > 0 {
+		// 32 个词内出现两个新词时，回到完整投影。未知草稿也走完整词表。
+		if v.priorMiss > 0 && v.scanned-v.priorMiss < 32 || anchor >= 32768 && !han && !v.known[anchor] {
+			return nil, false
+		}
+		if han && !v.han {
+			return append(v.rare[:len(v.rare):len(v.rare)], p.draftHan...), true
+		}
+		return v.combined, true
+	}
+	if han {
+		return p.draftHan, true
+	}
+	if anchor >= max(32768, p.draftQ4.Rows) {
+		return nil, false
+	}
+	for _, id := range recent {
+		if _, ok := slices.BinarySearch(p.draftHan, float32(id)); ok {
+			return p.draftHan, true
+		}
+	}
+	return nil, true
+}
+
+func (p *Packed) SetDraftScripts(d *compute.DraftScripts) {
+	p.draftScripts = d
+	i, _ := slices.BinarySearch(p.draftHan, float32(compute.QwenDraftPrefix))
+	p.draftHan = p.draftHan[i:]
+}
+
+// 最后一个词是本轮锚点，下一轮才纳入历史。本轮所有神经草稿共享词表选择。
+func (v *draftVocabulary) syncScripts(d *compute.DraftScripts, history []int) {
+	if v.known == nil {
+		v.known = make(map[int]bool)
+		for _, id := range d.Special {
+			v.known[int(id)] = true
+		}
+		v.combined = append(v.combined, d.Special...)
+	}
+	fits := func(id int) bool {
+		return id >= 0 && id < len(d.Group) && (id < compute.QwenDraftPrefix || v.known[id] || d.Group[id]&v.active != 0)
+	}
+	for v.scanned < len(history)-1 {
+		id := history[v.scanned]
+		v.scanned++
+		if id < 0 || id >= len(d.Group) {
+			continue
+		}
+		if added := d.Trigger[id] &^ v.active; added != 0 {
+			v.active |= added
+			for i, ids := range d.IDs {
+				if added&(1<<i) != 0 {
+					for _, row := range ids {
+						if !v.known[int(row)] {
+							v.combined = append(v.combined, row)
+						}
+					}
+				}
+			}
+		}
+		if fits(id) {
+			continue
+		}
+		v.priorMiss, v.lastMiss = v.lastMiss, v.scanned
+		if len(v.known) < draftExtraLimit {
+			v.known[id] = true
+			v.combined = append(v.combined, float32(id))
+		}
+	}
+	v.cycle = true
+	v.compact = fits(history[len(history)-1]) && (v.priorMiss == 0 || v.scanned-v.priorMiss >= 32)
 }

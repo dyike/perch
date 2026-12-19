@@ -3,10 +3,14 @@ package compute
 // MaxPrefillBatch 是当前 Qwen4 投影和专家工作区能容纳的最大连续位置数。
 const MaxPrefillBatch = 4096
 
+// MaxCopyRows 仅用于连续命中的历史复制，神经草稿仍最多七个候选。
+const MaxCopyRows = 64
+
 // Qwen4 的历史以四个词元为一组，从完整组中选择 2048 个位置。
 const (
-	QwenContext      = 16384
-	QwenDenseContext = 2048
+	QwenContext       = 1 << 20 // Qwen4-35B-A3B GGUF 的 qwen4exp.context_length
+	QwenDFlashContext = 16384   // 独立草稿模型的固定缓存
+	QwenDenseContext  = 2048
 )
 
 type AttentionIndex struct {
@@ -100,4 +104,13 @@ func MixProjectionSize(rows int, keep bool) int {
 type DraftBatch struct {
 	EH, Down, Up          PackedMatrix
 	ENorm, HNorm, MixNorm []float32
+}
+
+const QwenDraftPrefix = 98304
+
+// DraftScripts 的触发条件与归属分开存储。一个词可触发多组，但仅占一行。
+type DraftScripts struct {
+	Trigger, Group []uint16
+	IDs            [12][]float32
+	Special        []float32
 }

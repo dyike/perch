@@ -7,6 +7,32 @@ export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4
 ./scripts/build-quant
 out=$(mktemp -d build/verify-XXXXXX)
 echo "Results: $out"
+if [[ ${1:-} == --graph || ${1:-} == --trunk || ${1:-} == --mtp || ${1:-} == --vocab ]]; then
+  mode=${1#--}
+  stat=launches
+  if [[ $mode == trunk || $mode == mtp ]]; then stat=go_alloc_bytes; fi
+  export "PERCH_${mode^^}_COMPARE=1"
+  PERCH_TEST_MTP=1 PERCH_GUFO_ALIGNED=1 ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run "^TestVerifyGraphs$" | tee "$out/run.log"
+  {
+    echo "case,run,$mode,output,accepted,verified,$stat,verify_ms,decode_tps,batches,verify_rows_per_s,draft_ms"
+    sed -n "s/^${mode^^},//p" "$out/run.log"
+  } >"$out/$mode.csv"
+  python3 - "$out/$mode.csv" "$mode" <<'PY'
+import csv, statistics, sys
+with open(sys.argv[1]) as source:
+    rows = [row for row in csv.DictReader(source) if int(row["run"])]
+mode = sys.argv[2]
+print("case      mode  accepted/verified  verify ms  rows/s  decode tok/s")
+for case in dict.fromkeys(row["case"] for row in rows):
+    for value in ("0", "1"):
+        group = [r for r in rows if r["case"] == case and r[mode] == value]
+        def median(key):
+            return statistics.median(float(row[key]) for row in group)
+        print(f"{case:10} {value}       {median('accepted'):2.0f}/{median('verified'):2.0f}"
+              f"          {median('verify_ms'):6.1f}  {median('verify_rows_per_s'):6.1f}    {median('decode_tps'):6.2f}")
+PY
+  exit
+fi
 if [[ ${1:-} == --head ]]; then
   PERCH_TEST_MTP=1 PERCH_GUFO_ALIGNED=1 PERCH_VERIFY_HEAD=1 ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestVerifyHeadBatch$' | tee "$out/run.log"
   {

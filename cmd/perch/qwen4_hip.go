@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/dyike/perch/internal/compute"
 	"github.com/dyike/perch/internal/compute/hip"
 	"github.com/dyike/perch/internal/model/qwen4"
 )
@@ -24,9 +25,12 @@ func runQwen4(command string, args []string) error {
 	}
 	dir := flags.String("dir", path, "directory containing both GGUF shards")
 	warmup := flags.Bool("warmup", true, "warm interactive and server inference before reporting readiness")
+	halfKV := flags.Bool("kv-f16", false, "store attention keys and values in FP16 (may change generated tokens)")
+	verifyGraph := flags.Bool("verify-graph", false, "replay fixed MTP mix and routing kernels as HIP graphs")
 	whole := flags.Bool("decode-graph", false, "replay the full ordinary decode step as a HIP graph")
 	flash := flags.String("dflash-model", "", "optional Qwen4 DFlash2 Q4_K_M GGUF for mixed GPU decode")
 	mtp := flags.Bool("mtp", true, "MTP on ordinary device decode")
+	gdnFMA := flags.Bool("gdn-fma", false, "use FP32 fused multiply-add for GDN prefill batches of 512 or more (may change generated tokens)")
 	narrow := flags.Bool("narrow-projections", false, "use FP16 routing and BF16 index and PLE projections during prefill (may change generated tokens)")
 	halfOutput := flags.Bool("half-output", false, "use FP16 expert output with -profile mixed (may change generated tokens)")
 	profile := flags.String("profile", "gufo", "GPU inference profile: gufo, mixed or legacy")
@@ -34,7 +38,11 @@ func runQwen4(command string, args []string) error {
 	depth := flags.Int("mtp-depth", 0, "MTP candidate limit (0 automatic, 1-3 manual)")
 	device := flags.Bool("device-decode", true, "keep decode residuals and KV on GPU")
 	reuse := flags.Bool("reuse", true, "reuse exact token prefixes")
-	limit := flags.Int("tokens", 256, "maximum generated tokens (server default)")
+	window := flags.Int("context", qwen4.MaxContext, "context window including history, prompt and output")
+	flags.IntVar(window, "c", qwen4.MaxContext, "alias for -context")
+	limit := flags.Int("tokens", qwen4.MaxContext, "maximum generated tokens (default: stop at EOS or context boundary)")
+	flags.IntVar(limit, "max-tokens", qwen4.MaxContext, "alias for -tokens")
+	flags.IntVar(limit, "n", qwen4.MaxContext, "alias for -tokens")
 	batch := 1
 	var addr, prompt string
 	if command == "serve" {
@@ -45,6 +53,24 @@ func runQwen4(command string, args []string) error {
 	}
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
+	}
+	supported := qwen4.MaxContext
+	if *whole || !*device {
+		supported = compute.QwenDenseContext
+	} else if *flash != "" {
+		supported = compute.QwenDFlashContext
+	}
+	explicitWindow := false
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "context" || f.Name == "c" {
+			explicitWindow = true
+		}
+	})
+	if !explicitWindow {
+		*window = supported
+	}
+	if *window < 1 || *window > supported {
+		return fmt.Errorf("context must be between 1 and %d tokens for this mode", supported)
 	}
 	if flags.NArg() != 0 || *limit < 1 || *limit > qwen4.MaxContext {
 		return fmt.Errorf("expected flags after model name and 1..%d tokens", qwen4.MaxContext)
@@ -83,6 +109,12 @@ func runQwen4(command string, args []string) error {
 	if *flash != "" && (!mixed || !gufo) {
 		return fmt.Errorf("-dflash-model requires mixed device decode, automatic depth and default or gufo MTP policy")
 	}
+	if *verifyGraph && (!*mtp || *depth == 1) {
+		return fmt.Errorf("-verify-graph requires multi-row MTP verification")
+	}
+	if *halfKV && (batch != 1 || *whole || !*device) {
+		return fmt.Errorf("-kv-f16 requires single-session device decode without -decode-graph")
+	}
 	start := time.Now()
 	fmt.Fprintln(os.Stderr, "Loading", modelName, "· HIP")
 	m, err := qwen4.Open(*dir)
@@ -95,7 +127,7 @@ func runQwen4(command string, args []string) error {
 		if *flash != "" {
 			fmt.Fprintln(os.Stderr, "DFlash2 · up to 7 draft tokens per step · Q6_K full vocabulary")
 		} else if m.GufoMTP {
-			fmt.Fprintln(os.Stderr, "MTP Gufo · up to 7 draft tokens per step")
+			fmt.Fprintln(os.Stderr, "MTP · up to 7 draft tokens per step")
 		} else if m.MTPDepth == 0 {
 			fmt.Fprintln(os.Stderr, "MTP Auto · up to 3 draft tokens per step")
 		} else {
@@ -111,6 +143,22 @@ func runQwen4(command string, args []string) error {
 	p.WMMA, p.DotExperts, p.MMQ = true, true, true
 	p.PairExperts, p.HalfDown = true, true
 	p.HalfOutput = *halfOutput
+	p.VerifyGraphs = *verifyGraph
+	if *verifyGraph {
+		fmt.Fprintln(os.Stderr, "MTP verification · HIP mix and routing graphs")
+	}
+	if *halfKV {
+		fmt.Fprintln(os.Stderr, "KV cache · FP16")
+		if err := p.EnableHalfKV(); err != nil {
+			return err
+		}
+	}
+	if *gdnFMA {
+		if err := p.EnableGDNFMA(); err != nil {
+			return err
+		}
+		fmt.Fprintln(os.Stderr, "Prefill · GDN FP32 fused multiply-add")
+	}
 	if *narrow {
 		if err := p.EnableNarrowProjections(); err != nil {
 			return err
@@ -124,7 +172,7 @@ func runQwen4(command string, args []string) error {
 		}
 		m.Gufo043 = true
 		m.PrefillBatch = 4096
-		fmt.Fprintln(os.Stderr, "Gufo 0.43.0 Prefill · batch 4096 · 128 expert slots · FP16 Down · BF16 residuals")
+		fmt.Fprintln(os.Stderr, "Prefill · batch 4096 · 128 expert slots · FP16 Down · BF16 residuals")
 	}
 	if err = m.Prepare(p); err != nil {
 		return err
@@ -135,7 +183,11 @@ func runQwen4(command string, args []string) error {
 		}
 		fmt.Fprintln(os.Stderr, "Mixed-Precision Prefill · FP16 / INT8 · Tiled Input and Weight Reuse")
 		if *flash == "" && m.MTP {
-			fmt.Fprintln(os.Stderr, "Q4_K Draft Head · 32768-token vocabulary prefix + Han character lookup")
+			if m.Gufo043 && m.GufoMTP {
+				fmt.Fprintln(os.Stderr, "Q4_K Draft Head · 98304-token prefix + multilingual request vocabulary")
+			} else {
+				fmt.Fprintln(os.Stderr, "Q4_K Draft Head · 32768-token vocabulary prefix + Han character lookup")
+			}
 		}
 	} else {
 		fmt.Fprintln(os.Stderr, "Legacy Precision Profile")
@@ -192,11 +244,11 @@ func runQwen4(command string, args []string) error {
 			}
 			defer b.Close()
 			fmt.Fprintf(os.Stderr, "Continuous Batching · %d slots · Greedy Decode\n", batch)
-			return serve(addr, b, *limit)
+			return serve(addr, b, *limit, *window)
 		}
-		return serve(addr, m, *limit)
+		return serve(addr, m, *limit, *window)
 	}
-	return interact(os.Stdin, os.Stdout, os.Stderr, m, prompt, *limit)
+	return interact(os.Stdin, os.Stdout, os.Stderr, m, prompt, *limit, *window)
 }
 
 // 整步图和主机解码保持原来的精度。手动深度继续使用支持 1–3 个候选的策略。

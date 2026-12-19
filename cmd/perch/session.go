@@ -11,6 +11,9 @@ import (
 	"github.com/dyike/perch/internal/model/qwen4"
 )
 
+// 允许长文本通过终端和 HTTP 输入。词元数在分词后另行检查。
+const maxChatBytes = 32 << 20
+
 const modelName = "qwen4-35b-a3b"
 
 type generator interface {
@@ -18,15 +21,15 @@ type generator interface {
 	Generate([]int, int, func(string) error) (qwen4.Result, error)
 }
 
-func prepare(m generator, messages []qwen4.Message, limit int) ([]int, int, error) {
+func prepare(m generator, messages []qwen4.Message, limit, window int) ([]int, int, error) {
 	ids, err := m.ChatIDs(messages)
 	if err != nil {
 		return nil, 0, err
 	}
-	if len(ids) >= qwen4.MaxContext {
-		return nil, 0, fmt.Errorf("input uses %d tokens of a %d-token context window, shorten the prompt or clear history", len(ids), qwen4.MaxContext)
+	if len(ids) >= window {
+		return nil, 0, fmt.Errorf("input uses %d tokens of a %d-token context window, shorten the prompt or clear history", len(ids), window)
 	}
-	return ids, min(limit, qwen4.MaxContext-len(ids)), nil
+	return ids, min(limit, window-len(ids)), nil
 }
 
 // 一个汉字可能横跨多个 token。等到字符完整后再发送，防止 JSON 编码引入乱码。
@@ -62,11 +65,11 @@ func streamText(ctx context.Context, m generator, ids []int, n int, send func(st
 	return r, err
 }
 
-func interact(in io.Reader, out, log io.Writer, m generator, prompt string, limit int) error {
+func interact(in io.Reader, out, log io.Writer, m generator, prompt string, limit, window int) error {
 	var history []qwen4.Message
 	ask := func(line string) error {
 		messages := append(history, qwen4.Message{Role: "user", Content: line})
-		ids, n, err := prepare(m, messages, limit)
+		ids, n, err := prepare(m, messages, limit, window)
 		if err != nil {
 			return err
 		}
@@ -94,7 +97,11 @@ func interact(in io.Reader, out, log io.Writer, m generator, prompt string, limi
 			fmt.Fprintf(log, " · Decode %.1f tok/s", float64(len(r.IDs)-1)/r.Decode.Seconds())
 		}
 		if !r.Stopped {
-			fmt.Fprint(log, " · Token limit reached")
+			if n == window-len(ids) {
+				fmt.Fprintf(log, " · Context window full (%d tokens)", window)
+			} else {
+				fmt.Fprintf(log, " · Output limit reached (%d tokens)", n)
+			}
 		}
 		fmt.Fprintln(log)
 		return nil
@@ -104,6 +111,7 @@ func interact(in io.Reader, out, log io.Writer, m generator, prompt string, limi
 	}
 	fmt.Fprintln(log, "Enter a prompt to chat. Use /clear to reset history or /exit to quit.")
 	scan := bufio.NewScanner(in)
+	scan.Buffer(nil, maxChatBytes)
 	for {
 		fmt.Fprint(log, ">>> ")
 		if !scan.Scan() {

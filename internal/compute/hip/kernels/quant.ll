@@ -569,46 +569,57 @@ write:
   ret void
 }
 
-; Process one channel per thread. History is three vectors, oldest first.
-define amdgpu_kernel void @causal_conv_slots7(ptr addrspace(1) %inputs, ptr addrspace(1) %w, ptr addrspace(1) %history, i32 %reset, i32 %tokens, ptr addrspace(1) %backup, ptr addrspace(1) %second, ptr addrspace(1) %third, ptr addrspace(1) %fourth, ptr addrspace(1) %fifth, ptr addrspace(1) %sixth, ptr addrspace(1) %seventh) #0 {
+; Four channels per lane. Normalize Q/K in-wave and snapshot raw history before advancing.
+define amdgpu_kernel void @conv_norm_slots7(ptr addrspace(1) %inputs, ptr addrspace(1) %w, ptr addrspace(1) %history, i32 %reset, i32 %tokens, ptr addrspace(1) %backup, ptr addrspace(1) %second, ptr addrspace(1) %third, ptr addrspace(1) %fourth, ptr addrspace(1) %fifth, ptr addrspace(1) %sixth, ptr addrspace(1) %seventh) #0 {
 entry:
   %i = call i32 @feature()
-  %h0 = getelementptr float, ptr addrspace(1) %history, i32 %i
-  %h1 = getelementptr float, ptr addrspace(1) %h0, i32 8192
-  %h2 = getelementptr float, ptr addrspace(1) %h1, i32 8192
-  %a = load float, ptr addrspace(1) %h0
-  %b = load float, ptr addrspace(1) %h1
-  %c = load float, ptr addrspace(1) %h2
+  %h0 = getelementptr <4 x float>, ptr addrspace(1) %history, i32 %i
+  %h1 = getelementptr <4 x float>, ptr addrspace(1) %h0, i32 2048
+  %h2 = getelementptr <4 x float>, ptr addrspace(1) %h1, i32 2048
+  %a = load <4 x float>, ptr addrspace(1) %h0
+  %b = load <4 x float>, ptr addrspace(1) %h1
+  %c = load <4 x float>, ptr addrspace(1) %h2
   %clear = icmp ne i32 %reset, 0
-  %init0 = select i1 %clear, float 0.0, float %a
-  %init1 = select i1 %clear, float 0.0, float %b
-  %init2 = select i1 %clear, float 0.0, float %c
-  %wp = getelementptr <4 x float>, ptr addrspace(1) %w, i32 %i
-  %weights = load <4 x float>, ptr addrspace(1) %wp
-  %w0 = extractelement <4 x float> %weights, i32 0
-  %w1 = extractelement <4 x float> %weights, i32 1
-  %w2 = extractelement <4 x float> %weights, i32 2
-  %w3 = extractelement <4 x float> %weights, i32 3
+  %init0 = select i1 %clear, <4 x float> zeroinitializer, <4 x float> %a
+  %init1 = select i1 %clear, <4 x float> zeroinitializer, <4 x float> %b
+  %init2 = select i1 %clear, <4 x float> zeroinitializer, <4 x float> %c
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %qk = icmp ult i32 %i, 1024
+  %wp = getelementptr <16 x float>, ptr addrspace(1) %w, i32 %i
+  %weights = load <16 x float>, ptr addrspace(1) %wp, align 4
+  %w0 = shufflevector <16 x float> %weights, <16 x float> poison, <4 x i32> <i32 0, i32 4, i32 8, i32 12>
+  %w1 = shufflevector <16 x float> %weights, <16 x float> poison, <4 x i32> <i32 1, i32 5, i32 9, i32 13>
+  %w2 = shufflevector <16 x float> %weights, <16 x float> poison, <4 x i32> <i32 2, i32 6, i32 10, i32 14>
+  %w3 = shufflevector <16 x float> %weights, <16 x float> poison, <4 x i32> <i32 3, i32 7, i32 11, i32 15>
   br label %step
 step:
   %t = phi i32 [0,%entry],[%next,%resume]
-  %u0 = phi float [%init0,%entry],[%u1,%resume]
-  %u1 = phi float [%init1,%entry],[%u2,%resume]
-  %u2 = phi float [%init2,%entry],[%v,%resume]
-  %base = mul i32 %t, 12288
+  %u0 = phi <4 x float> [%init0,%entry],[%u1,%resume]
+  %u1 = phi <4 x float> [%init1,%entry],[%u2,%resume]
+  %u2 = phi <4 x float> [%init2,%entry],[%v,%resume]
+  %base = mul i32 %t, 3072
   %index = add i32 %base, %i
-  %xp = getelementptr float, ptr addrspace(1) %inputs, i32 %index
-  %v = load float, ptr addrspace(1) %xp
-  %p0 = fmul float %u0, %w0
-  %p1 = fmul float %u1, %w1
-  %p2 = fmul float %u2, %w2
-  %p3 = fmul float %v, %w3
-  %s0 = fadd float %p3, %p0
-  %s1 = fadd float %s0, %p1
-  %s2 = fadd float %s1, %p2
-  %sig = call float @sigmoid(float %s2)
-  %out = fmul float %s2, %sig
-  store float %out, ptr addrspace(1) %xp
+  %xp = getelementptr <4 x float>, ptr addrspace(1) %inputs, i32 %index
+  %v = load <4 x float>, ptr addrspace(1) %xp
+  %p0 = fmul <4 x float> %u0, %w0
+  %p1 = fmul <4 x float> %u1, %w1
+  %p2 = fmul <4 x float> %u2, %w2
+  %p3 = fmul <4 x float> %v, %w3
+  %s0 = fadd <4 x float> %p3, %p0
+  %s1 = fadd <4 x float> %s0, %p1
+  %s2 = fadd <4 x float> %s1, %p2
+  %neg = fmul <4 x float> %s2, splat (float 0xBFF7154760000000)
+  %e = call <4 x float> @llvm.exp2.v4f32(<4 x float> %neg)
+  %den = fadd <4 x float> %e, splat (float 1.0)
+  %sig = fdiv <4 x float> splat (float 1.0), %den
+  %out = fmul <4 x float> %s2, %sig
+  br i1 %qk, label %normalize, label %store
+normalize:
+  %norm = call <4 x float> @head_norm(<4 x float> %out, i32 %lane, i1 false)
+  br label %store
+store:
+  %result = phi <4 x float> [%norm,%normalize],[%out,%step]
+  store <4 x float> %result, ptr addrspace(1) %xp
   %next = add i32 %t, 1
   %more = icmp ult i32 %next, %tokens
   %save = icmp ne ptr addrspace(1) %backup, null
@@ -627,19 +638,19 @@ snapshot:
   %last5 = select i1 %thirdSlot, ptr addrspace(1) %third, ptr addrspace(1) %last4
   %later = select i1 %secondSlot, ptr addrspace(1) %second, ptr addrspace(1) %last5
   %slot = select i1 %firstSlot, ptr addrspace(1) %backup, ptr addrspace(1) %later
-  %s0p = getelementptr float, ptr addrspace(1) %slot, i32 %i
-  %s1p = getelementptr float, ptr addrspace(1) %s0p, i32 8192
-  %s2p = getelementptr float, ptr addrspace(1) %s1p, i32 8192
-  store float %u1, ptr addrspace(1) %s0p
-  store float %u2, ptr addrspace(1) %s1p
-  store float %v, ptr addrspace(1) %s2p
+  %s0p = getelementptr <4 x float>, ptr addrspace(1) %slot, i32 %i
+  %s1p = getelementptr <4 x float>, ptr addrspace(1) %s0p, i32 2048
+  %s2p = getelementptr <4 x float>, ptr addrspace(1) %s1p, i32 2048
+  store <4 x float> %u1, ptr addrspace(1) %s0p
+  store <4 x float> %u2, ptr addrspace(1) %s1p
+  store <4 x float> %v, ptr addrspace(1) %s2p
   br label %resume
 resume:
   br i1 %more, label %step, label %finish, !llvm.loop !0
 finish:
-  store float %u1, ptr addrspace(1) %h0
-  store float %u2, ptr addrspace(1) %h1
-  store float %v, ptr addrspace(1) %h2
+  store <4 x float> %u1, ptr addrspace(1) %h0
+  store <4 x float> %u2, ptr addrspace(1) %h1
+  store <4 x float> %v, ptr addrspace(1) %h2
   ret void
 }
 
@@ -1190,12 +1201,12 @@ end:
   ret void
 }
 
-define internal void @verify_q8_rows(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %width) alwaysinline {
+define internal void @verify_q8_rows(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %width, i32 %step) alwaysinline {
 entry:
   %group = call i32 @llvm.amdgcn.workgroup.id.x()
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
   %batch = call i32 @llvm.amdgcn.workgroup.id.y()
-  %first = mul i32 %batch, %width
+  %first = mul i32 %batch, %step
   %xoff = mul i32 %first, %pitch
   %yoff = mul i32 %first, %rows
   %input = getelementptr float, ptr addrspace(1) %x, i32 %xoff
@@ -1281,18 +1292,62 @@ end:
 }
 
 define amdgpu_kernel void @verify_q8_2(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
-  call void @verify_q8_rows(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 2)
+  call void @verify_q8_rows(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 2, i32 2)
   ret void
 }
 
 define amdgpu_kernel void @verify_q8_3(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
-  call void @verify_q8_rows(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 3)
+  call void @verify_q8_rows(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 3, i32 3)
   ret void
 }
 
 define amdgpu_kernel void @verify_q8_4(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
-  call void @verify_q8_rows(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 4)
+  call void @verify_q8_rows(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 4, i32 4)
   ret void
 }
 !711 = distinct !{!711, !712}
 !712 = !{!"llvm.loop.unroll.count", i32 4}
+
+define amdgpu_kernel void @verify_q8_5(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  %batch = call i32 @llvm.amdgcn.workgroup.id.y()
+  %first = icmp eq i32 %batch, 0
+  br i1 %first, label %left, label %right
+left:
+  call void @verify_q8_rows(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 3, i32 3)
+  ret void
+right:
+  call void @verify_q8_rows(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 2, i32 3)
+  ret void
+}
+
+define amdgpu_kernel void @verify_q8_7(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  %batch = call i32 @llvm.amdgcn.workgroup.id.y()
+  %first = icmp eq i32 %batch, 0
+  br i1 %first, label %left, label %right
+left:
+  call void @verify_q8_rows(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 4, i32 4)
+  ret void
+right:
+  call void @verify_q8_rows(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 3, i32 4)
+  ret void
+}
+
+define amdgpu_kernel void @verify_router_2(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @short_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 2048, i32 8192, i32 %rows, i32 0, i32 2)
+  ret void
+}
+
+define amdgpu_kernel void @verify_router_3(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @short_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 2048, i32 8192, i32 %rows, i32 0, i32 3)
+  ret void
+}
+
+define amdgpu_kernel void @verify_index_2(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @short_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 2048, i32 4096, i32 %rows, i32 30, i32 2)
+  ret void
+}
+
+define amdgpu_kernel void @verify_index_3(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @short_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 2048, i32 4096, i32 %rows, i32 30, i32 3)
+  ret void
+}

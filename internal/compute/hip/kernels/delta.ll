@@ -1,15 +1,37 @@
 ; A wave handles four independent state rows. Each 8-lane group folds
 ; virtual lanes 0/16 and 8/24 locally, then repeats dot128's 4/2/1 tree.
 ; This preserves the addition order and the FP32 state used by decode.
-define internal float @dot128_8(<4 x float> %a0, <4 x float> %a1, <4 x float> %a2, <4 x float> %a3, <4 x float> %b0, <4 x float> %b1, <4 x float> %b2, <4 x float> %b3, i32 %lane) alwaysinline {
-  %sump0 = fmul <4 x float> %a0, %b0
-  %sum32_0 = call float @llvm.vector.reduce.fadd.v4f32(float 0.0, <4 x float> %sump0)
-  %sump1 = fmul <4 x float> %a1, %b1
-  %sum32_1 = call float @llvm.vector.reduce.fadd.v4f32(float 0.0, <4 x float> %sump1)
-  %sump2 = fmul <4 x float> %a2, %b2
-  %sum32_2 = call float @llvm.vector.reduce.fadd.v4f32(float 0.0, <4 x float> %sump2)
-  %sump3 = fmul <4 x float> %a3, %b3
-  %sum32_3 = call float @llvm.vector.reduce.fadd.v4f32(float 0.0, <4 x float> %sump3)
+define internal float @delta_dot4(<4 x float> %a, <4 x float> %b, i1 %fused) alwaysinline {
+  br i1 %fused, label %fast, label %strict
+strict:
+  %p = fmul <4 x float> %a, %b
+  %sum = call float @llvm.vector.reduce.fadd.v4f32(float 0.0, <4 x float> %p)
+  ret float %sum
+fast:
+  ; FP32 multiply-add rounds once per component. Keep the original reduction tree.
+  %a0 = extractelement <4 x float> %a, i32 0
+  %b0 = extractelement <4 x float> %b, i32 0
+  %s0 = fmul float %a0, %b0
+  %a1 = extractelement <4 x float> %a, i32 1
+  %b1 = extractelement <4 x float> %b, i32 1
+  %p1 = fmul contract float %a1, %b1
+  %s1 = fadd contract float %s0, %p1
+  %a2 = extractelement <4 x float> %a, i32 2
+  %b2 = extractelement <4 x float> %b, i32 2
+  %p2 = fmul contract float %a2, %b2
+  %s2 = fadd contract float %s1, %p2
+  %a3 = extractelement <4 x float> %a, i32 3
+  %b3 = extractelement <4 x float> %b, i32 3
+  %p3 = fmul contract float %a3, %b3
+  %s3 = fadd contract float %s2, %p3
+  ret float %s3
+}
+
+define internal float @dot128_8(<4 x float> %a0, <4 x float> %a1, <4 x float> %a2, <4 x float> %a3, <4 x float> %b0, <4 x float> %b1, <4 x float> %b2, <4 x float> %b3, i32 %lane, i1 %fused) alwaysinline {
+  %sum32_0 = call float @delta_dot4(<4 x float> %a0, <4 x float> %b0, i1 %fused)
+  %sum32_1 = call float @delta_dot4(<4 x float> %a1, <4 x float> %b1, i1 %fused)
+  %sum32_2 = call float @delta_dot4(<4 x float> %a2, <4 x float> %b2, i1 %fused)
+  %sum32_3 = call float @delta_dot4(<4 x float> %a3, <4 x float> %b3, i1 %fused)
   %sum16_0 = fadd float %sum32_0, %sum32_2
   %sum16_1 = fadd float %sum32_1, %sum32_3
   %sum8_0 = fadd float %sum16_0, %sum16_1
@@ -20,10 +42,27 @@ define internal float @dot128_8(<4 x float> %a0, <4 x float> %a1, <4 x float> %a
 }
 
 define amdgpu_kernel void @delta8(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens) #0 {
+  call void @delta_body(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens, i1 false)
+  ret void
+}
+
+define amdgpu_kernel void @delta8_fma(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens) #0 {
+  call void @delta_body(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens, i1 true)
+  ret void
+}
+
+define internal void @delta_body(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens, i1 %fused) alwaysinline {
 entry:
   %wave = call i32 @llvm.amdgcn.workgroup.id.x()
   %tid = call i32 @llvm.amdgcn.workitem.id.x()
-  %rb = mul i32 %wave, 4
+  ; Heads h and h+16 share Q and K. Schedule their matching rows together.
+  %bank = and i32 %wave, 1
+  %half = shl i32 %bank, 11
+  %top = and i32 %wave, -2
+  %major = shl i32 %top, 1
+  %paired = add i32 %half, %major
+  %serial = mul i32 %wave, 4
+  %rb = select i1 %fused, i32 %paired, i32 %serial
   %rid = udiv i32 %tid, 8
   %r = add i32 %rb, %rid
   %lane = and i32 %tid, 7
@@ -92,7 +131,7 @@ steps:
   %row1 = fmul <4 x float> %stateRow1, %decay
   %row2 = fmul <4 x float> %stateRow2, %decay
   %row3 = fmul <4 x float> %stateRow3, %decay
-  %pred1_0 = call float @dot128_8(<4 x float> %row0, <4 x float> %row1, <4 x float> %row2, <4 x float> %row3, <4 x float> %k0, <4 x float> %k1, <4 x float> %k2, <4 x float> %k3, i32 %lane)
+  %pred1_0 = call float @dot128_8(<4 x float> %row0, <4 x float> %row1, <4 x float> %row2, <4 x float> %row3, <4 x float> %k0, <4 x float> %k1, <4 x float> %k2, <4 x float> %k3, i32 %lane, i1 %fused)
   %vi = add i32 %r, 4096
   %vp = getelementptr float, ptr addrspace(1) %x, i32 %vi
   %v = load float, ptr addrspace(1) %vp
@@ -103,15 +142,11 @@ steps:
   %diff = fmul float %err, %beta
   %f0 = insertelement <4 x float> poison, float %diff, i32 0
   %f = shufflevector <4 x float> %f0, <4 x float> poison, <4 x i32> zeroinitializer
-  %change0 = fmul <4 x float> %k0, %f
-  %new0 = fadd <4 x float> %row0, %change0
-  %change1 = fmul <4 x float> %k1, %f
-  %new1 = fadd <4 x float> %row1, %change1
-  %change2 = fmul <4 x float> %k2, %f
-  %new2 = fadd <4 x float> %row2, %change2
-  %change3 = fmul <4 x float> %k3, %f
-  %new3 = fadd <4 x float> %row3, %change3
-  %score1_0 = call float @dot128_8(<4 x float> %new0, <4 x float> %new1, <4 x float> %new2, <4 x float> %new3, <4 x float> %q0, <4 x float> %q1, <4 x float> %q2, <4 x float> %q3, i32 %lane)
+  %new0 = call <4 x float> @delta_update(<4 x float> %row0, <4 x float> %k0, <4 x float> %f, i1 %fused)
+  %new1 = call <4 x float> @delta_update(<4 x float> %row1, <4 x float> %k1, <4 x float> %f, i1 %fused)
+  %new2 = call <4 x float> @delta_update(<4 x float> %row2, <4 x float> %k2, <4 x float> %f, i1 %fused)
+  %new3 = call <4 x float> @delta_update(<4 x float> %row3, <4 x float> %k3, <4 x float> %f, i1 %fused)
+  %score1_0 = call float @dot128_8(<4 x float> %new0, <4 x float> %new1, <4 x float> %new2, <4 x float> %new3, <4 x float> %q0, <4 x float> %q1, <4 x float> %q2, <4 x float> %q3, i32 %lane, i1 %fused)
   %leader = icmp eq i32 %lane, 0
   br i1 %leader, label %write, label %advance
 write:
@@ -128,4 +163,16 @@ done:
   store <4 x float> %new2, ptr addrspace(1) %sp2
   store <4 x float> %new3, ptr addrspace(1) %sp3
   ret void
+}
+
+define internal <4 x float> @delta_update(<4 x float> %row, <4 x float> %k, <4 x float> %f, i1 %fused) alwaysinline {
+  br i1 %fused, label %fast, label %strict
+strict:
+  %change = fmul <4 x float> %k, %f
+  %new = fadd <4 x float> %row, %change
+  ret <4 x float> %new
+fast:
+  %p = fmul contract <4 x float> %k, %f
+  %sum = fadd contract <4 x float> %row, %p
+  ret <4 x float> %sum
 }

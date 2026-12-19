@@ -1,22 +1,33 @@
 ; One wave consumes 16 keys at a time for two adjacent tokens and eight
 ; queries sharing one KV head. V is transposed only within each key tile.
 define amdgpu_kernel void @pack_value_tiles(ptr addrspace(1) %src, ptr addrspace(1) %dst) #0 {
+  call void @pack_value_tiles_impl(ptr addrspace(1) %src, ptr addrspace(1) %dst, i1 false)
+  ret void
+}
+
+define amdgpu_kernel void @pack_value_tiles_f16(ptr addrspace(1) %src, ptr addrspace(1) %dst) #0 {
+  call void @pack_value_tiles_impl(ptr addrspace(1) %src, ptr addrspace(1) %dst, i1 true)
+  ret void
+}
+
+define internal void @pack_value_tiles_impl(ptr addrspace(1) %src, ptr addrspace(1) %dst, i1 %small) alwaysinline {
 entry:
   %i = call i32 @feature()
   %ch = and i32 %i, 511
   %base = and i32 %i, -512
   %start = shl i32 %base, 4
   %idx = add i32 %start, %ch
-  %vp = getelementptr float, ptr addrspace(1) %src, i32 %idx
+  %pitch = select i1 %small, i32 2, i32 4
   %op = getelementptr <16 x half>, ptr addrspace(1) %dst, i32 %i
   br label %loop
 loop:
   %j = phi i32 [0,%entry],[%next,%loop]
   %vec = phi <16 x half> [poison,%entry],[%v,%loop]
   %off = shl i32 %j, 9
-  %p = getelementptr float, ptr addrspace(1) %vp, i32 %off
-  %x = load float, ptr addrspace(1) %p
-  %a = fptrunc float %x to half
+  %at = add i32 %idx, %off
+  %bytes = mul i32 %at, %pitch
+  %p = getelementptr i8, ptr addrspace(1) %src, i32 %bytes
+  %a = call half @value_half(ptr addrspace(1) %p, i1 %small)
   %v = insertelement <16 x half> %vec, half %a, i32 %j
   %next = add i32 %j, 1
   %more = icmp ult i32 %next, 16
@@ -27,22 +38,33 @@ done:
 }
 
 define amdgpu_kernel void @pack_value_four(ptr addrspace(1) %src, ptr addrspace(1) %dst) #0 {
+  call void @pack_value_four_impl(ptr addrspace(1) %src, ptr addrspace(1) %dst, i1 false)
+  ret void
+}
+
+define amdgpu_kernel void @pack_value_four_f16(ptr addrspace(1) %src, ptr addrspace(1) %dst) #0 {
+  call void @pack_value_four_impl(ptr addrspace(1) %src, ptr addrspace(1) %dst, i1 true)
+  ret void
+}
+
+define internal void @pack_value_four_impl(ptr addrspace(1) %src, ptr addrspace(1) %dst, i1 %small) alwaysinline {
 entry:
   %i = call i32 @feature()
   %ch = and i32 %i, 511
   %base = and i32 %i, -512
   %start = shl i32 %base, 2
   %idx = add i32 %start, %ch
-  %vp = getelementptr float, ptr addrspace(1) %src, i32 %idx
+  %pitch = select i1 %small, i32 2, i32 4
   %op = getelementptr <4 x half>, ptr addrspace(1) %dst, i32 %i
   br label %loop
 loop:
   %j = phi i32 [0,%entry],[%next,%loop]
   %vec = phi <4 x half> [poison,%entry],[%v,%loop]
   %off = shl i32 %j, 9
-  %p = getelementptr float, ptr addrspace(1) %vp, i32 %off
-  %x = load float, ptr addrspace(1) %p
-  %a = fptrunc float %x to half
+  %at = add i32 %idx, %off
+  %bytes = mul i32 %at, %pitch
+  %p = getelementptr i8, ptr addrspace(1) %src, i32 %bytes
+  %a = call half @value_half(ptr addrspace(1) %p, i1 %small)
   %v = insertelement <4 x half> %vec, half %a, i32 %j
   %next = add i32 %j, 1
   %more = icmp ult i32 %next, 4
@@ -66,6 +88,11 @@ define amdgpu_kernel void @mask_set(ptr addrspace(1) %mask, ptr addrspace(1) %li
 
 define amdgpu_kernel void @mask_set_long(ptr addrspace(1) %mask, ptr addrspace(1) %list, i32 %past) #0 {
   call void @mask_set_impl(ptr addrspace(1) %mask, ptr addrspace(1) %list, i32 %past, i32 12)
+  ret void
+}
+
+define amdgpu_kernel void @mask_set_extended(ptr addrspace(1) %mask, ptr addrspace(1) %list, i32 %past) #0 {
+  call void @mask_set_impl(ptr addrspace(1) %mask, ptr addrspace(1) %list, i32 %past, i32 15)
   ret void
 }
 
@@ -206,7 +233,7 @@ gather:
   %descriptor = add i32 %tileIndex, 4
   %dp = getelementptr i32, ptr addrspace(1) %table, i32 %descriptor
   %desc = load <4 x i32>, ptr addrspace(1) %dp, align 16
-  %blocks = and <4 x i32> %desc, splat (i32 4095)
+  %blocks = and <4 x i32> %desc, splat (i32 32767)
   %slot = lshr i32 %lane, 2
   %which = extractelement <4 x i32> %blocks, i32 %slot
   %highPart = lshr i32 %which, 2
@@ -244,7 +271,7 @@ filter:
   br i1 %packedKeys, label %decode, label %test
 decode:
   %tokenOffset = shl i32 %token, 2
-  %bitStart = add i32 %tokenOffset, 12
+  %bitStart = add i32 %tokenOffset, 15
   %bit = add i32 %bitStart, %parity
   %bit0 = shl i32 1, %bit
   %bit2 = shl i32 4, %bit
@@ -483,15 +510,25 @@ groups:
 }
 
 ; Union the two query masks in chronological order. Each descriptor holds
-; the four-key block ID and four visibility bits per query. Pad to four.
+; a 15-bit four-key block ID and four visibility bits per query. Pad to four.
 define amdgpu_kernel void @compact_masks(ptr addrspace(1) %mask, ptr addrspace(1) %dst, i32 %past) #0 {
+  call void @compact_masks_impl(ptr addrspace(1) %mask, ptr addrspace(1) %dst, i32 %past, i32 4096)
+  ret void
+}
+
+define amdgpu_kernel void @compact_masks_extended(ptr addrspace(1) %mask, ptr addrspace(1) %dst, i32 %past) #0 {
+  call void @compact_masks_impl(ptr addrspace(1) %mask, ptr addrspace(1) %dst, i32 %past, i32 32768)
+  ret void
+}
+
+define internal void @compact_masks_impl(ptr addrspace(1) %mask, ptr addrspace(1) %dst, i32 %past, i32 %stride) alwaysinline {
 entry:
   %pair = call i32 @llvm.amdgcn.workgroup.id.x()
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
   %row = shl i32 %pair, 1
   %start = add i32 %row, %past
   %last = lshr i32 %start, 2
-  %off = shl i32 %pair, 13
+  %off = mul i32 %row, %stride
   %base = getelementptr i8, ptr addrspace(1) %mask, i32 %off
   %offset = mul i32 %pair, 1032
   %out = getelementptr i32, ptr addrspace(1) %dst, i32 %offset
@@ -505,7 +542,7 @@ loop:
   %count = phi i32 [0,%entry],[%new,%advance]
   %b = add i32 %tile, %lane
   %p = getelementptr i8, ptr addrspace(1) %base, i32 %b
-  %p2 = getelementptr i8, ptr addrspace(1) %p, i32 4096
+  %p2 = getelementptr i8, ptr addrspace(1) %p, i32 %stride
   %x = load i8, ptr addrspace(1) %p
   %y = load i8, ptr addrspace(1) %p2
   %a = icmp ne i8 %x, 0
@@ -529,7 +566,7 @@ loop:
   %dp = getelementptr i32, ptr addrspace(1) %out, i32 %slot
   br i1 %ok, label %store, label %advance
 store:
-  %tag = shl i32 %bits, 12
+  %tag = shl i32 %bits, 15
   %val = or i32 %b, %tag
   store i32 %val, ptr addrspace(1) %dp
   br label %advance
@@ -563,4 +600,15 @@ define internal void @gated_tile(ptr addrspace(1) %raw, ptr addrspace(1) %out, i
   %merged = call <8 x float> @merge_tile(<8 x float> %sum, i32 %parity)
   call void @attention_store(ptr addrspace(1) %out, i32 %r, i32 %lane, <8 x float> %gate, float %z, <8 x float> %merged)
   ret void
+}
+
+define internal half @value_half(ptr addrspace(1) %p, i1 %small) alwaysinline {
+  br i1 %small, label %narrow, label %wide
+narrow:
+  %h = load half, ptr addrspace(1) %p
+  ret half %h
+wide:
+  %x = load float, ptr addrspace(1) %p
+  %a = fptrunc float %x to half
+  ret half %a
 }

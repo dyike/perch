@@ -21,15 +21,23 @@ func (m *Model) PrepareMixed() error {
 		return errors.New("mixed precision requires a prepared compatible accelerator")
 	}
 	var prefix compute.PackedMatrix
+	rows := 32768
+	scripts, ok := m.gpu.(interface{ SetDraftScripts(*compute.DraftScripts) })
+	if m.MTP && m.Gufo043 && m.GufoMTP && ok {
+		rows = compute.QwenDraftPrefix
+	}
 	if m.MTP {
 		w := m.tensors["output.weight"]
-		if w == nil || w.kind != q6k || w.cols != width || w.rows < 32768 {
+		if w == nil || w.kind != q6k || w.cols != width || w.rows < rows {
 			return errors.New("mixed precision requires a Q6_K output head")
 		}
-		prefix = draftPrefix(w, 32768)
+		prefix = draftPrefix(w, rows)
 	}
 	if err := gpu.EnableMixed(prefix); err != nil {
 		return err
+	}
+	if rows == compute.QwenDraftPrefix {
+		scripts.SetDraftScripts(m.draftScripts())
 	}
 	m.adaptiveMTP = true
 	return nil

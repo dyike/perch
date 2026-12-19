@@ -1,16 +1,23 @@
 package qwen4
 
-import "time"
+import (
+	"time"
+
+	"github.com/dyike/perch/internal/compute"
+)
 
 // Gufo v0.43.0 单请求贪心模式。每个深度单独记录可观察的命中和首次拒绝。
 // 热身、后续请求和前缀复用均从新的统计开始。
 type gufoPolicy struct {
+	copyRows, copyStreak            int
 	hits, misses                    [7]float32
 	rejected                        [7]bool
 	retry                           int
 	started                         bool
 	cooldown, wins                  int
 	requestStart, resume, copyStart int
+	// 只索引已提交的历史。桶内通过位置倒序串联，碰撞由逐词比较排除。
+	heads, previous []uint32
 }
 
 // floor 决定当前候选是否值得验证，gate 决定是否再猜一个。
@@ -50,7 +57,7 @@ func (p *gufoPolicy) observe(accepted, proposed, context int) {
 	if proposed == 0 {
 		return
 	}
-	for i := 0; i < min(proposed, accepted+1); i++ {
+	for i := 0; i < min(proposed, accepted+1, len(p.hits)); i++ {
 		if p.hits[i]+p.misses[i] == 0 {
 			p.hits[i], p.misses[i] = 1.5, .5
 		}
@@ -133,8 +140,31 @@ func gufoLookup(history, chain []int, room, minimum int) []int {
 	return out
 }
 
-// 0.43.0 的单请求贪心历史匹配。只在本次回答中取匹配后缀，复制源可以在提示里。
-// 三词键最多检查最近 16 次出现。上次复制至少命中一半时，允许在附近恢复复制。
+// 命中至少需要五个相同词元。只按末三个词元截取最近 16 项，
+// 会让常见的标点组合挤掉更早的长匹配。
+func suffixBucket(key [5]int) uint32 {
+	var h uint32
+	for _, v := range key {
+		h = h*16777619 ^ uint32(v)
+	}
+	return (h ^ (h >> 16)) & 65535
+}
+
+// 每个请求的 history 只追加已验证的词元，chain 仅用于查询。
+func (p *gufoPolicy) indexHistory(source []int, key [5]int) int {
+	if p.heads == nil || len(source) < len(p.previous) {
+		p.heads = make([]uint32, 65536)
+		p.previous = make([]uint32, 5, len(source)+256)
+	}
+	for j := len(p.previous); j < len(source); j++ {
+		b := suffixBucket([5]int(source[j-5 : j]))
+		p.previous = append(p.previous, p.heads[b])
+		p.heads[b] = uint32(j)
+	}
+	return int(p.heads[suffixBucket(key)])
+}
+
+// 只在本次回答中取匹配后缀，复制源可以在提示里。
 func (p *gufoPolicy) lookup043(history, chain []int, room, minimum int) []int {
 	if len(history) == 0 || len(chain) == 0 || room < minimum {
 		return nil
@@ -142,7 +172,7 @@ func (p *gufoPolicy) lookup043(history, chain []int, room, minimum int) []int {
 	source := history[:len(history)-1]
 	context := len(source) + len(chain)
 	limit := min(64, context-p.requestStart)
-	if limit < 3 {
+	if limit < 5 || len(source) < 6 {
 		return nil
 	}
 	at := func(i int) int {
@@ -152,18 +182,36 @@ func (p *gufoPolicy) lookup043(history, chain []int, room, minimum int) []int {
 		return chain[i-len(source)]
 	}
 	best, start, seen := 0, 0, 0
-	for j := len(source) - 1; j >= 3 && seen < 16; j-- {
+	j := len(source) - 1
+	indexed := len(source) >= 4096
+	if indexed {
+		var key [5]int
+		for i := range key {
+			key[i] = at(context - 5 + i)
+		}
+		j = p.indexHistory(source, key)
+	}
+	previous := func(j int) int {
+		if indexed {
+			return int(p.previous[j])
+		}
+		return j - 1
+	}
+	for ; j >= 5 && seen < 16; j = previous(j) {
 		k := 0
 		for k < min(j, limit) && source[j-1-k] == at(context-1-k) {
 			k++
 		}
-		if k < 3 {
+		if k < 5 {
 			continue
 		}
 		seen++
 		resume := p.resume > 0 && j+8 >= p.resume && j <= p.resume+512
 		if k > best && (k >= 12 || resume && k >= 5) {
 			best, start = k, j
+			if best == limit {
+				break
+			}
 		}
 	}
 	if best == 0 {
@@ -201,6 +249,21 @@ func (p *gufoPolicy) observeCopy(copied, accepted int) {
 	}
 }
 
+// 纯历史复制连续两轮填满并全部接受，下一轮翻倍。神经草稿始终最多七词。
+func (p *gufoPolicy) observeWidth(rows, accepted int) {
+	width := max(8, p.copyRows)
+	if accepted < rows-1 {
+		p.copyRows, p.copyStreak = 8, 0
+		return
+	}
+	if rows >= width {
+		p.copyStreak++
+		if p.copyStreak >= 2 {
+			p.copyRows, p.copyStreak = min(2*width, compute.MaxCopyRows), 0
+		}
+	}
+}
+
 func (s *session) gufoStep(id, remaining int, history []int, policy *gufoPolicy, r *Result) (vector, error) {
 	start := time.Now()
 	chain := []int{id}
@@ -226,7 +289,13 @@ func (s *session) gufoStep(id, remaining int, history []int, policy *gufoPolicy,
 	}
 	copied := 0
 	if lookup {
-		if tail := find(history, chain, limit, 3); len(tail) > 0 {
+		copyLimit := limit
+		if s.Gufo043 && policy.copyRows > 8 {
+			if gpu, ok := s.gpu.(wideCopier); ok && gpu.CanVerifyCopy() {
+				copyLimit = min(remaining-1, policy.copyRows-1)
+			}
+		}
+		if tail := find(history, chain, copyLimit, 3); len(tail) > 0 {
 			if _, err := s.draft.predict(hidden, chain, true); err != nil {
 				return nil, err
 			}
@@ -279,6 +348,9 @@ func (s *session) gufoStep(id, remaining int, history []int, policy *gufoPolicy,
 		neural := len(chain) - 1 - copied
 		if s.Gufo043 {
 			policy.observeCopy(copied, max(0, accepted-neural))
+			if neural == 0 {
+				policy.observeWidth(len(chain), accepted)
+			}
 		}
 		// 复制失败不归因于神经预测，成功复制计入连续命中。
 		policy.observe(accepted, max(neural, accepted), base)

@@ -5,9 +5,13 @@ package qwen4
 import (
 	"fmt"
 	"os"
+	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/dyike/perch/internal/compute/hip"
 )
 
 // 固定关闭推测时的贪心序列。每次把正确的词送回主干，不让猜错改变后续输入。
@@ -134,6 +138,7 @@ func TestVerifyHeadBatch(t *testing.T) {
 		t.Skip("run scripts/test-verify --head")
 	}
 	m := openMTP(t)
+	m.GufoMTP = true
 	if err := m.PrepareMixed(); err != nil {
 		t.Fatal(err)
 	}
@@ -173,5 +178,125 @@ func TestVerifyHeadBatch(t *testing.T) {
 			}
 		}
 	}
-	checkRollbackRows(t, m, 8)
+	checkRollbackRows(t, m, 64)
+	// 连续复制扩大到 64 行。最后一词已验证时，续写应从下一个位置开始。
+	prompt, err := m.ChatIDs([]Message{{"user", "请逐字重复下面的英文，不要解释，只输出原文。\n" + strings.Repeat("When the sun came up over the hills we could see the river from our house and the old bridge that led to the town on the other side of the water. ", 8)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.ReusePrefix = true
+	const count = 202
+	got, err := m.RunIDs(prompt, count)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Widths[63] == 0 || len(m.prefix) != len(prompt)+count {
+		t.Fatalf("wide copy: widths=%v cached=%d output=%d", got.Widths, len(m.prefix)-len(prompt), len(got.IDs))
+	}
+	follow := append(slices.Clone(prompt), got.IDs...)
+	follow = append(follow, prompt[0])
+	next, err := m.RunIDs(follow, 4)
+	if err != nil || next.Cached != len(follow)-1 {
+		t.Fatalf("follow: cached=%d err=%v", next.Cached, err)
+	}
+	m.ClearPrefix()
+	m.MTP = false
+	want, err := m.RunIDs(prompt, count)
+	if err != nil || !slices.Equal(want.IDs, got.IDs) {
+		t.Fatalf("wide copy differs from greedy: %v", err)
+	}
+	ref, err := m.RunIDs(follow, 4)
+	if err != nil || !slices.Equal(next.IDs, ref.IDs) {
+		t.Fatalf("follow differs: %v %v %v", next.IDs, ref.IDs, err)
+	}
+	t.Logf("copy widths=%v cached=%d", got.Widths, next.Cached)
+}
+
+// 同一模型交错运行。首轮包含捕获开销，单独保留，不计入稳态结果。
+func TestVerifyGraphs(t *testing.T) {
+	combined := os.Getenv("PERCH_MTP_COMPARE") == "1"
+	trunk := combined || os.Getenv("PERCH_TRUNK_COMPARE") == "1"
+	vocab := combined || os.Getenv("PERCH_VOCAB_COMPARE") == "1"
+	if !vocab && !trunk && os.Getenv("PERCH_GRAPH_COMPARE") != "1" {
+		t.Skip("run scripts/test-verify --graph, --trunk, --vocab or --mtp")
+	}
+	m := openMTP(t)
+	m.GufoMTP = true
+	if err := m.PrepareMixed(); err != nil {
+		t.Fatal(err)
+	}
+	gpu := m.gpu.(*hip.Packed)
+	type sampleCase struct{ name, prompt string }
+	samples := []sampleCase{
+		{"bridge", os.Getenv("PERCH_BRIDGE")},
+		{"code", "Write a Python function to reverse a linked list."},
+		{"sky", "请用三句话解释为什么天空是蓝色的。"},
+	}
+	label := "GRAPH"
+	if trunk {
+		label = "TRUNK"
+	}
+	if vocab {
+		label = "VOCAB"
+		samples = append(samples, sampleCase{"repeat", "Repeat the following line exactly three times, without explanation: Kubernetes PostgreSQL Elasticsearch Prometheus Grafana Redis Kafka."},
+			sampleCase{"sql", "写一条 SQL，按城市统计用户数量，按数量从高到低排序。"},
+			sampleCase{"polyglot", "Translate this into French, German and Spanish: The weather is nice today."})
+	}
+	if combined {
+		label = "MTP"
+	}
+	for _, sample := range samples {
+		ids, err := m.ChatIDs([]Message{{"user", sample.prompt}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var want Result
+		if vocab || trunk {
+			m.MTP, m.GufoMTP = false, false
+			want, err = m.RunIDs(ids, 48)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.MTP, m.GufoMTP = true, true
+		}
+		for run := 0; run <= 3; run++ {
+			for _, mode := range []int{run % 2, 1 - run%2} {
+				m.disableShortBuffers = trunk && mode == 0
+				gpu.DisableVerifyProjections = trunk && mode == 0
+				gpu.VerifyGraphs = !trunk && !vocab && mode == 1
+				m.fixedDraftVocab = vocab && mode == 0
+				before := gpu.VerifyGraphLaunches()
+				var pre, post runtime.MemStats
+				if trunk {
+					runtime.ReadMemStats(&pre)
+				}
+				got, err := m.RunIDs(ids, 48)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if trunk {
+					runtime.ReadMemStats(&post)
+				}
+				if run == 0 && mode == 0 {
+					if (vocab || trunk) && !slices.Equal(want.IDs, got.IDs) {
+						t.Fatal(sample.name, "greedy mismatch")
+					}
+					want = got
+				}
+				if !slices.Equal(got.IDs, want.IDs) || !vocab && (got.Accepted != want.Accepted || got.Draft != want.Draft) || got.Cached != 0 {
+					t.Fatalf("%s mode=%d output changed", sample.name, mode)
+				}
+				stat := gpu.VerifyGraphLaunches() - before
+				if trunk {
+					stat = post.TotalAlloc - pre.TotalAlloc
+				}
+				// 每个验证批次还包含已发出的起始词。
+				rows := got.Draft - got.Skipped + got.VerifyBatches
+				fmt.Printf("%s,%s,%d,%d,%d,%d,%d,%d,%.3f,%.3f,%d,%.3f,%.3f\n", label, sample.name, run, mode, len(got.IDs), got.Accepted, got.Draft-got.Skipped, stat, got.VerifyTime.Seconds()*1000, float64(len(got.IDs)-1)/got.Decode.Seconds(), got.VerifyBatches, float64(rows)/got.VerifyTime.Seconds(), got.DraftTime.Seconds()*1000)
+			}
+		}
+	}
+	if !trunk && !vocab && gpu.VerifyGraphLaunches() == 0 {
+		t.Fatal("no graph launched")
+	}
 }

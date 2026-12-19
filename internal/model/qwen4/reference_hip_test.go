@@ -69,7 +69,7 @@ func TestReferenceCases(t *testing.T) {
 		fmt.Fprintf(&note, "Entry %d contains the weather report from station %d.\n", i, i%12)
 	}
 	add("recall", note.String()+"What is the archive access code? Reply with only the code.", true, 0, 16, 3)
-	add("context", m.Decode(ids[:MaxContext-8]), false, MaxContext-8, 8, 3)
+	add("context", m.Decode(ids[:16384-8]), false, 16384-8, 8, 3)
 	for i, q := range []string{"Count from 1 to 30, separated by commas.", "用三句话介绍西湖。", "Write a Python function to reverse a linked list.", "List the months of the year in French.", "Explain photosynthesis.", "请简要介绍长江。", "Write a short poem about clouds.", "What are prime numbers?"} {
 		if i < 3 {
 			add([]string{"math", "zh", "code"}[i], q, true, 0, 40, 3)
@@ -82,9 +82,9 @@ func TestReferenceCases(t *testing.T) {
 		t.Fatal("expected unique prefix")
 	}
 	ids[0] = first[0]
-	for _, n := range []int{2048, 4096, 8192, 16128, MaxContext - 8} {
+	for _, n := range []int{2048, 4096, 8192, 16128, 16384 - 8} {
 		count := 1
-		if n == MaxContext-8 {
+		if n == 16384-8 {
 			count = 8
 		}
 		add(fmt.Sprintf("extend-%d", n), m.Decode(ids[:n]), false, n, count, 1)
@@ -120,7 +120,7 @@ func measureReference(engine referenceEngine, name string, run int, ids []int, l
 	return referenceRow{"name": name, "run": run, "input": len(ids), "output": len(stamps), "text": text.String(), "timestamps": stamps,
 		"first_ms": stamps[0], "decode_ms": stamps[len(stamps)-1] - stamps[0], "prompt_ms": float64(r.Prefill) / 1e6,
 		"cache_n": r.Cached, "draft_n": r.Draft - r.Skipped, "draft_n_accepted": r.Accepted, "copied": r.Copied, "restores": r.Restores,
-		"verify_ms": float64(r.VerifyTime) / 1e6, "draft_ms": float64(r.DraftTime) / 1e6, "restore_ms": float64(r.RestoreTime) / 1e6}, nil
+		"verify_widths": r.Widths, "verify_ms": float64(r.VerifyTime) / 1e6, "draft_ms": float64(r.DraftTime) / 1e6, "restore_ms": float64(r.RestoreTime) / 1e6}, nil
 }
 
 func referenceDialog(engine referenceEngine, project string, run int) ([]referenceRow, error) {
@@ -160,6 +160,7 @@ func TestReferencePerch(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := openMTP(t)
+	m.GufoMTP = true
 	if err = m.PrepareMixed(); err != nil {
 		t.Fatal(err)
 	}

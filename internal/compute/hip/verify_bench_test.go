@@ -37,8 +37,8 @@ func (g *verifyCapture) Experts(w compute.ExpertWeights, ids []int, weights, x, 
 	if n < 2 || n > 8 || w.Next == nil || !w.Next.DeviceRoute {
 		return nil
 	}
-	// 前 3×64 个地址每个占两字，后面是 64 个配对槽号。
-	s := verifySample{w, make([]float32, 3*64*2+64), nil}
+	// 前 3×512 个地址每个占两字，后面是 512 个配对槽号。
+	s := verifySample{w, make([]float32, 3*512*2+512), nil}
 	if err := g.check("read table", g.download(&s.table[0], g.table, uintptr(len(s.table)*4), deviceToHost)); err != nil {
 		return err
 	}
@@ -178,11 +178,11 @@ func TestVerifyKernels(t *testing.T) {
 			check(p.check("upload sample", p.upload(addr, &v[0], uintptr(len(v)*4), hostToDevice)))
 		}
 		// 各层输入独立常驻，计时区只提交 Gate/Up 和 Down。
-		const step = 32768
+		const step = 65536
 		for i, s := range g.samples[n] {
 			addr := p.scratch + uintptr(i*step)
 			upload(addr, s.table)
-			upload(addr+2048, s.x)
+			upload(addr+16384, s.x)
 		}
 		const output = 4 << 20
 		parts := p.scratch + output
@@ -191,7 +191,7 @@ func TestVerifyKernels(t *testing.T) {
 		layer := func(i int, on bool) {
 			p.DisableReuse = !on
 			p.table = p.scratch + uintptr(i*step)
-			p.x = p.table + 2048
+			p.x = p.table + 16384
 			check(p.decodeExperts(g.samples[n][i].w, hidden, parts, n))
 		}
 		for i := range g.samples[n] {
@@ -317,7 +317,7 @@ func TestVerifyQ8(t *testing.T) {
 			var want []float32
 			for run := 0; run <= 5; run++ {
 				for _, path := range []int{run % 2, 1 - run%2} {
-					p.verifyQ8 = [3]uintptr{}
+					p.verifyQ8 = [7]uintptr{}
 					if path == 1 {
 						p.verifyQ8 = fast
 					}
@@ -343,6 +343,74 @@ func TestVerifyQ8(t *testing.T) {
 					}
 					check(p.check("sync Q8", p.mapped.sync(0)))
 					fmt.Printf("VERIFYQ8,%d,%d,%d,%d,%d,%.3f\n", rows, cols, n, path, run, float64(time.Since(start))/40000)
+				}
+			}
+		}
+	}
+}
+
+// 短批路由和索引投影与通用 GEMM 保持相同的累加顺序。
+func TestVerifyProjections(t *testing.T) {
+	if os.Getenv("PERCH_VERIFY_Q8") != "1" {
+		t.Skip("run scripts/profile-verify --q8")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(err)
+	defer p.Close()
+	rng := rand.New(rand.NewPCG(7, 13))
+	x := make([]float32, 3*2048)
+	for i := range x {
+		x[i] = rng.Float32()*2 - 1
+	}
+	check(p.writeInput(p.x, x))
+	for _, shape := range [][2]int{{0, 256}, {30, 128}, {30, 512}} {
+		kind, rows := shape[0], shape[1]
+		size := 4
+		if kind == 30 {
+			size = 2
+		}
+		data := make([]byte, rows*2048*size)
+		for i := 0; i < len(data); i += size {
+			v := math.Float32bits(rng.Float32()*2 - 1)
+			for j := range size {
+				data[i+j] = byte(v >> (8 * (j + 4 - size)))
+			}
+		}
+		m := compute.PackedMatrix{Data: data, Kind: kind, Rows: rows, Cols: 2048}
+		check(p.PreparePacked(data))
+		for n := 2; n <= 3; n++ {
+			var want []float32
+			for run := 0; run <= 5; run++ {
+				for _, mode := range []int{run % 2, 1 - run%2} {
+					p.verifyRows = uint32(n * mode)
+					project := func() { check(p.dense(m, p.x, p.y, n, 2048, rows)) }
+					if run == 0 {
+						got := make([]float32, n*rows)
+						for i := range got {
+							got[i] = float32(math.NaN())
+						}
+						check(p.writeInput(p.y, got))
+						project()
+						check(p.readOutput(p.y, got))
+						if mode == 0 {
+							want = got
+						} else if !slices.Equal(want, got) {
+							t.Fatalf("projection mismatch shape=%v n=%d", shape, n)
+						}
+						continue
+					}
+					start := time.Now()
+					for range 150 {
+						project()
+					}
+					check(p.check("sync", p.mapped.sync(0)))
+					fmt.Printf("PROJ,%d,%d,%d,%d,%d,%.3f\n", kind, rows, n, mode, run, float64(time.Since(start))/150000)
 				}
 			}
 		}

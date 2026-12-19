@@ -23,17 +23,17 @@ type chatRequest struct {
 
 type object map[string]any
 
-func serve(addr string, m generator, limit int) error {
+func serve(addr string, m generator, limit, window int) error {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "Perch API http://%s/v1 · Press Ctrl+C to quit\n", ln.Addr())
-	srv := http.Server{Handler: api(m, limit), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 3 * time.Minute}
+	srv := http.Server{Handler: api(m, limit, window), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second}
 	return srv.Serve(ln)
 }
 
-func api(m generator, limit int) http.Handler {
+func api(m generator, limit, window int) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/models", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -52,7 +52,7 @@ func api(m generator, limit int) http.Handler {
 			json.NewEncoder(w).Encode(object{"error": object{"message": msg, "type": http.StatusText(status)}})
 		}
 		var req chatRequest
-		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 65536))
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxChatBytes))
 		if err := dec.Decode(&req); err != nil || dec.Decode(new(any)) != io.EOF {
 			fail(400, "invalid or oversized JSON")
 			return
@@ -82,7 +82,7 @@ func api(m generator, limit int) http.Handler {
 			fail(429, "GPU queue full, retry later")
 			return
 		}
-		ids, n, err := prepare(m, req.Messages, n)
+		ids, n, err := prepare(m, req.Messages, n, window)
 		if err != nil {
 			fail(400, err.Error())
 			return
@@ -92,7 +92,10 @@ func api(m generator, limit int) http.Handler {
 		response := func(kind string, choice object) object {
 			return object{"id": id, "created": now.Unix(), "model": modelName, "object": kind, "choices": []object{choice}}
 		}
+		controller := http.NewResponseController(w)
+		defer controller.SetWriteDeadline(time.Time{})
 		chunk := func(delta object, reason any) error {
+			_ = controller.SetWriteDeadline(time.Now().Add(3 * time.Minute))
 			data, err := json.Marshal(response("chat.completion.chunk", object{"index": 0, "delta": delta, "finish_reason": reason}))
 			if err != nil {
 				return err
@@ -100,8 +103,9 @@ func api(m generator, limit int) http.Handler {
 			if _, err = fmt.Fprintf(w, "data: %s\n\n", data); err != nil {
 				return err
 			}
-			return http.NewResponseController(w).Flush()
+			return controller.Flush()
 		}
+		// 生成可以超过三分钟，单次网络写入仍有超时，防止慢客户端长期占用槽位。
 		if req.Stream {
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.Header().Set("Cache-Control", "no-cache")
@@ -133,6 +137,7 @@ func api(m generator, limit int) http.Handler {
 			}
 			return
 		}
+		_ = controller.SetWriteDeadline(time.Now().Add(3 * time.Minute))
 		body := response("chat.completion", object{"index": 0, "message": qwen4.Message{Role: "assistant", Content: result.Text}, "finish_reason": reason})
 		body["usage"] = object{"prompt_tokens_details": object{"cached_tokens": result.Cached}, "prompt_tokens": len(ids), "completion_tokens": len(result.IDs), "total_tokens": len(ids) + len(result.IDs)}
 		json.NewEncoder(w).Encode(body)

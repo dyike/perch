@@ -16,10 +16,12 @@ test_ref() {
 }
 if [[ ! -f "$root/cases.json" ]]; then
     PERCH_REFERENCE=cases test_ref TestReferenceCases
+    weights=("$PERCH_QWEN4_DIR"/*.gguf)
+    if [[ ${1:-} != --mtp-alignment ]]; then weights+=("$PERCH_DFLASH_MODEL"); fi
     {
         date -Iseconds
         git describe --always --dirty
-        sha256sum "$PERCH_QWEN4_DIR"/*.gguf "$PERCH_DFLASH_MODEL" | sed -E 's@  .*/@  @'
+        sha256sum "${weights[@]}" | sed -E 's@  .*/@  @'
     } >"$root/manifest.txt"
 fi
 collect() (
@@ -39,6 +41,13 @@ collect() (
 reuse=false
 case ${1:-} in
     "") set -- off mtp dflash2 batch profile perch summary ;;
+    --mtp-alignment)
+        python3 scripts/testdata/reference_restore.py docs/benchmarks/gufo-0.43.0 "$root"
+        ./scripts/build-quant
+        sha256sum build/quant.hsaco > "$root/perch-kernel.txt"
+        PERCH_REFERENCE=perch PERCH_TEST_MTP=1 PERCH_GUFO_ALIGNED=1 test_ref 'TestReferencePerch$/^mtp' | tee "$root/perch.log"
+        python3 scripts/testdata/mtp_alignment.py "$root"
+        exit ;;
     --reuse-gufo)
         python3 scripts/testdata/reference_restore.py docs/benchmarks/gufo-0.43.0 "$root"
         reuse=true

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -26,7 +27,17 @@ func TestLongContext(t *testing.T) {
 	if err != nil || len(base) != 256 {
 		t.Fatal("expected 256 tokens", err)
 	}
-	ids := slices.Repeat(base, 64)
+	window := 16384
+	if os.Getenv("PERCH_EXTENDED_CONTEXT") == "1" {
+		window = 32768
+		if value := os.Getenv("PERCH_CONTEXT_WINDOW"); value != "" {
+			window, err = strconv.Atoi(value)
+			if err != nil || window < 32768 || window > MaxContext || window%4096 != 0 {
+				t.Fatal("invalid context window", value)
+			}
+		}
+	}
+	ids := slices.Repeat(base, window/len(base))
 	run := func(n, count, cached int) Result {
 		t.Helper()
 		r, err := m.RunIDs(ids[:n], count)
@@ -47,20 +58,25 @@ func TestLongContext(t *testing.T) {
 		run(n, 1, prev)
 		prev = n
 	}
-	got := run(MaxContext-8, 8, prev)
+	if window > 16384 {
+		run(16384, 1, prev)
+		run(20480, 1, 16384)
+		prev = 20480
+	}
+	got := run(window-8, 8, prev)
 	m.MTP, m.GufoMTP = false, false
-	want := run(MaxContext-8, 8, 0)
+	want := run(window-8, 8, 0)
 	if !slices.Equal(got.IDs, want.IDs) {
 		t.Fatal(got.IDs, want.IDs)
 	}
-	if _, err := m.RunIDs(ids, 3); err == nil {
+	if _, err := m.RunIDs(ids, MaxContext-len(ids)+2); err == nil {
 		t.Fatal("accepted overflow")
 	}
 
 	// 检查最末位置能否写入。手动补上最后一个位置，避免与上次生成重用部分历史。
-	full := append(slices.Clone(ids[:MaxContext-8]), want.IDs...)
+	full := append(slices.Clone(ids[:window-8]), want.IDs...)
 	last, err := m.RunIDs(full, 1)
-	if err != nil || last.Cached != MaxContext-1 {
+	if err != nil || last.Cached != window-1 {
 		t.Fatal("last position", last.Cached, err)
 	}
 
@@ -99,7 +115,7 @@ func TestContextThroughput(t *testing.T) {
 		t.Fatal("expected 256 tokens", err)
 	}
 	const count = 8
-	ids := slices.Repeat(base, 64)[:MaxContext-count]
+	ids := slices.Repeat(base, 64)[:16384-count]
 	m.ReusePrefix = true
 	var want []int
 	for run := 0; run <= 3; run++ {
@@ -138,7 +154,7 @@ func TestLongAttentionComparison(t *testing.T) {
 	ids := slices.Repeat(base, 64)
 	m.ReusePrefix = true
 	m.MTP = false
-	for _, n := range []int{8192, MaxContext - 8} {
+	for _, n := range []int{8192, 16384 - 8} {
 		var ref []int
 		for run := 0; run <= 3; run++ {
 			for _, path := range []int{run % 2, 1 - run%2} {
@@ -157,6 +173,78 @@ func TestLongAttentionComparison(t *testing.T) {
 				if run > 0 {
 					fmt.Printf("ATTENTION,%d,%d,%d,%.3f,%d\n", n, path, run, r.Prefill.Seconds()*1000, r.IDs[0])
 				}
+			}
+		}
+	}
+}
+
+// 同一模型、相同分块重跑，检查冷启动和复用缓存的续写，避免重复预填充掩盖吞吐。
+func TestContextScale(t *testing.T) {
+	if os.Getenv("PERCH_CONTEXT_SCALE") != "1" {
+		t.Skip("run scripts/test-context --scale")
+	}
+	m := openMTP(t)
+	m.GufoMTP, m.ReusePrefix = true, true
+	if err := m.PrepareMixed(); err != nil {
+		t.Fatal(err)
+	}
+	base, err := m.Encode(os.Getenv("PERCH_CONTEXT_PROMPT"))
+	if err != nil || len(base) != 256 {
+		t.Fatal(err, len(base))
+	}
+	gpu := m.gpu.(*hip.Packed)
+	gpu.DisableIndexTiles = os.Getenv("PERCH_CONTEXT_UNTILED") == "1"
+	window := 131072
+	if v := os.Getenv("PERCH_CONTEXT_WINDOW"); v != "" {
+		window, err = strconv.Atoi(v)
+		if err != nil || window < 32768 || window > MaxContext || window%4096 != 0 {
+			t.Fatal("invalid context window", v)
+		}
+	}
+	ids := slices.Repeat(base, window/256)
+	const count = 16
+	for _, size := range slices.Compact([]int{32768, window}) {
+		var ref []int
+		paths := []bool{false}
+		if size == 32768 || os.Getenv("PERCH_CONTEXT_BASELINE") == "1" {
+			paths = []bool{true, false}
+		}
+		for _, old := range paths {
+			m.ClearPrefix()
+			gpu.DisableLongIndex = old
+			prompt := ids[:size-64]
+			cached := 0
+			// 超长输入按 64K 留下进度点。单词探测不写回生成词，下一段只接着消费原文。
+			for end := 65536; size > 131072 && end < len(prompt); end += 65536 {
+				r, err := m.RunIDs(prompt[:end], 1)
+				if err != nil || r.Cached != cached {
+					t.Fatal("prefix", end, err, r.Cached, cached)
+				}
+				fmt.Printf("SCALE,%d,%t,-1,%d,%d,%.2f,0,0,0\n", size, !old, end, r.Cached, r.First.Seconds()*1e3)
+				cached = end
+			}
+			for turn := 0; turn < 2; turn++ {
+				r, err := m.RunIDs(prompt, count)
+				if err != nil || len(r.IDs) != count || turn == 0 && r.Cached != cached || turn == 1 && r.Cached < len(prompt)-2 {
+					t.Fatal(size, turn, err, r.Cached, r.IDs)
+				}
+				if old {
+					ref = append(ref, r.IDs...)
+				} else if len(ref) > 0 && !slices.Equal(ref[turn*count:(turn+1)*count], r.IDs) {
+					t.Fatal("different tokens", size, turn, r.IDs, ref)
+				}
+				fmt.Printf("SCALE,%d,%t,%d,%d,%d,%.2f,%.2f,%.2f,%d\n", size, !old, turn, len(prompt), r.Cached, r.First.Seconds()*1e3, r.Decode.Seconds()*1e3, float64(count-1)/r.Decode.Seconds(), r.Accepted)
+				prompt = append(slices.Clone(prompt), r.IDs...)
+				prompt = append(prompt, base[0])
+			}
+			if size == MaxContext {
+				// 用少量新增输入填至窗口上限，明确检查最后一个位置。
+				prompt = append(prompt, base[:size-len(prompt)]...)
+				r, err := m.RunIDs(prompt, 1)
+				if err != nil || r.Cached < size-34 || len(r.IDs) != 1 {
+					t.Fatal("last position", r.Cached, r.IDs, err)
+				}
+				fmt.Printf("SCALE,%d,%t,2,%d,%d,%.2f,0,0,0\n", size, !old, len(prompt), r.Cached, r.First.Seconds()*1e3)
 			}
 		}
 	}

@@ -32,6 +32,21 @@ func openMTP(t *testing.T) *Model {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { p.Close() })
+	if os.Getenv("PERCH_KV_F16") == "1" {
+		if err := p.EnableHalfKV(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if os.Getenv("PERCH_VERIFY_GRAPH") == "1" {
+		p.VerifyGraphs = true
+		t.Cleanup(func() {
+			if p.VerifyGraphLaunches() == 0 {
+				t.Error("verification graph unused")
+			} else {
+				t.Log("verification graph launches", p.VerifyGraphLaunches())
+			}
+		})
+	}
 	m.MTP, m.DeviceDecode = true, true
 	m.PrefillBatch = 1024
 	if os.Getenv("PERCH_GUFO_ALIGNED") == "1" {
@@ -161,8 +176,16 @@ func checkRollbackRows(t *testing.T, m *Model, maxRows int) {
 		t.Fatalf("reference: %v %v", ref.IDs, err)
 	}
 	m.MTP = true
+	cases := 0
 	for rows := 2; rows <= maxRows; rows++ {
+		if rows > 8 && !slices.Contains([]int{9, 16, 31, 32, 64}, rows) {
+			continue
+		}
 		for keep := 1; keep <= rows; keep++ {
+			if rows > 8 && keep != 1 && keep != 8 && keep != rows-1 && keep != rows {
+				continue
+			}
+			cases++
 			s := m.newSession()
 			s.draft = &session{Model: m}
 			s.prefill(ids)
@@ -206,5 +229,5 @@ func checkRollbackRows(t *testing.T, m *Model, maxRows int) {
 			}
 		}
 	}
-	t.Logf("all %d acceptance and rollback cases passed", maxRows*(maxRows+1)/2-1)
+	t.Logf("all %d acceptance and rollback cases passed", cases)
 }

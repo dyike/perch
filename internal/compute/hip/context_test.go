@@ -26,12 +26,12 @@ func TestIndexSelection(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if p.indexCached == 0 {
+	if p.indexCached == 0 || p.indexRadix == 0 || p.indexNarrow == 0 {
 		t.Fatal("rebuild index kernels")
 	}
-	for _, past := range []int{2047, 2051, 4093, 8191, 16376} {
+	for _, past := range []int{2047, 2051, 4093, 8191, 16376, 32760, 65528, 131064, 1048568} {
 		const rows = 8
-		const stride = 4096
+		stride := max(4096, (past+rows)/4)
 		scores := make([]float32, rows*stride)
 		for i := range scores {
 			if i/stride != 4 {
@@ -46,13 +46,23 @@ func TestIndexSelection(t *testing.T) {
 			scores[6*stride+j] = 64
 		}
 		check(p.writeInput(p.x, scores))
-		for _, fn := range []uintptr{p.indexSelect, p.indexCached} {
+		for _, fn := range []uintptr{p.indexSelect, p.indexCached, p.indexRadix, p.indexNarrow} {
+			if fn == p.indexCached && stride > 4096 {
+				continue
+			}
 			out := make([]float32, rows*513)
 			for j := range out {
 				out[j] = float32(math.NaN())
 			}
 			check(p.writeInput(p.y, out))
-			check(p.decodeKernel(fn, rows, p.x, p.y, stride, uintptr(past)))
+			threads := uint32(32)
+			if fn == p.indexRadix {
+				threads = 256
+			}
+			if fn == p.indexNarrow {
+				threads = 1024
+			}
+			check(p.kernelThreads(fn, rows, threads, p.x, p.y, uintptr(stride), uintptr(past)))
 			check(p.readOutput(p.y, out))
 			for i := range rows {
 				complete := (past + i + 1) / 4
@@ -139,6 +149,32 @@ func TestSequenceStorage(t *testing.T) {
 		}
 		off += stride
 	}
+	// 跨过旧的 16K 边界，四个区段最后一个已提交元素都必须保留。
+	check(p.growBank(k, past, 16384))
+	check(p.shiftRaw(k, 8191, 4096))
+	check(p.shiftRaw(k, 12287, 4096))
+	ends := func() []uintptr {
+		return []uintptr{k.ptr + 16384*512*4, k.ptr + uintptr(k.rows+16384)*512*4, k.raw() + uintptr(16384-k.rawBase)*512, k.pooled() + 16384*32*4}
+	}
+	for i, end := range ends() {
+		check(p.writeInput(end-4, []float32{float32(i + 1)}))
+	}
+	check(p.growBank(k, 16384, 16385))
+	if k.rows != 32768 {
+		t.Fatal("extended capacity", k.rows)
+	}
+	check(p.shiftRaw(k, 16384, 4096))
+	for i, end := range ends() {
+		check(p.readOutput(end-4, got[:1]))
+		if got[0] != float32(i+1) {
+			t.Fatal("lost extended prefix", i, got[0])
+		}
+	}
+	check(p.shiftRaw(k, 16377, 8))
+	check(p.shiftRaw(k, 0, 1))
+	if k.rawBase != 0 {
+		t.Fatal("stale index window")
+	}
 	check(p.ReleaseSequence(0))
 	if a.state != 0 || k.ptr != 0 || b.state == 0 || b.banks[1].ptr == 0 {
 		t.Fatal("incorrect release")
@@ -167,7 +203,7 @@ func TestVerifyAttention(t *testing.T) {
 		t.Fatal("rebuild attention kernels")
 	}
 	const rows = 8
-	const capacity = 16384
+	const capacity = 32768
 	data := make([]float32, rows*8192+capacity*1024)
 	rng := rand.New(rand.NewPCG(38, 77))
 	for i := range data {
@@ -178,7 +214,7 @@ func TestVerifyAttention(t *testing.T) {
 	values := keys + capacity*512*4
 	list := values + capacity*512*4
 	p.mixed = true
-	for _, past := range []int{128, 2047, 4095, capacity - rows} {
+	for _, past := range []int{128, 2047, 4095, 16384 - rows, 16384, capacity - rows} {
 		var sel uintptr
 		if past+rows >= 2052 {
 			sel = list
@@ -237,5 +273,172 @@ func TestVerifyAttention(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// 选中窗口两端的块，检查高位块号没有折回到开头。选块表放在实际推理的偏移处。
+func TestExtendedAttention(t *testing.T) {
+	if os.Getenv("PERCH_TEST_CONTEXT") != "1" {
+		t.Skip("run scripts/test-context --extended")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(err)
+	defer p.Close()
+	if p.compactExtended == 0 || p.compactFlash == 0 {
+		t.Fatal("rebuild extended attention kernels")
+	}
+	p.mixed = true
+	const maxRows = 4096
+	q, k, v, list := p.x, p.x+workspace, p.y+workspace, p.scratch+indexListOffset
+	rng := rand.New(rand.NewPCG(117, 23))
+	fill := func(ptr uintptr, rows int) {
+		data := make([]float32, 4096*512)
+		for off := 0; off < rows; off += 4096 {
+			for i := range data {
+				data[i] = 2*rng.Float32() - 1
+			}
+			check(p.writeInput(ptr+uintptr(off*512*4), data[:min(4096, rows-off)*512]))
+		}
+	}
+	fill(q, maxRows*16)
+	fill(k, extendedFlashContext)
+	fill(v, extendedFlashContext)
+	hk, hv := p.x+3*workspace, p.y+3*workspace
+	check(p.decodeKernel(p.storeKV16, extendedFlashContext*2, k, v, hk, hv))
+	for _, end := range []int{16384, 16384 + 17, 32768, 65536, 131072} {
+		n := 128
+		if end == 32768 {
+			n = maxRows
+		}
+		selection := make([]float32, n*513)
+		for i := range n {
+			blocks := (end - n + i + 1) / 4
+			for j := range 512 {
+				b := j
+				if j >= 256 {
+					b = blocks - 512 + j
+				}
+				selection[i*513+j] = math.Float32frombits(uint32(b))
+			}
+			selection[i*513+512] = math.Float32frombits(uint32(blocks))
+		}
+		check(p.writeInput(list, selection))
+		ref, got := make([]float32, n*4096), make([]float32, n*4096)
+		check(p.attentionRowsFP32(q, k, v, p.y, n, end, list))
+		check(p.readOutput(p.y, ref))
+		check(p.causalRows(q, k, v, p.y, n, end, list))
+		check(p.readOutput(p.y, got))
+		var diff, norm float64
+		for i, x := range ref {
+			d := float64(x - got[i])
+			diff += d * d
+			norm += float64(x * x)
+		}
+		rel := math.Sqrt(diff / norm)
+		if !(rel < .001) {
+			t.Fatalf("history=%d relative L2=%g", end, rel)
+		}
+		t.Logf("history=%d relative L2=%g", end, rel)
+		p.halfKV = true
+		check(p.causalRows(q, hk, hv, p.y, n, end, list))
+		p.halfKV = false
+		check(p.readOutput(p.y, got))
+		diff = 0
+		for i, x := range ref {
+			d := float64(x - got[i])
+			diff += d * d
+		}
+		if rel := math.Sqrt(diff / norm); !(rel < .001) {
+			t.Fatalf("FP16 KV history=%d relative L2=%g", end, rel)
+		}
+	}
+}
+
+// 百万词元时，64 MiB 只能保存 64 行分数。第 65 行必须切换到新的工作批次，
+// 且前 64 行选出的高位块号和尾部绝对位置都不能被覆盖。
+func TestExtendedIndexBatches(t *testing.T) {
+	if os.Getenv("PERCH_TEST_CONTEXT") != "1" {
+		t.Skip("run scripts/test-context --extended")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(err)
+	defer p.Close()
+	const end = 1 << 20
+	const n = 65
+	q := make([]float32, n*512)
+	for i := range q {
+		q[i] = 1
+	}
+	keys := make([]float32, end/4*128)
+	for i := range end / 4 {
+		keys[i*128] = float32(i)
+	}
+	check(p.writeInput(p.x, q))
+	check(p.writeInput(p.y, keys))
+	ptr, err := p.selectIndexBlocks(p.x, p.y, end-n, n)
+	check(err)
+	out := make([]float32, n*513)
+	check(p.readOutput(ptr, out))
+	for i := range n {
+		complete := (end - n + i + 1) / 4
+		for j := range 513 {
+			if b := int(math.Float32bits(out[i*513+j])); b != complete-512+j {
+				t.Fatalf("row %d block %d got %d want %d", i, j, b, complete-512+j)
+			}
+		}
+	}
+	// 实际分配一层百万位置的 FP16 KV，只填充命中的尾段。零查询的门控值
+	// 是 0.5，常量 V 经归一化后仍为 1，输出应全部为 0.5。
+	check(p.EnableHalfKV())
+	bank := &p.banks[1]
+	check(p.growBank(bank, 0, end))
+	const tail = 2048 + 128
+	ones := make([]float32, tail*512)
+	for i := range ones {
+		ones[i] = 1
+	}
+	check(p.writeInput(p.x, ones))
+	k, v := bank.ptr, bank.ptr+bank.planeBytes()
+	const start = (end - tail) * 512 * 2
+	check(p.decodeKernel(p.storeKV16, tail*2, p.x, p.x, k+start, v+start))
+	check(p.writeInput(p.x, make([]float32, n*8192)))
+	p.mixed = true
+	for _, rows := range []int{1, 8, n} {
+		if rows == 8 {
+			p.verifyRows = 8
+		}
+		check(p.causalRows(p.x, k, v, p.y, rows, end, ptr+uintptr((n-rows)*513*4)))
+		got := make([]float32, rows*4096)
+		check(p.readOutput(p.y, got))
+		for i, x := range got {
+			if !(math.Abs(float64(x)-.5) < 1e-5) {
+				t.Fatalf("1M rows=%d value[%d]=%g", rows, i, x)
+			}
+		}
+	}
+
+}
+
+func TestKVSize(t *testing.T) {
+	for _, rows := range []int{2048, 16384, 131072, 1048576} {
+		bank := attentionBank{rows: rows}
+		full := bank.bytes()
+		bank.half = true
+		if full-bank.bytes() != uintptr(rows*2048) || bank.pooled()+uintptr(rows*32*4) != bank.bytes() {
+			t.Fatal("bad FP16 layout", rows)
+		}
+		t.Logf("rows=%d fp32=%.2f MiB fp16=%.2f MiB", rows, float64(full*11)/(1<<20), float64(bank.bytes()*11)/(1<<20))
 	}
 }

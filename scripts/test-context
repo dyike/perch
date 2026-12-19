@@ -5,15 +5,33 @@ source scripts/prefill-prompts
 export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"}
 export PERCH_GUFO_ALIGNED=0
 case ${1:-} in
-    --gufo|--attention) export PERCH_GUFO_ALIGNED=1 ;;
+    --extended) export PERCH_GUFO_ALIGNED=1 PERCH_EXTENDED_CONTEXT=1 ;;
+    --gufo|--attention|--scale) export PERCH_GUFO_ALIGNED=1 ;;
     ""|--bench|--index) ;;
-    *) echo "usage: $0 [--index|--bench|--gufo|--attention]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--index|--bench|--gufo|--attention|--extended|--scale]" >&2; exit 2 ;;
 esac
 ./scripts/build-quant
 out=$(mktemp -d build/context-XXXXXX)
 echo "Results: $out"
+if [[ ${1:-} == --scale ]]; then
+    printf 'kv_f16=%s\nwindow=%s\nuntiled=%s\n' "${PERCH_KV_F16:-0}" "${PERCH_CONTEXT_WINDOW:-131072}" "${PERCH_CONTEXT_UNTILED:-0}" >"$out/config.txt"
+    PERCH_CONTEXT_SCALE=1 PERCH_CONTEXT_PROMPT="${prompts[3]}" PERCH_TEST_MTP=1 ./scripts/hip-go test -timeout 4h -v -count=1 ./internal/model/qwen4 -run '^TestContextScale$' | tee "$out/run.log"
+    {
+        echo 'window,optimized,turn,input,cached,ttft_ms,decode_ms,decode_tps,accepted'
+        sed -n 's/^SCALE,//p' "$out/run.log"
+    } > "$out/scale.csv"
+    # 每个检查点都处理新输入。累计分段耗时，避免把末段误当成整段首词延迟。
+    awk -F, 'NR>1 && $3<=0 {
+        total+=$6
+        if ($3==0) {
+            printf "Input %d · Optimized %s · Total to first token %.2f s · %.1f input tok/s\n",$4,$2,total/1000,1000*$4/total
+            total=0
+        }
+    }' "$out/scale.csv"
+    exit
+fi
 if [[ ${1:-} == --index ]]; then
-    PERCH_INDEX_BENCH=1 PERCH_TEST_CONTEXT=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^(TestIndexBench|TestIndexSelection|TestVerifyAttention)$' | tee "$out/run.log"
+    PERCH_INDEX_BENCH=1 PERCH_TEST_CONTEXT=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^(TestIndexBench|TestIndexTiles|TestLongIndexBench|TestIndexSelection|TestVerifyAttention)$' | tee "$out/run.log"
     {
         echo 'past,stage,optimized,run,us'
         sed -n 's/^INDEX,//p' "$out/run.log"
@@ -36,5 +54,5 @@ if [[ ${1:-} == --bench ]]; then
     } > "$out/compare.csv"
     exit
 fi
-PERCH_TEST_CONTEXT=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run "^(TestIndexSelection|TestSequenceStorage|TestVerifyAttention)$"
+PERCH_TEST_CONTEXT=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run "^(TestKVSize|TestIndexSelection|TestSequenceStorage|TestVerifyAttention|TestExtendedAttention|TestExtendedIndexBatches)$"
 PERCH_CONTEXT_PROMPT="${prompts[3]}" PERCH_TEST_MTP=1 ./scripts/hip-go test -timeout 20m -v -count=1 ./internal/model/qwen4 -run '^TestLongContext$' | tee "$out/run.log"

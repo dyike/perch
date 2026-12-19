@@ -290,6 +290,16 @@ done:
 
 ; Pack sixteen adjacent positions together, padding the final tile with zero.
 define amdgpu_kernel void @pack_half(ptr addrspace(1) %src, ptr addrspace(1) %out, i32 %cols, i32 %pitch, i32 %n) #0 {
+  call void @pack_half_impl(ptr addrspace(1) %src, ptr addrspace(1) %out, i32 %cols, i32 %pitch, i32 %n, i1 false)
+  ret void
+}
+
+define amdgpu_kernel void @pack_half_f16(ptr addrspace(1) %src, ptr addrspace(1) %out, i32 %cols, i32 %pitch, i32 %n) #0 {
+  call void @pack_half_impl(ptr addrspace(1) %src, ptr addrspace(1) %out, i32 %cols, i32 %pitch, i32 %n, i1 true)
+  ret void
+}
+
+define internal void @pack_half_impl(ptr addrspace(1) %src, ptr addrspace(1) %out, i32 %cols, i32 %pitch, i32 %n, i1 %small) alwaysinline {
 entry:
   %k = call i32 @llvm.amdgcn.workgroup.id.x()
   %b = call i32 @llvm.amdgcn.workgroup.id.y()
@@ -305,12 +315,18 @@ entry:
   %idx = add i32 %start, %half
   br i1 %valid, label %load, label %write
 load:
+  br i1 %small, label %narrow, label %wide
+narrow:
+  %hp = getelementptr half, ptr addrspace(1) %src, i32 %idx
+  %hv = load <16 x half>, ptr addrspace(1) %hp, align 16
+  br label %write
+wide:
   %p = getelementptr float, ptr addrspace(1) %src, i32 %idx
   %f = load <16 x float>, ptr addrspace(1) %p, align 16
   %v = fptrunc <16 x float> %f to <16 x half>
   br label %write
 write:
-  %a = phi <16 x half> [%v,%load],[zeroinitializer,%entry]
+  %a = phi <16 x half> [%v,%wide],[%hv,%narrow],[zeroinitializer,%entry]
   %panel = mul i32 %b, %cols
   %j = add i32 %panel, %col
   %index = add i32 %j, %l

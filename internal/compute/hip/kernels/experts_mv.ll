@@ -66,13 +66,13 @@ done:
 
 ; A matched slot with a smaller index owns both outputs.
 define internal i32 @partner(ptr addrspace(1) %table, i32 %slot) alwaysinline {
-  %pairs = getelementptr i64, ptr addrspace(1) %table, i32 192
+  %pairs = getelementptr i64, ptr addrspace(1) %table, i32 1536
   %p = getelementptr i32, ptr addrspace(1) %pairs, i32 %slot
   %v = load i32, ptr addrspace(1) %p
   ret i32 %v
 }
 
-define internal <2 x float> @two_swiglu(ptr addrspace(1) %gate, ptr addrspace(1) %up, ptr addrspace(1) %x, i32 %kind, i32 %lane) alwaysinline {
+define internal <2 x float> @two_swiglu(ptr addrspace(1) %gate, ptr addrspace(1) %up, ptr addrspace(1) %x, i32 %kind, i32 %lane, i32 %distance) alwaysinline {
 entry:
   br label %loop
 loop:
@@ -87,8 +87,8 @@ loop:
   %u = call float @unpack(ptr addrspace(1) %up, i32 %lane, i32 %kind, i32 %i)
   %a1 = call float @mac(ptr addrspace(1) %x, i32 0, i32 %col, float %g, float %a)
   %b1 = call float @mac(ptr addrspace(1) %x, i32 0, i32 %col, float %u, float %b)
-  %c1 = call float @mac(ptr addrspace(1) %x, i32 2048, i32 %col, float %g, float %c)
-  %d1 = call float @mac(ptr addrspace(1) %x, i32 2048, i32 %col, float %u, float %d)
+  %c1 = call float @mac(ptr addrspace(1) %x, i32 %distance, i32 %col, float %g, float %c)
+  %d1 = call float @mac(ptr addrspace(1) %x, i32 %distance, i32 %col, float %u, float %d)
   %next = add i32 %i, 1
   %more = icmp ult i32 %next, 64
   br i1 %more, label %loop, label %done, !llvm.loop !0
@@ -149,7 +149,10 @@ matched:
   %owner = icmp ult i32 %expert, %peer
   br i1 %owner, label %dual, label %end
 dual:
-  %both = call <2 x float> @two_swiglu(ptr addrspace(1) %gp, ptr addrspace(1) %up, ptr addrspace(1) %x, i32 %kind, i32 %lane)
+  %peerToken = lshr i32 %peer, 3
+  %gap = sub i32 %peerToken, %rt
+  %distance = shl i32 %gap, 11
+  %both = call <2 x float> @two_swiglu(ptr addrspace(1) %gp, ptr addrspace(1) %up, ptr addrspace(1) %x, i32 %kind, i32 %lane, i32 %distance)
   %leader = icmp eq i32 %lane, 0
   br i1 %leader, label %put, label %end
 put:
@@ -186,7 +189,7 @@ shared_matched:
   br i1 %shared_owner, label %shared_dual, label %end
 shared_dual:
   %shared_peer = add i32 %slots, %shared_other
-  %shared_both = call <2 x float> @two_swiglu(ptr addrspace(1) %sgp, ptr addrspace(1) %sup, ptr addrspace(1) %x, i32 8, i32 %lane)
+  %shared_both = call <2 x float> @two_swiglu(ptr addrspace(1) %sgp, ptr addrspace(1) %sup, ptr addrspace(1) %x, i32 8, i32 %lane, i32 2048)
   %shared_leader = icmp eq i32 %lane, 0
   br i1 %shared_leader, label %shared_put, label %end
 shared_put:
@@ -244,7 +247,7 @@ matched:
   br i1 %owner, label %dual, label %end
 dual:
   %poff = shl i32 %peer, 9
-  call void @dot4rows(ptr addrspace(1) %wp, ptr addrspace(1) %x, ptr addrspace(1) %out, i32 %row, i32 2048, i32 512, i32 %kind, i32 %lane, i32 %slots, i32 %expert, i32 %peer, i32 64, i32 64, i32 %base, i32 %poff, i32 0, i32 0)
+  call void @dot4rows(ptr addrspace(1) %wp, ptr addrspace(1) %x, ptr addrspace(1) %out, i32 %row, i32 2048, i32 512, i32 %kind, i32 %lane, i32 %slots, i32 %expert, i32 %peer, i32 %slots, i32 %slots, i32 %base, i32 %poff, i32 0, i32 0)
   br label %end
 single:
   %v = call float @mv_dot(ptr addrspace(1) %wp, ptr addrspace(1) %input, i32 %kind, i32 16, i32 %lane)
@@ -264,7 +267,8 @@ shared_matched:
 shared_dual:
   %shared_peer = add i32 %slots, %shared_other
   %shared_poff = shl i32 %shared_peer, 9
-  call void @dot4rows(ptr addrspace(1) %sp, ptr addrspace(1) %x, ptr addrspace(1) %out, i32 %row, i32 2048, i32 512, i32 8, i32 %lane, i32 72, i32 %expert, i32 %shared_peer, i32 72, i32 72, i32 %base, i32 %shared_poff, i32 0, i32 0)
+  %total = mul i32 %n, 9
+  call void @dot4rows(ptr addrspace(1) %sp, ptr addrspace(1) %x, ptr addrspace(1) %out, i32 %row, i32 2048, i32 512, i32 8, i32 %lane, i32 %total, i32 %expert, i32 %shared_peer, i32 %total, i32 %total, i32 %base, i32 %shared_poff, i32 0, i32 0)
   br label %end
 shared_single:
   %sv = call float @mv_dot(ptr addrspace(1) %sp, ptr addrspace(1) %input, i32 8, i32 16, i32 %lane)

@@ -71,3 +71,16 @@ Gufo 0.43.0 的 `DenseF16GEMMKernel` 为循环层提供了卷积融合路径。�
 | 16376 | 6465.853 | 6271.988 | 3.00% |
 
 五档生成词元一致。对比[原来的内核计时](benchmarks/qkv/kernels.csv)和[合并后的计时](benchmarks/qkv/recurrent-kernels.csv)，16376 词元时主计算流独立调用 `pack_w8a8` 从 200 次减到 80 次。原来的卷积、两次归一化及主计算流打包合计约 510 ms，合并后 `conv_heads`、`head_w8a8` 和剩余打包合计约 281 ms。不同轮次的内核计时只能用于解释趋势，端到端收益以上表为准。
+
+## GDN 预填充的 FP32 融合乘加
+
+GDN（门控增量网络）逐词元更新循环状态。[Gufo 0.43.0](https://github.com/gufo-org/gufo/blob/v0.43.0/src/families/qwen/qwen4exp_engine/rocm/kernels_gdn.hip.cpp) 用 FP32 融合乘加计算点积和状态更新。[Perch 的实现](../internal/compute/hip/kernels/delta.ll)保留每行八个线程的归并顺序，把共享查询和键的两个头安排到相邻工作组。加上 `-gdn-fma` 后，至少 512 个词元的预填充批次使用这条路径。乘加只舍入一次，状态仍是 FP32，但数值可能变化，所以默认关闭。该开关独立于 `-narrow-projections`。
+
+运行 `./scripts/test-prefill --gdn` 和 `PERCH_4K_NARROW=1 ./scripts/test-prefill --gdn`，固定投影精度，交替切换 GDN，关闭 MTP，清空前缀。[4K 七轮中位数](benchmarks/qkv/gdn-4k.csv)如下。30 层合成测试和整模分别计时。采样期间另一个交互会话驻留，整模有明显波动，不能直接与独占 GPU 的 Gufo 存档比较。
+
+| 投影 | 30 层递归内核 ms | 整模预填充 ms |
+|---|---:|---:|
+| 默认 | 144.006 → 128.919 | 1500.556 → 1469.470 |
+| FP16 路由及 BF16 投影 | 147.229 → 129.943 | 1414.642 → 1384.065 |
+
+[数值测试](../internal/compute/hip/delta_test.go)覆盖 511、512、513、4096 个词元。4K 输出、最终状态和下一步解码向量相对原路径的 L2 误差分别为 1.01×10⁻⁷、4.22×10⁻⁸、7.87×10⁻⁸。另用低精度投影核对 4K 提示的 16 个贪心输出词元，两条路径 ID 相同，文本与 Gufo 的 `off/decode-4096` 存档一致。单个样本不能证明所有输入的输出一致。

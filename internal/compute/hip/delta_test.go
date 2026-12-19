@@ -3,6 +3,9 @@
 package hip
 
 import (
+	"fmt"
+	"math"
+	"math/rand/v2"
 	"os"
 	"slices"
 	"testing"
@@ -77,6 +80,82 @@ func TestDeltaPrefill(t *testing.T) {
 		}
 		if !slices.Equal(run(0), run(1)) {
 			t.Fatalf("delta mismatch n=%d", n)
+		}
+	}
+}
+
+// 同一组 FP32 输入，分别核对整批输出、最终状态和下一步解码。
+// 长序列中交替使用快慢衰减，避免仅测试接近零的状态。
+func TestGDNFMA(t *testing.T) {
+	if os.Getenv("PERCH_TEST_GDN") != "1" {
+		t.Skip("run scripts/test-prefill --gdn")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(err)
+	defer p.Close()
+	check(p.EnableGDNFMA())
+	params := p.x + 12288*maxTokens*4
+	x := make([]float32, 12288*maxTokens)
+	coeff := make([]float32, 64*maxTokens)
+	rng := rand.New(rand.NewPCG(41, 73))
+	for i := range x {
+		x[i] = (rng.Float32() - 0.5) * 0.25
+	}
+	for i := range coeff {
+		coeff[i] = rng.Float32()
+		if i%64 < 32 {
+			coeff[i] = 0.8 + 0.199*coeff[i]
+		}
+	}
+	check(p.writeInput(p.x, x))
+	check(p.writeInput(params, coeff))
+	for _, n := range []uint32{511, 512, 513, 4096} {
+		run := func(fused bool) []float32 {
+			p.gdnFMA = fused
+			check(p.runDelta(0, true, p.x, p.y, params, n))
+			out := make([]float32, n*4096+stateBytes/4+4096)
+			check(p.readOutput(p.y, out[:n*4096]))
+			check(p.readOutput(p.state, out[n*4096:n*4096+stateBytes/4]))
+			check(p.runDelta(0, false, p.x, p.y, params, 1))
+			check(p.readOutput(p.y, out[len(out)-4096:]))
+			return out
+		}
+		ref, got := run(false), run(true)
+		bounds := []int{0, int(n) * 4096, len(ref) - 4096, len(ref)}
+		for j, name := range []string{"output", "state", "decode"} {
+			var diff, norm float64
+			for k := bounds[j]; k < bounds[j+1]; k++ {
+				v := float64(ref[k])
+				d := float64(got[k]) - v
+				diff += d * d
+				norm += v * v
+			}
+			rel := math.Sqrt(diff / norm)
+			if !(rel < 1e-5) || n < 512 && diff != 0 {
+				t.Fatalf("n=%d %s relative L2=%g", n, name, rel)
+			}
+			t.Logf("n=%d %s relative L2=%g", n, name, rel)
+		}
+	}
+
+	// 整模共有 30 层 GDN。对照组和融合组轮换，同步后才停止计时。
+	for round := 0; round <= 7; round++ {
+		for _, path := range []int{round % 2, 1 - round%2} {
+			p.gdnFMA = path == 1
+			start := time.Now()
+			for layer := range 30 {
+				check(p.runDelta(layer, true, p.x, p.y, params, maxTokens))
+			}
+			check(p.check("GDN sync", p.mapped.sync(0)))
+			if round > 0 {
+				fmt.Printf("GDN,%d,%d,%.3f\n", path, round, time.Since(start).Seconds()*1000)
+			}
 		}
 	}
 }

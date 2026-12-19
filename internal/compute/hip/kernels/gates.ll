@@ -71,16 +71,23 @@ define amdgpu_kernel void @paired_routes(ptr addrspace(1) %inject, ptr addrspace
   %active = icmp ult i32 %lane, 8
   br i1 %active, label %match, label %end
 match:
-  %other = xor i32 %t, 1
-  %valid = icmp ult i32 %other, %n
-  %safe = select i1 %valid, i32 %other, i32 %t
   %skip = shl i32 %n, 2
   %ids = getelementptr float, ptr addrspace(1) %inject, i32 %skip
   %base = shl i32 %t, 4
   %i = add i32 %base, %lane
   %ip = getelementptr float, ptr addrspace(1) %ids, i32 %i
   %id = load float, ptr addrspace(1) %ip
-  %offset = shl i32 %safe, 4
+  ; Pair consecutive occurrences of this expert, even across nonadjacent tokens.
+  ; For n=2 only the opposite token needs to be inspected.
+  %two = icmp eq i32 %n, 2
+  %other = xor i32 %t, 1
+  %begin = select i1 %two, i32 %other, i32 0
+  br label %scan
+scan:
+  %r = phi i32 [%begin,%match],[%next,%scan]
+  %pending = phi i32 [-1,%match],[%carry,%scan]
+  %paired = phi i32 [-1,%match],[%result,%scan]
+  %offset = shl i32 %r, 4
   %op = getelementptr float, ptr addrspace(1) %ids, i32 %offset
   %targets = load <8 x float>, ptr addrspace(1) %op, align 4
   %one = insertelement <8 x float> poison, float %id, i32 0
@@ -90,14 +97,27 @@ match:
   %mask = zext i8 %bits to i32
   %j = call i32 @llvm.cttz.i32(i32 %mask, i1 false)
   %found = icmp ne i32 %mask, 0
-  %use = and i1 %valid, %found
-  %first = shl i32 %other, 3
-  %peer = add i32 %first, %j
-  %result = select i1 %use, i32 %peer, i32 -1
+  %baseSlot = shl i32 %r, 3
+  %peer = add i32 %baseSlot, %j
+  %empty = icmp eq i32 %pending, -1
+  %push = select i1 %empty, i32 %peer, i32 -1
+  %carry = select i1 %found, i32 %push, i32 %pending
+  %self = icmp eq i32 %r, %t
+  %owner = lshr i32 %pending, 3
+  %wasSelf = icmp eq i32 %owner, %t
+  %take = or i1 %wasSelf, %two
+  %candidate = select i1 %take, i32 %peer, i32 %paired
+  %pick = select i1 %self, i32 %pending, i32 %candidate
+  %result = select i1 %found, i32 %pick, i32 %paired
+  %next = add i32 %r, 1
+  %last = icmp eq i32 %next, %n
+  %done = or i1 %last, %two
+  br i1 %done, label %save, label %scan
+save:
   %start = shl i32 %t, 3
   %slot = add i32 %start, %lane
-  ; Reserve 3 x 64 addresses before the partner indices.
-  %pairs = getelementptr i64, ptr addrspace(1) %tables, i32 192
+  ; Reserve 3 x 64 x 8 addresses before the partner indices.
+  %pairs = getelementptr i64, ptr addrspace(1) %tables, i32 1536
   %dst = getelementptr i32, ptr addrspace(1) %pairs, i32 %slot
   store i32 %result, ptr addrspace(1) %dst
   br label %end

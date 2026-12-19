@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"sync"
 
 	"github.com/dyike/perch/internal/compute"
 )
@@ -36,7 +37,30 @@ type session struct {
 	pleHistory vector
 	// 每层依次消费混合输入和子层增量，跨层复用。单位置路径的返回值可被调用方保留。
 	mixBuf, deltaBuf vector
-	pos              int
+	// 短批由会话持有。上一次混合的写回系数要保留到下一次混合消费完毕。
+	shortMix             [2]vector
+	shortIndex           int
+	shortDelta, rollback vector
+	pos                  int
+}
+
+func resizeShort(buf *vector, n int) vector {
+	if cap(*buf) < n {
+		*buf = make(vector, n)
+	}
+	return (*buf)[:n]
+}
+
+func (s *session) reuseShort(state *compute.ResidualBatch, n int) bool {
+	return state != nil && n <= 8 && s.DeviceDecode && !s.recording && s.peers == nil && !s.disableShortBuffers
+}
+
+// 上一子层的增量已由中间的残差混合读完，输出区可以直接覆盖。
+func (s *session) deltaOutput(state *compute.ResidualBatch, n int) vector {
+	if s.reuseShort(state, n) {
+		return resizeShort(&s.shortDelta, n*width)
+	}
+	return batchBuffer(&s.deltaBuf, n*width)
 }
 
 func batchBuffer(buf *vector, n int) vector {
@@ -130,7 +154,10 @@ func (s *session) mixRoute(name string, res vector, router compute.PackedMatrix,
 		projected := compute.MixProjectionSize(router.Rows, keep)
 		size := n * (width + streams + projected)
 		var out vector
-		if n > 8 {
+		if s.reuseShort(state, n) {
+			s.shortIndex ^= 1
+			out = resizeShort(&s.shortMix[s.shortIndex], size)
+		} else if n > 8 {
 			out = batchBuffer(&s.mixBuf, size)
 		} else {
 			out = make(vector, size)
@@ -309,7 +336,7 @@ func (s *session) recurrent(layer int, p string, b *state, x, ab vector, next *c
 				weights.A, weights.DT = at.values(), dtt.values()
 			}
 		}
-		out := batchBuffer(&s.deltaBuf, tokens*width)
+		out := s.deltaOutput(next, tokens)
 		if s.err == nil {
 			s.err = s.gpu.Recurrent(layer, s.pos == 0, weights, x, ab, out)
 		}
@@ -342,19 +369,40 @@ func (s *session) recurrent(layer int, p string, b *state, x, ab vector, next *c
 }
 
 // 同一位置所有层、所有注意力头使用相同的旋转角度。
-var angles = func() (table [MaxContext * 64]float32) {
+var ropeCache struct {
+	sync.Mutex
+	table []float32
+}
+
+// 按实际访问的位置扩容，不因模型声明了百万词元窗口就在启动时计算整张表。
+// 已发布的切片只读，别的会话扩容时老切片仍然有效。
+func ropeTable(end int) []float32 {
+	ropeCache.Lock()
+	defer ropeCache.Unlock()
+	old := ropeCache.table
+	if len(old) >= end*64 {
+		return old
+	}
+	rows := compute.QwenDenseContext
+	for rows < end {
+		rows *= 2
+	}
+	table := make([]float32, rows*64)
+	copy(table, old)
 	for i := range 32 {
 		freq := math.Pow(1e7, -float64(i)/32)
-		for pos := range MaxContext {
+		for pos := len(old) / 64; pos < rows; pos++ {
 			sn, cs := math.Sincos(float64(pos) * freq)
 			table[pos*64+i], table[pos*64+i+32] = float32(sn), float32(cs)
 		}
 	}
-	return
-}()
+	ropeCache.table = table
+	return table
+}
 
 func rotate(x, w vector, pos int) {
 	norm(x, w)
+	angles := ropeTable(pos + 1)
 	for i := range 32 {
 		a, b := x[i], x[i+32]
 		sn, cs := angles[pos*64+i], angles[pos*64+i+32]
@@ -374,11 +422,11 @@ func softmax(x vector) {
 }
 
 // 第四层使用带输出门的分组注意力。Q 和 gate 在每个头内相邻排列。
-func (s *session) attentionIndex(prefix string) compute.AttentionIndex {
+func (s *session) attentionIndex(prefix string, angles []float32) compute.AttentionIndex {
 	if !s.indexed {
 		return compute.AttentionIndex{}
 	}
-	return compute.AttentionIndex{Rope: angles[:], Query: s.matrix(prefix + "indexer.q_proj"), Key: s.matrix(prefix + "indexer.k_proj"), QNorm: s.matrix(prefix + "indexer.q_norm"), KNorm: s.matrix(prefix + "indexer.k_norm")}
+	return compute.AttentionIndex{Rope: angles, Query: s.matrix(prefix + "indexer.q_proj"), Key: s.matrix(prefix + "indexer.k_proj"), QNorm: s.matrix(prefix + "indexer.q_norm"), KNorm: s.matrix(prefix + "indexer.k_norm")}
 }
 
 func (s *session) attention(p string, b *state, x vector, next *compute.ResidualBatch) vector {
@@ -389,26 +437,36 @@ func (s *session) attention(p string, b *state, x vector, next *compute.Residual
 	qw, kw := s.values(p+"attn_q_norm"), s.values(p+"attn_k_norm")
 	if (n > 8 || next != nil) && s.err == nil {
 		total := len(b.k) + n*512
+		end := s.pos + n
+		if len(s.peers) > 0 {
+			end = 0
+			for _, peer := range s.peers {
+				end = max(end, peer.pos+1)
+			}
+		}
+		angles := ropeTable(end)
 		batch := compute.AttentionBatch{
 			Next:  next,
 			Query: s.matrix(p + "attn_q"), Key: s.matrix(p + "attn_k"), Value: s.matrix(p + "attn_v"), Output: s.matrix(p + "attn_output"),
-			QNorm: qw, KNorm: kw, Angles: angles[s.pos*64 : (s.pos+n)*64],
+			QNorm: qw, KNorm: kw,
 		}
-		if s.peers != nil {
+		if len(s.peers) == 0 {
+			batch.Angles = angles[s.pos*64 : (s.pos+n)*64]
+		} else {
 			batch.Angles = make(vector, 64*n)
 			for i, peer := range s.peers {
-				copy(batch.Angles[i*64:], angles[peer.pos*64:])
+				copy(batch.Angles[i*64:], angles[peer.pos*64:(peer.pos+1)*64])
 			}
 		}
 		if b.slot != 0 && next != nil {
-			batch.Index = s.attentionIndex(p)
+			batch.Index = s.attentionIndex(p, angles)
 			batch.Slot = b.slot
 			batch.Past = s.pos
 		} else {
 			batch.K = slices.Grow(b.k, n*512)[:total]
 			batch.V = slices.Grow(b.v, n*512)[:total]
 		}
-		y := batchBuffer(&s.deltaBuf, n*width)
+		y := s.deltaOutput(next, n)
 		used, err := s.gpu.Attention(batch, x, y)
 		if err != nil || used {
 			s.err = err
@@ -516,7 +574,7 @@ func (s *session) moe(p string, x, scores vector, next *compute.ResidualBatch) v
 		softmax(weight)
 	}
 	if !s.SplitMoE {
-		y := batchBuffer(&s.deltaBuf, n*width)
+		y := s.deltaOutput(next, n)
 		if s.err == nil {
 			w := s.expertWeights(p)
 			w.Next = next

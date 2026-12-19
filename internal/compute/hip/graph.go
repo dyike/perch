@@ -9,7 +9,7 @@ import (
 
 // 图只保存内核及参数地址。输入值按 token 重写，绑定权重的地址在模型生命周期内固定。
 type graphKey struct {
-	whole                     bool
+	whole, verify             bool
 	mixed, keepInput          bool
 	router                    uintptr
 	serial                    bool
@@ -31,7 +31,7 @@ type graphCache struct {
 }
 
 func (p *Packed) replay(key graphKey, body func() error) error {
-	if !key.whole && (!p.Graphs || !p.mapped.active || p.Generic) {
+	if !key.whole && !key.verify && (!p.Graphs || !p.mapped.active || p.Generic) {
 		return body()
 	}
 	key.mixed = p.WMMA
@@ -66,6 +66,11 @@ func (p *Packed) replay(key graphKey, body func() error) error {
 		}
 		g.execs[key] = exec
 	}
+	if key.verify {
+		// 在默认流上与前后的动态 KV、快照操作保持顺序。
+		p.verifyLaunches++
+		return p.check("launch verification graph", g.launch(exec, 0))
+	}
 	p.stream = g.stream
 	return p.check("graph launch", g.launch(exec, p.stream))
 }
@@ -83,3 +88,6 @@ func (p *Packed) closeGraphs() error {
 	g.stream = 0
 	return err
 }
+
+// VerifyGraphLaunches 包括首次捕获后的启动。
+func (p *Packed) VerifyGraphLaunches() uint64 { return p.verifyLaunches }

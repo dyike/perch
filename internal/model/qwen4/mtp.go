@@ -2,7 +2,6 @@ package qwen4
 
 import (
 	"fmt"
-	"slices"
 	"time"
 
 	"github.com/dyike/perch/internal/compute"
@@ -37,7 +36,8 @@ func (s *session) predict(hidden vector, ids []int, kvOnly bool, recent ...int) 
 		return 0, err
 	}
 	// 草稿有自己的注意力历史。补齐历史时不投影查询，也不运行专家。
-	batch := compute.AttentionBatch{Index: s.attentionIndex(p), Draft: true, Past: s.pos,
+	angles := ropeTable(s.pos + n)
+	batch := compute.AttentionBatch{Index: s.attentionIndex(p, angles), Draft: true, Past: s.pos,
 		Query: s.matrix(p + "attn_q"), Key: s.matrix(p + "attn_k"), Value: s.matrix(p + "attn_v"), Output: s.matrix(p + "attn_output"),
 		QNorm: s.values(p + "attn_q_norm"), KNorm: s.values(p + "attn_k_norm"), Angles: angles[s.pos*64 : (s.pos+n)*64],
 	}
@@ -200,15 +200,43 @@ func (s *session) step(id, remaining int, history []int, streak int, policy *guf
 	return s.verify(chain, r)
 }
 
+type wideCopier interface {
+	CanVerifyCopy() bool
+	BeginCopy(int) error
+	EndCopy(bool) error
+}
+
 // verify 只提交连续命中的前缀。chain[0] 是上一轮已发出、尚未经过主干的词。
 func (s *session) verify(chain []int, r *Result) (vector, error) {
 	start := time.Now()
 	cp := s.gpu.(checkpointer)
-	if err := cp.BeginVerify(len(chain)); err != nil {
-		return nil, err
+	origin, prev := s.pos, s.prev
+	var history vector
+	var copyGPU wideCopier
+	if len(chain) > 8 {
+		var ok bool
+		copyGPU, ok = s.gpu.(wideCopier)
+		if !ok || !copyGPU.CanVerifyCopy() {
+			return nil, fmt.Errorf("unsupported wide verification")
+		}
+		if err := copyGPU.BeginCopy(len(chain)); err != nil {
+			return nil, err
+		}
+		history = resizeShort(&s.rollback, len(s.pleHistory))
+		copy(history, s.pleHistory)
+	} else {
+		if err := cp.BeginVerify(len(chain)); err != nil {
+			return nil, err
+		}
+		history = resizeShort(&s.rollback, (len(chain)-1)*wide)
+		copy(history, s.pleHistory[wide:len(chain)*wide])
 	}
-	prev := s.prev[0]
-	history := slices.Clone(s.pleHistory[wide : len(chain)*wide])
+	finish := func(keep int) error {
+		if copyGPU != nil {
+			return copyGPU.EndCopy(keep == len(chain))
+		}
+		return cp.EndVerify(keep)
+	}
 	s.trunk(chain...)
 	// 一次混合全部候选的四路残差，避免逐行往返 GPU。
 	var heads vector
@@ -216,12 +244,12 @@ func (s *session) verify(chain []int, r *Result) (vector, error) {
 		heads, _ = s.mix("output_hc", s.rows[:len(chain)*wide])
 	}
 	if s.err != nil {
-		cp.EndVerify(len(chain))
+		finish(len(chain))
 		return nil, s.err
 	}
 	actual, err := cp.GreedyBatch(s.matrix("output"), heads)
 	if err != nil {
-		cp.EndVerify(len(chain))
+		finish(len(chain))
 		return nil, err
 	}
 	keep := 1
@@ -233,19 +261,34 @@ func (s *session) verify(chain []int, r *Result) (vector, error) {
 	r.VerifyBatches++
 	r.Widths[len(chain)-1]++
 	start = time.Now()
-	if err := cp.EndVerify(keep); err != nil {
+	if err := finish(keep); err != nil {
 		return nil, err
 	}
 	if drop := len(chain) - keep; drop > 0 {
-		s.pos -= drop
-		if keep > 1 {
-			prev = uint64(chain[keep-2])
+		if copyGPU != nil {
+			// 宽批只保存起点。拒绝后按短批重放正确前缀，恢复 PLE、循环状态和草稿所需的隐藏行。
+			s.pos, s.prev = origin, prev
+			copy(s.pleHistory, history)
+			kept := s.rows[:keep*wide]
+			for off := 0; off < keep; off += 8 {
+				s.trunk(chain[off:min(keep, off+8)]...)
+				if s.err != nil {
+					return nil, s.err
+				}
+				copy(kept[off*wide:], s.rows)
+			}
+			s.rows = kept
+		} else {
+			s.pos -= drop
+			if keep > 1 {
+				prev[0] = uint64(chain[keep-2])
+			}
+			s.prev = [2]uint64{uint64(chain[keep-1]), prev[0]}
+			// 将当前九行历史向右移 drop 行，用原历史中从 keep 开始的行补齐。
+			copy(s.pleHistory[drop*wide:], s.pleHistory)
+			copy(s.pleHistory, history[(keep-1)*wide:])
+			s.rows = s.rows[:keep*wide]
 		}
-		s.prev = [2]uint64{uint64(chain[keep-1]), prev}
-		// 将当前九行历史向右移 drop 行，用原历史中从 keep 开始的行补齐。
-		copy(s.pleHistory[drop*wide:], s.pleHistory)
-		copy(s.pleHistory, history[(keep-1)*wide:])
-		s.rows = s.rows[:keep*wide]
 		r.Restores++
 		r.RestoreTime += time.Since(start)
 	}
