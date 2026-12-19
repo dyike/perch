@@ -564,9 +564,209 @@ define amdgpu_kernel void @wmma_group4(ptr addrspace(1) %w, ptr addrspace(1) %x,
 ; Eight waves share the input and each accumulates 32 x 128 outputs.
 ; Keep the two K16 products of every Q8_0 block in wmma_group4 order.
 declare void @llvm.amdgcn.sched.barrier(i32 immarg) convergent
-@wmma_qkv_x = internal addrspace(3) global [512 x <16 x half>] undef, align 16
+@wmma_qkv_x = internal addrspace(3) global [1152 x <8 x half>] undef, align 16
 
-define amdgpu_kernel void @wmma_qkv(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #93 {
+define internal <16 x half> @swap_half16(<16 x half> %a) alwaysinline {
+  %own = bitcast <16 x half> %a to <8 x i32>
+  %w0 = extractelement <8 x i32> %own, i32 0
+  %v0 = call i32 @llvm.amdgcn.permlanex16(i32 %w0, i32 %w0, i32 1985229328, i32 -19088744, i1 false, i1 false)
+  %p0 = insertelement <8 x i32> poison, i32 %v0, i32 0
+  %w1 = extractelement <8 x i32> %own, i32 1
+  %v1 = call i32 @llvm.amdgcn.permlanex16(i32 %w1, i32 %w1, i32 1985229328, i32 -19088744, i1 false, i1 false)
+  %p1 = insertelement <8 x i32> %p0, i32 %v1, i32 1
+  %w2 = extractelement <8 x i32> %own, i32 2
+  %v2 = call i32 @llvm.amdgcn.permlanex16(i32 %w2, i32 %w2, i32 1985229328, i32 -19088744, i1 false, i1 false)
+  %p2 = insertelement <8 x i32> %p1, i32 %v2, i32 2
+  %w3 = extractelement <8 x i32> %own, i32 3
+  %v3 = call i32 @llvm.amdgcn.permlanex16(i32 %w3, i32 %w3, i32 1985229328, i32 -19088744, i1 false, i1 false)
+  %p3 = insertelement <8 x i32> %p2, i32 %v3, i32 3
+  %w4 = extractelement <8 x i32> %own, i32 4
+  %v4 = call i32 @llvm.amdgcn.permlanex16(i32 %w4, i32 %w4, i32 1985229328, i32 -19088744, i1 false, i1 false)
+  %p4 = insertelement <8 x i32> %p3, i32 %v4, i32 4
+  %w5 = extractelement <8 x i32> %own, i32 5
+  %v5 = call i32 @llvm.amdgcn.permlanex16(i32 %w5, i32 %w5, i32 1985229328, i32 -19088744, i1 false, i1 false)
+  %p5 = insertelement <8 x i32> %p4, i32 %v5, i32 5
+  %w6 = extractelement <8 x i32> %own, i32 6
+  %v6 = call i32 @llvm.amdgcn.permlanex16(i32 %w6, i32 %w6, i32 1985229328, i32 -19088744, i1 false, i1 false)
+  %p6 = insertelement <8 x i32> %p5, i32 %v6, i32 6
+  %w7 = extractelement <8 x i32> %own, i32 7
+  %v7 = call i32 @llvm.amdgcn.permlanex16(i32 %w7, i32 %w7, i32 1985229328, i32 -19088744, i1 false, i1 false)
+  %p7 = insertelement <8 x i32> %p6, i32 %v7, i32 7
+  %res = bitcast <8 x i32> %p7 to <16 x half>
+  ret <16 x half> %res
+}
+
+define internal void @qkv_store_lds(ptr addrspace(3) %base, i32 %idx, <16 x half> %v) alwaysinline {
+  %lo = shufflevector <16 x half> %v, <16 x half> poison, <8 x i32> <i32 0,i32 1,i32 2,i32 3,i32 4,i32 5,i32 6,i32 7>
+  %hi = shufflevector <16 x half> %v, <16 x half> poison, <8 x i32> <i32 8,i32 9,i32 10,i32 11,i32 12,i32 13,i32 14,i32 15>
+  %p0 = getelementptr <8 x half>, ptr addrspace(3) %base, i32 %idx
+  %p1 = getelementptr <8 x half>, ptr addrspace(3) %p0, i32 16
+  store <8 x half> %lo, ptr addrspace(3) %p0, align 16
+  store <8 x half> %hi, ptr addrspace(3) %p1, align 16
+  ret void
+}
+
+define internal <16 x half> @qkv_load_lds(ptr addrspace(3) %base, i32 %off) alwaysinline {
+  %p0 = getelementptr <8 x half>, ptr addrspace(3) %base, i32 %off
+  %p1 = getelementptr <8 x half>, ptr addrspace(3) %p0, i32 16
+  %lo = load <8 x half>, ptr addrspace(3) %p0, align 16
+  %hi = load <8 x half>, ptr addrspace(3) %p1, align 16
+  %v = shufflevector <8 x half> %lo, <8 x half> %hi, <16 x i32> <i32 0,i32 1,i32 2,i32 3,i32 4,i32 5,i32 6,i32 7,i32 8,i32 9,i32 10,i32 11,i32 12,i32 13,i32 14,i32 15>
+  ret <16 x half> %v
+}
+
+define internal {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} @qkv_k32(ptr addrspace(3) %local, half %d0, <16 x i8> %codes0, half %d1, <16 x i8> %codes1, <8 x float> %s00, <8 x float> %s01, <8 x float> %s02, <8 x float> %s03, <8 x float> %s04, <8 x float> %s05, <8 x float> %s06, <8 x float> %s07, <8 x float> %s10, <8 x float> %s11, <8 x float> %s12, <8 x float> %s13, <8 x float> %s14, <8 x float> %s15, <8 x float> %s16, <8 x float> %s17) alwaysinline {
+  %u0 = insertelement <16 x half> poison, half %d0, i32 0
+  %b0 = shufflevector <16 x half> %u0, <16 x half> poison, <16 x i32> zeroinitializer
+  %h0 = call <16 x half> @unpack_q8(<16 x i8> %codes0)
+  %a00 = fmul <16 x half> %h0, %b0
+  %u1 = insertelement <16 x half> poison, half %d1, i32 0
+  %b1 = shufflevector <16 x half> %u1, <16 x half> poison, <16 x i32> zeroinitializer
+  %h1 = call <16 x half> @unpack_q8(<16 x i8> %codes1)
+  %a10 = fmul <16 x half> %h1, %b1
+  %act00 = call <16 x half> @qkv_load_lds(ptr addrspace(3) %local, i32 0)
+  %act10 = call <16 x half> @qkv_load_lds(ptr addrspace(3) %local, i32 64)
+  call void @llvm.amdgcn.sched.barrier(i32 0)
+  %p00 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a00, <16 x half> %act00, <8 x float> %s00)
+  %p10 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a10, <16 x half> %act00, <8 x float> %s10)
+  %act20 = call <16 x half> @qkv_load_lds(ptr addrspace(3) %local, i32 128)
+  call void @llvm.amdgcn.sched.barrier(i32 0)
+  %p01 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a00, <16 x half> %act10, <8 x float> %s01)
+  %p11 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a10, <16 x half> %act10, <8 x float> %s11)
+  %act30 = call <16 x half> @qkv_load_lds(ptr addrspace(3) %local, i32 192)
+  call void @llvm.amdgcn.sched.barrier(i32 0)
+  %p02 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a00, <16 x half> %act20, <8 x float> %s02)
+  %p12 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a10, <16 x half> %act20, <8 x float> %s12)
+  %act40 = call <16 x half> @qkv_load_lds(ptr addrspace(3) %local, i32 256)
+  call void @llvm.amdgcn.sched.barrier(i32 0)
+  %p03 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a00, <16 x half> %act30, <8 x float> %s03)
+  %p13 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a10, <16 x half> %act30, <8 x float> %s13)
+  %act50 = call <16 x half> @qkv_load_lds(ptr addrspace(3) %local, i32 320)
+  call void @llvm.amdgcn.sched.barrier(i32 0)
+  %p04 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a00, <16 x half> %act40, <8 x float> %s04)
+  %p14 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a10, <16 x half> %act40, <8 x float> %s14)
+  %act60 = call <16 x half> @qkv_load_lds(ptr addrspace(3) %local, i32 384)
+  call void @llvm.amdgcn.sched.barrier(i32 0)
+  %p05 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a00, <16 x half> %act50, <8 x float> %s05)
+  %p15 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a10, <16 x half> %act50, <8 x float> %s15)
+  %act70 = call <16 x half> @qkv_load_lds(ptr addrspace(3) %local, i32 448)
+  call void @llvm.amdgcn.sched.barrier(i32 0)
+  %p06 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a00, <16 x half> %act60, <8 x float> %s06)
+  %p16 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a10, <16 x half> %act60, <8 x float> %s16)
+  %p07 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a00, <16 x half> %act70, <8 x float> %s07)
+  %p17 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a10, <16 x half> %act70, <8 x float> %s17)
+  call void @llvm.amdgcn.sched.barrier(i32 0)
+  %a01 = call <16 x half> @swap_half16(<16 x half> %a00)
+  %a11 = call <16 x half> @swap_half16(<16 x half> %a10)
+  %act01 = call <16 x half> @qkv_load_lds(ptr addrspace(3) %local, i32 32)
+  %act11 = call <16 x half> @qkv_load_lds(ptr addrspace(3) %local, i32 96)
+  call void @llvm.amdgcn.sched.barrier(i32 0)
+  %r00 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a01, <16 x half> %act01, <8 x float> %p00)
+  %r10 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a11, <16 x half> %act01, <8 x float> %p10)
+  %act21 = call <16 x half> @qkv_load_lds(ptr addrspace(3) %local, i32 160)
+  call void @llvm.amdgcn.sched.barrier(i32 0)
+  %r01 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a01, <16 x half> %act11, <8 x float> %p01)
+  %r11 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a11, <16 x half> %act11, <8 x float> %p11)
+  %act31 = call <16 x half> @qkv_load_lds(ptr addrspace(3) %local, i32 224)
+  call void @llvm.amdgcn.sched.barrier(i32 0)
+  %r02 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a01, <16 x half> %act21, <8 x float> %p02)
+  %r12 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a11, <16 x half> %act21, <8 x float> %p12)
+  %act41 = call <16 x half> @qkv_load_lds(ptr addrspace(3) %local, i32 288)
+  call void @llvm.amdgcn.sched.barrier(i32 0)
+  %r03 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a01, <16 x half> %act31, <8 x float> %p03)
+  %r13 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a11, <16 x half> %act31, <8 x float> %p13)
+  %act51 = call <16 x half> @qkv_load_lds(ptr addrspace(3) %local, i32 352)
+  call void @llvm.amdgcn.sched.barrier(i32 0)
+  %r04 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a01, <16 x half> %act41, <8 x float> %p04)
+  %r14 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a11, <16 x half> %act41, <8 x float> %p14)
+  %act61 = call <16 x half> @qkv_load_lds(ptr addrspace(3) %local, i32 416)
+  call void @llvm.amdgcn.sched.barrier(i32 0)
+  %r05 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a01, <16 x half> %act51, <8 x float> %p05)
+  %r15 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a11, <16 x half> %act51, <8 x float> %p15)
+  %act71 = call <16 x half> @qkv_load_lds(ptr addrspace(3) %local, i32 480)
+  call void @llvm.amdgcn.sched.barrier(i32 0)
+  %r06 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a01, <16 x half> %act61, <8 x float> %p06)
+  %r16 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a11, <16 x half> %act61, <8 x float> %p16)
+  %r07 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a01, <16 x half> %act71, <8 x float> %p07)
+  %r17 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a11, <16 x half> %act71, <8 x float> %p17)
+  %t0 = insertvalue {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} poison, <8 x float> %r00, 0
+  %t1 = insertvalue {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %t0, <8 x float> %r01, 1
+  %t2 = insertvalue {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %t1, <8 x float> %r02, 2
+  %t3 = insertvalue {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %t2, <8 x float> %r03, 3
+  %t4 = insertvalue {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %t3, <8 x float> %r04, 4
+  %t5 = insertvalue {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %t4, <8 x float> %r05, 5
+  %t6 = insertvalue {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %t5, <8 x float> %r06, 6
+  %t7 = insertvalue {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %t6, <8 x float> %r07, 7
+  %t8 = insertvalue {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %t7, <8 x float> %r10, 8
+  %t9 = insertvalue {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %t8, <8 x float> %r11, 9
+  %t10 = insertvalue {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %t9, <8 x float> %r12, 10
+  %t11 = insertvalue {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %t10, <8 x float> %r13, 11
+  %t12 = insertvalue {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %t11, <8 x float> %r14, 12
+  %t13 = insertvalue {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %t12, <8 x float> %r15, 13
+  %t14 = insertvalue {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %t13, <8 x float> %r16, 14
+  %t15 = insertvalue {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %t14, <8 x float> %r17, 15
+  ret {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %t15
+}
+
+; Transpose 16 tokens x 32 rows through LDS (stride 36) so adjacent lane
+; pairs store each token's 32 consecutive floats as one full 128-byte line.
+define internal void @save_qkv_pair(ptr addrspace(3) %scratch, ptr addrspace(1) %y, i32 %row0, i32 %rows, i32 %n, i32 %tBase, i32 %lane, i32 %parity, i32 %tokL, i32 %rowL, <8 x float> %acc0, <8 x float> %acc1) alwaysinline {
+entry:
+  %tRow = mul i32 %lane, 36
+  %base0 = add i32 %tRow, %parity
+  %base1 = add i32 %base0, 16
+  br label %scatter
+scatter:
+  %k = phi i32 [0,%entry],[%knext,%scatter]
+  %k2 = shl i32 %k, 1
+  %idx0 = add i32 %base0, %k2
+  %idx1 = add i32 %base1, %k2
+  %p0 = getelementptr float, ptr addrspace(3) %scratch, i32 %idx0
+  %p1 = getelementptr float, ptr addrspace(3) %scratch, i32 %idx1
+  %v0 = extractelement <8 x float> %acc0, i32 %k
+  %v1 = extractelement <8 x float> %acc1, i32 %k
+  store float %v0, ptr addrspace(3) %p0, align 4
+  store float %v1, ptr addrspace(3) %p1, align 4
+  %knext = add i32 %k, 1
+  %kmore = icmp ult i32 %knext, 8
+  br i1 %kmore, label %scatter, label %flush, !llvm.loop !0
+flush:
+  call void asm sideeffect "s_waitcnt lgkmcnt(0)", "~{memory}"()
+  %tok = add i32 %tBase, %tokL
+  %valid = icmp ult i32 %tok, %n
+  br i1 %valid, label %emit, label %finish
+emit:
+  %sRow = mul i32 %tokL, 36
+  %sIdx = add i32 %sRow, %rowL
+  %sp = getelementptr float, ptr addrspace(3) %scratch, i32 %sIdx
+  %sv0 = load <4 x float>, ptr addrspace(3) %sp, align 16
+  %sp1 = getelementptr float, ptr addrspace(3) %sp, i32 4
+  %sv1 = load <4 x float>, ptr addrspace(3) %sp1, align 16
+  %sp2 = getelementptr float, ptr addrspace(3) %sp, i32 8
+  %sv2 = load <4 x float>, ptr addrspace(3) %sp2, align 16
+  %sp3 = getelementptr float, ptr addrspace(3) %sp, i32 12
+  %sv3 = load <4 x float>, ptr addrspace(3) %sp3, align 16
+  %tok64 = zext i32 %tok to i64
+  %rows64 = zext i32 %rows to i64
+  %yRow = mul i64 %tok64, %rows64
+  %col = add i32 %row0, %rowL
+  %col64 = zext i32 %col to i64
+  %yIdx = add i64 %yRow, %col64
+  %dp = getelementptr float, ptr addrspace(1) %y, i64 %yIdx
+  store <4 x float> %sv0, ptr addrspace(1) %dp, align 16
+  %dp1 = getelementptr float, ptr addrspace(1) %dp, i64 4
+  store <4 x float> %sv1, ptr addrspace(1) %dp1, align 16
+  %dp2 = getelementptr float, ptr addrspace(1) %dp, i64 8
+  store <4 x float> %sv2, ptr addrspace(1) %dp2, align 16
+  %dp3 = getelementptr float, ptr addrspace(1) %dp, i64 12
+  store <4 x float> %sv3, ptr addrspace(1) %dp3, align 16
+  br label %finish
+finish:
+  call void asm sideeffect "s_waitcnt lgkmcnt(0)", "~{memory}"()
+  ret void
+}
+
+define amdgpu_kernel void @wmma_qkv(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #94 {
 entry:
   %group = call i32 @llvm.amdgcn.workgroup.id.x()
   %b = call i32 @llvm.amdgcn.workgroup.id.y()
@@ -582,46 +782,41 @@ entry:
   %stripe = mul i32 %z, 512
   %mb = add i32 %stripe, %sub
   %sd = shl i32 %lane, 1
+  ; Each half-wave decodes the K16 half its WMMA reads first, then swaps via permlanex16.
+  %oddRow = and i32 %lane, 1
+  %chunk = xor i32 %oddRow, %parity
+  %chunkOff = shl i32 %chunk, 4
   %data = shl i32 %lane, 5
-  %code0 = add i32 %data, 32
-  %code1 = add i32 %data, 48
+  %codeBase = add i32 %data, 32
+  %codeOff = add i32 %codeBase, %chunkOff
   %bid = mul i32 %b, 8
   %tb = shl i32 %bid, 4
-  %token = add i32 %tb, %lane
   %groups = lshr i32 %cols, 5
   %row0 = add i32 %mb, 0
   %wo0 = mul i32 %row0, %stride
   %wp0 = getelementptr i8, ptr addrspace(1) %w, i32 %wo0
-  %row1 = add i32 %mb, 16
-  %wo1 = mul i32 %row1, %stride
-  %wp1 = getelementptr i8, ptr addrspace(1) %w, i32 %wo1
-  %t0 = add i32 %token, 0
-  %t1 = add i32 %token, 16
-  %t2 = add i32 %token, 32
-  %t3 = add i32 %token, 48
-  %t4 = add i32 %token, 64
-  %t5 = add i32 %token, 80
-  %t6 = add i32 %token, 96
-  %t7 = add i32 %token, 112
+  %s16 = shl i32 %stride, 4
+  %wp1_init = getelementptr i8, ptr addrspace(1) %wp0, i32 %s16
   %bx = add i32 %bid, %wave
   %panel = mul i32 %bx, %cols
   %l = and i32 %tid, 31
   %xi = add i32 %panel, %l
   %xp = getelementptr <16 x half>, ptr addrspace(1) %x, i32 %xi
-  %input_init = load <16 x half>, ptr addrspace(1) %xp, align 16
-  %scale0_init = getelementptr i8, ptr addrspace(1) %wp0, i32 %sd
-  %d0_init = load half, ptr addrspace(1) %scale0_init, align 2
-  %q00_init = getelementptr i8, ptr addrspace(1) %wp0, i32 %code0
-  %codes00_init = load <16 x i8>, ptr addrspace(1) %q00_init, align 16
-  %q01_init = getelementptr i8, ptr addrspace(1) %wp0, i32 %code1
-  %codes01_init = load <16 x i8>, ptr addrspace(1) %q01_init, align 16
-  %scale1_init = getelementptr i8, ptr addrspace(1) %wp1, i32 %sd
-  %d1_init = load half, ptr addrspace(1) %scale1_init, align 2
-  %q10_init = getelementptr i8, ptr addrspace(1) %wp1, i32 %code0
-  %codes10_init = load <16 x i8>, ptr addrspace(1) %q10_init, align 16
-  %q11_init = getelementptr i8, ptr addrspace(1) %wp1, i32 %code1
-  %codes11_init = load <16 x i8>, ptr addrspace(1) %q11_init, align 16
+  %hwId = lshr i32 %tid, 4
+  %hwBase = shl i32 %hwId, 5
+  %wWrite0 = add i32 %hwBase, %lane
+
+  %in_init = load <16 x half>, ptr addrspace(1) %xp, align 16
+  %s0_init = getelementptr i8, ptr addrspace(1) %wp0, i32 %sd
+  %d0_init = load half, ptr addrspace(1) %s0_init, align 2
+  %q0_init = getelementptr i8, ptr addrspace(1) %wp0, i32 %codeOff
+  %c0_init = load <16 x i8>, ptr addrspace(1) %q0_init, align 16
+  %s1_init = getelementptr i8, ptr addrspace(1) %wp1_init, i32 %sd
+  %d1_init = load half, ptr addrspace(1) %s1_init, align 2
+  %q1_init = getelementptr i8, ptr addrspace(1) %wp1_init, i32 %codeOff
+  %c1_init = load <16 x i8>, ptr addrspace(1) %q1_init, align 16
   br label %loop
+
 loop:
   %i = phi i32 [0,%entry],[%next,%loop]
   %sum00 = phi <8 x float> [zeroinitializer,%entry],[%acc00,%loop]
@@ -640,146 +835,84 @@ loop:
   %sum15 = phi <8 x float> [zeroinitializer,%entry],[%acc15,%loop]
   %sum16 = phi <8 x float> [zeroinitializer,%entry],[%acc16,%loop]
   %sum17 = phi <8 x float> [zeroinitializer,%entry],[%acc17,%loop]
-  %input = phi <16 x half> [%input_init,%entry],[%input_next,%loop]
+  %in = phi <16 x half> [%in_init,%entry],[%in_next,%loop]
   %d0 = phi half [%d0_init,%entry],[%d0_next,%loop]
-  %codes00 = phi <16 x i8> [%codes00_init,%entry],[%codes00_next,%loop]
-  %codes01 = phi <16 x i8> [%codes01_init,%entry],[%codes01_next,%loop]
+  %c0 = phi <16 x i8> [%c0_init,%entry],[%c0_next,%loop]
   %d1 = phi half [%d1_init,%entry],[%d1_next,%loop]
-  %codes10 = phi <16 x i8> [%codes10_init,%entry],[%codes10_next,%loop]
-  %codes11 = phi <16 x i8> [%codes11_init,%entry],[%codes11_next,%loop]
-  ; Alternate two 8 KiB LDS panels. The preceding barrier protects the other panel.
+  %c1 = phi <16 x i8> [%c1_init,%entry],[%c1_next,%loop]
+
+  ; Two 8 KiB ping-pong planes (512 x <8 x half> each) for BK = 1 K32 block.
   %side = and i32 %i, 1
-  %sideOffset = mul i32 %side, 256
-  %write = add i32 %sideOffset, %tid
-  %read = add i32 %sideOffset, %lane
-  %dest = getelementptr <16 x half>, ptr addrspace(3) @wmma_qkv_x, i32 %write
-  %local = getelementptr <16 x half>, ptr addrspace(3) @wmma_qkv_x, i32 %read
-  store <16 x half> %input, ptr addrspace(3) %dest, align 16
-  fence syncscope("workgroup") release
+  %sideOff = shl i32 %side, 9
+  %sidePtr = getelementptr <8 x half>, ptr addrspace(3) @wmma_qkv_x, i32 %sideOff
+  call void @qkv_store_lds(ptr addrspace(3) %sidePtr, i32 %wWrite0, <16 x half> %in)
+  call void asm sideeffect "s_waitcnt lgkmcnt(0)", "~{memory}"()
   call void @llvm.amdgcn.s.barrier()
-  fence syncscope("workgroup") acquire
+  call void asm sideeffect "", "~{memory}"()
+
   %next = add i32 %i, 1
   %more = icmp ult i32 %next, %groups
-  ; Wrap the unused final prefetch to the first legal Q8 block.
   %future = select i1 %more, i32 %next, i32 0
   %k_next = shl i32 %future, 5
-  %offset_next = mul i32 %future, 544
+  %off_next = mul i32 %future, 544
   %src_next = getelementptr <16 x half>, ptr addrspace(1) %xp, i32 %k_next
-  %input_next = load <16 x half>, ptr addrspace(1) %src_next, align 16
-  %block0_next = getelementptr i8, ptr addrspace(1) %wp0, i32 %offset_next
-  %block1_next = getelementptr i8, ptr addrspace(1) %wp1, i32 %offset_next
-  %scale0_next = getelementptr i8, ptr addrspace(1) %block0_next, i32 %sd
-  %d0_next = load half, ptr addrspace(1) %scale0_next, align 2
-  %q00_next = getelementptr i8, ptr addrspace(1) %block0_next, i32 %code0
-  %codes00_next = load <16 x i8>, ptr addrspace(1) %q00_next, align 16
-  %q01_next = getelementptr i8, ptr addrspace(1) %block0_next, i32 %code1
-  %codes01_next = load <16 x i8>, ptr addrspace(1) %q01_next, align 16
-  %scale1_next = getelementptr i8, ptr addrspace(1) %block1_next, i32 %sd
-  %d1_next = load half, ptr addrspace(1) %scale1_next, align 2
-  %q10_next = getelementptr i8, ptr addrspace(1) %block1_next, i32 %code0
-  %codes10_next = load <16 x i8>, ptr addrspace(1) %q10_next, align 16
-  %q11_next = getelementptr i8, ptr addrspace(1) %block1_next, i32 %code1
-  %codes11_next = load <16 x i8>, ptr addrspace(1) %q11_next, align 16
-  ; Keep next-block loads ahead of this block's matrix instructions.
+  %in_next = load <16 x half>, ptr addrspace(1) %src_next, align 16
+  %blk0_next = getelementptr i8, ptr addrspace(1) %wp0, i32 %off_next
+  %blk1_next = getelementptr i8, ptr addrspace(1) %blk0_next, i32 %s16
+  %s0_next = getelementptr i8, ptr addrspace(1) %blk0_next, i32 %sd
+  %d0_next = load half, ptr addrspace(1) %s0_next, align 2
+  %q0_next = getelementptr i8, ptr addrspace(1) %blk0_next, i32 %codeOff
+  %c0_next = load <16 x i8>, ptr addrspace(1) %q0_next, align 16
+  %s1_next = getelementptr i8, ptr addrspace(1) %blk1_next, i32 %sd
+  %d1_next = load half, ptr addrspace(1) %s1_next, align 2
+  %q1_next = getelementptr i8, ptr addrspace(1) %blk1_next, i32 %codeOff
+  %c1_next = load <16 x i8>, ptr addrspace(1) %q1_next, align 16
   call void @llvm.amdgcn.sched.barrier(i32 0)
-  %s00 = insertelement <16 x half> poison, half %d0, i32 0
-  %bcast00 = shufflevector <16 x half> %s00, <16 x half> poison, <16 x i32> zeroinitializer
-  %h00 = call <16 x half> @unpack_q8(<16 x i8> %codes00)
-  %a00 = fmul <16 x half> %h00, %bcast00
-  %s10 = insertelement <16 x half> poison, half %d1, i32 0
-  %bcast10 = shufflevector <16 x half> %s10, <16 x half> poison, <16 x i32> zeroinitializer
-  %h10 = call <16 x half> @unpack_q8(<16 x i8> %codes10)
-  %a10 = fmul <16 x half> %h10, %bcast10
-  %ptr00 = getelementptr <16 x half>, ptr addrspace(3) %local, i32 0
-  %act00 = load <16 x half>, ptr addrspace(3) %ptr00, align 16
-  %partial00 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a00, <16 x half> %act00, <8 x float> %sum00)
-  %partial10 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a10, <16 x half> %act00, <8 x float> %sum10)
-  %ptr10 = getelementptr <16 x half>, ptr addrspace(3) %local, i32 32
-  %act10 = load <16 x half>, ptr addrspace(3) %ptr10, align 16
-  %partial01 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a00, <16 x half> %act10, <8 x float> %sum01)
-  %partial11 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a10, <16 x half> %act10, <8 x float> %sum11)
-  %ptr20 = getelementptr <16 x half>, ptr addrspace(3) %local, i32 64
-  %act20 = load <16 x half>, ptr addrspace(3) %ptr20, align 16
-  %partial02 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a00, <16 x half> %act20, <8 x float> %sum02)
-  %partial12 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a10, <16 x half> %act20, <8 x float> %sum12)
-  %ptr30 = getelementptr <16 x half>, ptr addrspace(3) %local, i32 96
-  %act30 = load <16 x half>, ptr addrspace(3) %ptr30, align 16
-  %partial03 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a00, <16 x half> %act30, <8 x float> %sum03)
-  %partial13 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a10, <16 x half> %act30, <8 x float> %sum13)
-  %ptr40 = getelementptr <16 x half>, ptr addrspace(3) %local, i32 128
-  %act40 = load <16 x half>, ptr addrspace(3) %ptr40, align 16
-  %partial04 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a00, <16 x half> %act40, <8 x float> %sum04)
-  %partial14 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a10, <16 x half> %act40, <8 x float> %sum14)
-  %ptr50 = getelementptr <16 x half>, ptr addrspace(3) %local, i32 160
-  %act50 = load <16 x half>, ptr addrspace(3) %ptr50, align 16
-  %partial05 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a00, <16 x half> %act50, <8 x float> %sum05)
-  %partial15 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a10, <16 x half> %act50, <8 x float> %sum15)
-  %ptr60 = getelementptr <16 x half>, ptr addrspace(3) %local, i32 192
-  %act60 = load <16 x half>, ptr addrspace(3) %ptr60, align 16
-  %partial06 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a00, <16 x half> %act60, <8 x float> %sum06)
-  %partial16 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a10, <16 x half> %act60, <8 x float> %sum16)
-  %ptr70 = getelementptr <16 x half>, ptr addrspace(3) %local, i32 224
-  %act70 = load <16 x half>, ptr addrspace(3) %ptr70, align 16
-  %partial07 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a00, <16 x half> %act70, <8 x float> %sum07)
-  %partial17 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a10, <16 x half> %act70, <8 x float> %sum17)
-  %s01 = insertelement <16 x half> poison, half %d0, i32 0
-  %bcast01 = shufflevector <16 x half> %s01, <16 x half> poison, <16 x i32> zeroinitializer
-  %h01 = call <16 x half> @unpack_q8(<16 x i8> %codes01)
-  %a01 = fmul <16 x half> %h01, %bcast01
-  %s11 = insertelement <16 x half> poison, half %d1, i32 0
-  %bcast11 = shufflevector <16 x half> %s11, <16 x half> poison, <16 x i32> zeroinitializer
-  %h11 = call <16 x half> @unpack_q8(<16 x i8> %codes11)
-  %a11 = fmul <16 x half> %h11, %bcast11
-  %ptr01 = getelementptr <16 x half>, ptr addrspace(3) %local, i32 16
-  %act01 = load <16 x half>, ptr addrspace(3) %ptr01, align 16
-  %acc00 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a01, <16 x half> %act01, <8 x float> %partial00)
-  %acc10 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a11, <16 x half> %act01, <8 x float> %partial10)
-  %ptr11 = getelementptr <16 x half>, ptr addrspace(3) %local, i32 48
-  %act11 = load <16 x half>, ptr addrspace(3) %ptr11, align 16
-  %acc01 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a01, <16 x half> %act11, <8 x float> %partial01)
-  %acc11 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a11, <16 x half> %act11, <8 x float> %partial11)
-  %ptr21 = getelementptr <16 x half>, ptr addrspace(3) %local, i32 80
-  %act21 = load <16 x half>, ptr addrspace(3) %ptr21, align 16
-  %acc02 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a01, <16 x half> %act21, <8 x float> %partial02)
-  %acc12 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a11, <16 x half> %act21, <8 x float> %partial12)
-  %ptr31 = getelementptr <16 x half>, ptr addrspace(3) %local, i32 112
-  %act31 = load <16 x half>, ptr addrspace(3) %ptr31, align 16
-  %acc03 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a01, <16 x half> %act31, <8 x float> %partial03)
-  %acc13 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a11, <16 x half> %act31, <8 x float> %partial13)
-  %ptr41 = getelementptr <16 x half>, ptr addrspace(3) %local, i32 144
-  %act41 = load <16 x half>, ptr addrspace(3) %ptr41, align 16
-  %acc04 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a01, <16 x half> %act41, <8 x float> %partial04)
-  %acc14 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a11, <16 x half> %act41, <8 x float> %partial14)
-  %ptr51 = getelementptr <16 x half>, ptr addrspace(3) %local, i32 176
-  %act51 = load <16 x half>, ptr addrspace(3) %ptr51, align 16
-  %acc05 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a01, <16 x half> %act51, <8 x float> %partial05)
-  %acc15 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a11, <16 x half> %act51, <8 x float> %partial15)
-  %ptr61 = getelementptr <16 x half>, ptr addrspace(3) %local, i32 208
-  %act61 = load <16 x half>, ptr addrspace(3) %ptr61, align 16
-  %acc06 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a01, <16 x half> %act61, <8 x float> %partial06)
-  %acc16 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a11, <16 x half> %act61, <8 x float> %partial16)
-  %ptr71 = getelementptr <16 x half>, ptr addrspace(3) %local, i32 240
-  %act71 = load <16 x half>, ptr addrspace(3) %ptr71, align 16
-  %acc07 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a01, <16 x half> %act71, <8 x float> %partial07)
-  %acc17 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a11, <16 x half> %act71, <8 x float> %partial17)
+
+  %local = getelementptr <8 x half>, ptr addrspace(3) %sidePtr, i32 %lane
+  %m = call {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} @qkv_k32(ptr addrspace(3) %local, half %d0, <16 x i8> %c0, half %d1, <16 x i8> %c1, <8 x float> %sum00, <8 x float> %sum01, <8 x float> %sum02, <8 x float> %sum03, <8 x float> %sum04, <8 x float> %sum05, <8 x float> %sum06, <8 x float> %sum07, <8 x float> %sum10, <8 x float> %sum11, <8 x float> %sum12, <8 x float> %sum13, <8 x float> %sum14, <8 x float> %sum15, <8 x float> %sum16, <8 x float> %sum17)
+  %acc00 = extractvalue {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %m, 0
+  %acc01 = extractvalue {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %m, 1
+  %acc02 = extractvalue {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %m, 2
+  %acc03 = extractvalue {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %m, 3
+  %acc04 = extractvalue {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %m, 4
+  %acc05 = extractvalue {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %m, 5
+  %acc06 = extractvalue {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %m, 6
+  %acc07 = extractvalue {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %m, 7
+  %acc10 = extractvalue {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %m, 8
+  %acc11 = extractvalue {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %m, 9
+  %acc12 = extractvalue {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %m, 10
+  %acc13 = extractvalue {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %m, 11
+  %acc14 = extractvalue {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %m, 12
+  %acc15 = extractvalue {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %m, 13
+  %acc16 = extractvalue {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %m, 14
+  %acc17 = extractvalue {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %m, 15
   br i1 %more, label %loop, label %output, !llvm.loop !725
 output:
-  call void @save_tile(ptr addrspace(1) %y, i32 %row0, i32 %parity, i32 %rows, i32 %n, i32 %t0, <8 x float> %acc00)
-  call void @save_tile(ptr addrspace(1) %y, i32 %row0, i32 %parity, i32 %rows, i32 %n, i32 %t1, <8 x float> %acc01)
-  call void @save_tile(ptr addrspace(1) %y, i32 %row0, i32 %parity, i32 %rows, i32 %n, i32 %t2, <8 x float> %acc02)
-  call void @save_tile(ptr addrspace(1) %y, i32 %row0, i32 %parity, i32 %rows, i32 %n, i32 %t3, <8 x float> %acc03)
-  call void @save_tile(ptr addrspace(1) %y, i32 %row0, i32 %parity, i32 %rows, i32 %n, i32 %t4, <8 x float> %acc04)
-  call void @save_tile(ptr addrspace(1) %y, i32 %row0, i32 %parity, i32 %rows, i32 %n, i32 %t5, <8 x float> %acc05)
-  call void @save_tile(ptr addrspace(1) %y, i32 %row0, i32 %parity, i32 %rows, i32 %n, i32 %t6, <8 x float> %acc06)
-  call void @save_tile(ptr addrspace(1) %y, i32 %row0, i32 %parity, i32 %rows, i32 %n, i32 %t7, <8 x float> %acc07)
-  call void @save_tile(ptr addrspace(1) %y, i32 %row1, i32 %parity, i32 %rows, i32 %n, i32 %t0, <8 x float> %acc10)
-  call void @save_tile(ptr addrspace(1) %y, i32 %row1, i32 %parity, i32 %rows, i32 %n, i32 %t1, <8 x float> %acc11)
-  call void @save_tile(ptr addrspace(1) %y, i32 %row1, i32 %parity, i32 %rows, i32 %n, i32 %t2, <8 x float> %acc12)
-  call void @save_tile(ptr addrspace(1) %y, i32 %row1, i32 %parity, i32 %rows, i32 %n, i32 %t3, <8 x float> %acc13)
-  call void @save_tile(ptr addrspace(1) %y, i32 %row1, i32 %parity, i32 %rows, i32 %n, i32 %t4, <8 x float> %acc14)
-  call void @save_tile(ptr addrspace(1) %y, i32 %row1, i32 %parity, i32 %rows, i32 %n, i32 %t5, <8 x float> %acc15)
-  call void @save_tile(ptr addrspace(1) %y, i32 %row1, i32 %parity, i32 %rows, i32 %n, i32 %t6, <8 x float> %acc16)
-  call void @save_tile(ptr addrspace(1) %y, i32 %row1, i32 %parity, i32 %rows, i32 %n, i32 %t7, <8 x float> %acc17)
+  call void asm sideeffect "s_waitcnt lgkmcnt(0)", "~{memory}"()
+  call void @llvm.amdgcn.s.barrier()
+  call void asm sideeffect "", "~{memory}"()
+  %wScratchIdx = mul i32 %wave, 576
+  %scratch = getelementptr float, ptr addrspace(3) @wmma_qkv_x, i32 %wScratchIdx
+  %tokL = lshr i32 %l, 1
+  %rowHalf = and i32 %l, 1
+  %rowL = shl i32 %rowHalf, 4
+  %tb0 = add i32 %tb, 0
+  %tb1 = add i32 %tb, 16
+  %tb2 = add i32 %tb, 32
+  %tb3 = add i32 %tb, 48
+  %tb4 = add i32 %tb, 64
+  %tb5 = add i32 %tb, 80
+  %tb6 = add i32 %tb, 96
+  %tb7 = add i32 %tb, 112
+  call void @save_qkv_pair(ptr addrspace(3) %scratch, ptr addrspace(1) %y, i32 %row0, i32 %rows, i32 %n, i32 %tb0, i32 %lane, i32 %parity, i32 %tokL, i32 %rowL, <8 x float> %acc00, <8 x float> %acc10)
+  call void @save_qkv_pair(ptr addrspace(3) %scratch, ptr addrspace(1) %y, i32 %row0, i32 %rows, i32 %n, i32 %tb1, i32 %lane, i32 %parity, i32 %tokL, i32 %rowL, <8 x float> %acc01, <8 x float> %acc11)
+  call void @save_qkv_pair(ptr addrspace(3) %scratch, ptr addrspace(1) %y, i32 %row0, i32 %rows, i32 %n, i32 %tb2, i32 %lane, i32 %parity, i32 %tokL, i32 %rowL, <8 x float> %acc02, <8 x float> %acc12)
+  call void @save_qkv_pair(ptr addrspace(3) %scratch, ptr addrspace(1) %y, i32 %row0, i32 %rows, i32 %n, i32 %tb3, i32 %lane, i32 %parity, i32 %tokL, i32 %rowL, <8 x float> %acc03, <8 x float> %acc13)
+  call void @save_qkv_pair(ptr addrspace(3) %scratch, ptr addrspace(1) %y, i32 %row0, i32 %rows, i32 %n, i32 %tb4, i32 %lane, i32 %parity, i32 %tokL, i32 %rowL, <8 x float> %acc04, <8 x float> %acc14)
+  call void @save_qkv_pair(ptr addrspace(3) %scratch, ptr addrspace(1) %y, i32 %row0, i32 %rows, i32 %n, i32 %tb5, i32 %lane, i32 %parity, i32 %tokL, i32 %rowL, <8 x float> %acc05, <8 x float> %acc15)
+  call void @save_qkv_pair(ptr addrspace(3) %scratch, ptr addrspace(1) %y, i32 %row0, i32 %rows, i32 %n, i32 %tb6, i32 %lane, i32 %parity, i32 %tokL, i32 %rowL, <8 x float> %acc06, <8 x float> %acc16)
+  call void @save_qkv_pair(ptr addrspace(3) %scratch, ptr addrspace(1) %y, i32 %row0, i32 %rows, i32 %n, i32 %tb7, i32 %lane, i32 %parity, i32 %tokL, i32 %rowL, <8 x float> %acc07, <8 x float> %acc17)
   ret void
 }
 !725 = distinct !{!725,!726}

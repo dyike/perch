@@ -225,7 +225,7 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 			addr, x, fn = panel, tmp, p.tileMM[tiles/2]
 			// 复用原有 64 词元分块的输入。两块拼成 128，奇数块仍走原内核，
 			// 避免额外填充和跨投影复用时读到未初始化的行。
-			if p.wideQKV != 0 && tiles == 4 && n >= 512 && m.Cols == 2048 && rows%512 == 0 && gy%2 == 0 {
+			if p.wideQKV != 0 && tiles == 4 && n >= 512 && m.Cols == 2048 && rows%512 == 0 && gy%2 == 0 && y%16 == 0 {
 				gx, gy, threads, fn = gx/16, gy/2, 256, p.wideQKV
 			} else if tiles == 4 && gx%4 == 0 && p.group4 != 0 {
 				gx, threads, fn = gx/4, 128, p.group4
@@ -722,6 +722,13 @@ func (p *Packed) causalRows(q, keys, values, heads uintptr, n, history int, sele
 		if history <= 4096 && n%2 == 0 && history%16 == 0 {
 			return p.tiledAttention(q, keys, values, heads, n, history, selection)
 		}
+		if !p.DisableLongAttention && history > 4096 && selection != 0 && p.flashSparse != 0 && (!p.halfKV || p.flashSparse16 != 0) {
+			fn := p.flashSparse
+			if p.halfKV {
+				fn = p.flashSparse16
+			}
+			return p.kernelThreads(fn, uint32((n+3)/4*2), 256, q, keys, values, heads, uintptr(history-n), uintptr(n), selection)
+		}
 		extended := history <= extendedFlashContext && p.compactExtended != 0 && p.compactFlash != 0
 		if !p.DisableLongAttention && history > 4096 && (history <= flashMaskContext || extended) && selection != 0 && p.flashLong != 0 {
 			// 续写可能从奇数位置开始。至多一个开头和 15 个结尾走 FP32，
@@ -802,8 +809,15 @@ func (p *Packed) tiledAttention(q, keys, values, heads uintptr, n, history int, 
 		pq = maskBase + maskBytes
 		table = pq + queryBytes
 	}
+	// 长历史每对查询只合并 1024 个选块，工作组在片上直接生成合并表。
+	local := history > flashMaskContext && p.compactLocal != 0 && selection != 0
 	var mask uintptr
-	if selection != 0 {
+	if local {
+		if err := p.kernelThreads(p.compactLocal, uint32(n/2), 256, selection, table, uintptr(history-n)); err != nil {
+			return err
+		}
+		mask = table
+	} else if selection != 0 {
 		mask = maskBase
 		if err := p.decodeKernel(p.maskClear, uint32(n*capacity/(4*32*16)), mask); err != nil {
 			return err
@@ -816,8 +830,10 @@ func (p *Packed) tiledAttention(q, keys, values, heads uintptr, n, history int, 
 	if p.compactFlash != 0 && history-n >= 4096 && mask != 0 {
 		// 一对查询最多有 2×512 个不同历史块和一个尾块。每对占 1032 个
 		// uint32（4 个表头、1025 个块和 3 个补齐位），总计最多 8.063 MiB。
-		if err := p.decodeKernel(compact, uint32(n/2), mask, table, uintptr(history-n)); err != nil {
-			return err
+		if !local {
+			if err := p.decodeKernel(compact, uint32(n/2), mask, table, uintptr(history-n)); err != nil {
+				return err
+			}
 		}
 		mask, flash, packV, groups = table, p.compactFlash, p.valueFour, groups*4
 	}

@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 	"testing"
+	"time"
 )
 
 // 排序只用于构造 GPU 选块的独立参考答案；正式推理不读回分数。
@@ -440,5 +441,80 @@ func TestKVSize(t *testing.T) {
 			t.Fatal("bad FP16 layout", rows)
 		}
 		t.Logf("rows=%d fp32=%.2f MiB fp16=%.2f MiB", rows, float64(full*11)/(1<<20), float64(bank.bytes()*11)/(1<<20))
+	}
+}
+
+// 两行选块可能完全不重合，也可能完全相同。逐字比较表头、可见性、顺序及补齐位。
+func TestLocalMasks(t *testing.T) {
+	if os.Getenv("PERCH_TEST_CONTEXT") != "1" {
+		t.Skip("run scripts/test-context --index")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(err)
+	defer p.Close()
+	if p.compactLocal == 0 {
+		t.Fatal("rebuild compact_local")
+	}
+	const n = 4096
+	rng := rand.New(rand.NewPCG(42, 96))
+	for _, history := range []int{32768, 131072} {
+		past := history - n
+		sel := make([]float32, n*513)
+		for row := range n {
+			end := (past + row + 1) / 4
+			for j := range 512 {
+				block := j
+				switch row / 2 % 4 {
+				case 0:
+					block += 512 * (row % 2)
+				case 1:
+					block = end - 512 + j
+				case 2:
+					block = j*end/512 + rng.IntN(end/512)
+				}
+				sel[row*513+j] = math.Float32frombits(uint32(block))
+			}
+			sel[row*513+512] = math.Float32frombits(uint32(end))
+		}
+		check(p.writeInput(p.x, sel))
+		var ref []float32
+		for _, local := range []bool{false, true} {
+			var times []int64
+			for run := 0; run < 6; run++ {
+				start := time.Now()
+				if local {
+					check(p.kernelThreads(p.compactLocal, n/2, 256, p.x, p.y, uintptr(past)))
+				} else {
+					check(p.decodeKernel(p.maskClear, n*32768/(32*16), p.scratch))
+					check(p.decodeKernel(p.maskExtended, n*16, p.scratch, p.x, uintptr(past)))
+					check(p.decodeKernel(p.compactExtended, n/2, p.scratch, p.y, uintptr(past)))
+				}
+				check(p.check("sync", p.mapped.sync(0)))
+				if run > 0 {
+					times = append(times, time.Since(start).Microseconds())
+				}
+			}
+			slices.Sort(times)
+			t.Logf("history=%d local=%t median=%d us", history, local, times[2])
+			got := make([]float32, n/2*1032)
+			check(p.readOutput(p.y, got))
+			if !local {
+				ref = got
+				check(p.writeInput(p.y, make([]float32, len(got))))
+				continue
+			}
+			for i := 0; i < len(got); i += 1032 {
+				end := i + 7 + int(math.Float32bits(ref[i]))
+				if got[i] != ref[i] || !slices.Equal(got[i+4:end], ref[i+4:end]) {
+					t.Fatalf("history=%d pair=%d", history, i/1032)
+				}
+			}
+		}
 	}
 }

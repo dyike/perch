@@ -38,7 +38,7 @@ def request(case, run, messages=None):
     start = time.monotonic_ns()
     pieces, timestamps = [], []
     timing = usage = None
-    with urllib.request.urlopen(req, timeout=180) as resp:
+    with urllib.request.urlopen(req, timeout=7200 if mode == "scale" else 180) as resp:
         for line in resp:
             if not line.startswith(b"data: "):
                 continue
@@ -126,7 +126,13 @@ def store(row):
 
 
 with out.open("a", buffering=1) as f:
-    if mode == "batch":
+    if mode == "scale":
+        for case in cases:
+            print(case["Name"], flush=True)
+            row = request(case, int(case["Input"] > 4096))
+            store(row)
+            print(json.dumps(row), flush=True)
+    elif mode == "batch":
         group = [c for c in cases if c["Name"].startswith("batch-")]
         with concurrent.futures.ThreadPoolExecutor(8) as pool:
             for run in range(4):
@@ -158,7 +164,7 @@ with out.open("a", buffering=1) as f:
                 if (key, i) not in seen:
                     print(mode, key, i, flush=True)
                     store(request(case, i))
-    if mode != "dflash2":
+    if mode not in ("dflash2", "scale"):
         projects = ["Orion", "Vega"] if mode == "batch" else ["Orion"]
         with concurrent.futures.ThreadPoolExecutor(len(projects)) as pool:
             for i in range(4):

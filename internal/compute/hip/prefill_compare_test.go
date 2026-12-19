@@ -56,6 +56,16 @@ func TestPrefillComparison(t *testing.T) {
 	}
 	p.WMMA, p.DotExperts, p.MMQ, p.PairExperts, p.HalfDown = true, true, true, true, true
 	m.DeviceDecode, m.ReusePrefix = true, true
+	if os.Getenv("PERCH_PROFILE_128K") == "1" {
+		if err := p.EnableHalfKV(); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.EnableGufoPrefill(); err != nil {
+			t.Fatal(err)
+		}
+		m.PrefillBatch = 4096
+		m.MTP, m.GufoMTP, m.Gufo043 = true, true, true
+	}
 	if os.Getenv("PERCH_PROFILE_VERIFY") == "1" || os.Getenv("PERCH_VERIFY_COMPARE") == "1" {
 		m.MTP, m.GufoMTP, m.Gufo043 = true, true, true
 	}
@@ -135,7 +145,7 @@ func TestPrefillComparison(t *testing.T) {
 	aligned := os.Getenv("PERCH_GUFO_ALIGNED") == "1"
 	if profile {
 		p.SerialExperts = os.Getenv("PERCH_SERIAL_PROFILE") == "1"
-		if aligned {
+		if aligned && !p.GufoPrefill {
 			if err := p.EnableGufoPrefill(); err != nil {
 				t.Fatal(err)
 			}

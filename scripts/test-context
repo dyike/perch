@@ -5,10 +5,22 @@ source scripts/prefill-prompts
 export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"}
 export PERCH_GUFO_ALIGNED=0
 case ${1:-} in
+    --gufo-scale)
+        mkdir -p build
+        root=$(mktemp -d "$PWD/build/context-gufo-XXXXXX")
+        out=$root/scale
+        mkdir -p "$out"
+        echo "Results: $out"
+        PERCH_REFERENCE=cases PERCH_REFERENCE_SCALE=1 PERCH_REFERENCE_CASES="$root/cases.json" PERCH_CONTEXT_PROMPT="${prompts[3]}" ./scripts/hip-go test -count=1 ./internal/model/qwen4 -run '^TestReferenceCases$'
+        mode=mtp sessions=1 gufo_context=1048576
+        extra=() draft=()
+        source scripts/testdata/gufo-server.sh
+        python3 scripts/testdata/reference.py "$root" scale | tee "$out/run.log"
+        exit ;;
     --extended) export PERCH_GUFO_ALIGNED=1 PERCH_EXTENDED_CONTEXT=1 ;;
     --gufo|--attention|--scale) export PERCH_GUFO_ALIGNED=1 ;;
     ""|--bench|--index) ;;
-    *) echo "usage: $0 [--index|--bench|--gufo|--attention|--extended|--scale]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--index|--bench|--gufo|--attention|--extended|--scale|--gufo-scale]" >&2; exit 2 ;;
 esac
 ./scripts/build-quant
 out=$(mktemp -d build/context-XXXXXX)
@@ -31,7 +43,7 @@ if [[ ${1:-} == --scale ]]; then
     exit
 fi
 if [[ ${1:-} == --index ]]; then
-    PERCH_INDEX_BENCH=1 PERCH_TEST_CONTEXT=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^(TestIndexBench|TestIndexTiles|TestIndexScreen|TestIndexScreenEdges|TestLongIndexBench|TestIndexSelection|TestVerifyAttention)$' | tee "$out/run.log"
+    PERCH_INDEX_BENCH=1 PERCH_TEST_CONTEXT=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^(TestLocalMasks|TestIndexBench|TestIndexTiles|TestIndexScreen|TestIndexScreenEdges|TestLongIndexBench|TestIndexSelection|TestVerifyAttention)$' | tee "$out/run.log"
     {
         echo 'past,stage,optimized,run,us'
         sed -n 's/^INDEX,//p' "$out/run.log"

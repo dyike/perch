@@ -80,11 +80,27 @@ func profilePrefill(t *testing.T, p *Packed, m *qwen4.Model, ids []int) {
 		}
 		return p.side.record(e.stop, stream)
 	}
+	// 长窗口只采集最后一个批次。两轮均从空缓存建立相同历史，前缀不插入计时事件。
+	var prefix []int
+	if os.Getenv("PERCH_PROFILE_128K") == "1" {
+		prefix = slices.Repeat(ids, 31)
+		ids = slices.Repeat(ids, 32)
+	}
 	run := func() qwen4.Result {
 		count = 0
 		m.ClearPrefix()
+		if len(prefix) > 0 {
+			timed := p.launch
+			p.launch = launch
+			pre, err := m.RunIDs(prefix, 1)
+			p.launch = timed
+			if err != nil || pre.Cached != 0 {
+				t.Fatalf("profile prefix: cached=%d err=%v", pre.Cached, err)
+			}
+			fmt.Printf("PREFIX,%d,%.3f\n", len(prefix), pre.Prefill.Seconds()*1000)
+		}
 		r, err := m.RunIDs(ids, output)
-		if err != nil || r.Cached != 0 || len(r.IDs) != output {
+		if err != nil || r.Cached != len(prefix) || len(r.IDs) != output {
 			t.Fatalf("profile run: cached=%d ids=%v err=%v", r.Cached, r.IDs, err)
 		}
 		return r
@@ -221,14 +237,14 @@ func profilePrefill(t *testing.T, p *Packed, m *qwen4.Model, ids []int) {
 			elapsedMS = r.VerifyTime.Seconds() * 1000
 			fmt.Printf("WIDTHS %v\n", r.Widths)
 		}
-		fmt.Printf("PROFILE,%d,%d,%d,%.3f,%d\n", len(ids), round, count, elapsedMS, r.IDs[0])
+		fmt.Printf("PROFILE,%d,%d,%d,%.3f,%d\n", len(ids)-len(prefix), round, count, elapsedMS, r.IDs[0])
 		var rows []cost
 		for _, v := range totals {
 			rows = append(rows, v)
 		}
 		slices.SortFunc(rows, func(a, b cost) int { return cmp.Compare(b.ms, a.ms) })
 		for _, v := range rows {
-			fmt.Printf("KERNEL,%d,%d,%s,%s,%d,%.3f\n", len(ids), round, v.queue, v.kernel, v.calls, v.ms)
+			fmt.Printf("KERNEL,%d,%d,%s,%s,%d,%.3f\n", len(ids)-len(prefix), round, v.queue, v.kernel, v.calls, v.ms)
 		}
 	}
 }

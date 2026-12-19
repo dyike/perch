@@ -50,13 +50,14 @@ type Packed struct {
 	projectRouter, projectIndex, packBF16                            uintptr
 	narrowProjections                                                bool
 	verifyQ8                                                         [7]uintptr
-	maskExtended, compactExtended                                    uintptr
+	maskExtended, compactExtended, compactLocal                      uintptr
 	compactMasks, compactFlash, valueFour                            uintptr
 	screenCollect, screenSelect                                      uintptr
 	screenPack, screenBound, screenScore, screenFloor, screenRepair  uintptr
 	indexPair, indexCached, indexRadix, indexNarrow, indexTiled      uintptr
 	verifyAttention, mergeAttention, indexFour                       uintptr
 	flash4096                                                        uintptr
+	flashSparse, flashSparse16                                       uintptr
 	valueTiles, maskSet, maskClear, flashPrefill, flashGate          uintptr
 	maskLong, flashLong                                              uintptr
 	bf16Block                                                        uintptr
@@ -243,7 +244,7 @@ func OpenPacked(path string) (*Packed, error) {
 		getFunction(&p.screenBound, p.mod, "index_bound") != 0 ||
 		getFunction(&p.screenScore, p.mod, "index_screen") != 0 ||
 		getFunction(&p.screenFloor, p.mod, "index_floor") != 0 ||
-		getFunction(&p.screenRepair, p.mod, "index_repair") != 0 ||
+		getFunction(&p.screenRepair, p.mod, "index_repair16") != 0 ||
 		getFunction(&p.screenCollect, p.mod, "index_collect") != 0 ||
 		getFunction(&p.screenSelect, p.mod, "index_shortlist") != 0 {
 		p.screenScore = 0
@@ -259,6 +260,9 @@ func OpenPacked(path string) (*Packed, error) {
 	}
 	if getFunction(&p.indexFour, p.mod, "index_four") != 0 {
 		p.indexFour = 0
+	}
+	if getFunction(&p.compactLocal, p.mod, "compact_local") != 0 {
+		p.compactLocal = 0
 	}
 	if getFunction(&p.maskExtended, p.mod, "mask_set_extended") != 0 || getFunction(&p.compactExtended, p.mod, "compact_masks_extended") != 0 {
 		p.maskExtended, p.compactExtended = 0, 0
@@ -279,6 +283,9 @@ func OpenPacked(path string) (*Packed, error) {
 	}
 	if getFunction(&p.flash4096, p.mod, "flash_prefill_4096") != 0 {
 		p.flash4096 = 0
+	}
+	if getFunction(&p.flashSparse, p.mod, "flash_sparse") != 0 || getFunction(&p.flashSparse16, p.mod, "flash_sparse_f16") != 0 {
+		p.flashSparse, p.flashSparse16 = 0, 0
 	}
 	if getFunction(&p.valueTiles, p.mod, "pack_value_tiles") != 0 || getFunction(&p.maskSet, p.mod, "mask_set") != 0 || getFunction(&p.maskClear, p.mod, "mask_clear") != 0 || getFunction(&p.flashGate, p.mod, "flash_gate") != 0 || getFunction(&p.flashPrefill, p.mod, "flash_prefill") != 0 {
 		p.flashPrefill = 0
@@ -1178,7 +1185,7 @@ func (p *Packed) mixStreams(down, up, router compute.PackedMatrix, x, out []floa
 		// 工作区按批次分成输出、降维和门控三个互不重叠的区域。
 		gate := z + uintptr(4*tokens*down.Rows)
 		if fusedPanel != 0 {
-			if err := p.decodeKernel(projection, uint32((tokens+31)/32*((down.Rows+15)/16)), fusedPanel, p.projectionBuffer, z, uintptr(down.Cols), uintptr(down.Rows), uintptr(tokens)); err != nil {
+			if err := p.decodeKernel(projection, uint32(((tokens+31)/32)*((down.Rows+15)/16)), fusedPanel, p.projectionBuffer, z, uintptr(down.Cols), uintptr(down.Rows), uintptr(tokens)); err != nil {
 				return err
 			}
 		} else if err := dense(down, normalized, z, tokens, 4*width, down.Rows); err != nil {
@@ -1301,7 +1308,7 @@ const historyBytes = 3 * 8192 * 4
 // 每个位置 12288 个投影值和 4096 个 DeltaNet 输出。
 func (p *Packed) convPrefill(qkv, conv, history, dst uintptr, reset, count uint32) error {
 	args := [6]unsafe.Pointer{unsafe.Pointer(&qkv), unsafe.Pointer(&conv), unsafe.Pointer(&history), unsafe.Pointer(&reset), unsafe.Pointer(&count), unsafe.Pointer(&dst)}
-	status := p.launch(p.convHeads, 64, (count+7)/8, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+	status := p.launch(p.convHeads, 64, (count+31)/32, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
 	runtime.KeepAlive(args)
 	return p.check("conv_heads", status)
 }

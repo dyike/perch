@@ -108,6 +108,17 @@ done:
   ret void
 }
 
+; The histogram only needs the high 15 bits. Keep one extra bit to
+; tighten the upper endpoint used to reject candidates during repair.
+define internal void @screen_store(ptr addrspace(1) %out, i32 %idx, float %value) alwaysinline {
+  %op = getelementptr i16, ptr addrspace(1) %out, i32 %idx
+  %bits = bitcast float %value to i32
+  %top = lshr i32 %bits, 16
+  %code = trunc i32 %top to i16
+  store i16 %code, ptr addrspace(1) %op
+  ret void
+}
+
 ; A wave covers 8 tokens x 32 keys. Both half waves see identical
 ; operands. Each lane receives two out of four heads of each token.
 define amdgpu_kernel void @index_screen(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %out, i64 %pitch, i64 %qrows) #0 {
@@ -265,83 +276,67 @@ write:
   %r000 = mul i32 %stride, 0
   %v000 = add i32 %outbase, %r000
   %idx000 = add i32 %v000, 0
-  %op000 = getelementptr float, ptr addrspace(1) %out, i32 %idx000
-  store float %value000, ptr addrspace(1) %op000
+  call void @screen_store(ptr addrspace(1) %out, i32 %idx000, float %value000)
   %r001 = mul i32 %stride, 1
   %v001 = add i32 %outbase, %r001
   %idx001 = add i32 %v001, 0
-  %op001 = getelementptr float, ptr addrspace(1) %out, i32 %idx001
-  store float %value001, ptr addrspace(1) %op001
+  call void @screen_store(ptr addrspace(1) %out, i32 %idx001, float %value001)
   %r002 = mul i32 %stride, 2
   %v002 = add i32 %outbase, %r002
   %idx002 = add i32 %v002, 0
-  %op002 = getelementptr float, ptr addrspace(1) %out, i32 %idx002
-  store float %value002, ptr addrspace(1) %op002
+  call void @screen_store(ptr addrspace(1) %out, i32 %idx002, float %value002)
   %r003 = mul i32 %stride, 3
   %v003 = add i32 %outbase, %r003
   %idx003 = add i32 %v003, 0
-  %op003 = getelementptr float, ptr addrspace(1) %out, i32 %idx003
-  store float %value003, ptr addrspace(1) %op003
+  call void @screen_store(ptr addrspace(1) %out, i32 %idx003, float %value003)
   %r010 = mul i32 %stride, 0
   %v010 = add i32 %outbase, %r010
   %idx010 = add i32 %v010, 16
-  %op010 = getelementptr float, ptr addrspace(1) %out, i32 %idx010
-  store float %value010, ptr addrspace(1) %op010
+  call void @screen_store(ptr addrspace(1) %out, i32 %idx010, float %value010)
   %r011 = mul i32 %stride, 1
   %v011 = add i32 %outbase, %r011
   %idx011 = add i32 %v011, 16
-  %op011 = getelementptr float, ptr addrspace(1) %out, i32 %idx011
-  store float %value011, ptr addrspace(1) %op011
+  call void @screen_store(ptr addrspace(1) %out, i32 %idx011, float %value011)
   %r012 = mul i32 %stride, 2
   %v012 = add i32 %outbase, %r012
   %idx012 = add i32 %v012, 16
-  %op012 = getelementptr float, ptr addrspace(1) %out, i32 %idx012
-  store float %value012, ptr addrspace(1) %op012
+  call void @screen_store(ptr addrspace(1) %out, i32 %idx012, float %value012)
   %r013 = mul i32 %stride, 3
   %v013 = add i32 %outbase, %r013
   %idx013 = add i32 %v013, 16
-  %op013 = getelementptr float, ptr addrspace(1) %out, i32 %idx013
-  store float %value013, ptr addrspace(1) %op013
+  call void @screen_store(ptr addrspace(1) %out, i32 %idx013, float %value013)
   %r100 = mul i32 %stride, 4
   %v100 = add i32 %outbase, %r100
   %idx100 = add i32 %v100, 0
-  %op100 = getelementptr float, ptr addrspace(1) %out, i32 %idx100
-  store float %value100, ptr addrspace(1) %op100
+  call void @screen_store(ptr addrspace(1) %out, i32 %idx100, float %value100)
   %r101 = mul i32 %stride, 5
   %v101 = add i32 %outbase, %r101
   %idx101 = add i32 %v101, 0
-  %op101 = getelementptr float, ptr addrspace(1) %out, i32 %idx101
-  store float %value101, ptr addrspace(1) %op101
+  call void @screen_store(ptr addrspace(1) %out, i32 %idx101, float %value101)
   %r102 = mul i32 %stride, 6
   %v102 = add i32 %outbase, %r102
   %idx102 = add i32 %v102, 0
-  %op102 = getelementptr float, ptr addrspace(1) %out, i32 %idx102
-  store float %value102, ptr addrspace(1) %op102
+  call void @screen_store(ptr addrspace(1) %out, i32 %idx102, float %value102)
   %r103 = mul i32 %stride, 7
   %v103 = add i32 %outbase, %r103
   %idx103 = add i32 %v103, 0
-  %op103 = getelementptr float, ptr addrspace(1) %out, i32 %idx103
-  store float %value103, ptr addrspace(1) %op103
+  call void @screen_store(ptr addrspace(1) %out, i32 %idx103, float %value103)
   %r110 = mul i32 %stride, 4
   %v110 = add i32 %outbase, %r110
   %idx110 = add i32 %v110, 16
-  %op110 = getelementptr float, ptr addrspace(1) %out, i32 %idx110
-  store float %value110, ptr addrspace(1) %op110
+  call void @screen_store(ptr addrspace(1) %out, i32 %idx110, float %value110)
   %r111 = mul i32 %stride, 5
   %v111 = add i32 %outbase, %r111
   %idx111 = add i32 %v111, 16
-  %op111 = getelementptr float, ptr addrspace(1) %out, i32 %idx111
-  store float %value111, ptr addrspace(1) %op111
+  call void @screen_store(ptr addrspace(1) %out, i32 %idx111, float %value111)
   %r112 = mul i32 %stride, 6
   %v112 = add i32 %outbase, %r112
   %idx112 = add i32 %v112, 16
-  %op112 = getelementptr float, ptr addrspace(1) %out, i32 %idx112
-  store float %value112, ptr addrspace(1) %op112
+  call void @screen_store(ptr addrspace(1) %out, i32 %idx112, float %value112)
   %r113 = mul i32 %stride, 7
   %v113 = add i32 %outbase, %r113
   %idx113 = add i32 %v113, 16
-  %op113 = getelementptr float, ptr addrspace(1) %out, i32 %idx113
-  store float %value113, ptr addrspace(1) %op113
+  call void @screen_store(ptr addrspace(1) %out, i32 %idx113, float %value113)
   br label %done
 done:
   ret void
@@ -359,7 +354,7 @@ entry:
   %end = add i32 %at, 1
   %complete = lshr i32 %end, 2
   %base = mul i32 %row, %stride
-  %src = getelementptr i32, ptr addrspace(1) %scores, i32 %base
+  %src = getelementptr i16, ptr addrspace(1) %scores, i32 %base
   %slot = getelementptr i32, ptr addrspace(3) @radix_bins, i32 %tid
   %block = shl i32 %tid, 3
   %hist = getelementptr i32, ptr addrspace(3) @radix_bins, i32 %block
@@ -368,9 +363,10 @@ entry:
   br label %count
 count:
   %i = phi i32 [%tid,%entry],[%next,%count]
-  %p = getelementptr i32, ptr addrspace(1) %src, i32 %i
-  %score = load i32, ptr addrspace(1) %p
-  %key = lshr i32 %score, 17
+  %p = getelementptr i16, ptr addrspace(1) %src, i32 %i
+  %code = load i16, ptr addrspace(1) %p
+  %score = zext i16 %code to i32
+  %key = lshr i32 %score, 1
   %diff = sub i32 %key, 7168
   %small = icmp ult i32 %key, 7168
   %lo = select i1 %small, i32 0, i32 %diff
@@ -417,9 +413,9 @@ done:
 }
 
 ; At least 512 true scores reach L-E. A score below L-2E cannot win.
-; Equality and non-finite bounds force exact computation. Retained low
-; scores are below every possible winner, so the normal selector is valid.
-define amdgpu_kernel void @index_repair(ptr addrspace(1) %q, ptr addrspace(1) %pooled, ptr addrspace(1) %scores, ptr addrspace(1) %floors, i64 %pitch, i64 %past, ptr addrspace(1) %masks) #0 {
+; Equality and non-finite bounds force exact computation. Rejected
+; scores are never read by the shortlist. Clear them on overflow.
+define amdgpu_kernel void @index_repair16(ptr addrspace(1) %q, ptr addrspace(1) %pooled, ptr addrspace(1) %scores, ptr addrspace(1) %floors, i64 %pitch, i64 %past, ptr addrspace(1) %masks, ptr addrspace(1) %codes) #0 {
 entry:
   %g = call i32 @llvm.amdgcn.workgroup.id.x()
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
@@ -434,8 +430,14 @@ entry:
   %b = add i32 %key, %lane
   %ok = icmp ult i32 %b, %complete
   %src = getelementptr float, ptr addrspace(1) %scores, i32 %first
-  %ip = getelementptr float, ptr addrspace(1) %src, i32 %lane
-  %score = load float, ptr addrspace(1) %ip
+  ; Upper endpoint of the interval encoded by the high 16 score bits.
+  %ci = add i32 %first, %lane
+  %ip = getelementptr i16, ptr addrspace(1) %codes, i32 %ci
+  %code = load i16, ptr addrspace(1) %ip
+  %hi = zext i16 %code to i32
+  %top = shl i32 %hi, 16
+  %upper = or i32 %top, 65535
+  %score = bitcast i32 %upper to float
   %fp = getelementptr float, ptr addrspace(1) %floors, i32 %row
   %cut = load float, ptr addrspace(1) %fp
   %possible = fcmp uge float %score, %cut
@@ -517,12 +519,33 @@ wait:
   call void @index_sync()
   %size = load i32, ptr addrspace(3) @radix_bins
   %room = icmp ule i32 %size, 2048
+  br i1 %room, label %fit, label %fallback
+fallback:
+  ; A rejected nonnegative score is below all winners. Clear its stale
+  ; FP32 slot only when the selector will actually scan the full row.
+  %f = phi i32 [%tid,%wait],[%fn,%step]
+  %wi = lshr i32 %f, 5
+  %mp = getelementptr i32, ptr addrspace(1) %mask, i32 %wi
+  %flags = load i32, ptr addrspace(1) %mp
+  %lane = and i32 %f, 31
+  %flag = shl i32 1, %lane
+  %hit = and i32 %flags, %flag
+  %skip = icmp ne i32 %hit, 0
+  br i1 %skip, label %step, label %zero
+zero:
+  %fp = getelementptr i32, ptr addrspace(1) %src, i32 %f
+  store i32 0, ptr addrspace(1) %fp
+  br label %step
+step:
+  %fn = add i32 %f, 256
+  %cont = icmp ult i32 %fn, %stride
+  br i1 %cont, label %fallback, label %done
+fit:
   %live = icmp ne i32 %own, 0
-  %emit = and i1 %room, %live
-  br i1 %emit, label %word, label %done
+  br i1 %live, label %word, label %done
 word:
-  %j = phi i32 [%begin,%wait],[%inc,%advance]
-  %start = phi i32 [%before,%wait],[%index,%advance]
+  %j = phi i32 [%begin,%fit],[%inc,%advance]
+  %start = phi i32 [%before,%fit],[%index,%advance]
   %wp = getelementptr i32, ptr addrspace(1) %mask, i32 %j
   %bits = load i32, ptr addrspace(1) %wp
   %offset = shl i32 %j, 5

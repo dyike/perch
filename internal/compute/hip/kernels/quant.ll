@@ -725,14 +725,14 @@ plain:
   ret void
 }
 
-; One wave owns a 128-channel head for eight tokens. Only tile zero
+; One wave owns a 128-channel head for 32 tokens. Only tile zero
 ; consumes and replaces history. Other tiles read immutable raw QKV.
 define amdgpu_kernel void @conv_heads(ptr addrspace(1) %x, ptr addrspace(1) %w, ptr addrspace(1) %history, i32 %reset, i32 %n, ptr addrspace(1) %dst) #0 {
 entry:
   %i = call i32 @feature()
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
   %tile = call i32 @llvm.amdgcn.workgroup.id.y()
-  %start = shl i32 %tile, 3
+  %start = shl i32 %tile, 5
   %base = mul i32 %start, 3072
   %offset = add i32 %base, %i
   %xp = getelementptr <4 x float>, ptr addrspace(1) %x, i32 %offset
@@ -779,7 +779,7 @@ save:
   br label %begin
 begin:
   %left = sub i32 %n, %start
-  %steps = call i32 @llvm.umin.i32(i32 %left, i32 8)
+  %steps = call i32 @llvm.umin.i32(i32 %left, i32 32)
   br label %loop
 loop:
   %t = phi i32 [0,%begin],[%next,%store]

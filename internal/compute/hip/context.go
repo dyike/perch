@@ -266,6 +266,7 @@ const (
 	screenBoundOffset = screenMaxOffset + 128*4
 	screenMaskOffset  = 69 << 20
 	screenListOffset  = 72 << 20
+	screenCodeOffset  = 96 << 20 // 64 MiB 分数区对应 32 MiB 高位编码，恰好位于查询区前。
 )
 
 func (p *Packed) prepareScreen(q, pooled uintptr, keys, valid, n int) error {
@@ -291,16 +292,17 @@ func (p *Packed) screenedScores(q, pooled, scores uintptr, stride, past, offset,
 	bounds := k16 + screenBoundOffset + uintptr(offset*4)
 	floors := bounds + maxTokens*4
 	qrows := n * 4
-	args := [5]unsafe.Pointer{unsafe.Pointer(&q16), unsafe.Pointer(&k16), unsafe.Pointer(&scores), unsafe.Pointer(&stride), unsafe.Pointer(&qrows)}
+	codes := p.scratch + screenCodeOffset
+	args := [5]unsafe.Pointer{unsafe.Pointer(&q16), unsafe.Pointer(&k16), unsafe.Pointer(&codes), unsafe.Pointer(&stride), unsafe.Pointer(&qrows)}
 	status := p.launch(p.screenScore, uint32(count/8*32), uint32((stride+1023)/1024), 1, 32, 1, 1, 0, p.stream, &args[0], 0)
 	runtime.KeepAlive(args)
 	if err := p.check("screen index scores", status); err != nil {
 		return err
 	}
-	if err := p.kernelThreads(p.screenFloor, uint32(count), 256, scores, bounds, floors, uintptr(stride), uintptr(past)); err != nil {
+	if err := p.kernelThreads(p.screenFloor, uint32(count), 256, codes, bounds, floors, uintptr(stride), uintptr(past)); err != nil {
 		return err
 	}
-	return p.decodeKernel(p.screenRepair, uint32(count*stride/32), q, pooled, scores, floors, uintptr(stride), uintptr(past), p.scratch+screenMaskOffset)
+	return p.decodeKernel(p.screenRepair, uint32(count*stride/32), q, pooled, scores, floors, uintptr(stride), uintptr(past), p.scratch+screenMaskOffset, codes)
 }
 
 // 每 32 个分数用一个掩码。按原位置压缩，分数完全相同时仍选较早的块。

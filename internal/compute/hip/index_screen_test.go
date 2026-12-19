@@ -131,19 +131,36 @@ func TestIndexScreenEdges(t *testing.T) {
 			v[26] = 70000
 		}
 	}
-	for _, test := range []string{"random", "ties", "unrounded"} {
+	for _, test := range []string{"random", "ties", "unrounded", "partial-overflow"} {
 		if test == "ties" {
 			for i := 0; i < len(k)/128; i++ {
 				copy(k[i*128:], k[(i%8)*128:(i%8+1)*128])
 			}
 		} else if test == "unrounded" {
 			k[0] = 0.1
+		} else if test == "partial-overflow" {
+			// 约四分之一的键同分入围，超过 2048 个。其余位置必须清除旧批次的高分。
+			clear(k)
+			for i := 3; i < len(k)/128; i += 4 {
+				k[i*128] = 1
+			}
+			clear(q)
+			for i := range n {
+				q[i*512] = 1
+			}
 		}
 		check(p.writeInput(p.x, q))
 		check(p.writeInput(p.y, k))
 		var ref []float32
 		for _, old := range []bool{true, false} {
 			p.DisableIndexScreen = old
+			if !old && test == "partial-overflow" {
+				stale := make([]float32, indexScoreBytes/4)
+				for i := range stale {
+					stale[i] = 100
+				}
+				check(p.writeInput(p.scratch+indexListOffset-indexScoreBytes, stale))
+			}
 			list, e := p.selectIndexBlocks(p.x, p.y, past, n)
 			check(e)
 			out := make([]float32, n*513)

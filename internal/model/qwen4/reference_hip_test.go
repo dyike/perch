@@ -47,6 +47,23 @@ func TestReferenceCases(t *testing.T) {
 		}
 		cases = append(cases, referenceCase{name, text, chat, len(tok), limit, runs})
 	}
+	write := func() {
+		data, err := json.Marshal(cases)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(os.Getenv("PERCH_REFERENCE_CASES"), data, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if os.Getenv("PERCH_REFERENCE_SCALE") == "1" {
+		ids = slices.Repeat(base, MaxContext/len(base))
+		for _, size := range []int{4096, 32768 - 64, 131072 - 64, MaxContext - 64} {
+			add(fmt.Sprintf("cold-%d", size), m.Decode(ids[:size]), false, size, 16, 1)
+		}
+		write()
+		return
+	}
 	for i, text := range []string{"Hello", "Hello, I'm trying to use the", "请用简单的语言解释大模型推理中的预填充和解码有什么区别。", os.Getenv("PERCH_RIVER"), m.Decode(ids[:64])} {
 		add(fmt.Sprintf("stage-%d", i), text, false, 0, 16, 5)
 	}
@@ -89,13 +106,7 @@ func TestReferenceCases(t *testing.T) {
 		}
 		add(fmt.Sprintf("extend-%d", n), m.Decode(ids[:n]), false, n, count, 1)
 	}
-	data, err := json.Marshal(cases)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = os.WriteFile(os.Getenv("PERCH_REFERENCE_CASES"), data, 0644); err != nil {
-		t.Fatal(err)
-	}
+	write()
 }
 
 // 与 Gufo 流式响应的首个、末个可见片段对齐，单独记录内部计时。
