@@ -22,7 +22,7 @@ Perch 是用 Go 学习文本推理引擎构建的项目，目前在 AMD Strix Ha
 
 交互模式用 `/clear` 清空历史、`/exit` 退出。服务默认地址为 `http://127.0.0.1:8080/v1`，支持模型列表和文本聊天。要在任意目录使用 `perch`，可在项目根目录执行 `ln -s "$PWD/scripts/perch" ~/.local/bin/perch`，确保该目录已在 PATH 中。
 
-普通 HIP 融合路径按本地模型的原生窗口设置上限（1,048,576 个词元），缓存按需扩容，实际可用长度取决于内存。默认 FP32 KV 整模验证到 128K。用 `-kv-f16` 已跑通 1M 整模，重复输入分段读入累计约 16 分 24 秒，缓存后追加一个词元的首词等待约 37 毫秒。DFlash2 模式仍限 16K，整步 HIP Graph 和主机解码仍限 2K。运行 `./scripts/test-context --extended` 检查 32K 整模推理、缓存复用和 MTP。见[长上下文验证范围](docs/learn_66.md#原生窗口与验证范围)。
+普通 HIP 融合路径按本地模型的原生窗口设置上限（1,048,576 个词元），缓存按需扩容，实际可用长度取决于内存。默认 FP32 KV 整模验证到 128K。用 `-kv-f16` 已跑通 1M 整模，重复输入分段读入累计约 10 分 52 秒，缓存后追加一个词元的首词等待约 37 毫秒。DFlash2 模式仍限 16K，整步 HIP Graph 和主机解码仍限 2K。运行 `./scripts/test-context --extended` 检查 32K 整模推理、缓存复用和 MTP。见[长上下文验证范围](docs/learn_66.md#原生窗口与验证范围)。
 
 多人服务可用 `./scripts/perch serve qwen4-35b-a3b -batch-size 4` 开启[连续合批](docs/learn_68.md)和[多会话缓存](docs/learn_69.md)。2 到 8 路使用贪心解码。个人聊天默认仍使用原生 MTP。可选 [DFlash2 草稿模型](docs/learn_67.md)用 `./scripts/download-dflash` 下载，运行时通过 `-dflash-model` 指定 GGUF 文件。
 

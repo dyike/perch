@@ -14,7 +14,7 @@ esac
 out=$(mktemp -d build/context-XXXXXX)
 echo "Results: $out"
 if [[ ${1:-} == --scale ]]; then
-    printf 'kv_f16=%s\nwindow=%s\nuntiled=%s\n' "${PERCH_KV_F16:-0}" "${PERCH_CONTEXT_WINDOW:-131072}" "${PERCH_CONTEXT_UNTILED:-0}" >"$out/config.txt"
+    printf 'kv_f16=%s\nwindow=%s\nuntiled=%s\nbaseline=%s\n' "${PERCH_KV_F16:-0}" "${PERCH_CONTEXT_WINDOW:-131072}" "${PERCH_CONTEXT_UNTILED:-0}" "${PERCH_CONTEXT_BASELINE:-0}" >"$out/config.txt"
     PERCH_CONTEXT_SCALE=1 PERCH_CONTEXT_PROMPT="${prompts[3]}" PERCH_TEST_MTP=1 ./scripts/hip-go test -timeout 4h -v -count=1 ./internal/model/qwen4 -run '^TestContextScale$' | tee "$out/run.log"
     {
         echo 'window,optimized,turn,input,cached,ttft_ms,decode_ms,decode_tps,accepted'
@@ -31,7 +31,7 @@ if [[ ${1:-} == --scale ]]; then
     exit
 fi
 if [[ ${1:-} == --index ]]; then
-    PERCH_INDEX_BENCH=1 PERCH_TEST_CONTEXT=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^(TestIndexBench|TestIndexTiles|TestLongIndexBench|TestIndexSelection|TestVerifyAttention)$' | tee "$out/run.log"
+    PERCH_INDEX_BENCH=1 PERCH_TEST_CONTEXT=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^(TestIndexBench|TestIndexTiles|TestIndexScreen|TestIndexScreenEdges|TestLongIndexBench|TestIndexSelection|TestVerifyAttention)$' | tee "$out/run.log"
     {
         echo 'past,stage,optimized,run,us'
         sed -n 's/^INDEX,//p' "$out/run.log"

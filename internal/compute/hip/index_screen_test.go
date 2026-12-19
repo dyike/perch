@@ -1,0 +1,164 @@
+//go:build hip && linux && amd64
+
+package hip
+
+import (
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"slices"
+	"testing"
+	"time"
+)
+
+func TestIndexScreen(t *testing.T) {
+	if os.Getenv("PERCH_INDEX_BENCH") != "1" {
+		t.Skip("run scripts/test-context --index")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(err)
+	defer p.Close()
+	if p.screenScore == 0 {
+		t.Fatal("rebuild index screen kernels")
+	}
+	rng := rand.New(rand.NewPCG(17, 233))
+	const n = 4096
+	q, k, scores, list := p.x, p.x+workspace, p.y, p.scratch+indexListOffset
+	x := make([]float32, n*512)
+	for i := range x {
+		x[i] = 2*rng.Float32() - 1
+	}
+	check(p.writeInput(q, x))
+	keys := make([]float32, 262144*128)
+	for i := range keys {
+		keys[i] = float32(rng.IntN(2049)-1024) / 1024
+	}
+	check(p.writeInput(k, keys))
+	for _, stride := range []int{16384, 32768, 65536, 131072, 197024, 262144} {
+		rows := (indexScoreBytes / (4 * stride)) &^ 7
+		past := stride*4 - rows - 3
+		off := n - rows
+		query := q + uintptr(off*512*4)
+		var ref []float32
+		for run := 0; run <= 5; run++ {
+			for _, path := range []int{run % 2, 1 - run%2} {
+				start := time.Now()
+				if path == 1 {
+					check(p.prepareScreen(q, k, stride, (past+rows)/4, n))
+					check(p.check("sync", p.mapped.sync(0)))
+					if run > 0 {
+						fmt.Printf("INDEX,%d,pack_%d,%d,%d,%.3f\n", past, rows, path, run, float64(time.Since(start))/1e3)
+					}
+				}
+				start = time.Now()
+				if path == 0 {
+					check(p.tiledIndexScores(query, k, scores, stride, past, rows))
+				} else {
+					check(p.screenedScores(query, k, scores, stride, past, off, rows, n))
+				}
+				check(p.check("sync", p.mapped.sync(0)))
+				scoreTime := time.Since(start)
+				if path == 0 {
+					check(p.kernelThreads(p.indexRadix, uint32(rows), 256, scores, list, uintptr(stride), uintptr(past)))
+				} else {
+					check(p.selectScreen(scores, list, stride, past, rows))
+				}
+				check(p.check("sync", p.mapped.sync(0)))
+				if run > 0 {
+					elapsed := time.Since(start)
+					fmt.Printf("INDEX,%d,screen_%d,%d,%d,%.3f\n", past, rows, path, run, float64(scoreTime)/1e3)
+					fmt.Printf("INDEX,%d,total_%d,%d,%d,%.3f\n", past, rows, path, run, float64(elapsed)/1e3)
+				}
+				out := make([]float32, rows*513)
+				check(p.readOutput(list, out))
+				check(p.writeInput(list, make([]float32, len(out))))
+				if ref == nil {
+					ref = out
+				} else if !slices.Equal(out, ref) {
+					for i := range out {
+						if out[i] != ref[i] {
+							t.Fatalf("mismatch stride=%d row=%d column=%d path=%d", stride, i/513, i%513, path)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// 强制候选表溢出、近似同分、键不满足 FP16 前提、跨分数区和不足八行的尾批。
+func TestIndexScreenEdges(t *testing.T) {
+	if os.Getenv("PERCH_INDEX_BENCH") != "1" {
+		t.Skip("run scripts/test-context --index")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	check := func(e error) {
+		t.Helper()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	check(err)
+	defer p.Close()
+	if p.screenScore == 0 {
+		t.Fatal("missing screen")
+	}
+	const n = 1043
+	const past = 65536 - 35
+	q := make([]float32, n*512)
+	k := make([]float32, ((past+n)/4+32)*128)
+	rng := rand.New(rand.NewPCG(33, 54))
+	for i := range k {
+		k[i] = float32(rng.IntN(2048)-1024) / 2048
+	}
+	for i := range q {
+		q[i] = 2*rng.Float32() - 1
+	}
+	for row := 0; row < 12; row++ {
+		v := q[row*512 : (row+1)*512]
+		clear(v)
+		if row%3 == 1 {
+			v[0] = 1
+			v[1] = 0.0000001
+		}
+		if row%3 == 2 {
+			v[26] = 70000
+		}
+	}
+	for _, test := range []string{"random", "ties", "unrounded"} {
+		if test == "ties" {
+			for i := 0; i < len(k)/128; i++ {
+				copy(k[i*128:], k[(i%8)*128:(i%8+1)*128])
+			}
+		} else if test == "unrounded" {
+			k[0] = 0.1
+		}
+		check(p.writeInput(p.x, q))
+		check(p.writeInput(p.y, k))
+		var ref []float32
+		for _, old := range []bool{true, false} {
+			p.DisableIndexScreen = old
+			list, e := p.selectIndexBlocks(p.x, p.y, past, n)
+			check(e)
+			out := make([]float32, n*513)
+			check(p.readOutput(list, out))
+			if old {
+				ref = slices.Clone(out)
+			} else if !slices.Equal(out, ref) {
+				for j := range out {
+					if out[j] != ref[j] {
+						t.Fatalf("%s row=%d col=%d", test, j/513, j%513)
+					}
+				}
+			}
+			clear(out)
+			check(p.writeInput(list, out))
+		}
+	}
+}

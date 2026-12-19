@@ -190,11 +190,29 @@ func (p *Packed) selectIndexBlocks(q, pooled uintptr, past, n int) (uintptr, err
 	rows := indexScoreBytes / (stride * 4)
 	// 保证满批能两两共用同一键。即便分数区只能容纳奇数行也不拆散查询对。
 	tiled := stride > 4096 && p.indexTiled != 0 && !p.DisableLongIndex && !p.DisableIndexTiles
-	if tiled {
+	// 查询和键每层只打包一次。至少 16K 个键时，分数区每批至多 1024 行。
+	screen := tiled && p.screenScore != 0 && p.maskClear != 0 && !p.DisableIndexScreen && stride >= 16384 && n >= 256
+	if screen {
+		rows &^= 7
+		if err := p.prepareScreen(q, pooled, stride, (past+n)/4, n); err != nil {
+			return 0, err
+		}
+	} else if tiled {
 		rows &^= 1
 	}
-	for offset := 0; offset < n; offset += rows {
+	for offset := 0; offset < n; {
 		count := min(rows, n-offset)
+		if screen && count >= 64 {
+			count &^= 7
+			if err := p.screenedScores(q+uintptr(offset*512*4), pooled, scores, stride, past+offset, offset, count, n); err != nil {
+				return 0, err
+			}
+			if err := p.selectScreen(scores, list+uintptr(offset*513*4), stride, past+offset, count); err != nil {
+				return 0, err
+			}
+			offset += count
+			continue
+		}
 		score, groups := p.indexScore, count*stride
 		selectFn := p.indexSelect
 		if count >= 64 && p.indexFour != 0 {
@@ -226,6 +244,7 @@ func (p *Packed) selectIndexBlocks(q, pooled uintptr, past, n int) (uintptr, err
 		if err := p.kernelThreads(selectFn, uint32(count), threads, scores, list+uintptr(offset*513*4), uintptr(stride), start); err != nil {
 			return 0, err
 		}
+		offset += count
 	}
 	return list, nil
 }
@@ -237,4 +256,58 @@ func (p *Packed) tiledIndexScores(q, pooled, scores uintptr, stride, past, count
 	status := p.launch(p.indexTiled, uint32(count/2*64), uint32((stride+1023)/1024), 1, 32, 1, 1, 0, p.stream, &args[0], 0)
 	runtime.KeepAlive(args)
 	return p.check("tiled index scores", status)
+}
+
+// 复用索引查询向量之前的 128 MiB 工作区。按半精度存放 262144 个键和
+// 4096 个四头查询。掩码最多 2 MiB，候选表最多 1024 行，每行 4128 个 32 位字。
+const (
+	screenQOffset     = 64 << 20
+	screenMaxOffset   = screenQOffset + maxTokens*512*2
+	screenBoundOffset = screenMaxOffset + 128*4
+	screenMaskOffset  = 69 << 20
+	screenListOffset  = 72 << 20
+)
+
+func (p *Packed) prepareScreen(q, pooled uintptr, keys, valid, n int) error {
+	k16 := p.scratch
+	q16 := k16 + screenQOffset
+	maxima := k16 + screenMaxOffset
+	bounds := k16 + screenBoundOffset
+	if err := p.decodeKernel(p.maskClear, 1, maxima); err != nil {
+		return err
+	}
+	if err := p.decodeKernel(p.screenPack, uint32((keys+63)/64), pooled, k16, maxima, uintptr(keys), uintptr(valid)); err != nil {
+		return err
+	}
+	if err := p.decodeKernel(p.screenPack, uint32((n*4+63)/64), q, q16, 0, uintptr(n*4), uintptr(n*4)); err != nil {
+		return err
+	}
+	return p.decodeKernel(p.screenBound, uint32(n), q, maxima, bounds)
+}
+
+func (p *Packed) screenedScores(q, pooled, scores uintptr, stride, past, offset, count, n int) error {
+	k16 := p.scratch
+	q16 := k16 + screenQOffset + uintptr(offset*4*16*2)
+	bounds := k16 + screenBoundOffset + uintptr(offset*4)
+	floors := bounds + maxTokens*4
+	qrows := n * 4
+	args := [5]unsafe.Pointer{unsafe.Pointer(&q16), unsafe.Pointer(&k16), unsafe.Pointer(&scores), unsafe.Pointer(&stride), unsafe.Pointer(&qrows)}
+	status := p.launch(p.screenScore, uint32(count/8*32), uint32((stride+1023)/1024), 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+	runtime.KeepAlive(args)
+	if err := p.check("screen index scores", status); err != nil {
+		return err
+	}
+	if err := p.kernelThreads(p.screenFloor, uint32(count), 256, scores, bounds, floors, uintptr(stride), uintptr(past)); err != nil {
+		return err
+	}
+	return p.decodeKernel(p.screenRepair, uint32(count*stride/32), q, pooled, scores, floors, uintptr(stride), uintptr(past), p.scratch+screenMaskOffset)
+}
+
+// 每 32 个分数用一个掩码。按原位置压缩，分数完全相同时仍选较早的块。
+func (p *Packed) selectScreen(scores, list uintptr, stride, past, count int) error {
+	masks, compact := p.scratch+screenMaskOffset, p.scratch+screenListOffset
+	if err := p.kernelThreads(p.screenCollect, uint32(count), 256, scores, masks, compact, uintptr(stride)); err != nil {
+		return err
+	}
+	return p.kernelThreads(p.screenSelect, uint32(count), 256, scores, list, uintptr(stride), uintptr(past), compact)
 }

@@ -52,6 +52,8 @@ type Packed struct {
 	verifyQ8                                                         [7]uintptr
 	maskExtended, compactExtended                                    uintptr
 	compactMasks, compactFlash, valueFour                            uintptr
+	screenCollect, screenSelect                                      uintptr
+	screenPack, screenBound, screenScore, screenFloor, screenRepair  uintptr
 	indexPair, indexCached, indexRadix, indexNarrow, indexTiled      uintptr
 	verifyAttention, mergeAttention, indexFour                       uintptr
 	flash4096                                                        uintptr
@@ -60,6 +62,7 @@ type Packed struct {
 	bf16Block                                                        uintptr
 	group4, wideQKV                                                  uintptr
 	DisableAsyncAttention                                            bool // 对照测试时每层读回注意力写入系数。
+	DisableIndexScreen                                               bool // 对照原始 FP32 打分和选块。
 	DisableIndexTiles                                                bool // 对照按查询顺序扫描全部历史键。
 	DisableLongIndex                                                 bool // 测试长上下文选块的旧路径。
 	DisableLongAttention                                             bool // 用于对照 4K 后的 FP32 路径。
@@ -235,6 +238,15 @@ func OpenPacked(path string) (*Packed, error) {
 	}
 	if getFunction(&p.indexPair, p.mod, "index_pair") != 0 || getFunction(&p.indexCached, p.mod, "index_cached") != 0 {
 		p.indexPair, p.indexCached = 0, 0
+	}
+	if getFunction(&p.screenPack, p.mod, "index_pack") != 0 ||
+		getFunction(&p.screenBound, p.mod, "index_bound") != 0 ||
+		getFunction(&p.screenScore, p.mod, "index_screen") != 0 ||
+		getFunction(&p.screenFloor, p.mod, "index_floor") != 0 ||
+		getFunction(&p.screenRepair, p.mod, "index_repair") != 0 ||
+		getFunction(&p.screenCollect, p.mod, "index_collect") != 0 ||
+		getFunction(&p.screenSelect, p.mod, "index_shortlist") != 0 {
+		p.screenScore = 0
 	}
 	if getFunction(&p.indexTiled, p.mod, "index_pair_tiled") != 0 {
 		p.indexTiled = 0

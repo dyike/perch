@@ -193,6 +193,7 @@ func TestContextScale(t *testing.T) {
 		t.Fatal(err, len(base))
 	}
 	gpu := m.gpu.(*hip.Packed)
+	compareScreen := os.Getenv("PERCH_CONTEXT_BASELINE") == "screen"
 	gpu.DisableIndexTiles = os.Getenv("PERCH_CONTEXT_UNTILED") == "1"
 	window := 131072
 	if v := os.Getenv("PERCH_CONTEXT_WINDOW"); v != "" {
@@ -203,15 +204,23 @@ func TestContextScale(t *testing.T) {
 	}
 	ids := slices.Repeat(base, window/256)
 	const count = 16
-	for _, size := range slices.Compact([]int{32768, window}) {
+	sizes := slices.Compact([]int{32768, window})
+	if compareScreen {
+		if window < 65536 || gpu.DisableIndexTiles {
+			t.Fatal("screen comparison requires a tiled window of 65536 or larger")
+		}
+		sizes = []int{window}
+	}
+	for _, size := range sizes {
 		var ref []int
 		paths := []bool{false}
-		if size == 32768 || os.Getenv("PERCH_CONTEXT_BASELINE") == "1" {
+		if compareScreen || size == 32768 || os.Getenv("PERCH_CONTEXT_BASELINE") == "1" {
 			paths = []bool{true, false}
 		}
 		for _, old := range paths {
 			m.ClearPrefix()
-			gpu.DisableLongIndex = old
+			gpu.DisableLongIndex = old && !compareScreen
+			gpu.DisableIndexScreen = old && compareScreen
 			prompt := ids[:size-64]
 			cached := 0
 			// 超长输入按 64K 留下进度点。单词探测不写回生成词，下一段只接着消费原文。

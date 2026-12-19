@@ -335,11 +335,11 @@ done:
 
 define internal void @index_compact(ptr addrspace(1) %src, ptr addrspace(1) %dst, i32 %lane, i32 %before, i32 %complete, i32 %cut, i32 %greater) alwaysinline {
 entry:
-  call void @index_range(ptr addrspace(1) %src, ptr addrspace(1) %dst, i32 %lane, i32 %before, i32 %complete, i32 %cut, i32 %greater, i32 0, i32 0, i32 %complete)
+  call void @index_range(ptr addrspace(1) %src, ptr addrspace(1) %dst, i32 %lane, i32 %before, i32 %complete, i32 %cut, i32 %greater, i32 0, i32 0, i32 %complete, ptr addrspace(1) null)
   ret void
 }
 
-define internal void @index_range(ptr addrspace(1) %src, ptr addrspace(1) %dst, i32 %lane, i32 %before, i32 %complete, i32 %cut, i32 %greater, i32 %start, i32 %offset, i32 %tailBlock) alwaysinline {
+define internal void @index_range(ptr addrspace(1) %src, ptr addrspace(1) %dst, i32 %lane, i32 %before, i32 %complete, i32 %cut, i32 %greater, i32 %start, i32 %offset, i32 %tailBlock, ptr addrspace(1) %ids) alwaysinline {
 entry:
   br label %compact
 compact:
@@ -366,8 +366,16 @@ compact:
   %at = add i32 %added, %local
   br i1 %save, label %write, label %advance
 write:
+  %mapped = icmp ne ptr addrspace(1) %ids, null
+  br i1 %mapped, label %map, label %output
+map:
+  %idp = getelementptr i32, ptr addrspace(1) %ids, i32 %idx
+  %id = load i32, ptr addrspace(1) %idp
+  br label %output
+output:
+  %value = phi i32 [%idx,%write],[%id,%map]
   %ptr = getelementptr i32, ptr addrspace(1) %dst, i32 %at
-  store i32 %idx, ptr addrspace(1) %ptr
+  store i32 %value, ptr addrspace(1) %ptr
   br label %advance
 advance:
   %pop = call i32 @llvm.ctpop.i32(i32 %selected)
@@ -634,6 +642,29 @@ define internal void @index_sync() alwaysinline convergent {
   ret void
 }
 
+define internal i32 @index_suffix(i32 %own, i32 %tid, i32 %bucket, ptr addrspace(3) %slot) alwaysinline convergent {
+reduce:
+  br label %scan
+scan:
+  %step = phi i32 [1,%reduce],[%twice,%scan]
+  %sum = phi i32 [%own,%reduce],[%total,%scan]
+  store i32 %sum, ptr addrspace(3) %slot
+  call void @index_sync()
+  %neighbor = add i32 %tid, %step
+  %np = getelementptr i32, ptr addrspace(3) @radix_bins, i32 %neighbor
+  %other = load i32, ptr addrspace(3) %np
+  %adjacent = add i32 %bucket, %step
+  %valid = icmp ult i32 %adjacent, 256
+  %extra = select i1 %valid, i32 %other, i32 0
+  %total = add i32 %sum, %extra
+  call void @index_sync()
+  %twice = shl i32 %step, 1
+  %more = icmp ult i32 %twice, 256
+  br i1 %more, label %scan, label %choose
+choose:
+  ret i32 %total
+}
+
 ; Long rows: eight or thirty-two waves cooperate on the exact 512th largest nonnegative
 ; score. Split each histogram eight ways to reduce contention on common bytes.
 @radix_bins = internal addrspace(3) global [2048 x i32] undef, align 16
@@ -642,16 +673,16 @@ define internal void @index_sync() alwaysinline convergent {
 attributes #94 = { "amdgpu-flat-work-group-size"="1024,1024" }
 
 define amdgpu_kernel void @index_radix(ptr addrspace(1) %scores, ptr addrspace(1) %lists, i64 %pitch, i64 %past) #93 {
-  call void @index_radix_impl(ptr addrspace(1) %scores, ptr addrspace(1) %lists, i64 %pitch, i64 %past, i32 256, i32 8)
+  call void @index_radix_impl(ptr addrspace(1) %scores, ptr addrspace(1) %lists, i64 %pitch, i64 %past, i32 256, i32 8, ptr addrspace(1) null)
   ret void
 }
 
 define amdgpu_kernel void @index_radix_narrow(ptr addrspace(1) %scores, ptr addrspace(1) %lists, i64 %pitch, i64 %past) #94 {
-  call void @index_radix_impl(ptr addrspace(1) %scores, ptr addrspace(1) %lists, i64 %pitch, i64 %past, i32 1024, i32 10)
+  call void @index_radix_impl(ptr addrspace(1) %scores, ptr addrspace(1) %lists, i64 %pitch, i64 %past, i32 1024, i32 10, ptr addrspace(1) null)
   ret void
 }
 
-define internal void @index_radix_impl(ptr addrspace(1) %scores, ptr addrspace(1) %lists, i64 %pitch, i64 %past, i32 %threads, i32 %logthreads) alwaysinline {
+define internal void @index_radix_impl(ptr addrspace(1) %scores, ptr addrspace(1) %lists, i64 %pitch, i64 %past, i32 %threads, i32 %logthreads, ptr addrspace(1) %compact) alwaysinline {
 entry:
   %row = call i32 @llvm.amdgcn.workgroup.id.x()
   %tid = call i32 @llvm.amdgcn.workitem.id.x()
@@ -659,9 +690,28 @@ entry:
   %start = trunc i64 %past to i32
   %at = add i32 %start, %row
   %end = add i32 %at, 1
-  %complete = lshr i32 %end, 2
+  %visible = lshr i32 %end, 2
   %base = mul i32 %row, %stride
-  %src = getelementptr i32, ptr addrspace(1) %scores, i32 %base
+  %full = getelementptr i32, ptr addrspace(1) %scores, i32 %base
+  %screened = icmp ne ptr addrspace(1) %compact, null
+  br i1 %screened, label %shortlist, label %setup
+shortlist:
+  %coff = mul i32 %row, 4128
+  %values = getelementptr i32, ptr addrspace(1) %compact, i32 %coff
+  %map = getelementptr i32, ptr addrspace(1) %values, i32 2048
+  %sizep = getelementptr i32, ptr addrspace(1) %values, i32 4096
+  %size = load i32, ptr addrspace(1) %sizep
+  %room = icmp ule i32 %size, 2048
+  %enoughRows = icmp uge i32 %size, 512
+  %use = and i1 %room, %enoughRows
+  %length = select i1 %use, i32 %size, i32 %visible
+  %input = select i1 %use, ptr addrspace(1) %values, ptr addrspace(1) %full
+  %indices = select i1 %use, ptr addrspace(1) %map, ptr addrspace(1) null
+  br label %setup
+setup:
+  %complete = phi i32 [%visible,%entry],[%length,%shortlist]
+  %src = phi ptr addrspace(1) [%full,%entry],[%input,%shortlist]
+  %ids = phi ptr addrspace(1) [null,%entry],[%indices,%shortlist]
   %offset = mul i32 %row, 513
   %dst = getelementptr i32, ptr addrspace(1) %lists, i32 %offset
   %slot = getelementptr i32, ptr addrspace(3) @radix_bins, i32 %tid
@@ -669,13 +719,13 @@ entry:
   %replica = and i32 %tid, 7
   %lane = and i32 %tid, 31
   %wave = lshr i32 %tid, 5
-  %sparse = icmp ugt i32 %complete, 512
+  %sparse = icmp ugt i32 %visible, 512
   br i1 %sparse, label %digit, label %done
 digit:
-  %shift = phi i32 [24,%entry],[%nextshift,%finish]
-  %prefix = phi i32 [0,%entry],[%cut,%finish]
-  %mask = phi i32 [0,%entry],[%nextmask,%finish]
-  %need = phi i32 [512,%entry],[%remaining,%finish]
+  %shift = phi i32 [24,%setup],[%nextshift,%finish]
+  %prefix = phi i32 [0,%setup],[%cut,%finish]
+  %mask = phi i32 [0,%setup],[%nextmask,%finish]
+  %need = phi i32 [512,%setup],[%remaining,%finish]
   br label %clear
 clear:
   %z = phi i32 [0,%digit],[%nz,%clear]
@@ -715,24 +765,7 @@ reduce:
   %counts = load <8 x i32>, ptr addrspace(3) %hist, align 16
   %own = call i32 @llvm.vector.reduce.add.v8i32(<8 x i32> %counts)
   call void @index_sync()
-  br label %scan
-scan:
-  %step = phi i32 [1,%reduce],[%twice,%scan]
-  %sum = phi i32 [%own,%reduce],[%total,%scan]
-  store i32 %sum, ptr addrspace(3) %slot
-  call void @index_sync()
-  %neighbor = add i32 %tid, %step
-  %np = getelementptr i32, ptr addrspace(3) @radix_bins, i32 %neighbor
-  %other = load i32, ptr addrspace(3) %np
-  %adjacent = add i32 %bucket, %step
-  %valid = icmp ult i32 %adjacent, 256
-  %extra = select i1 %valid, i32 %other, i32 0
-  %total = add i32 %sum, %extra
-  call void @index_sync()
-  %twice = shl i32 %step, 1
-  %more = icmp ult i32 %twice, 256
-  br i1 %more, label %scan, label %choose
-choose:
+  %total = call i32 @index_suffix(i32 %own, i32 %tid, i32 %bucket, ptr addrspace(3) %slot)
   %above = sub i32 %total, %own
   %a = icmp ult i32 %above, %need
   %b = icmp uge i32 %total, %need
@@ -830,7 +863,7 @@ write:
   %nonempty = icmp ult i32 %first, %limit
   br i1 %nonempty, label %emit, label %done
 emit:
-  call void @index_range(ptr addrspace(1) %src, ptr addrspace(1) %dst, i32 %lane, i32 %before, i32 %limit, i32 %cut, i32 %ties, i32 %first, i32 %added, i32 %complete)
+  call void @index_range(ptr addrspace(1) %src, ptr addrspace(1) %dst, i32 %lane, i32 %before, i32 %limit, i32 %cut, i32 %ties, i32 %first, i32 %added, i32 %visible, ptr addrspace(1) %ids)
   br label %done
 done:
   ret void
