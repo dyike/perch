@@ -14,16 +14,13 @@ fast:
   %s0 = fmul float %a0, %b0
   %a1 = extractelement <4 x float> %a, i32 1
   %b1 = extractelement <4 x float> %b, i32 1
-  %p1 = fmul contract float %a1, %b1
-  %s1 = fadd contract float %s0, %p1
+  %s1 = call float @llvm.fma.f32(float %a1, float %b1, float %s0)
   %a2 = extractelement <4 x float> %a, i32 2
   %b2 = extractelement <4 x float> %b, i32 2
-  %p2 = fmul contract float %a2, %b2
-  %s2 = fadd contract float %s1, %p2
+  %s2 = call float @llvm.fma.f32(float %a2, float %b2, float %s1)
   %a3 = extractelement <4 x float> %a, i32 3
   %b3 = extractelement <4 x float> %b, i32 3
-  %p3 = fmul contract float %a3, %b3
-  %s3 = fadd contract float %s2, %p3
+  %s3 = call float @llvm.fma.f32(float %a3, float %b3, float %s2)
   ret float %s3
 }
 
@@ -63,10 +60,10 @@ entry:
   %paired = add i32 %half, %major
   %serial = mul i32 %wave, 4
   %rb = select i1 %fused, i32 %paired, i32 %serial
-  %rid = udiv i32 %tid, 8
+  %rid = lshr i32 %tid, 3
   %r = add i32 %rb, %rid
   %lane = and i32 %tid, 7
-  %h = lshr i32 %r, 7
+  %h = lshr i32 %rb, 7
   %head = and i32 %h, 15
   %off = shl i32 %head, 5
   %idx = add i32 %off, %lane
@@ -127,11 +124,28 @@ steps:
   %d = load float, ptr addrspace(1) %dp
   %d0 = insertelement <4 x float> poison, float %d, i32 0
   %decay = shufflevector <4 x float> %d0, <4 x float> poison, <4 x i32> zeroinitializer
-  %row0 = fmul <4 x float> %stateRow0, %decay
-  %row1 = fmul <4 x float> %stateRow1, %decay
-  %row2 = fmul <4 x float> %stateRow2, %decay
-  %row3 = fmul <4 x float> %stateRow3, %decay
-  %pred1_0 = call float @dot128_8(<4 x float> %row0, <4 x float> %row1, <4 x float> %row2, <4 x float> %row3, <4 x float> %k0, <4 x float> %k1, <4 x float> %k2, <4 x float> %k3, i32 %lane, i1 %fused)
+  br i1 %fused, label %pred_fast, label %pred_strict
+pred_strict:
+  %srow0 = fmul <4 x float> %stateRow0, %decay
+  %srow1 = fmul <4 x float> %stateRow1, %decay
+  %srow2 = fmul <4 x float> %stateRow2, %decay
+  %srow3 = fmul <4 x float> %stateRow3, %decay
+  %spred = call float @dot128_8(<4 x float> %srow0, <4 x float> %srow1, <4 x float> %srow2, <4 x float> %srow3, <4 x float> %k0, <4 x float> %k1, <4 x float> %k2, <4 x float> %k3, i32 %lane, i1 false)
+  br label %pred_join
+pred_fast:
+  %raw_pred = call float @dot128_8(<4 x float> %stateRow0, <4 x float> %stateRow1, <4 x float> %stateRow2, <4 x float> %stateRow3, <4 x float> %k0, <4 x float> %k1, <4 x float> %k2, <4 x float> %k3, i32 %lane, i1 true)
+  %frow0 = fmul <4 x float> %stateRow0, %decay
+  %frow1 = fmul <4 x float> %stateRow1, %decay
+  %frow2 = fmul <4 x float> %stateRow2, %decay
+  %frow3 = fmul <4 x float> %stateRow3, %decay
+  %fpred = fmul float %raw_pred, %d
+  br label %pred_join
+pred_join:
+  %row0 = phi <4 x float> [%srow0,%pred_strict],[%frow0,%pred_fast]
+  %row1 = phi <4 x float> [%srow1,%pred_strict],[%frow1,%pred_fast]
+  %row2 = phi <4 x float> [%srow2,%pred_strict],[%frow2,%pred_fast]
+  %row3 = phi <4 x float> [%srow3,%pred_strict],[%frow3,%pred_fast]
+  %pred1_0 = phi float [%spred,%pred_strict],[%fpred,%pred_fast]
   %vi = add i32 %r, 4096
   %vp = getelementptr float, ptr addrspace(1) %x, i32 %vi
   %v = load float, ptr addrspace(1) %vp
@@ -172,10 +186,416 @@ strict:
   %new = fadd <4 x float> %row, %change
   ret <4 x float> %new
 fast:
-  %p = fmul contract <4 x float> %k, %f
-  %sum = fadd contract <4 x float> %row, %p
+  %sum = call <4 x float> @llvm.fma.v4f32(<4 x float> %k, <4 x float> %f, <4 x float> %row)
   ret <4 x float> %sum
 }
 
 !9680 = distinct !{!9680,!9681}
 !9681 = !{!"llvm.loop.unroll.count", i32 4}
+
+; 512-wave GDN FMA prefill: each 8-lane subgroup updates 2 state rows
+; (V-head h and V-head h+16) sharing one Q[head] and K[head] fetch,
+; halving Q/K VMEM traffic while keeping 6-7 waves/SIMD active and 0 spills
+; with 4-token loop unrolling for software-pipelined VMEM prefetch.
+!9682 = distinct !{!9682, !9683}
+!9683 = !{!"llvm.loop.unroll.count", i32 4}
+
+define internal {<4 x float>, <4 x float>, <4 x float>, <4 x float>, float} @delta_step_row(
+    <4 x float> %s0, <4 x float> %s1, <4 x float> %s2, <4 x float> %s3,
+    <4 x float> %q0, <4 x float> %q1, <4 x float> %q2, <4 x float> %q3,
+    <4 x float> %k0, <4 x float> %k1, <4 x float> %k2, <4 x float> %k3,
+    float %d, <4 x float> %decay, float %beta, float %v, i32 %lane) alwaysinline {
+  %raw = call float @dot128_8(<4 x float> %s0, <4 x float> %s1, <4 x float> %s2, <4 x float> %s3, <4 x float> %k0, <4 x float> %k1, <4 x float> %k2, <4 x float> %k3, i32 %lane, i1 true)
+  %r0 = fmul <4 x float> %s0, %decay
+  %r1 = fmul <4 x float> %s1, %decay
+  %r2 = fmul <4 x float> %s2, %decay
+  %r3 = fmul <4 x float> %s3, %decay
+  %pred = fmul float %raw, %d
+  %err = fsub float %v, %pred
+  %diff = fmul float %err, %beta
+  %f0 = insertelement <4 x float> poison, float %diff, i32 0
+  %f = shufflevector <4 x float> %f0, <4 x float> poison, <4 x i32> zeroinitializer
+  %n0 = call <4 x float> @llvm.fma.v4f32(<4 x float> %k0, <4 x float> %f, <4 x float> %r0)
+  %n1 = call <4 x float> @llvm.fma.v4f32(<4 x float> %k1, <4 x float> %f, <4 x float> %r1)
+  %n2 = call <4 x float> @llvm.fma.v4f32(<4 x float> %k2, <4 x float> %f, <4 x float> %r2)
+  %n3 = call <4 x float> @llvm.fma.v4f32(<4 x float> %k3, <4 x float> %f, <4 x float> %r3)
+  %sc = call float @dot128_8(<4 x float> %n0, <4 x float> %n1, <4 x float> %n2, <4 x float> %n3, <4 x float> %q0, <4 x float> %q1, <4 x float> %q2, <4 x float> %q3, i32 %lane, i1 true)
+  %t0 = insertvalue {<4 x float>, <4 x float>, <4 x float>, <4 x float>, float} poison, <4 x float> %n0, 0
+  %t1 = insertvalue {<4 x float>, <4 x float>, <4 x float>, <4 x float>, float} %t0, <4 x float> %n1, 1
+  %t2 = insertvalue {<4 x float>, <4 x float>, <4 x float>, <4 x float>, float} %t1, <4 x float> %n2, 2
+  %t3 = insertvalue {<4 x float>, <4 x float>, <4 x float>, <4 x float>, float} %t2, <4 x float> %n3, 3
+  %t4 = insertvalue {<4 x float>, <4 x float>, <4 x float>, <4 x float>, float} %t3, float %sc, 4
+  ret {<4 x float>, <4 x float>, <4 x float>, <4 x float>, float} %t4
+}
+
+define amdgpu_kernel void @delta8_fma2(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens) #0 {
+entry:
+  %wave = call i32 @llvm.amdgcn.workgroup.id.x()
+  %tid = call i32 @llvm.amdgcn.workitem.id.x()
+  %rbA = shl i32 %wave, 2
+  %head = lshr i32 %wave, 5
+  %rid = lshr i32 %tid, 3
+  %lane = and i32 %tid, 7
+  %rA = add i32 %rbA, %rid
+  %rB = add i32 %rA, 2048
+
+  %off = shl i32 %head, 5
+  %idx0 = add i32 %off, %lane
+  %idx1 = add i32 %idx0, 8
+  %idx2 = add i32 %idx0, 16
+  %idx3 = add i32 %idx0, 24
+
+  %sBaseA = shl i32 %rA, 5
+  %cA = add i32 %sBaseA, %lane
+  %spA_0 = getelementptr <4 x float>, ptr addrspace(1) %state, i32 %cA
+  %spA_1 = getelementptr <4 x float>, ptr addrspace(1) %spA_0, i32 8
+  %spA_2 = getelementptr <4 x float>, ptr addrspace(1) %spA_0, i32 16
+  %spA_3 = getelementptr <4 x float>, ptr addrspace(1) %spA_0, i32 24
+  %spB_0 = getelementptr <4 x float>, ptr addrspace(1) %spA_0, i32 65536
+  %spB_1 = getelementptr <4 x float>, ptr addrspace(1) %spB_0, i32 8
+  %spB_2 = getelementptr <4 x float>, ptr addrspace(1) %spB_0, i32 16
+  %spB_3 = getelementptr <4 x float>, ptr addrspace(1) %spB_0, i32 24
+
+  %zero = icmp ne i32 %reset, 0
+  br i1 %zero, label %steps, label %history
+
+history:
+  %iA_0 = load <4 x float>, ptr addrspace(1) %spA_0, align 16
+  %iA_1 = load <4 x float>, ptr addrspace(1) %spA_1, align 16
+  %iA_2 = load <4 x float>, ptr addrspace(1) %spA_2, align 16
+  %iA_3 = load <4 x float>, ptr addrspace(1) %spA_3, align 16
+  %iB_0 = load <4 x float>, ptr addrspace(1) %spB_0, align 16
+  %iB_1 = load <4 x float>, ptr addrspace(1) %spB_1, align 16
+  %iB_2 = load <4 x float>, ptr addrspace(1) %spB_2, align 16
+  %iB_3 = load <4 x float>, ptr addrspace(1) %spB_3, align 16
+  br label %steps
+
+steps:
+  %t = phi i32 [0,%entry],[0,%history],[%next,%advance]
+  %sA_0 = phi <4 x float> [zeroinitializer,%entry],[%iA_0,%history],[%nA_0,%advance]
+  %sA_1 = phi <4 x float> [zeroinitializer,%entry],[%iA_1,%history],[%nA_1,%advance]
+  %sA_2 = phi <4 x float> [zeroinitializer,%entry],[%iA_2,%history],[%nA_2,%advance]
+  %sA_3 = phi <4 x float> [zeroinitializer,%entry],[%iA_3,%history],[%nA_3,%advance]
+  %sB_0 = phi <4 x float> [zeroinitializer,%entry],[%iB_0,%history],[%nB_0,%advance]
+  %sB_1 = phi <4 x float> [zeroinitializer,%entry],[%iB_1,%history],[%nB_1,%advance]
+  %sB_2 = phi <4 x float> [zeroinitializer,%entry],[%iB_2,%history],[%nB_2,%advance]
+  %sB_3 = phi <4 x float> [zeroinitializer,%entry],[%iB_3,%history],[%nB_3,%advance]
+
+  %t64 = zext i32 %t to i64
+  %xo = mul i64 %t64, 12288
+  %yo = shl i64 %t64, 12
+  %po = shl i32 %t, 6
+  %x = getelementptr float, ptr addrspace(1) %inputs, i64 %xo
+  %y = getelementptr float, ptr addrspace(1) %outputs, i64 %yo
+  %params = getelementptr float, ptr addrspace(1) %coeffs, i32 %po
+
+  %qp0 = getelementptr <4 x float>, ptr addrspace(1) %x, i32 %idx0
+  %kp0 = getelementptr float, ptr addrspace(1) %qp0, i32 2048
+  %q0 = load <4 x float>, ptr addrspace(1) %qp0, align 16
+  %k0 = load <4 x float>, ptr addrspace(1) %kp0, align 16
+  %qp1 = getelementptr <4 x float>, ptr addrspace(1) %x, i32 %idx1
+  %kp1 = getelementptr float, ptr addrspace(1) %qp1, i32 2048
+  %q1 = load <4 x float>, ptr addrspace(1) %qp1, align 16
+  %k1 = load <4 x float>, ptr addrspace(1) %kp1, align 16
+  %qp2 = getelementptr <4 x float>, ptr addrspace(1) %x, i32 %idx2
+  %kp2 = getelementptr float, ptr addrspace(1) %qp2, i32 2048
+  %q2 = load <4 x float>, ptr addrspace(1) %qp2, align 16
+  %k2 = load <4 x float>, ptr addrspace(1) %kp2, align 16
+  %qp3 = getelementptr <4 x float>, ptr addrspace(1) %x, i32 %idx3
+  %kp3 = getelementptr float, ptr addrspace(1) %qp3, i32 2048
+  %q3 = load <4 x float>, ptr addrspace(1) %qp3, align 16
+  %k3 = load <4 x float>, ptr addrspace(1) %kp3, align 16
+
+  %dpA = getelementptr float, ptr addrspace(1) %params, i32 %head
+  %dpB = getelementptr float, ptr addrspace(1) %dpA, i32 16
+  %bpA = getelementptr float, ptr addrspace(1) %dpA, i32 32
+  %bpB = getelementptr float, ptr addrspace(1) %dpA, i32 48
+  %dA = load float, ptr addrspace(1) %dpA, align 4
+  %dB = load float, ptr addrspace(1) %dpB, align 4
+  %betaA = load float, ptr addrspace(1) %bpA, align 4
+  %betaB = load float, ptr addrspace(1) %bpB, align 4
+  %dA0 = insertelement <4 x float> poison, float %dA, i32 0
+  %decA = shufflevector <4 x float> %dA0, <4 x float> poison, <4 x i32> zeroinitializer
+  %dB0 = insertelement <4 x float> poison, float %dB, i32 0
+  %decB = shufflevector <4 x float> %dB0, <4 x float> poison, <4 x i32> zeroinitializer
+
+  %viA = add i32 %rA, 4096
+  %vpA = getelementptr float, ptr addrspace(1) %x, i32 %viA
+  %vpB = getelementptr float, ptr addrspace(1) %vpA, i32 2048
+  %vA = load float, ptr addrspace(1) %vpA, align 4
+  %vB = load float, ptr addrspace(1) %vpB, align 4
+
+  %rawA = call float @dot128_8(<4 x float> %sA_0, <4 x float> %sA_1, <4 x float> %sA_2, <4 x float> %sA_3, <4 x float> %k0, <4 x float> %k1, <4 x float> %k2, <4 x float> %k3, i32 %lane, i1 true)
+  %rawB = call float @dot128_8(<4 x float> %sB_0, <4 x float> %sB_1, <4 x float> %sB_2, <4 x float> %sB_3, <4 x float> %k0, <4 x float> %k1, <4 x float> %k2, <4 x float> %k3, i32 %lane, i1 true)
+  %rA_0 = fmul <4 x float> %sA_0, %decA
+  %rA_1 = fmul <4 x float> %sA_1, %decA
+  %rA_2 = fmul <4 x float> %sA_2, %decA
+  %rA_3 = fmul <4 x float> %sA_3, %decA
+  %rB_0 = fmul <4 x float> %sB_0, %decB
+  %rB_1 = fmul <4 x float> %sB_1, %decB
+  %rB_2 = fmul <4 x float> %sB_2, %decB
+  %rB_3 = fmul <4 x float> %sB_3, %decB
+  %predA = fmul float %rawA, %dA
+  %predB = fmul float %rawB, %dB
+  %errA = fsub float %vA, %predA
+  %errB = fsub float %vB, %predB
+  %diffA = fmul float %errA, %betaA
+  %diffB = fmul float %errB, %betaB
+  %fA0 = insertelement <4 x float> poison, float %diffA, i32 0
+  %fA = shufflevector <4 x float> %fA0, <4 x float> poison, <4 x i32> zeroinitializer
+  %fB0 = insertelement <4 x float> poison, float %diffB, i32 0
+  %fB = shufflevector <4 x float> %fB0, <4 x float> poison, <4 x i32> zeroinitializer
+  %nA_0 = call <4 x float> @llvm.fma.v4f32(<4 x float> %k0, <4 x float> %fA, <4 x float> %rA_0)
+  %nB_0 = call <4 x float> @llvm.fma.v4f32(<4 x float> %k0, <4 x float> %fB, <4 x float> %rB_0)
+  %nA_1 = call <4 x float> @llvm.fma.v4f32(<4 x float> %k1, <4 x float> %fA, <4 x float> %rA_1)
+  %nB_1 = call <4 x float> @llvm.fma.v4f32(<4 x float> %k1, <4 x float> %fB, <4 x float> %rB_1)
+  %nA_2 = call <4 x float> @llvm.fma.v4f32(<4 x float> %k2, <4 x float> %fA, <4 x float> %rA_2)
+  %nB_2 = call <4 x float> @llvm.fma.v4f32(<4 x float> %k2, <4 x float> %fB, <4 x float> %rB_2)
+  %nA_3 = call <4 x float> @llvm.fma.v4f32(<4 x float> %k3, <4 x float> %fA, <4 x float> %rA_3)
+  %nB_3 = call <4 x float> @llvm.fma.v4f32(<4 x float> %k3, <4 x float> %fB, <4 x float> %rB_3)
+  %scA = call float @dot128_8(<4 x float> %nA_0, <4 x float> %nA_1, <4 x float> %nA_2, <4 x float> %nA_3, <4 x float> %q0, <4 x float> %q1, <4 x float> %q2, <4 x float> %q3, i32 %lane, i1 true)
+  %scB = call float @dot128_8(<4 x float> %nB_0, <4 x float> %nB_1, <4 x float> %nB_2, <4 x float> %nB_3, <4 x float> %q0, <4 x float> %q1, <4 x float> %q2, <4 x float> %q3, i32 %lane, i1 true)
+
+  %leader = icmp eq i32 %lane, 0
+  br i1 %leader, label %write, label %advance
+write:
+  %dstA = getelementptr float, ptr addrspace(1) %y, i32 %rA
+  %dstB = getelementptr float, ptr addrspace(1) %dstA, i32 2048
+  store float %scA, ptr addrspace(1) %dstA, align 4
+  store float %scB, ptr addrspace(1) %dstB, align 4
+  br label %advance
+
+advance:
+  %next = add i32 %t, 1
+  %more = icmp ult i32 %next, %tokens
+  br i1 %more, label %steps, label %done, !llvm.loop !9682
+
+done:
+  store <4 x float> %nA_0, ptr addrspace(1) %spA_0, align 16
+  store <4 x float> %nA_1, ptr addrspace(1) %spA_1, align 16
+  store <4 x float> %nA_2, ptr addrspace(1) %spA_2, align 16
+  store <4 x float> %nA_3, ptr addrspace(1) %spA_3, align 16
+  store <4 x float> %nB_0, ptr addrspace(1) %spB_0, align 16
+  store <4 x float> %nB_1, ptr addrspace(1) %spB_1, align 16
+  store <4 x float> %nB_2, ptr addrspace(1) %spB_2, align 16
+  store <4 x float> %nB_3, ptr addrspace(1) %spB_3, align 16
+  ret void
+}
+
+; Four waves share a window of four tokens. Each wave loads one token's
+; Q/K head and 16 values from each of the paired V heads. The state stays
+; in registers. Alternate LDS slots so a single barrier publishes this
+; window and retires all reads from the preceding one.
+; Q/K occupy 2 * 256 float4, followed by 2 * 128 scalar values.
+@gdn_window = internal addrspace(3) global [576 x <4 x float>] undef, align 16
+!9690 = distinct !{!9690, !9691}
+!9691 = !{!"llvm.loop.unroll.full"}
+!9692 = distinct !{!9692, !9693}
+!9693 = !{!"llvm.loop.unroll.disable"}
+
+define amdgpu_kernel void @delta8_lds(ptr addrspace(1) %state, ptr addrspace(1) noalias readonly %inputs, ptr addrspace(1) noalias writeonly %outputs, i32 %reset, ptr addrspace(1) noalias readonly %coeffs, i32 %tokens) "amdgpu-flat-work-group-size"="128,128" {
+entry:
+  %wg = call i32 @llvm.amdgcn.workgroup.id.x()
+  %local = call i32 @llvm.amdgcn.workitem.id.x()
+  %tid = and i32 %local, 31
+  %sub = lshr i32 %local, 5
+  %base = mul i32 %wg, 4
+  %wave = add i32 %base, %sub
+  %rbA = shl i32 %wave, 2
+  %head = lshr i32 %wave, 5
+  %rid = lshr i32 %tid, 3
+  %lane = and i32 %tid, 7
+  %rA = add i32 %rbA, %rid
+  %rB = add i32 %rA, 2048
+
+  %off = shl i32 %head, 5
+
+  %sBaseA = shl i32 %rA, 5
+  %cA = add i32 %sBaseA, %lane
+  %spA_0 = getelementptr <4 x float>, ptr addrspace(1) %state, i32 %cA
+  %spA_1 = getelementptr <4 x float>, ptr addrspace(1) %spA_0, i32 8
+  %spA_2 = getelementptr <4 x float>, ptr addrspace(1) %spA_0, i32 16
+  %spA_3 = getelementptr <4 x float>, ptr addrspace(1) %spA_0, i32 24
+  %spB_0 = getelementptr <4 x float>, ptr addrspace(1) %spA_0, i32 65536
+  %spB_1 = getelementptr <4 x float>, ptr addrspace(1) %spB_0, i32 8
+  %spB_2 = getelementptr <4 x float>, ptr addrspace(1) %spB_0, i32 16
+  %spB_3 = getelementptr <4 x float>, ptr addrspace(1) %spB_0, i32 24
+
+  %zero = icmp ne i32 %reset, 0
+  br i1 %zero, label %steps, label %history
+
+history:
+  %iA_0 = load <4 x float>, ptr addrspace(1) %spA_0, align 16
+  %iA_1 = load <4 x float>, ptr addrspace(1) %spA_1, align 16
+  %iA_2 = load <4 x float>, ptr addrspace(1) %spA_2, align 16
+  %iA_3 = load <4 x float>, ptr addrspace(1) %spA_3, align 16
+  %iB_0 = load <4 x float>, ptr addrspace(1) %spB_0, align 16
+  %iB_1 = load <4 x float>, ptr addrspace(1) %spB_1, align 16
+  %iB_2 = load <4 x float>, ptr addrspace(1) %spB_2, align 16
+  %iB_3 = load <4 x float>, ptr addrspace(1) %spB_3, align 16
+  br label %steps
+
+steps:
+  %t = phi i32 [0,%entry],[0,%history],[%next,%window_end]
+  %startA_0 = phi <4 x float> [zeroinitializer,%entry],[%iA_0,%history],[%nA_0,%window_end]
+  %startA_1 = phi <4 x float> [zeroinitializer,%entry],[%iA_1,%history],[%nA_1,%window_end]
+  %startA_2 = phi <4 x float> [zeroinitializer,%entry],[%iA_2,%history],[%nA_2,%window_end]
+  %startA_3 = phi <4 x float> [zeroinitializer,%entry],[%iA_3,%history],[%nA_3,%window_end]
+  %startB_0 = phi <4 x float> [zeroinitializer,%entry],[%iB_0,%history],[%nB_0,%window_end]
+  %startB_1 = phi <4 x float> [zeroinitializer,%entry],[%iB_1,%history],[%nB_1,%window_end]
+  %startB_2 = phi <4 x float> [zeroinitializer,%entry],[%iB_2,%history],[%nB_2,%window_end]
+  %startB_3 = phi <4 x float> [zeroinitializer,%entry],[%iB_3,%history],[%nB_3,%window_end]
+
+  ; Each of the four waves reads a complete 128-element Q/K pair.
+  %gt = add i32 %t, %sub
+  %go = mul i32 %gt, 3072
+  %gi = add i32 %off, %tid
+  %gix = add i32 %go, %gi
+  %gqp = getelementptr <4 x float>, ptr addrspace(1) %inputs, i32 %gix
+  %gkp = getelementptr <4 x float>, ptr addrspace(1) %gqp, i32 512
+  %gq = load <4 x float>, ptr addrspace(1) %gqp, align 16
+  %gk = load <4 x float>, ptr addrspace(1) %gkp, align 16
+  ; Lanes 0..15 read head h, lanes 16..31 read h+16 (2048 floats later).
+  %vbase = shl i32 %wg, 4
+  %vr = and i32 %tid, 15
+  %vh = and i32 %tid, 16
+  %vhalf = shl i32 %vh, 7
+  %vrow = add i32 %vbase, %vr
+  %vi = add i32 %vrow, %vhalf
+  %vix = add i32 %vi, 4096
+  %vgo = mul i32 %gt, 12288
+  %vindex = add i32 %vgo, %vix
+  %vgp = getelementptr float, ptr addrspace(1) %inputs, i32 %vindex
+  %vg = load float, ptr addrspace(1) %vgp, align 4
+
+  ; Q/K offsets count float4 vectors. V starts after both slots at float 2048.
+  %slot = and i32 %t, 4
+  %buf = mul i32 %slot, 64
+  %li = add i32 %buf, %local
+  %lqp = getelementptr <4 x float>, ptr addrspace(3) @gdn_window, i32 %li
+  %lkp = getelementptr <4 x float>, ptr addrspace(3) %lqp, i32 128
+  store <4 x float> %gq, ptr addrspace(3) %lqp, align 16
+  store <4 x float> %gk, ptr addrspace(3) %lkp, align 16
+  %vbuf = mul i32 %slot, 32
+  %vli = add i32 %vbuf, %local
+  %vlid = add i32 %vli, 2048
+  %vlp = getelementptr float, ptr addrspace(3) @gdn_window, i32 %vlid
+  store float %vg, ptr addrspace(3) %vlp, align 4
+  %vrid = lshr i32 %local, 3
+  %vboff = add i32 %vbuf, %vrid
+  fence syncscope("workgroup") release
+  call void @llvm.amdgcn.s.barrier()
+  fence syncscope("workgroup") acquire
+
+  br label %token
+
+token:
+  %j = phi i32 [0,%steps],[%inc,%advance]
+  %sA_0 = phi <4 x float> [%startA_0,%steps],[%nA_0,%advance]
+  %sA_1 = phi <4 x float> [%startA_1,%steps],[%nA_1,%advance]
+  %sA_2 = phi <4 x float> [%startA_2,%steps],[%nA_2,%advance]
+  %sA_3 = phi <4 x float> [%startA_3,%steps],[%nA_3,%advance]
+  %sB_0 = phi <4 x float> [%startB_0,%steps],[%nB_0,%advance]
+  %sB_1 = phi <4 x float> [%startB_1,%steps],[%nB_1,%advance]
+  %sB_2 = phi <4 x float> [%startB_2,%steps],[%nB_2,%advance]
+  %sB_3 = phi <4 x float> [%startB_3,%steps],[%nB_3,%advance]
+  ; Each eight-lane subgroup owns the same pair of state rows across windows.
+  %tt = add i32 %t, %j
+  %row = mul i32 %j, 32
+  %qslot = add i32 %buf, %row
+  %vslot = add i32 %vboff, %row
+  %t64 = zext i32 %tt to i64
+  %yo = shl i64 %t64, 12
+  %po = shl i32 %tt, 6
+  %y = getelementptr float, ptr addrspace(1) %outputs, i64 %yo
+  %params = getelementptr float, ptr addrspace(1) %coeffs, i32 %po
+
+  %lp = add i32 %qslot, %lane
+  %lix0 = add i32 %lp, 0
+  %qp0 = getelementptr <4 x float>, ptr addrspace(3) @gdn_window, i32 %lix0
+  %kp0 = getelementptr <4 x float>, ptr addrspace(3) %qp0, i32 128
+  %q0 = load <4 x float>, ptr addrspace(3) %qp0, align 16
+  %k0 = load <4 x float>, ptr addrspace(3) %kp0, align 16
+  %lix1 = add i32 %lp, 8
+  %qp1 = getelementptr <4 x float>, ptr addrspace(3) @gdn_window, i32 %lix1
+  %kp1 = getelementptr <4 x float>, ptr addrspace(3) %qp1, i32 128
+  %q1 = load <4 x float>, ptr addrspace(3) %qp1, align 16
+  %k1 = load <4 x float>, ptr addrspace(3) %kp1, align 16
+  %lix2 = add i32 %lp, 16
+  %qp2 = getelementptr <4 x float>, ptr addrspace(3) @gdn_window, i32 %lix2
+  %kp2 = getelementptr <4 x float>, ptr addrspace(3) %qp2, i32 128
+  %q2 = load <4 x float>, ptr addrspace(3) %qp2, align 16
+  %k2 = load <4 x float>, ptr addrspace(3) %kp2, align 16
+  %lix3 = add i32 %lp, 24
+  %qp3 = getelementptr <4 x float>, ptr addrspace(3) @gdn_window, i32 %lix3
+  %kp3 = getelementptr <4 x float>, ptr addrspace(3) %qp3, i32 128
+  %q3 = load <4 x float>, ptr addrspace(3) %qp3, align 16
+  %k3 = load <4 x float>, ptr addrspace(3) %kp3, align 16
+  %dpA = getelementptr float, ptr addrspace(1) %params, i32 %head
+  %dpB = getelementptr float, ptr addrspace(1) %dpA, i32 16
+  %bpA = getelementptr float, ptr addrspace(1) %dpA, i32 32
+  %bpB = getelementptr float, ptr addrspace(1) %dpA, i32 48
+  %dA = load float, ptr addrspace(1) %dpA, align 4
+  %dB = load float, ptr addrspace(1) %dpB, align 4
+  %betaA = load float, ptr addrspace(1) %bpA, align 4
+  %betaB = load float, ptr addrspace(1) %bpB, align 4
+  %dA0 = insertelement <4 x float> poison, float %dA, i32 0
+  %decA = shufflevector <4 x float> %dA0, <4 x float> poison, <4 x i32> zeroinitializer
+  %dB0 = insertelement <4 x float> poison, float %dB, i32 0
+  %decB = shufflevector <4 x float> %dB0, <4 x float> poison, <4 x i32> zeroinitializer
+
+  %via0 = add i32 %vslot, 2048
+  %vpa0 = getelementptr float, ptr addrspace(3) @gdn_window, i32 %via0
+  %vpb0 = getelementptr float, ptr addrspace(3) %vpa0, i32 16
+  %vA = load float, ptr addrspace(3) %vpa0, align 4
+  %vB = load float, ptr addrspace(3) %vpb0, align 4
+  %stepA = call {<4 x float>, <4 x float>, <4 x float>, <4 x float>, float} @delta_step_row(
+    <4 x float> %sA_0, <4 x float> %sA_1, <4 x float> %sA_2, <4 x float> %sA_3,
+    <4 x float> %q0, <4 x float> %q1, <4 x float> %q2, <4 x float> %q3,
+    <4 x float> %k0, <4 x float> %k1, <4 x float> %k2, <4 x float> %k3,
+    float %dA, <4 x float> %decA, float %betaA, float %vA, i32 %lane)
+  %nA_0 = extractvalue {<4 x float>, <4 x float>, <4 x float>, <4 x float>, float} %stepA, 0
+  %nA_1 = extractvalue {<4 x float>, <4 x float>, <4 x float>, <4 x float>, float} %stepA, 1
+  %nA_2 = extractvalue {<4 x float>, <4 x float>, <4 x float>, <4 x float>, float} %stepA, 2
+  %nA_3 = extractvalue {<4 x float>, <4 x float>, <4 x float>, <4 x float>, float} %stepA, 3
+  %scA = extractvalue {<4 x float>, <4 x float>, <4 x float>, <4 x float>, float} %stepA, 4
+  %stepB = call {<4 x float>, <4 x float>, <4 x float>, <4 x float>, float} @delta_step_row(
+    <4 x float> %sB_0, <4 x float> %sB_1, <4 x float> %sB_2, <4 x float> %sB_3,
+    <4 x float> %q0, <4 x float> %q1, <4 x float> %q2, <4 x float> %q3,
+    <4 x float> %k0, <4 x float> %k1, <4 x float> %k2, <4 x float> %k3,
+    float %dB, <4 x float> %decB, float %betaB, float %vB, i32 %lane)
+  %nB_0 = extractvalue {<4 x float>, <4 x float>, <4 x float>, <4 x float>, float} %stepB, 0
+  %nB_1 = extractvalue {<4 x float>, <4 x float>, <4 x float>, <4 x float>, float} %stepB, 1
+  %nB_2 = extractvalue {<4 x float>, <4 x float>, <4 x float>, <4 x float>, float} %stepB, 2
+  %nB_3 = extractvalue {<4 x float>, <4 x float>, <4 x float>, <4 x float>, float} %stepB, 3
+  %scB = extractvalue {<4 x float>, <4 x float>, <4 x float>, <4 x float>, float} %stepB, 4
+  %leader = icmp eq i32 %lane, 0
+  br i1 %leader, label %write, label %advance
+write:
+  %dstA = getelementptr float, ptr addrspace(1) %y, i32 %rA
+  %dstB = getelementptr float, ptr addrspace(1) %dstA, i32 2048
+  store float %scA, ptr addrspace(1) %dstA, align 4
+  store float %scB, ptr addrspace(1) %dstB, align 4
+  br label %advance
+
+advance:
+  %inc = add i32 %j, 1
+  %again = icmp ult i32 %inc, 4
+  br i1 %again, label %token, label %window_end, !llvm.loop !9690
+
+window_end:
+  %next = add i32 %t, 4
+  %more = icmp ult i32 %next, %tokens
+  br i1 %more, label %steps, label %done, !llvm.loop !9692
+
+done:
+  store <4 x float> %nA_0, ptr addrspace(1) %spA_0, align 16
+  store <4 x float> %nA_1, ptr addrspace(1) %spA_1, align 16
+  store <4 x float> %nA_2, ptr addrspace(1) %spA_2, align 16
+  store <4 x float> %nA_3, ptr addrspace(1) %spA_3, align 16
+  store <4 x float> %nB_0, ptr addrspace(1) %spB_0, align 16
+  store <4 x float> %nB_1, ptr addrspace(1) %spB_1, align 16
+  store <4 x float> %nB_2, ptr addrspace(1) %spB_2, align 16
+  store <4 x float> %nB_3, ptr addrspace(1) %spB_3, align 16
+  ret void
+}

@@ -1,0 +1,3 @@
+kernel,window,index_optimized,input,cached,prefill_ms,ttft_ms,prefill_tps
+delta8_lds,131072,true,131008,0,42099.377,42099.379,3111.88
+delta8_fma2,131072,true,131008,0,42693.096,42693.097,3068.60

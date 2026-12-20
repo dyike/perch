@@ -1,0 +1,11 @@
+experiment,run,optimized,input,cached,prefill_ms,ttft_ms,prefill_tps,decode_ms,decode_tps,mtp_accepted,followup_cached,followup_ttft_ms,followup_decode_tps,separate_panel_bytes,separate_panel_setup_ms
+panels_and_tiled_lazy_restore,1,false,131008,0,45108.444,45108.446,2904.29,147.49,101.70,13,131024,30.41,101.63,,
+panels_and_tiled_lazy_restore,2,true,131008,0,45056.433,45056.435,2907.64,178.64,83.97,13,131024,29.73,104.72,,
+panels_and_tiled_lazy_restore,3,true,131008,0,44588.715,44588.717,2938.14,175.08,85.68,13,131024,29.46,108.91,,
+panels_and_tiled_lazy_restore,4,false,131008,0,45479.315,45479.317,2880.61,148.26,101.17,13,131024,29.60,106.56,,
+tiled_only_overlapped_restore,1,false,131008,0,44502.909,44502.911,2943.81,147.10,101.97,13,131024,30.21,108.00,,
+tiled_only_overlapped_restore,2,true,131008,0,45052.612,45052.614,2907.89,147.54,101.67,13,131024,30.26,102.23,,
+tiled_only_overlapped_restore,3,true,131008,0,45417.964,45417.966,2884.50,146.90,102.11,13,131024,29.93,107.71,,
+tiled_only_overlapped_restore,4,false,131008,0,45176.553,45176.555,2899.91,146.04,102.71,13,131024,30.13,107.50,,
+panels_and_tiled_overlapped_restore,1,false,131008,0,45426.313,45426.315,2883.97,150.65,99.57,13,131024,30.04,105.06,,
+panels_and_tiled_overlapped_restore,2,true,131008,0,44850.905,44850.907,2920.97,146.64,102.29,13,131024,30.26,107.17,14495514624,318.736

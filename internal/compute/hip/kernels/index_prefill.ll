@@ -334,7 +334,7 @@ done:
 }
 
 ; Coarse lower bound L on the approximate 512th score. Vectorize <8 x i16>
-; reads and skip bin 0 LDS atomics to eliminate bank-0 serialization.
+; reads and skip bin 0 LDS atomics.
 define amdgpu_kernel void @index_floor(ptr addrspace(1) %scores, ptr addrspace(1) %bounds, ptr addrspace(1) %floors, i64 %pitch, i64 %past) #93 {
 entry:
   %row = call i32 @llvm.amdgcn.workgroup.id.x()
@@ -436,12 +436,22 @@ save:
   %cut = fsub float %lower, %margin
   %op = getelementptr float, ptr addrspace(1) %floors, i32 %row
   store float %cut, ptr addrspace(1) %op
+  ; The true 512th score lies within E of the approximate 512th.
+  ; The next bin bounds it from above, except in the saturated last bin.
+  ; Use the same padded 2E margin as the lower cut.
+  %saturated = icmp eq i32 %id, 2047
+  %nextBin = add i32 %nonzero, 131072
+  %binEnd = bitcast i32 %nextBin to float
+  %limit = fadd float %binEnd, %margin
+  %high = select i1 %saturated, float 0x7FF0000000000000, float %limit
+  %hp = getelementptr float, ptr addrspace(1) %op, i32 4096
+  store float %high, ptr addrspace(1) %hp
   br label %done
 done:
   ret void
 }
 
-define internal i32 @repair_ballot32(ptr addrspace(1) %codes, i32 %rowOff, i32 %keyStart, i32 %complete, i32 %stride, float %cut, i32 %lane) alwaysinline {
+define internal {i32, i32} @repair_ballot32(ptr addrspace(1) %scores, float %high, ptr addrspace(1) %codes, i32 %rowOff, i32 %keyStart, i32 %complete, i32 %stride, float %cut, i32 %lane) alwaysinline {
 entry:
   %inStride = icmp ult i32 %keyStart, %stride
   br i1 %inStride, label %eval, label %out_zero
@@ -458,9 +468,24 @@ eval:
   %possible = fcmp uge float %score, %cut
   %take = and i1 %ok, %possible
   %bits = call i32 @llvm.amdgcn.ballot.i32(i1 %take)
-  ret i32 %bits
+  ; Only a strict lower endpoint above the upper cut is a sure winner.
+  ; The list is emitted in key order, so its exact rank is immaterial.
+  %lo = bitcast i32 %top to float
+  %above = fcmp ogt float %lo, %high
+  %sure = and i1 %take, %above
+  %need = xor i1 %take, %sure
+  %redo = call i32 @llvm.amdgcn.ballot.i32(i1 %need)
+  br i1 %sure, label %winner, label %done
+winner:
+  %dst = getelementptr float, ptr addrspace(1) %scores, i32 %ci
+  store float 0x7FF0000000000000, ptr addrspace(1) %dst
+  br label %done
+done:
+  %pair = insertvalue {i32, i32} poison, i32 %bits, 0
+  %result = insertvalue {i32, i32} %pair, i32 %redo, 1
+  ret {i32, i32} %result
 out_zero:
-  ret i32 0
+  ret {i32, i32} zeroinitializer
 }
 
 define internal float @index_dot_reg(
@@ -547,6 +572,8 @@ entry:
   %complete = lshr i32 %end, 2
   %fp = getelementptr float, ptr addrspace(1) %floors, i32 %row
   %cut = load float, ptr addrspace(1) %fp
+  %hp = getelementptr float, ptr addrspace(1) %fp, i32 4096
+  %high = load float, ptr addrspace(1) %hp
   %ks0 = add i32 %keyBase, 0
   %ks1 = add i32 %keyBase, 32
   %ks2 = add i32 %keyBase, 64
@@ -555,14 +582,30 @@ entry:
   %ks5 = add i32 %keyBase, 160
   %ks6 = add i32 %keyBase, 192
   %ks7 = add i32 %keyBase, 224
-  %m0 = call i32 @repair_ballot32(ptr addrspace(1) %codes, i32 %rowOff, i32 %ks0, i32 %complete, i32 %stride, float %cut, i32 %lane)
-  %m1 = call i32 @repair_ballot32(ptr addrspace(1) %codes, i32 %rowOff, i32 %ks1, i32 %complete, i32 %stride, float %cut, i32 %lane)
-  %m2 = call i32 @repair_ballot32(ptr addrspace(1) %codes, i32 %rowOff, i32 %ks2, i32 %complete, i32 %stride, float %cut, i32 %lane)
-  %m3 = call i32 @repair_ballot32(ptr addrspace(1) %codes, i32 %rowOff, i32 %ks3, i32 %complete, i32 %stride, float %cut, i32 %lane)
-  %m4 = call i32 @repair_ballot32(ptr addrspace(1) %codes, i32 %rowOff, i32 %ks4, i32 %complete, i32 %stride, float %cut, i32 %lane)
-  %m5 = call i32 @repair_ballot32(ptr addrspace(1) %codes, i32 %rowOff, i32 %ks5, i32 %complete, i32 %stride, float %cut, i32 %lane)
-  %m6 = call i32 @repair_ballot32(ptr addrspace(1) %codes, i32 %rowOff, i32 %ks6, i32 %complete, i32 %stride, float %cut, i32 %lane)
-  %m7 = call i32 @repair_ballot32(ptr addrspace(1) %codes, i32 %rowOff, i32 %ks7, i32 %complete, i32 %stride, float %cut, i32 %lane)
+  %pair0 = call {i32, i32} @repair_ballot32(ptr addrspace(1) %scores, float %high, ptr addrspace(1) %codes, i32 %rowOff, i32 %ks0, i32 %complete, i32 %stride, float %cut, i32 %lane)
+  %m0 = extractvalue {i32, i32} %pair0, 0
+  %r0 = extractvalue {i32, i32} %pair0, 1
+  %pair1 = call {i32, i32} @repair_ballot32(ptr addrspace(1) %scores, float %high, ptr addrspace(1) %codes, i32 %rowOff, i32 %ks1, i32 %complete, i32 %stride, float %cut, i32 %lane)
+  %m1 = extractvalue {i32, i32} %pair1, 0
+  %r1 = extractvalue {i32, i32} %pair1, 1
+  %pair2 = call {i32, i32} @repair_ballot32(ptr addrspace(1) %scores, float %high, ptr addrspace(1) %codes, i32 %rowOff, i32 %ks2, i32 %complete, i32 %stride, float %cut, i32 %lane)
+  %m2 = extractvalue {i32, i32} %pair2, 0
+  %r2 = extractvalue {i32, i32} %pair2, 1
+  %pair3 = call {i32, i32} @repair_ballot32(ptr addrspace(1) %scores, float %high, ptr addrspace(1) %codes, i32 %rowOff, i32 %ks3, i32 %complete, i32 %stride, float %cut, i32 %lane)
+  %m3 = extractvalue {i32, i32} %pair3, 0
+  %r3 = extractvalue {i32, i32} %pair3, 1
+  %pair4 = call {i32, i32} @repair_ballot32(ptr addrspace(1) %scores, float %high, ptr addrspace(1) %codes, i32 %rowOff, i32 %ks4, i32 %complete, i32 %stride, float %cut, i32 %lane)
+  %m4 = extractvalue {i32, i32} %pair4, 0
+  %r4 = extractvalue {i32, i32} %pair4, 1
+  %pair5 = call {i32, i32} @repair_ballot32(ptr addrspace(1) %scores, float %high, ptr addrspace(1) %codes, i32 %rowOff, i32 %ks5, i32 %complete, i32 %stride, float %cut, i32 %lane)
+  %m5 = extractvalue {i32, i32} %pair5, 0
+  %r5 = extractvalue {i32, i32} %pair5, 1
+  %pair6 = call {i32, i32} @repair_ballot32(ptr addrspace(1) %scores, float %high, ptr addrspace(1) %codes, i32 %rowOff, i32 %ks6, i32 %complete, i32 %stride, float %cut, i32 %lane)
+  %m6 = extractvalue {i32, i32} %pair6, 0
+  %r6 = extractvalue {i32, i32} %pair6, 1
+  %pair7 = call {i32, i32} @repair_ballot32(ptr addrspace(1) %scores, float %high, ptr addrspace(1) %codes, i32 %rowOff, i32 %ks7, i32 %complete, i32 %stride, float %cut, i32 %lane)
+  %m7 = extractvalue {i32, i32} %pair7, 0
+  %r7 = extractvalue {i32, i32} %pair7, 1
   %mv0 = insertelement <8 x i32> poison, i32 %m0, i32 0
   %mv1 = insertelement <8 x i32> %mv0, i32 %m1, i32 1
   %mv2 = insertelement <8 x i32> %mv1, i32 %m2, i32 2
@@ -571,6 +614,14 @@ entry:
   %mv5 = insertelement <8 x i32> %mv4, i32 %m5, i32 5
   %mv6 = insertelement <8 x i32> %mv5, i32 %m6, i32 6
   %mv7 = insertelement <8 x i32> %mv6, i32 %m7, i32 7
+  %rv0 = insertelement <8 x i32> poison, i32 %r0, i32 0
+  %rv1 = insertelement <8 x i32> %rv0, i32 %r1, i32 1
+  %rv2 = insertelement <8 x i32> %rv1, i32 %r2, i32 2
+  %rv3 = insertelement <8 x i32> %rv2, i32 %r3, i32 3
+  %rv4 = insertelement <8 x i32> %rv3, i32 %r4, i32 4
+  %rv5 = insertelement <8 x i32> %rv4, i32 %r5, i32 5
+  %rv6 = insertelement <8 x i32> %rv5, i32 %r6, i32 6
+  %rv7 = insertelement <8 x i32> %rv6, i32 %r7, i32 7
   %isLow8 = icmp ult i32 %lane, 8
   %myWord = add i32 %wordBase, %lane
   %validWord = icmp ult i32 %myWord, %words
@@ -584,7 +635,7 @@ emit_masks:
   store i32 %myMask, ptr addrspace(1) %mp, align 4
   br label %check_any
 check_any:
-  %anyBits = call i32 @llvm.vector.reduce.or.v8i32(<8 x i32> %mv7)
+  %anyBits = call i32 @llvm.vector.reduce.or.v8i32(<8 x i32> %rv7)
   %hasAny = icmp ne i32 %anyBits, 0
   br i1 %hasAny, label %load_q, label %done
 load_q:
@@ -628,7 +679,7 @@ load_q:
   br label %sub_loop
 sub_loop:
   %subIdx = phi i32 [0,%load_q],[%subNext,%sub_advance]
-  %curMask = extractelement <8 x i32> %mv7, i32 %subIdx
+  %curMask = extractelement <8 x i32> %rv7, i32 %subIdx
   %subOff = shl i32 %subIdx, 5
   %subKey = add i32 %keyBase, %subOff
   br label %bit_loop

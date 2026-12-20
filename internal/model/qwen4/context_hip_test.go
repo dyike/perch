@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dyike/perch/internal/compute/hip"
 )
@@ -193,6 +194,15 @@ func TestContextScale(t *testing.T) {
 		t.Fatal(err, len(base))
 	}
 	gpu := m.gpu.(*hip.Packed)
+	gpu.TiledKV = os.Getenv("PERCH_TEST_TILED_KV") == "1"
+	if os.Getenv("PERCH_TEST_GATE_PANELS") == "1" {
+		start := time.Now()
+		bytes, err := gpu.PrepareGatePanels(m.RoutedMatrices()[:40*3])
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Printf("GATE_PANELS,%d,%.3f\n", bytes, float64(time.Since(start))/1e6)
+	}
 	compareScreen := os.Getenv("PERCH_CONTEXT_BASELINE") == "screen"
 	gpu.DisableIndexTiles = os.Getenv("PERCH_CONTEXT_UNTILED") == "1"
 	window := 131072
@@ -205,6 +215,9 @@ func TestContextScale(t *testing.T) {
 	ids := slices.Repeat(base, window/256)
 	const count = 16
 	sizes := slices.Compact([]int{32768, window})
+	if os.Getenv("PERCH_CONTEXT_SINGLE") == "1" {
+		sizes = []int{window}
+	}
 	if compareScreen {
 		if window < 65536 || gpu.DisableIndexTiles {
 			t.Fatal("screen comparison requires a tiled window of 65536 or larger")
@@ -242,6 +255,13 @@ func TestContextScale(t *testing.T) {
 				} else if len(ref) > 0 && !slices.Equal(ref[turn*count:(turn+1)*count], r.IDs) {
 					t.Fatal("different tokens", size, turn, r.IDs, ref)
 				}
+				if os.Getenv("PERCH_COMPARE_TOKEN_IDS") == "1" {
+					fmt.Printf("SCALE_IDS,%d,%t,%d,%v\n", size, !old, turn, r.IDs)
+				}
+				if turn == 0 && r.Cached == 0 {
+					// Prefill ends at the first token ID. TTFT also includes decoding it to text.
+					fmt.Printf("COLD,%d,%t,%d,%d,%.3f,%.3f,%.2f\n", size, !old, len(prompt), r.Cached, r.Prefill.Seconds()*1000, r.First.Seconds()*1000, float64(len(prompt))/r.Prefill.Seconds())
+				}
 				fmt.Printf("SCALE,%d,%t,%d,%d,%d,%.2f,%.2f,%.2f,%d\n", size, !old, turn, len(prompt), r.Cached, r.First.Seconds()*1e3, r.Decode.Seconds()*1e3, float64(count-1)/r.Decode.Seconds(), r.Accepted)
 				prompt = append(slices.Clone(prompt), r.IDs...)
 				prompt = append(prompt, base[0])
@@ -273,6 +293,7 @@ func TestDeviceDraftPrefill(t *testing.T) {
 		t.Fatal(err, len(base))
 	}
 	gpu := m.gpu.(*hip.Packed)
+	gpu.TiledKV = os.Getenv("PERCH_TEST_TILED_KV") == "1"
 	embeddingOnly := os.Getenv("PERCH_TEST_EMBEDDING") == "1"
 	if embeddingOnly && !gpu.UsePackedEmbedding() {
 		t.Fatal("packed embedding unavailable")

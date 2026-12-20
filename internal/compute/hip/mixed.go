@@ -112,6 +112,12 @@ func (p *Packed) wideInt8(panel, x, y uintptr, n, cols, pitch, rows int, reuse b
 	if p.stream != 0 {
 		dst += maxTokens * 8192 * 4
 	}
+	if p.hcW8A8Dst == dst {
+		if !reuse && !p.disableInputReuse && cols == 2048 && pitch == 2048 && p.hcW8A8X == x && p.hcW8A8N == n && (p.stream == 0 || p.stream == p.side.stream) {
+			reuse = true
+		}
+		p.hcW8A8X, p.hcW8A8N, p.hcW8A8Dst = 0, 0, 0
+	}
 	tiles := (n + 31) / 32
 	if !reuse {
 		if err := p.decodeKernel(p.packW8A8, uint32(tiles*32*cols/128), x, dst, uintptr(cols), uintptr(pitch), uintptr(n)); err != nil {

@@ -238,3 +238,62 @@ export PERCH_QWEN4_DIR="$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"
 [交替对照](../internal/compute/hip/prefill_compare_test.go)生成 compare.csv，事件分析生成 experts.csv。[合成测试](../internal/compute/hip/pair_test.go)覆盖 63、64、65、129 个槽，检查直接读取、共享读取与单槽尾块的边界。[完整词表对照](../scripts/compare-prefill-scores)在 512、1023、1024、1025、4096 词元上分别比较预填充和下一步的输出，包含默认与 gufo 两条路径。本次 20 个完整词表向量的 SHA-256 均与基线一致，每个向量包含 248320 个 FP32 分数。
 
 如需刷新 Gufo 参照，使用 `./scripts/test-gufo-prefill --profile`，需要 clang 和 Podman。`./scripts/test-prefill --gufo` 对比 mixed 和 gufo 配置。`./scripts/test-mixed --gufo` 与 `./scripts/test-context --gufo` 验证 MTP、前缀复用和长上下文。
+
+### 专家中间布局与选块复核
+
+[专家内核](../internal/compute/hip/kernels/pair.ll)在同一波前的两半之间交换相邻通道，把门控激活直接写成 Down 读取的 16 行面板。只有 Down 完成后才恢复路由槽顺序。每个专家可能留下不足 128 行的尾块，[共享专家缓冲区](../internal/compute/hip/packed.go)按描述符数量上界避开这些尾块。32 个词元分散到 256 个专家时，每块只用一行，测试覆盖了这种情况。
+
+[两轮 128K 交替测试](benchmarks/p0-attention/packed-band-stages.csv)用改动前保存的 GPU 模块作基线。32 批专家 Gate + Up 与 Down 累计从 9276.11 降至 9181.29 毫秒。[双侧筛选](learn_66.md#长上下文首次预填充)把选块复核从 694.09 降至 576.60 毫秒，有复核的 31 批均更快。两项合计节省约 212 毫秒 GPU 时间。同期循环层 QKV、卷积及状态更新累计约 8.75 秒，稀疏注意力约 5.12 秒。两轮首词一致。这里的 GPU 事件只计指定阶段，不能代替空缓存首词实测。
+
+同一内核用 `./scripts/test-context --128k` 的配置分别启动两个进程，输入 131,008 词元，缓存命中为零，MTP 和 FP16 KV 均开启。首词延迟为 42.24 和 42.07 秒，均值 42.15 秒，仍比 Gufo 0.43.0 存档的 40.62 秒慢约 3.8%。
+
+用 `PERCH_STAGE_BASE=ff14ad2 ./scripts/test-prefill --expert-attention-stages` 从仓库版本重建专家、稀疏注意力和索引基线。也可把 `PERCH_STAGE_BASE` 设为改动前保存的同接口 `.hsaco` 路径。默认对照 32 批，`PERCH_STAGE_BATCHES=2` 可快速检查计时和首词一致性。
+
+[预取实验补丁](benchmarks/p0-attention/overlapped-loads.patch)未启用。补丁中，[专家矩阵](../internal/compute/hip/kernels/pair.ll)将下一块输入和权重的预取移到工作组同步之前，Down 限制编译器同时调度的激活分块，Q6_K 寄存器溢出从 2 降到 0。[稀疏注意力](../internal/compute/hip/kernels/flash_prefill.ll)复用读取 K 时拿到的块号，提前请求后续 K、V，再计算当前分块的 Softmax。[两轮 128K 交替实测](benchmarks/p0-attention/overlapped-loads-stages.csv)中，Gate + Up 累计从 6382.81 降至 6247.52 毫秒，Down 从 3181.01 变为 3190.32 毫秒。稀疏注意力从 5325.65 变为 5302.83 毫秒，31 批中仅 16 批更快，未能确认稳定提速。三项合计减少 148.80 毫秒。以上为 GPU 事件时间。
+
+[128K 空缓存整模对照](benchmarks/p0-attention/overlapped-loads-cold.csv)按旧、新、新、旧的顺序分别耗时 43.29、44.75、43.14、43.76 秒。旧版均值 43.52 秒，新版 43.95 秒，两组快慢顺序相反，尚未验证整模提速。四次首轮和追问各 16 个词元的 ID 完全一致。36K 复测均值也从 11.59 秒增加到 11.83 秒，因此保留原内核。以下命令在临时目录应用补丁，核对词元 ID，输出每轮的 `cold.csv` 和分阶段的 `stages.csv`。
+
+```bash
+(
+  set -e
+  tmp=$(mktemp -d)
+  git ls-files -co --exclude-standard -z | tar --null -T - -cf - | tar -xf - -C "$tmp"
+  cd "$tmp"
+  ./scripts/build-quant
+  cp build/quant.hsaco build/base.hsaco
+  export PERCH_STAGE_BASE="$tmp/build/base.hsaco"
+  git apply docs/benchmarks/p0-attention/overlapped-loads.patch
+  echo "$tmp"
+  ./scripts/test-prefill --expert-attention-stages
+  PERCH_CONTEXT_SINGLE=1 PERCH_SCALE_ABBA=1 ./scripts/test-prefill --expert-attention-scale
+)
+```
+
+**权重预排布和 KV 物理布局**　[两轮分批对照](benchmarks/p0-attention/layout-stages.csv)使用相同路由和选块，逐批交换布局。下表是 128K 各批 GPU 事件之和，未计入建表和 KV 重排时间。
+
+| 计算部分 | 原布局 | 新布局 | 更快批次 |
+|---|---:|---:|---:|
+| Q4_K / Q5_K Gate + Up | 6691.12 ms | 6620.56 ms | 19/32 |
+| 稀疏 Flash Attention | 5568.25 ms | 5389.89 ms | 29/31 |
+
+[专家预排布](../internal/compute/hip/kernels/pair.ll)把 8 行 × 256 列按每步 64 列存放。每个量化块提前算好 8 对 FP16 缩放和偏移，4/5 位编码仍在寄存器里展开并直接送入 WMMA 矩阵乘法。Decode 仍需原权重。40 层副本占 13.5 GiB，构建耗时 289 ms，单次 128K 的 Gate + Up 节省 71 ms，无法抵消构建成本。
+
+[稀疏注意力](../internal/compute/hip/kernels/flash_prefill.ll)把两个平面从按 K、V 分开改为按两个 KV 头分开，每头连续四个词元的 K 和转置 V 共占 4 KiB。[原地重排](../internal/compute/hip/context.go)只追加完整四行块，无需第二份 KV。回退、非整块追加、SSD 前缀保存和 Decode 均使用原行序。末批恢复和输出投影并行，避免把转换延迟转嫁到首次 Decode。
+
+[整模对照](benchmarks/p0-attention/layout-cold.csv)使用 Radeon 8060S、131,008 输入词元、MTP 和 FP16 KV，逐词核对首轮与追问。初版同时启用两项改动，首次 Prefill 均值从 45.29 秒到 44.82 秒，但延迟恢复让首轮 15 个 Decode 步骤从 148 ms 增至 177 ms。改为并行恢复后，单独启用 KV 重排的两组均值为 44.84 秒和 45.24 秒，Decode 均约 147 ms。最终合并版单次对照为 45.43 秒和 44.85 秒，另计 319 ms 权重准备后为 45.17 秒，差值小于前面四轮对照中的波动。两项实验均未默认启用。
+
+```bash
+# 逐批对照专家和注意力。GATE_PANELS 输出额外字节数和构建毫秒数。
+PERCH_STAGE_BASE=rows PERCH_TEST_GATE_PANELS=1 ./scripts/test-prefill --expert-attention-stages
+# 同一个 GPU 模块按原、新、新、原的顺序比较空缓存和追问。
+PERCH_STAGE_BASE=rows PERCH_CONTEXT_SINGLE=1 PERCH_SCALE_ABBA=1 ./scripts/test-prefill --expert-attention-scale
+# 同时测试两项时增加 PERCH_TEST_GATE_PANELS=1。只测专家时再加 PERCH_TEST_TILED_KV=0。
+```
+
+### Z 投影与 GDN 并发的代价
+
+用 `./scripts/test-prefill --z-profile` 在 Radeon 8060S 上复现。[原始结果](benchmarks/p0-attention/z-profile.csv)每种长度和调度预热一次（run 0），轮换顺序测五次取中位数。每次清空前缀缓存，同长度的首个输出词元一致。[测试代码](../internal/compute/hip/z_profile_test.go)只在测试进程拦截内核提交。时间为 30 个循环层从开始投影到 GDN 更新完成并等齐 Z 的累计毫秒数。`pre_delta_ms` 包含投影结束到循环更新开始之间的全部时间，`z_ms` 是单独观测的区间，不能再加进 `total_ms`。
+
+4096 词元下，融合投影耗时 272.74 ms。拆出 Z 后串行执行为 277.64 ms，在此基础上增加空侧流同步为 276.50 ms，把 Z 移到侧流但先等它完成再执行卷积边界为 277.72 ms。允许 Z 与循环更新并发后升至 353.12 ms。后两组中，GDN 事件区间从 105.22 增至 239.30 ms，Z 从 57.42 增至 203.98 ms，最后等待 Z 仅 0.15 ms。只并发 Z 的 1/8、1/2 仍需 320.94、331.19 ms。
+
+保留融合路径。Gufo 本地版本 `098f47ae` 的 `kernels_gdn.hip.cpp` 从 2048 词元开始把循环更新和输出门控拆开，每个头用一个 8 波前工作组。这轮测试使用的 `delta8_fma2` 启动 512 个单波前工作组，后续的[四波前内核](learn_74.md#四个波前共享-gdn-输入)改变了工作组布局。事件能定位到并发期间的相互干扰，无法单独判定寄存器、缓存或工作组调度各占多少。

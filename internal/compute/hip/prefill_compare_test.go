@@ -56,7 +56,7 @@ func TestPrefillComparison(t *testing.T) {
 	}
 	p.WMMA, p.DotExperts, p.MMQ, p.PairExperts, p.HalfDown = true, true, true, true, true
 	m.DeviceDecode, m.ReusePrefix = true, true
-	if os.Getenv("PERCH_PROFILE_128K") == "1" || os.Getenv("PERCH_COMPARE_HOT") != "" {
+	if os.Getenv("PERCH_COMPARE_GDN_LDS") == "1" || os.Getenv("PERCH_PROFILE_128K") == "1" || os.Getenv("PERCH_PROFILE_Z") == "1" || os.Getenv("PERCH_COMPARE_HOT") != "" {
 		if err := p.EnableHalfKV(); err != nil {
 			t.Fatal(err)
 		}
@@ -373,6 +373,11 @@ func compareProjection(t *testing.T, p *Packed, m *qwen4.Model, base []int) {
 	index := os.Getenv("PERCH_COMPARE_INDEX") == "1"
 	focus := os.Getenv("PERCH_COMPARE_4K") == "1"
 	gdn := os.Getenv("PERCH_COMPARE_GDN") == "1"
+	compareLDS := os.Getenv("PERCH_COMPARE_GDN_LDS") == "1"
+	lds := p.deltaLDS
+	if compareLDS && (lds == 0 || p.deltaFMA2 == 0) {
+		t.Fatal("rebuild GDN kernels")
+	}
 	flash := p.flash4096
 	rounds := 3
 	cached := p.indexCached
@@ -436,7 +441,12 @@ func compareProjection(t *testing.T, p *Packed, m *qwen4.Model, base []int) {
 			}
 			for _, path := range []int{run % 2, 1 - run%2} {
 				p.wideQKV, p.convHeads, p.headW8A8 = wide, conv, head
-				if focus && gdn {
+				if focus && compareLDS {
+					p.deltaLDS = lds
+					if path == 0 {
+						p.deltaLDS = 0
+					}
+				} else if focus && gdn {
 					p.gdnFMA = path == 1
 				} else if focus {
 					p.flash4096 = flash

@@ -224,8 +224,7 @@ lookup:
   %liveK = select i1 %padK, i16 0, i16 %rawK
   %indexK = zext i16 %liveK to i32
   %tokenK = lshr i32 %indexK, 3
-  %rowK = select i1 %down, i32 %indexK, i32 %tokenK
-  %startK = shl i32 %rowK, %logWidth
+  %startK = shl i32 %tokenK, 8
   %srcK = add i32 %startK, %localK
   %ptrK = getelementptr <8 x half>, ptr addrspace(1) %x, i32 %srcK
   ret ptr addrspace(1) %ptrK
@@ -1039,15 +1038,15 @@ done:
 }
 
 ; 8-wave wide MoE kernels (wide_gate_12/13, wide_down_13/14):
-; - Two 16 KiB XOR-swizzled ping-pong activation planes (32 KiB total, 4 WGs/WGP)
+; - Two 16 KiB XOR-swizzled ping-pong activation planes (32 KiB total)
 ;   stage only active 32-slot chunks across all descriptor sizes (1..128 slots)
 ;   with a single barrier per K64.
 ; - Uniform scalar subtile guards (has2..has8) skip empty 16-slot subtiles.
 ; - Superblock headers/high-bits (Q4_K/Q5_K) and Q6_K scales/high-bits are
 ;   loaded once per 256-column superblock (or 128-column half-block) instead
 ;   of every K32/K64.
-; - Epilogues transpose all 8 waves' outputs in LDS into aligned full 128-byte
-;   (Gate+Up) and 256-byte (Down) coalesced cache-line writes per valid slot.
+; - Gate writes packed 16-row panels directly from registers. Down restores
+;   the original routing order using a 256-byte coalesced write per slot.
 @wide_pair_lds = internal addrspace(3) global [2048 x <8 x half>] undef, align 16
 
 define internal void @wide_lds_sync() alwaysinline convergent {
@@ -1058,7 +1057,23 @@ define internal void @wide_lds_sync() alwaysinline convergent {
 }
 
 define internal i32 @wide_row_off(ptr addrspace(1) %desc, i1 %down, i32 %localRow, i32 %localK, i32 %slotBase) alwaysinline {
-  %logWidth = select i1 %down, i32 6, i32 8
+  ; Gate/Up read token rows. Down consumes the packed [tile, K64, row16, channel8, lane, 8]
+  ; buffer directly; only the final projection scatters back to router slots.
+  br i1 %down, label %packed, label %token
+packed:
+  %tile = call i32 @llvm.amdgcn.workgroup.id.y()
+  %tileBase = shl i32 %tile, 13
+  %first = sub i32 %slotBase, 8
+  %row = add i32 %localRow, %first
+  %group = and i32 %row, -16
+  %rowBase = shl i32 %group, 3
+  %col = shl i32 %localK, 4
+  %lane = and i32 %row, 15
+  %offset = add i32 %tileBase, %rowBase
+  %vec = or i32 %col, %lane
+  %idx = add i32 %offset, %vec
+  ret i32 %idx
+token:
   %idK = add i32 %localRow, %slotBase
   %slotK = getelementptr i16, ptr addrspace(1) %desc, i32 %idK
   %rawK = load i16, ptr addrspace(1) %slotK
@@ -1066,8 +1081,7 @@ define internal i32 @wide_row_off(ptr addrspace(1) %desc, i1 %down, i32 %localRo
   %liveK = select i1 %padK, i16 0, i16 %rawK
   %indexK = zext i16 %liveK to i32
   %tokenK = lshr i32 %indexK, 3
-  %rowK = select i1 %down, i32 %indexK, i32 %tokenK
-  %startK = shl i32 %rowK, %logWidth
+  %startK = shl i32 %tokenK, 8
   %srcK = add i32 %startK, %localK
   ret i32 %srcK
 }
@@ -1224,11 +1238,7 @@ done:
   ret {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %s7
 }
 
-define internal void @wide_gate_stage_subtile(i32 %subtileSlotBase, i32 %lane, i32 %widColBase, <8 x float> %acc) alwaysinline {
-  %s = add i32 %subtileSlotBase, %lane
-  %rowOff = mul i32 %s, 72
-  %dst0 = add i32 %rowOff, %widColBase
-  %dst4 = add i32 %dst0, 4
+define internal void @wide_gate_stage_subtile(ptr addrspace(1) %y, i32 %first, i32 %base, i32 %parity, <8 x float> %acc) alwaysinline {
   %g0 = extractelement <8 x float> %acc, i32 0
   %u0 = extractelement <8 x float> %acc, i32 4
   %s0 = call float @sigmoid(float %g0)
@@ -1243,8 +1253,6 @@ define internal void @wide_gate_stage_subtile(i32 %subtileSlotBase, i32 %lane, i
   %h1 = fptrunc float %v1 to half
   %lo0 = insertelement <2 x half> poison, half %h0, i32 0
   %lo1 = insertelement <2 x half> %lo0, half %h1, i32 1
-  %p0 = getelementptr half, ptr addrspace(3) @wide_pair_lds, i32 %dst0
-  store <2 x half> %lo1, ptr addrspace(3) %p0, align 4
   %g2 = extractelement <8 x float> %acc, i32 2
   %u2 = extractelement <8 x float> %acc, i32 6
   %s2 = call float @sigmoid(float %g2)
@@ -1259,41 +1267,21 @@ define internal void @wide_gate_stage_subtile(i32 %subtileSlotBase, i32 %lane, i
   %h3 = fptrunc float %v3 to half
   %hi0 = insertelement <2 x half> poison, half %h2, i32 0
   %hi1 = insertelement <2 x half> %hi0, half %h3, i32 1
-  %p4 = getelementptr half, ptr addrspace(3) @wide_pair_lds, i32 %dst4
-  store <2 x half> %hi1, ptr addrspace(3) %p4, align 4
-  ret void
-}
-
-define internal void @wide_gate_flush64(ptr addrspace(1) %desc, ptr addrspace(1) %y, i32 %bid, i32 %tid, i32 %firstSlot) alwaysinline {
-entry:
-  %localS = lshr i32 %tid, 2
-  %v = and i32 %tid, 3
-  %s = add i32 %firstSlot, %localS
-  %dIdx = add i32 %s, 8
-  %sp = getelementptr i16, ptr addrspace(1) %desc, i32 %dIdx
-  %id = load i16, ptr addrspace(1) %sp
-  %slot = zext i16 %id to i32
-  %valid = icmp ne i32 %slot, 65535
-  br i1 %valid, label %emit, label %done
-emit:
-  %col16 = shl i32 %v, 4
-  %sRow = mul i32 %s, 72
-  %ldsIdx = add i32 %sRow, %col16
-  %lp0 = getelementptr half, ptr addrspace(3) @wide_pair_lds, i32 %ldsIdx
-  %lp1 = getelementptr half, ptr addrspace(3) %lp0, i32 8
-  %v0 = load <8 x half>, ptr addrspace(3) %lp0, align 16
-  %v1 = load <8 x half>, ptr addrspace(3) %lp1, align 16
-  %slotBase = shl i32 %slot, 9
-  %bidBase = shl i32 %bid, 6
-  %yOff0 = add i32 %slotBase, %bidBase
-  %yOff = add i32 %yOff0, %col16
-  %yIdx = zext i32 %yOff to i64
-  %yp0 = getelementptr half, ptr addrspace(1) %y, i64 %yIdx
-  %yp1 = getelementptr half, ptr addrspace(1) %yp0, i64 8
-  store <8 x half> %v0, ptr addrspace(1) %yp0, align 16
-  store <8 x half> %v1, ptr addrspace(1) %yp1, align 16
-  br label %done
-done:
+  ; Each half-wave owns four of the eight output channels. Exchange
+  ; one pair and write the complete stripe without an LDS round trip.
+  %lo = bitcast <2 x half> %lo1 to i32
+  %hi = bitcast <2 x half> %hi1 to i32
+  %even = icmp eq i32 %parity, 0
+  %send = select i1 %even, i32 %hi, i32 %lo
+  %peer = call i32 @llvm.amdgcn.permlanex16(i32 %send, i32 %send, i32 1985229328, i32 -19088744, i1 false, i1 false)
+  %p = select i1 %even, i32 %lo, i32 %peer
+  %q = select i1 %even, i32 %peer, i32 %hi
+  %v0p = insertelement <2 x i32> poison, i32 %p, i32 0
+  %v = insertelement <2 x i32> %v0p, i32 %q, i32 1
+  %off = shl i32 %first, 4
+  %idx = add i32 %base, %off
+  %out = getelementptr <2 x i32>, ptr addrspace(1) %y, i32 %idx
+  store <2 x i32> %v, ptr addrspace(1) %out, align 8
   ret void
 }
 
@@ -1303,39 +1291,37 @@ define internal void @wide_store_gate(
     <8 x float> %acc0, <8 x float> %acc1, <8 x float> %acc2, <8 x float> %acc3,
     <8 x float> %acc4, <8 x float> %acc5, <8 x float> %acc6, <8 x float> %acc7) alwaysinline {
 entry:
-  call void @wide_lds_sync()
-  %w8 = shl i32 %wid, 3
-  %p2 = shl i32 %parity, 1
-  %widColBase = add i32 %w8, %p2
-  call void @wide_gate_stage_subtile(i32 0, i32 %lane, i32 %widColBase, <8 x float> %acc0)
-  br i1 %has2, label %st1, label %flush0
+  %tile = call i32 @llvm.amdgcn.workgroup.id.y()
+  %tile8 = shl i32 %tile, 3
+  %plane = add i32 %tile8, %bid
+  %planeBase = shl i32 %plane, 11
+  %col = shl i32 %wid, 5
+  %row = shl i32 %lane, 1
+  %rowHalf = or i32 %row, %parity
+  %vec = or i32 %col, %rowHalf
+  %base = add i32 %planeBase, %vec
+  call void @wide_gate_stage_subtile(ptr addrspace(1) %y, i32 0, i32 %base, i32 %parity, <8 x float> %acc0)
+  br i1 %has2, label %st1, label %done
 st1:
-  call void @wide_gate_stage_subtile(i32 16, i32 %lane, i32 %widColBase, <8 x float> %acc1)
-  br i1 %has3, label %st2, label %flush0
+  call void @wide_gate_stage_subtile(ptr addrspace(1) %y, i32 16, i32 %base, i32 %parity, <8 x float> %acc1)
+  br i1 %has3, label %st2, label %done
 st2:
-  call void @wide_gate_stage_subtile(i32 32, i32 %lane, i32 %widColBase, <8 x float> %acc2)
-  br i1 %has4, label %st3, label %flush0
+  call void @wide_gate_stage_subtile(ptr addrspace(1) %y, i32 32, i32 %base, i32 %parity, <8 x float> %acc2)
+  br i1 %has4, label %st3, label %done
 st3:
-  call void @wide_gate_stage_subtile(i32 48, i32 %lane, i32 %widColBase, <8 x float> %acc3)
-  br i1 %has5, label %st4, label %flush0
+  call void @wide_gate_stage_subtile(ptr addrspace(1) %y, i32 48, i32 %base, i32 %parity, <8 x float> %acc3)
+  br i1 %has5, label %st4, label %done
 st4:
-  call void @wide_gate_stage_subtile(i32 64, i32 %lane, i32 %widColBase, <8 x float> %acc4)
-  br i1 %has6, label %st5, label %flush0
+  call void @wide_gate_stage_subtile(ptr addrspace(1) %y, i32 64, i32 %base, i32 %parity, <8 x float> %acc4)
+  br i1 %has6, label %st5, label %done
 st5:
-  call void @wide_gate_stage_subtile(i32 80, i32 %lane, i32 %widColBase, <8 x float> %acc5)
-  br i1 %has7, label %st6, label %flush0
+  call void @wide_gate_stage_subtile(ptr addrspace(1) %y, i32 80, i32 %base, i32 %parity, <8 x float> %acc5)
+  br i1 %has7, label %st6, label %done
 st6:
-  call void @wide_gate_stage_subtile(i32 96, i32 %lane, i32 %widColBase, <8 x float> %acc6)
-  br i1 %has8, label %st7, label %flush0
+  call void @wide_gate_stage_subtile(ptr addrspace(1) %y, i32 96, i32 %base, i32 %parity, <8 x float> %acc6)
+  br i1 %has8, label %st7, label %done
 st7:
-  call void @wide_gate_stage_subtile(i32 112, i32 %lane, i32 %widColBase, <8 x float> %acc7)
-  br label %flush0
-flush0:
-  call void @wide_lds_sync()
-  call void @wide_gate_flush64(ptr addrspace(1) %desc, ptr addrspace(1) %y, i32 %bid, i32 %tid, i32 0)
-  br i1 %has5, label %flush1, label %done
-flush1:
-  call void @wide_gate_flush64(ptr addrspace(1) %desc, ptr addrspace(1) %y, i32 %bid, i32 %tid, i32 64)
+  call void @wide_gate_stage_subtile(ptr addrspace(1) %y, i32 112, i32 %base, i32 %parity, <8 x float> %acc7)
   br label %done
 done:
   ret void
@@ -1436,11 +1422,7 @@ done:
   ret void
 }
 
-define internal <16 x half> @wide_decode_k45(%raw64 %raw, i32 %i, i1 %five) alwaysinline {
-entry:
-  %head = extractvalue %raw64 %raw, 0
-  %codes = extractvalue %raw64 %raw, 1
-  %high = extractvalue %raw64 %raw, 2
+define internal <2 x half> @wide_params(<4 x i32> %head, i32 %i) alwaysinline {
   %halves = bitcast <4 x i32> %head to <8 x half>
   %dh = extractelement <8 x half> %halves, i32 0
   %dmh = extractelement <8 x half> %halves, i32 1
@@ -1475,6 +1457,78 @@ entry:
   %mf = uitofp i32 %mu to float
   %ds = fmul float %d, %sf
   %bias = fmul float %dm, %mf
+  %s = fptrunc float %ds to half
+  %off = fptrunc float %bias to half
+  %a = insertelement <2 x half> poison, half %s, i32 0
+  %v = insertelement <2 x half> %a, half %off, i32 1
+  ret <2 x half> %v
+}
+
+; One panel per 8 output rows x 256 input columns. Each K64 step reads
+; 8 pairs of scale/min, then 16 aligned vectors of packed nibbles.
+define amdgpu_kernel void @pack_gate_panel(ptr addrspace(1) %src, ptr addrspace(1) %dst, i32 %kind) #93 {
+  %g = call i32 @llvm.amdgcn.workgroup.id.x()
+  %t = call i32 @llvm.amdgcn.workitem.id.x()
+  %five = icmp eq i32 %kind, 13
+  %bs = select i1 %five, i32 176, i32 144
+  %stride = select i1 %five, i32 1536, i32 1280
+  %obj = shl i32 %g, 2
+  %part = lshr i32 %t, 6
+  %panel = or i32 %obj, %part
+  %tile = lshr i32 %panel, 3
+  %sb = and i32 %panel, 7
+  %start = shl i32 %tile, 6
+  %lane = and i32 %t, 7
+  %row = shl i32 %lane, 3
+  %index = or i32 %start, %row
+  %block = or i32 %index, %sb
+  %in = mul i32 %block, %bs
+  %p = getelementptr i8, ptr addrspace(1) %src, i32 %in
+  %head = load <4 x i32>, ptr addrspace(1) %p, align 16
+  %pos = and i32 %t, 63
+  %step = lshr i32 %pos, 3
+  %half = and i32 %step, 1
+  %ch = xor i32 %half, %lane
+  %slice = and i32 %ch, 1
+  %pair = and i32 %step, 6
+  %which = or i32 %pair, %slice
+  %meta = call <2 x half> @wide_params(<4 x i32> %head, i32 %which)
+  %offset = mul i32 %panel, %stride
+  %base = getelementptr i8, ptr addrspace(1) %dst, i32 %offset
+  %m = shl i32 %pair, 3
+  %r = shl i32 %lane, 1
+  %mr = or i32 %m, %r
+  %mi = or i32 %mr, %slice
+  %mp = getelementptr i32, ptr addrspace(1) %base, i32 %mi
+  store <2 x half> %meta, ptr addrspace(1) %mp, align 4
+  %q = select i1 %five, i32 3, i32 1
+  %idx = add i32 %q, %which
+  %qp = getelementptr <4 x i32>, ptr addrspace(1) %p, i32 %idx
+  %codes = load <4 x i32>, ptr addrspace(1) %qp, align 16
+  %di = add i32 %pos, 16
+  %dp = getelementptr <4 x i32>, ptr addrspace(1) %base, i32 %di
+  store <4 x i32> %codes, ptr addrspace(1) %dp, align 16
+  %first = icmp ult i32 %step, 2
+  %flag = and i1 %five, %first
+  br i1 %flag, label %high, label %done
+high:
+  %fi = add i32 %slice, 1
+  %fp = getelementptr <4 x i32>, ptr addrspace(1) %p, i32 %fi
+  %flags = load <4 x i32>, ptr addrspace(1) %fp, align 16
+  %fo = add i32 %pos, 80
+  %op = getelementptr <4 x i32>, ptr addrspace(1) %base, i32 %fo
+  store <4 x i32> %flags, ptr addrspace(1) %op, align 16
+  br label %done
+done:
+  ret void
+}
+
+define internal <16 x half> @wide_decode_k45(%raw64 %raw, i32 %i, i1 %five, i1 %panel) alwaysinline {
+entry:
+  %head = extractvalue %raw64 %raw, 0
+  %codes = extractvalue %raw64 %raw, 1
+  %high = extractvalue %raw64 %raw, 2
+  %g = and i32 %i, 7
   %o = and i32 %g, 1
   %ls = shl i32 %o, 2
   %sl0 = insertelement <4 x i32> poison, i32 %ls, i32 0
@@ -1492,13 +1546,18 @@ add_q5:
   br label %make_half
 make_half:
   %lo = phi <4 x i32> [%ln, %entry], [%q5codes, %add_q5]
-  %s = fptrunc float %ds to half
-  %off = fptrunc float %bias to half
+  ; The prepacked header has two FP16 pairs, one per K32 step.
+  %packed = extractelement <4 x i32> %head, i32 %o
+  %param = bitcast i32 %packed to <2 x half>
+  %orig = call <2 x half> @wide_params(<4 x i32> %head, i32 %i)
+  %sm = select i1 %panel, <2 x half> %param, <2 x half> %orig
+  %s = extractelement <2 x half> %sm, i32 0
+  %off = extractelement <2 x half> %sm, i32 1
   %a = call <16 x half> @pair_codes(<4 x i32> %lo, half %s, half %off)
   ret <16 x half> %a
 }
 
-define internal void @wide_pair_k45(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 %five, i1 %down, i32 %ntiles) alwaysinline {
+define internal void @wide_pair_k45(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 %five, i1 %down, i32 %ntiles, i1 %panel) alwaysinline {
 entry:
   %tile = call i32 @llvm.amdgcn.workgroup.id.y()
   %bid = call i32 @llvm.amdgcn.workgroup.id.x()
@@ -1534,23 +1593,39 @@ start:
   %dp = getelementptr i64, ptr addrspace(1) %desc, i32 34
   %dw = load ptr addrspace(1), ptr addrspace(1) %dp
   %weight = select i1 %down, ptr addrspace(1) %dw, ptr addrspace(1) %gu
-  %bs = select i1 %five, i32 176, i32 144
+  %origBS = select i1 %five, i32 176, i32 144
+  %panelBS = select i1 %five, i32 1536, i32 1280
+  %bs = select i1 %panel, i32 %panelBS, i32 %origBS
   %gstride = shl i32 %bs, 3
   %dstride = shl i32 %bs, 1
   %stride = select i1 %down, i32 %dstride, i32 %gstride
   %groups = select i1 %down, i32 16, i32 64
   %mask = sub i32 %groups, 1
-  %offset = mul i32 %row, %stride
+  %wrow = select i1 %panel, i32 %wave, i32 %row
+  %offset = mul i32 %wrow, %stride
   %odd = and i32 %row, 1
   %chunk = xor i32 %odd, %parity
   %chunkBytes = shl i32 %chunk, 4
   %qs = select i1 %five, i32 48, i32 16
-  %qsChunk = add i32 %qs, %chunkBytes
-  %flChunk = add i32 16, %chunkBytes
+  %origQ = add i32 %qs, %chunkBytes
+  %origF = add i32 16, %chunkBytes
+  %lo = shl i32 %parity, 3
+  %li = or i32 %lo, %r8
+  %lbytes = shl i32 %li, 4
+  %panelQ = add i32 %lbytes, 256
+  %panelF = add i32 %lbytes, 1280
+  %qsChunk = select i1 %panel, i32 %panelQ, i32 %origQ
+  %flChunk = select i1 %panel, i32 %panelF, i32 %origF
   %base = getelementptr i8, ptr addrspace(1) %weight, i32 %offset
 
-  %localK = and i32 %tid, 7
-  %localRow = lshr i32 %tid, 3
+  %stripe = lshr i32 %tid, 4
+  %packedK = and i32 %stripe, 7
+  %gatherK = and i32 %tid, 7
+  %gatherRow = lshr i32 %tid, 3
+  %blockRow = and i32 %gatherRow, 16
+  %packedRow = or i32 %blockRow, %lane
+  %localK = select i1 %down, i32 %packedK, i32 %gatherK
+  %localRow = select i1 %down, i32 %packedRow, i32 %gatherRow
   %swzRow = xor i32 %localRow, %localK
   %kStripe = shl i32 %localK, 7
   %dstLocal = add i32 %kStripe, %swzRow
@@ -1568,7 +1643,11 @@ start:
   %ic2 = extractvalue {<8 x half>,<8 x half>,<8 x half>,<8 x half>} %initAct, 2
   %ic3 = extractvalue {<8 x half>,<8 x half>,<8 x half>,<8 x half>} %initAct, 3
 
-  %head_init = load <4 x i32>, ptr addrspace(1) %base, align 16
+  %head_orig = load <4 x i32>, ptr addrspace(1) %base, align 16
+  %meta0 = getelementptr i64, ptr addrspace(1) %base, i32 %r8
+  %sm0 = load <2 x i32>, ptr addrspace(1) %meta0, align 8
+  %head0 = shufflevector <2 x i32> %sm0, <2 x i32> poison, <4 x i32> <i32 0,i32 1,i32 poison,i32 poison>
+  %head_init = select i1 %panel, <4 x i32> %head0, <4 x i32> %head_orig
   %qp0 = getelementptr i8, ptr addrspace(1) %base, i32 %qsChunk
   %bits_init = load <4 x i32>, ptr addrspace(1) %qp0, align 16
   br i1 %five, label %init_q5, label %init_done
@@ -1613,7 +1692,8 @@ loop:
   br i1 %more, label %prefetch, label %compute
 prefetch:
   %bounded = and i32 %next_k64, %mask
-  %colOff = shl i32 %bounded, 2
+  %shiftK = select i1 %down, i32 9, i32 2
+  %colOff = shl i32 %bounded, %shiftK
   %nextAct = call {<8 x half>,<8 x half>,<8 x half>,<8 x half>} @wide_fetch_act(
       ptr addrspace(1) %x, i32 %colOff, i1 %has3, i1 %has5, i1 %has7,
       i32 %rOff0, i32 %rOff1, i32 %rOff2, i32 %rOff3)
@@ -1627,7 +1707,14 @@ prefetch:
   %p_next = getelementptr i8, ptr addrspace(1) %base, i32 %bo_next
   %g_next = and i32 %bounded, 7
   %pair_next = lshr i32 %g_next, 1
-  %pg_next = shl i32 %pair_next, 5
+  %stepShift = select i1 %panel, i32 8, i32 5
+  %pg_next = shl i32 %pair_next, %stepShift
+  %rowoff = shl i32 %pair_next, 3
+  %metaIndex = or i32 %rowoff, %r8
+  %mi = select i1 %panel, i32 %metaIndex, i32 0
+  %meta = getelementptr i64, ptr addrspace(1) %p_next, i32 %mi
+  %sm = load <2 x i32>, ptr addrspace(1) %meta, align 8
+  %expanded = shufflevector <2 x i32> %sm, <2 x i32> poison, <4 x i32> <i32 0,i32 1,i32 poison,i32 poison>
   %qoff_next = add i32 %pg_next, %qsChunk
   %qp_next = getelementptr i8, ptr addrspace(1) %p_next, i32 %qoff_next
   %bits_next_pf = load <4 x i32>, ptr addrspace(1) %qp_next, align 16
@@ -1644,8 +1731,9 @@ load_sb_join:
   %f_loaded = phi <4 x i32> [zeroinitializer,%load_sb],[%f_loaded_q5,%load_sb_q5]
   br label %keep_sb_done
 keep_sb_done:
-  %head_next_pf = phi <4 x i32> [%head_cur,%prefetch],[%h_loaded,%load_sb_join]
+  %head_gguf = phi <4 x i32> [%head_cur,%prefetch],[%h_loaded,%load_sb_join]
   %flags_next_pf = phi <4 x i32> [%flags_cur,%prefetch],[%f_loaded,%load_sb_join]
+  %head_next_pf = select i1 %panel, <4 x i32> %expanded, <4 x i32> %head_gguf
   br label %compute
 compute:
   %nc0 = phi <8 x half> [poison,%loop],[%nc0_pf,%keep_sb_done]
@@ -1661,7 +1749,7 @@ compute:
   %r1 = insertvalue %raw64 %r0, <4 x i32> %bits_cur, 1
   %raw_cur = insertvalue %raw64 %r1, <4 x i32> %flags_cur, 2
 
-  %a0 = call <16 x half> @wide_decode_k45(%raw64 %raw_cur, i32 %k64, i1 %five)
+  %a0 = call <16 x half> @wide_decode_k45(%raw64 %raw_cur, i32 %k64, i1 %five, i1 %panel)
   %b0 = call <16 x half> @swap_half16(<16 x half> %a0)
   %step0 = call {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} @wide_step_tiles(
       ptr addrspace(3) %planePtr, i32 %lane, i32 0, <16 x half> %a0, <16 x half> %b0,
@@ -1679,7 +1767,7 @@ compute:
   call void @llvm.amdgcn.sched.barrier(i32 0)
 
   %k64_odd = or i32 %k64, 1
-  %a1 = call <16 x half> @wide_decode_k45(%raw64 %raw_cur, i32 %k64_odd, i1 %five)
+  %a1 = call <16 x half> @wide_decode_k45(%raw64 %raw_cur, i32 %k64_odd, i1 %five, i1 %panel)
   %b1 = call <16 x half> @swap_half16(<16 x half> %a1)
   %step1 = call {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} @wide_step_tiles(
       ptr addrspace(3) %planePtr, i32 %lane, i32 4, <16 x half> %a1, <16 x half> %b1,
@@ -1698,17 +1786,18 @@ compute:
   br i1 %more, label %loop, label %epilogue, !llvm.loop !82
 
 epilogue:
+  %desc_ep = getelementptr i64, ptr addrspace(1) %table, i32 %descidx
   br i1 %down, label %ep_down, label %ep_gate
 ep_gate:
   call void @wide_store_gate(
-      ptr addrspace(1) %desc, ptr addrspace(1) %y, i32 %bid, i32 %tid, i32 %wid, i32 %lane, i32 %parity,
+      ptr addrspace(1) %desc_ep, ptr addrspace(1) %y, i32 %bid, i32 %tid, i32 %wid, i32 %lane, i32 %parity,
       i1 %has2, i1 %has3, i1 %has4, i1 %has5, i1 %has6, i1 %has7, i1 %has8,
       <8 x float> %n0, <8 x float> %n1, <8 x float> %n2, <8 x float> %n3,
       <8 x float> %n4, <8 x float> %n5, <8 x float> %n6, <8 x float> %n7)
   ret void
 ep_down:
   call void @wide_store_down(
-      ptr addrspace(1) %desc, ptr addrspace(1) %y, i32 %bid, i32 %tid, i32 %wid, i32 %lane, i32 %parity,
+      ptr addrspace(1) %desc_ep, ptr addrspace(1) %y, i32 %bid, i32 %tid, i32 %wid, i32 %lane, i32 %parity,
       i1 %has2, i1 %has3, i1 %has4, i1 %has5, i1 %has6, i1 %has7, i1 %has8,
       <8 x float> %n0, <8 x float> %n1, <8 x float> %n2, <8 x float> %n3,
       <8 x float> %n4, <8 x float> %n5, <8 x float> %n6, <8 x float> %n7)
@@ -1786,12 +1875,13 @@ start:
   %odd = and i32 %row, 1
   %chunk = xor i32 %odd, %parity
   %lh = shl i32 %chunk, 4
-  %lh32 = add i32 %lh, 32
-  %lh128 = add i32 %lh, 128
   %base = getelementptr i8, ptr addrspace(1) %weight, i32 %offset
 
-  %localK = and i32 %tid, 7
-  %localRow = lshr i32 %tid, 3
+  %stripe = lshr i32 %tid, 4
+  %gatherRow = lshr i32 %tid, 3
+  %blockRow = and i32 %gatherRow, 16
+  %localRow = or i32 %blockRow, %lane
+  %localK = and i32 %stripe, 7
   %swzRow = xor i32 %localRow, %localK
   %kStripe = shl i32 %localK, 7
   %dstLocal = add i32 %kStripe, %swzRow
@@ -1814,9 +1904,9 @@ start:
   %sc_init = load <4 x i32>, ptr addrspace(1) %sp0, align 2
   %lp0_0 = getelementptr i8, ptr addrspace(1) %base, i32 %lh
   %low0_init = load <4 x i32>, ptr addrspace(1) %lp0_0, align 2
-  %lp1_0 = getelementptr i8, ptr addrspace(1) %base, i32 %lh32
+  %lp1_0 = getelementptr i8, ptr addrspace(1) %lp0_0, i32 32
   %low1_init = load <4 x i32>, ptr addrspace(1) %lp1_0, align 2
-  %hp0 = getelementptr i8, ptr addrspace(1) %base, i32 %lh128
+  %hp0 = getelementptr i8, ptr addrspace(1) %lp0_0, i32 128
   %high_init = load <4 x i32>, ptr addrspace(1) %hp0, align 2
   br label %loop
 
@@ -1855,7 +1945,7 @@ loop:
   br i1 %more, label %prefetch, label %compute
 prefetch:
   %bounded = and i32 %next_k64, 15
-  %colOff = shl i32 %bounded, 2
+  %colOff = shl i32 %bounded, 9
   %nextAct = call {<8 x half>,<8 x half>,<8 x half>,<8 x half>} @wide_fetch_act(
       ptr addrspace(1) %x, i32 %colOff, i1 %has3, i1 %has5, i1 %has7,
       i32 %rOff0, i32 %rOff1, i32 %rOff2, i32 %rOff3)
@@ -1875,14 +1965,14 @@ load_half:
   %h_next = lshr i32 %g_next, 2
   %a_next = shl i32 %h_next, 6
   %li0_next = add i32 %a_next, %lh
-  %li1_next = add i32 %a_next, %lh32
   %lp0_next = getelementptr i8, ptr addrspace(1) %p_next, i32 %li0_next
-  %lp1_next = getelementptr i8, ptr addrspace(1) %p_next, i32 %li1_next
+  %lp1_next = getelementptr i8, ptr addrspace(1) %lp0_next, i32 32
   %l0_loaded = load <4 x i32>, ptr addrspace(1) %lp0_next, align 2
   %l1_loaded = load <4 x i32>, ptr addrspace(1) %lp1_next, align 2
   %h0_next = shl i32 %h_next, 5
-  %hi_next = add i32 %h0_next, %lh128
-  %hp_next = getelementptr i8, ptr addrspace(1) %p_next, i32 %hi_next
+  %hi_next = add i32 %h0_next, %lh
+  %hp_next0 = getelementptr i8, ptr addrspace(1) %p_next, i32 %hi_next
+  %hp_next = getelementptr i8, ptr addrspace(1) %hp_next0, i32 128
   %hi_loaded = load <4 x i32>, ptr addrspace(1) %hp_next, align 2
   %new_sb = icmp eq i32 %g_next, 0
   br i1 %new_sb, label %load_sb, label %pf_done
@@ -1948,15 +2038,16 @@ compute:
   br i1 %more, label %loop, label %epilogue, !llvm.loop !82
 
 epilogue:
+  %desc_ep = getelementptr i64, ptr addrspace(1) %table, i32 %descidx
   call void @wide_store_down(
-      ptr addrspace(1) %desc, ptr addrspace(1) %y, i32 %bid, i32 %tid, i32 %wid, i32 %lane, i32 %parity,
+      ptr addrspace(1) %desc_ep, ptr addrspace(1) %y, i32 %bid, i32 %tid, i32 %wid, i32 %lane, i32 %parity,
       i1 %has2, i1 %has3, i1 %has4, i1 %has5, i1 %has6, i1 %has7, i1 %has8,
       <8 x float> %n0, <8 x float> %n1, <8 x float> %n2, <8 x float> %n3,
       <8 x float> %n4, <8 x float> %n5, <8 x float> %n6, <8 x float> %n7)
   ret void
 }
 
-define internal void @wide_dispatch_k45(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 %five, i1 %down) alwaysinline {
+define internal void @wide_dispatch_k45(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 %five, i1 %down, i1 %panel) alwaysinline {
   %tile = call i32 @llvm.amdgcn.workgroup.id.y()
   %cp = getelementptr i32, ptr addrspace(1) %table, i32 -1
   %count = load i32, ptr addrspace(1) %cp
@@ -1977,10 +2068,10 @@ upper:
   %ge7 = icmp ne i16 %s7, -1
   br i1 %ge7, label %run8, label %run6
 run8:
-  call void @wide_pair_k45(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 %five, i1 %down, i32 8)
+  call void @wide_pair_k45(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 %five, i1 %down, i32 8, i1 %panel)
   ret void
 run6:
-  call void @wide_pair_k45(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 %five, i1 %down, i32 6)
+  call void @wide_pair_k45(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 %five, i1 %down, i32 6, i1 %panel)
   ret void
 lower:
   %p3 = getelementptr i16, ptr addrspace(1) %desc, i32 40
@@ -1988,7 +2079,7 @@ lower:
   %ge3 = icmp ne i16 %s3, -1
   br i1 %ge3, label %run4, label %check2
 run4:
-  call void @wide_pair_k45(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 %five, i1 %down, i32 4)
+  call void @wide_pair_k45(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 %five, i1 %down, i32 4, i1 %panel)
   ret void
 check2:
   %p2 = getelementptr i16, ptr addrspace(1) %desc, i32 24
@@ -1996,10 +2087,10 @@ check2:
   %ge2 = icmp ne i16 %s2, -1
   br i1 %ge2, label %run2, label %run1
 run2:
-  call void @wide_pair_k45(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 %five, i1 %down, i32 2)
+  call void @wide_pair_k45(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 %five, i1 %down, i32 2, i1 %panel)
   ret void
 run1:
-  call void @wide_pair_k45(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 %five, i1 %down, i32 1)
+  call void @wide_pair_k45(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 %five, i1 %down, i32 1, i1 %panel)
   ret void
 }
 
@@ -2051,17 +2142,27 @@ run1:
 }
 
 define amdgpu_kernel void @wide_gate_12(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y) #94 {
-  call void @wide_dispatch_k45(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 false, i1 false)
+  call void @wide_dispatch_k45(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 false, i1 false, i1 false)
   ret void
 }
 
 define amdgpu_kernel void @wide_gate_13(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y) #94 {
-  call void @wide_dispatch_k45(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 true, i1 false)
+  call void @wide_dispatch_k45(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 true, i1 false, i1 false)
+  ret void
+}
+
+define amdgpu_kernel void @panel_gate_12(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y) #94 {
+  call void @wide_dispatch_k45(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 false, i1 false, i1 true)
+  ret void
+}
+
+define amdgpu_kernel void @panel_gate_13(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y) #94 {
+  call void @wide_dispatch_k45(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 true, i1 false, i1 true)
   ret void
 }
 
 define amdgpu_kernel void @wide_down_13(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y) #94 {
-  call void @wide_dispatch_k45(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 true, i1 true)
+  call void @wide_dispatch_k45(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 true, i1 true, i1 false)
   ret void
 }
 
@@ -2071,3 +2172,4 @@ define amdgpu_kernel void @wide_down_14(ptr addrspace(1) %table, ptr addrspace(1
 }
 attributes #93 = { "amdgpu-flat-work-group-size"="256,256" }
 attributes #94 = { "amdgpu-flat-work-group-size"="256,256" "amdgpu-waves-per-eu"="8,8" }
+attributes #96 = { "amdgpu-flat-work-group-size"="64,64" }

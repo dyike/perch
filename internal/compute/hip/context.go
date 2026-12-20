@@ -13,10 +13,11 @@ import (
 // 每层独立保存 K、V、索引原始键、每四行池化的索引键。
 // 主干使用 1..10，草稿使用 0。四行未写满前不能发布池化键。
 type attentionBank struct {
-	ptr     uintptr
-	rows    int
-	rawBase int
-	half    bool
+	ptr       uintptr
+	rows      int
+	rawBase   int
+	tiledRows int // 两个平面按 KV 头分开，每四行连续存放 K 和转置后的 V。
+	half      bool
 }
 
 const bankStride = 512 + 512 + 128 + 32
@@ -86,9 +87,58 @@ func (p *Packed) reserveIndexAngles(rows int) error {
 	return nil
 }
 
+// ReserveContext 在长请求分批预填充前一次性分配到位，避免中途多次扩容和整段显存搬移。
+func (p *Packed) ReserveContext(past, draftPast, history int, draft bool) error {
+	if history <= compute.QwenDenseContext || history > compute.QwenContext || past < 0 || past > history || len(p.active) > 0 || p.step.host != nil {
+		return nil
+	}
+	if draft && draftPast >= 0 && draftPast <= history {
+		if err := p.growBank(&p.banks[0], draftPast, history); err != nil {
+			return err
+		}
+	}
+	for slot := 1; slot <= 10; slot++ {
+		if err := p.growBank(&p.banks[slot], past, history); err != nil {
+			return err
+		}
+	}
+	p.prefillEnd = history
+	return p.reserveIndexAngles(p.banks[1].rows)
+}
+
+// 同一块显存可逆重排。前缀保存、回退、逐词解码都读取原始行布局。
+func (p *Packed) restoreKV(bank *attentionBank) error {
+	if bank.tiledRows == 0 {
+		return nil
+	}
+	if err := p.kernelThreads(p.transposeKV, uint32(bank.tiledRows/4), 256, bank.ptr, bank.ptr+bank.planeBytes(), 1); err != nil {
+		return err
+	}
+	bank.tiledRows = 0
+	return nil
+}
+
+func (p *Packed) tileKV(bank *attentionBank, end int) error {
+	start := bank.tiledRows
+	if end <= start || end > bank.rows || end%4 != 0 || !bank.half {
+		return errors.New("invalid KV tile range")
+	}
+	ptr := bank.ptr + uintptr(start)*1024
+	if err := p.kernelThreads(p.transposeKV, uint32((end-start)/4), 256, ptr, ptr+bank.planeBytes(), 0); err != nil {
+		return err
+	}
+	bank.tiledRows = end
+	return nil
+}
+
 func (p *Packed) growBank(bank *attentionBank, past, history int) error {
 	if history < 1 || history > compute.QwenContext || past < 0 || past > bank.rows || past-bank.rawBase > rawWindow || past != 0 && past < bank.rawBase {
 		return errors.New("invalid attention history")
+	}
+	if past < bank.tiledRows || history > bank.rows {
+		if err := p.restoreKV(bank); err != nil {
+			return err
+		}
 	}
 	if bank.rows >= history {
 		return nil
@@ -191,12 +241,12 @@ func (p *Packed) selectIndexBlocks(q, pooled uintptr, past, n int) (uintptr, err
 	rows := indexScoreBytes / (stride * 4)
 	// 保证满批能两两共用同一键。即便分数区只能容纳奇数行也不拆散查询对。
 	tiled := stride > 4096 && p.indexTiled != 0 && !p.DisableLongIndex && !p.DisableIndexTiles
-	// 查询和键每层只打包一次。至少 16K 个键时，高位编码每批至多 2048 行。
-	screen := tiled && p.screenScore != 0 && p.maskClear != 0 && !p.DisableIndexScreen && stride >= 16384 && n >= 256
+	// 查询和键每层只打包一次。8K 及以上上下文启用 WMMA 筛选，每批限制至多 2048 行以匹配 54 MiB 候选表。
+	screen := p.screenScore != 0 && p.maskClear != 0 && !p.DisableLongIndex && !p.DisableIndexScreen && stride >= 2048 && n >= 256
 	if screen {
 		// 将 64 MiB 分数区用于高位编码。精确复核复用投影临时区的前 128 MiB。
 		scores = p.halfWorkspace
-		rows = (indexScoreBytes / (stride * 2)) &^ 7
+		rows = min(2048, (indexScoreBytes/(stride*2))&^7)
 		if err := p.prepareScreen(q, pooled, stride, (past+n)/4, n); err != nil {
 			return 0, err
 		}
@@ -293,6 +343,7 @@ func (p *Packed) screenedScores(q, pooled, scores uintptr, stride, past, offset,
 	k16 := p.scratch
 	q16 := k16 + screenQOffset + uintptr(offset*4*16*2)
 	bounds := k16 + screenBoundOffset + uintptr(offset*4)
+	// 三个连续的 maxTokens 行数组依次存误差、下界和上界，均位于掩码区之前。
 	floors := bounds + maxTokens*4
 	qrows := n * 4
 	codes := p.scratch + screenCodeOffset

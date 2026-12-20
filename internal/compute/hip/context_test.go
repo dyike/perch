@@ -292,7 +292,7 @@ func TestExtendedAttention(t *testing.T) {
 	}
 	check(err)
 	defer p.Close()
-	if p.compactExtended == 0 || p.compactFlash == 0 {
+	if p.compactExtended == 0 || p.compactFlash == 0 || p.flashSparse == 0 || p.flashSparse16 == 0 {
 		t.Fatal("rebuild extended attention kernels")
 	}
 	p.mixed = true
@@ -313,8 +313,12 @@ func TestExtendedAttention(t *testing.T) {
 	fill(v, extendedFlashContext)
 	hk, hv := p.x+3*workspace, p.y+3*workspace
 	check(p.decodeKernel(p.storeKV16, extendedFlashContext*2, k, v, hk, hv))
-	for _, end := range []int{16384, 16384 + 17, 32768, 65536, 131072} {
+	for _, end := range []int{4097, 4098, 4099, 16384, 16384 + 17, 32768, 65536, 131072} {
 		n := 128
+		// 只有末组的 1、2、3 个查询有效，并且最后一个历史块也不完整。
+		if end < 4100 {
+			n = 64 + end%4
+		}
 		if end == 32768 {
 			n = maxRows
 		}
@@ -358,6 +362,18 @@ func TestExtendedAttention(t *testing.T) {
 		}
 		if rel := math.Sqrt(diff / norm); !(rel < .001) {
 			t.Fatalf("FP16 KV history=%d relative L2=%g", end, rel)
+		}
+		if end%4 == 0 && n%4 == 0 {
+			// 保持查询、选块与精度相同，只改变物理布局。
+			check(p.kernelThreads(p.transposeKV, uint32(end/4), 256, hk, hv, 0))
+			check(p.kernelThreads(p.flashTiled, uint32(n/4*2), 256, q, hk, hv, p.y, uintptr(end-n), uintptr(n), list))
+			check(p.kernelThreads(p.transposeKV, uint32(end/4), 256, hk, hv, 1))
+			check(p.readOutput(p.y, ref))
+			for i, v := range ref {
+				if math.Float32bits(v) != math.Float32bits(got[i]) {
+					t.Fatalf("tiled KV history=%d output word %d", end, i)
+				}
+			}
 		}
 	}
 }
@@ -550,6 +566,9 @@ func TestSparseValueTraffic(t *testing.T) {
 		fill[i] = math.Float32frombits(0x34003400 | rng.Uint32()&0x83ff83ff)
 	}
 	check(p.writeInput(k, fill))
+	for i := range fill {
+		fill[i] = math.Float32frombits(0x34003400 | rng.Uint32()&0x83ff83ff)
+	}
 	check(p.writeInput(v, fill))
 	sel := make([]float32, n*513)
 	for row := range n {
@@ -564,7 +583,10 @@ func TestSparseValueTraffic(t *testing.T) {
 		sel[row*513+512] = math.Float32frombits(uint32(count))
 	}
 	check(p.writeInput(list, sel))
-	kernels := []uintptr{p.flashSparse16}
+	if p.flashTiled == 0 {
+		t.Fatal("missing tiled attention")
+	}
+	kernels := []uintptr{p.flashSparse16, p.flashTiled}
 	if module := os.Getenv("PERCH_COMPARE_HOT"); module != "" {
 		old, err := OpenPacked(module)
 		check(err)
@@ -572,23 +594,23 @@ func TestSparseValueTraffic(t *testing.T) {
 		if old.flashSparse16 == 0 {
 			t.Fatal("missing baseline sparse kernel")
 		}
-		kernels = []uintptr{old.flashSparse16, p.flashSparse16}
+		kernels[0] = old.flashSparse16
 	}
 	var ref []float32
 	for i := 0; i < 6; i++ {
 		for j := range kernels {
 			path := (i + j) % len(kernels)
 			p.flashSparse16 = kernels[path]
+			if path == 1 {
+				check(p.kernelThreads(p.transposeKV, end/4, 256, k, v, 0))
+				check(p.check("sync", p.mapped.sync(0)))
+			}
 			start := time.Now()
 			check(p.causalRows(q, k, v, p.y, n, end, list))
 			check(p.check("sync", p.mapped.sync(0)))
 			if i > 0 {
-				variant := 1 // 只运行当前内核时沿用编号 1。
-				if len(kernels) == 2 {
-					variant = path
-				}
-				fmt.Printf("INDEX,%d,sparse_v,%d,%d,%.3f\n", end-n, variant, i, float64(time.Since(start))/1e3)
-			} else if len(kernels) == 2 {
+				fmt.Printf("INDEX,%d,sparse_v,%d,%d,%.3f\n", end-n, path, i, float64(time.Since(start))/1e3)
+			} else {
 				got := make([]float32, n*4096)
 				check(p.readOutput(p.y, got))
 				if ref == nil {
@@ -601,6 +623,10 @@ func TestSparseValueTraffic(t *testing.T) {
 						}
 					}
 				}
+			}
+			if path == 1 {
+				check(p.kernelThreads(p.transposeKV, end/4, 256, k, v, 1))
+				check(p.check("sync", p.mapped.sync(0)))
 			}
 		}
 	}
@@ -653,5 +679,51 @@ func TestPrefillIQ4(t *testing.T) {
 				t.Fatalf("streams=%d i=%d got %g want %g", streams, i, v, want)
 			}
 		}
+	}
+}
+
+// 覆盖分批追加、截断到半块和恢复行序。两头、K/V 及尾部使用不同的位模式。
+func TestSparseKVLayout(t *testing.T) {
+	if os.Getenv("PERCH_INDEX_BENCH") != "1" {
+		t.Skip("run scripts/test-context --index")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(err)
+	defer p.Close()
+	p.halfKV = true
+	bank := &p.banks[1]
+	check(p.growBank(bank, 0, 20))
+	if p.transposeKV == 0 {
+		t.Fatal("missing KV transpose")
+	}
+	input := make([]float32, 20*256)
+	output := make([]float32, len(input))
+	for i := range input {
+		input[i] = math.Float32frombits(uint32(i*7919 + 71))
+	}
+	k, v := bank.ptr, bank.ptr+bank.planeBytes()
+	check(p.writeInput(k, input))
+	slices.Reverse(input)
+	check(p.writeInput(v, input))
+	check(p.tileKV(bank, 8))
+	check(p.tileKV(bank, 16))
+	check(p.growBank(bank, 13, 20))
+	if bank.tiledRows != 0 {
+		t.Fatal("rewind left tiled KV")
+	}
+	for _, ptr := range []uintptr{v, k} {
+		check(p.readOutput(ptr, output))
+		for i, x := range output {
+			if math.Float32bits(input[i]) != math.Float32bits(x) {
+				t.Fatalf("round trip at word %d", i)
+			}
+		}
+		slices.Reverse(input)
 	}
 }

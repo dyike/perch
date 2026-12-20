@@ -28,29 +28,50 @@ func TestHIPGeneration(t *testing.T) {
 
 func TestInferenceOptions(t *testing.T) {
 	for _, tc := range []struct {
-		profile, policy      string
-		device, whole, mtp   bool
-		depth                int
-		mixed, gufo, invalid bool
+		precision              bool
+		policy                 string
+		device, whole, mtp     bool
+		depth                  int
+		mixed, greedy, invalid bool
 	}{
-		{"gufo", "default", true, false, true, 0, true, true, false},
-		{"gufo", "default", true, false, false, 0, true, false, false},
-		{"mixed", "default", true, false, true, 0, true, true, false},
-		{"mixed", "default", true, false, false, 0, true, false, false},
-		{"mixed", "default", true, false, true, 2, true, false, false},
-		{"mixed", "auto", true, false, true, 0, true, false, false},
-		{"mixed", "default", false, false, false, 0, false, false, false},
-		{"mixed", "default", true, true, false, 0, false, false, false},
-		{"legacy", "default", true, false, true, 0, false, false, false},
-		{"legacy", "gufo", true, false, true, 0, false, true, false},
-		{"mixed", "gufo", true, false, false, 0, false, false, true},
-		{"mixed", "gufo", true, false, true, 3, false, false, true},
-		{"invalid", "default", true, false, true, 0, false, false, true},
-		{"mixed", "invalid", true, false, true, 0, false, false, true},
+		{true, "default", true, false, true, 0, true, true, false},
+		{true, "default", true, false, false, 0, true, false, false},
+		{true, "default", true, false, true, 2, true, false, false},
+		{true, "greedy", true, false, true, 0, true, true, false},
+		{true, "auto", true, false, true, 0, true, false, false},
+		{true, "default", false, false, false, 0, false, false, false},
+		{true, "default", true, true, false, 0, false, false, false},
+		{false, "default", true, false, true, 0, false, false, false},
+		{false, "gufo", true, false, true, 0, false, true, false},
+		{true, "gufo", true, false, false, 0, false, false, true},
+		{true, "gufo", true, false, true, 3, false, false, true},
+		{true, "invalid", true, false, true, 0, false, false, true},
 	} {
-		mixed, gufo, err := inferenceOptions(tc.profile, tc.policy, tc.device, tc.whole, tc.mtp, tc.depth)
-		if (err != nil) != tc.invalid || mixed != tc.mixed || gufo != tc.gufo {
-			t.Errorf("%+v got mixed=%t gufo=%t err=%v", tc, mixed, gufo, err)
+		mixed, greedy, err := inferenceOptions(tc.precision, tc.policy, tc.device, tc.whole, tc.mtp, tc.depth)
+		if (err != nil) != tc.invalid || mixed != tc.mixed || greedy != tc.greedy {
+			t.Errorf("%+v got mixed=%t greedy=%t err=%v", tc, mixed, greedy, err)
+		}
+	}
+}
+
+func TestPrefillSettings(t *testing.T) {
+	for _, tc := range []struct {
+		args  []string
+		valid bool
+	}{
+		{[]string{"-config", "../../perch.example.toml"}, true},
+		{[]string{"-prefill-batch=512", "-expert-slots=64"}, true},
+		{[]string{"-profile=gufo", "-mtp-policy=gufo"}, true},
+		{[]string{"-profile=mixed"}, true},
+		{[]string{"-profile=legacy"}, true},
+		{[]string{"-profile=bad"}, false},
+		{[]string{"-prefill-batch=0"}, false},
+		{[]string{"-prefill-batch=4097"}, false},
+		{[]string{"-expert-slots=96"}, false},
+	} {
+		args := append([]string{modelName, "-config=none", "-print-config"}, tc.args...)
+		if err := runQwen4("run", args); (err == nil) != tc.valid {
+			t.Errorf("%v: %v", tc.args, err)
 		}
 	}
 }

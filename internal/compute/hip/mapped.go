@@ -34,6 +34,7 @@ const tableCount = 3
 func (p *Packed) SetMapped(enable bool) error {
 	p.mixedTokens, p.mixedRows = 0, 0
 	p.hcReadyX, p.hcReadyN, p.hcHasBF16 = 0, 0, false
+	p.hcW8A8X, p.hcW8A8N, p.hcW8A8Dst = 0, 0, 0
 	if p.mod == 0 {
 		return errors.New("closed module")
 	}
@@ -79,6 +80,7 @@ func (p *Packed) writeInput(addr uintptr, v []float32) error {
 	if addr == p.x {
 		p.mixedTokens, p.mixedRows = 0, 0
 		p.hcReadyX, p.hcReadyN, p.hcHasBF16 = 0, 0, false
+		p.hcW8A8X, p.hcW8A8N, p.hcW8A8Dst = 0, 0, 0
 	}
 	if !p.mapped.active {
 		return p.check("upload input", p.upload(addr, &v[0], uintptr(len(v))*4, hostToDevice))

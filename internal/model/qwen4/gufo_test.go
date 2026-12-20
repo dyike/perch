@@ -169,3 +169,92 @@ func TestDraftScripts(t *testing.T) {
 		}
 	}
 }
+
+func TestCopyFromPromptOpening(t *testing.T) {
+	for _, padding := range []int{0, 4096} {
+		prompt := append(make([]int, padding), 1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+		for _, tc := range []struct {
+			answer []int
+			room   int
+			want   []int
+		}{
+			{[]int{1, 2, 3, 4, 5}, 3, nil},
+			{[]int{1, 2, 3, 4, 5, 6}, 3, []int{7, 8, 9}},
+			{[]int{1, 2, 3, 4, 5, 6}, 5, nil},
+			{[]int{99, 1, 2, 3, 4, 5, 6}, 3, nil},
+		} {
+			policy := gufoPolicy{requestStart: len(prompt)}
+			history := append(slices.Clone(prompt), tc.answer...)
+			got := policy.lookup043(history, tc.answer[len(tc.answer)-1:], tc.room, 3)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("padding %d answer %v room %d: got %v want %v", padding, tc.answer, tc.room, got, tc.want)
+			}
+		}
+	}
+}
+
+func TestCopyOpeningAmbiguous(t *testing.T) {
+	for _, padding := range []int{0, 4096} {
+		for _, first := range []int{1, 99} {
+			source := append(make([]int, padding), 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, first, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+			p := gufoPolicy{requestStart: len(source)}
+			history := append(source, 1, 2, 3, 4, 5, 6)
+			if got := p.lookup043(history, []int{6}, 3, 3); len(got) != 0 {
+				t.Fatalf("padding=%d first=%d ambiguous copy: %v", padding, first, got)
+			}
+		}
+	}
+}
+
+func TestCopyOpeningConsensus(t *testing.T) {
+	for _, padding := range []int{0, 4096} {
+		for _, disagree := range []bool{false, true} {
+			prompt := append(make([]int, padding), slices.Repeat([]int{1, 2, 3, 4, 5, 6, 7, 8}, 3)...)
+			want := []int{6, 7, 8}
+			if disagree {
+				prompt[padding+15] = 9
+				want = nil
+			}
+			p := gufoPolicy{requestStart: len(prompt)}
+			history := append(prompt, 1, 2, 3, 4, 5)
+			if got := p.lookup043(history, []int{5}, 3, 3); !slices.Equal(got, want) {
+				t.Fatalf("padding=%d dissent=%t got=%v", padding, disagree, got)
+			}
+		}
+	}
+}
+
+func TestSequenceDraft(t *testing.T) {
+	vocab := make([]string, 25)
+	for i := range 10 {
+		vocab[15+i] = string(rune('0' + i))
+	}
+	encode := func(s string) []int {
+		var ids []int
+		for _, ch := range s {
+			if ch >= '0' && ch <= '9' {
+				ch = 15 + ch - '0'
+			}
+			ids = append(ids, int(ch))
+		}
+		return ids
+	}
+	for _, tc := range []struct {
+		input string
+		room  int
+		want  string
+	}{
+		{"7, 8, 9, ", 6, "10, 11"}, {"7, 8, 9, 1", 5, "0, 11"}, {"9, 7, 5,", 4, " 3, "},
+		{"1,2,3,", 1, ""}, {"1,2,4,", 3, ""}, {"1,2;3,", 3, ""}, {"7,8,9,2", 4, ""},
+		{"01,02,03,", 4, ""}, {"2,1,0,", 3, ""}, {"1,1,1,", 3, ""}, {"1,2,", 3, ""},
+		{"999999997,999999998,999999999,", 7, ""}, {"", 3, ""},
+	} {
+		if got := sequenceDraft(encode(tc.input), tc.room, vocab); !slices.Equal(got, encode(tc.want)) {
+			t.Errorf("%q got %v want %q", tc.input, got, tc.want)
+		}
+	}
+	vocab[17] = "wrong"
+	if got := sequenceDraft(encode("1,2,3,"), 5, vocab); got != nil {
+		t.Fatal(got)
+	}
+}

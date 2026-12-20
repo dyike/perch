@@ -60,6 +60,9 @@ for name, runs in gufo.items():
     record.update(max_rows=max(widths, default=0), verify_rows=median(work),
                   verify_ms=round(median(r["verify_ms"] for r in p), 3),
                   rows_per_s=round(1000 * sum(work) / elapsed, 2) if elapsed else "")
+    for engine, rows in (("gufo", g), ("perch", p)):
+        record[engine + "_first_ms"] = round(median(r["first_ms"] for r in rows), 2)
+        record[engine + "_cached"] = median(r["cache_n"] for r in rows)
     results.append(record)
 
 with (root / "mtp-alignment.csv").open("w", newline="") as f:
@@ -67,3 +70,17 @@ with (root / "mtp-alignment.csv").open("w", newline="") as f:
     writer.writeheader()
     writer.writerows(results)
 print((root / "mtp-alignment.csv").read_text())
+
+# Weight each case equally. A different continuation changes the verification workload.
+timed = [r for r in results if r["perch_tps"] and r["gufo_tps"]]
+for label, group in (("All", timed), ("Identical output", [r for r in timed if r["same_text"]])):
+    if not group:
+        continue
+    ratio = median(r["perch_tps"] / r["gufo_tps"] for r in group)
+    counts = []
+    for engine in ("perch", "gufo"):
+        accepted = sum(r[engine + "_draft_n_accepted"] for r in group)
+        drafted = sum(r[engine + "_draft_n"] for r in group)
+        counts.append(f"{engine} {accepted:g}/{drafted:g}")
+    print(f"{label} · {len(group)} cases · median decode Perch/Gufo {ratio:.1%} · "
+          f"accepted/drafted (sum of medians) · {' · '.join(counts)}")

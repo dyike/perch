@@ -575,13 +575,58 @@ define internal void @hc_store_packed_pair(ptr addrspace(1) %dst, i32 %b16Base, 
   ret void
 }
 
-; 1-wave zero-barrier 4-tile HC up projection + 4-stream mix (16 channels x 64 tokens/wave).
-; Uses permlanex16 weight decoding and padded 8256-half normalized pitch to avoid GL0/L2 set conflicts.
-define amdgpu_kernel void @wmma_hc_wide(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %norm, ptr addrspace(1) %mixed, i32 %n, ptr addrspace(1) %fp16Out, ptr addrspace(1) %bf16Out) #0 {
+@hc_w8a8_lds = internal addrspace(3) global [144 x <4 x float>] undef, align 16
+
+define internal void @hc_emit_w8a8_tile(ptr addrspace(1) %w8a8Out, i32 %tBase, i32 %colBase, i32 %tid, i32 %lane, i32 %parity, i32 %wave, <8 x float> %acc) alwaysinline {
+  %merged = call <8 x float> @merge_tile(<8 x float> %acc, i32 %parity)
+  %lo = shufflevector <8 x float> %merged, <8 x float> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 3>
+  %hi = shufflevector <8 x float> %merged, <8 x float> poison, <4 x i32> <i32 4, i32 5, i32 6, i32 7>
+  %w4 = shl i32 %wave, 2
+  %p2 = shl i32 %parity, 1
+  %qHalf = or i32 %w4, %p2
+  %qHalf1 = add i32 %qHalf, 1
+  %tRow = mul i32 %lane, 9
+  %sIdx0 = add i32 %tRow, %qHalf
+  %sIdx1 = add i32 %tRow, %qHalf1
+  %sp0 = getelementptr <4 x float>, ptr addrspace(3) @hc_w8a8_lds, i32 %sIdx0
+  %sp1 = getelementptr <4 x float>, ptr addrspace(3) @hc_w8a8_lds, i32 %sIdx1
+  store <4 x float> %lo, ptr addrspace(3) %sp0, align 16
+  store <4 x float> %hi, ptr addrspace(3) %sp1, align 16
+  call void @index_sync()
+  %subCol = and i32 %tid, 7
+  %tok0 = lshr i32 %tid, 3
+  %tok1 = add i32 %tok0, 8
+  %rRow0 = mul i32 %tok0, 9
+  %rIdx0 = add i32 %rRow0, %subCol
+  %rp0 = getelementptr <4 x float>, ptr addrspace(3) @hc_w8a8_lds, i32 %rIdx0
+  %rv0 = load <4 x float>, ptr addrspace(3) %rp0, align 16
+  %rRow1 = mul i32 %tok1, 9
+  %rIdx1 = add i32 %rRow1, %subCol
+  %rp1 = getelementptr <4 x float>, ptr addrspace(3) @hc_w8a8_lds, i32 %rIdx1
+  %rv1 = load <4 x float>, ptr addrspace(3) %rp1, align 16
+  %kOff = shl i32 %subCol, 2
+  %kCol = add i32 %colBase, %kOff
+  %l32 = and i32 %tid, 31
+  %t0 = add i32 %tBase, %tok0
+  %t1 = add i32 %tBase, %tok1
+  call void @w8a8_quant(ptr addrspace(1) %w8a8Out, <4 x float> %rv0, i32 %l32, i32 %t0, i32 2048, i32 %kCol)
+  call void @w8a8_quant(ptr addrspace(1) %w8a8Out, <4 x float> %rv1, i32 %l32, i32 %t1, i32 2048, i32 %kCol)
+  call void @index_sync()
+  ret void
+}
+
+; 2-wave (32 channels x 64 tokens/WG) HC up projection + 4-stream mix,
+; sharing activation panels across adjacent channel tiles and optionally
+; emitting W8A8 quantized tiles directly from registers + 2.25 KiB LDS.
+define amdgpu_kernel void @wmma_hc_wide(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %norm, ptr addrspace(1) %mixed, i32 %n, ptr addrspace(1) %fp16Out, ptr addrspace(1) %bf16Out, ptr addrspace(1) %w8a8Out) #96 {
 entry:
-  %m = call i32 @llvm.amdgcn.workgroup.id.x()
+  %mGroup = call i32 @llvm.amdgcn.workgroup.id.x()
   %b = call i32 @llvm.amdgcn.workgroup.id.y()
-  %l = call i32 @llvm.amdgcn.workitem.id.x()
+  %tid = call i32 @llvm.amdgcn.workitem.id.x()
+  %wave = lshr i32 %tid, 5
+  %l = and i32 %tid, 31
+  %mBase = shl i32 %mGroup, 1
+  %m = add i32 %mBase, %wave
   %lane = and i32 %l, 15
   %parity = lshr i32 %l, 4
   %mb = shl i32 %m, 4
@@ -710,7 +755,7 @@ emit_fp16:
   br label %check_bf16
 check_bf16:
   %hasBF16 = icmp ne ptr addrspace(1) %bf16Out, null
-  br i1 %hasBF16, label %emit_bf16, label %done
+  br i1 %hasBF16, label %emit_bf16, label %check_w8a8
 emit_bf16:
   %bf0 = call <8 x i16> @hc_round_bf16(<8 x float> %mix0)
   %bf1 = call <8 x i16> @hc_round_bf16(<8 x float> %mix1)
@@ -718,6 +763,20 @@ emit_bf16:
   %bf3 = call <8 x i16> @hc_round_bf16(<8 x float> %mix3)
   call void @hc_store_packed_pair(ptr addrspace(1) %bf16Out, i32 %bid, i32 %m, i32 %lane, i32 %parity, i1 %v0, i1 %v1, <8 x i16> %bf0, <8 x i16> %bf1)
   call void @hc_store_packed_pair(ptr addrspace(1) %bf16Out, i32 %bid2, i32 %m, i32 %lane, i32 %parity, i1 %v2, i1 %v3, <8 x i16> %bf2, <8 x i16> %bf3)
+  br label %check_w8a8
+check_w8a8:
+  %hasW8A8 = icmp ne ptr addrspace(1) %w8a8Out, null
+  br i1 %hasW8A8, label %emit_w8a8, label %done
+emit_w8a8:
+  %colBase = shl i32 %mGroup, 5
+  %tb16 = add i32 %tb, 16
+  call void @hc_emit_w8a8_tile(ptr addrspace(1) %w8a8Out, i32 %tb, i32 %colBase, i32 %tid, i32 %lane, i32 %parity, i32 %wave, <8 x float> %mix0)
+  call void @hc_emit_w8a8_tile(ptr addrspace(1) %w8a8Out, i32 %tb16, i32 %colBase, i32 %tid, i32 %lane, i32 %parity, i32 %wave, <8 x float> %mix1)
+  br i1 %hasUpper, label %emit_w8a8_upper, label %done
+emit_w8a8_upper:
+  %tb48 = add i32 %tb, 48
+  call void @hc_emit_w8a8_tile(ptr addrspace(1) %w8a8Out, i32 %tb32, i32 %colBase, i32 %tid, i32 %lane, i32 %parity, i32 %wave, <8 x float> %mix2)
+  call void @hc_emit_w8a8_tile(ptr addrspace(1) %w8a8Out, i32 %tb48, i32 %colBase, i32 %tid, i32 %lane, i32 %parity, i32 %wave, <8 x float> %mix3)
   br label %done
 done:
   ret void
@@ -1171,7 +1230,26 @@ output:
   %tokL = lshr i32 %l, 1
   %rowHalf = and i32 %l, 1
   %rowL = shl i32 %rowHalf, 4
-  %tb0 = add i32 %tb, 0
+  %enabled = icmp ne ptr addrspace(1) %conv, null
+  %qkv = icmp ult i32 %mb, 8192
+  %fuse = and i1 %enabled, %qkv
+  br i1 %fuse, label %conv_entry, label %plain_entry
+conv_entry:
+  %cw = call {<4 x float>, <4 x float>, <4 x float>, <4 x float>} @conv_load_weights(ptr addrspace(1) %conv, i32 %row0, i32 %tid)
+  %cw0 = extractvalue {<4 x float>, <4 x float>, <4 x float>, <4 x float>} %cw, 0
+  %cw1 = extractvalue {<4 x float>, <4 x float>, <4 x float>, <4 x float>} %cw, 1
+  %cw2 = extractvalue {<4 x float>, <4 x float>, <4 x float>, <4 x float>} %cw, 2
+  %cw3 = extractvalue {<4 x float>, <4 x float>, <4 x float>, <4 x float>} %cw, 3
+  call void @conv_tile(ptr addrspace(1) %y, ptr addrspace(1) %filtered, i32 %row0, i32 %tb, i32 0, i32 %tid, <8 x float> %acc00, <8 x float> %acc10, <4 x float> %cw0, <4 x float> %cw1, <4 x float> %cw2, <4 x float> %cw3)
+  call void @conv_tile(ptr addrspace(1) %y, ptr addrspace(1) %filtered, i32 %row0, i32 %tb, i32 16, i32 %tid, <8 x float> %acc01, <8 x float> %acc11, <4 x float> %cw0, <4 x float> %cw1, <4 x float> %cw2, <4 x float> %cw3)
+  call void @conv_tile(ptr addrspace(1) %y, ptr addrspace(1) %filtered, i32 %row0, i32 %tb, i32 32, i32 %tid, <8 x float> %acc02, <8 x float> %acc12, <4 x float> %cw0, <4 x float> %cw1, <4 x float> %cw2, <4 x float> %cw3)
+  call void @conv_tile(ptr addrspace(1) %y, ptr addrspace(1) %filtered, i32 %row0, i32 %tb, i32 48, i32 %tid, <8 x float> %acc03, <8 x float> %acc13, <4 x float> %cw0, <4 x float> %cw1, <4 x float> %cw2, <4 x float> %cw3)
+  call void @conv_tile(ptr addrspace(1) %y, ptr addrspace(1) %filtered, i32 %row0, i32 %tb, i32 64, i32 %tid, <8 x float> %acc04, <8 x float> %acc14, <4 x float> %cw0, <4 x float> %cw1, <4 x float> %cw2, <4 x float> %cw3)
+  call void @conv_tile(ptr addrspace(1) %y, ptr addrspace(1) %filtered, i32 %row0, i32 %tb, i32 80, i32 %tid, <8 x float> %acc05, <8 x float> %acc15, <4 x float> %cw0, <4 x float> %cw1, <4 x float> %cw2, <4 x float> %cw3)
+  call void @conv_tile(ptr addrspace(1) %y, ptr addrspace(1) %filtered, i32 %row0, i32 %tb, i32 96, i32 %tid, <8 x float> %acc06, <8 x float> %acc16, <4 x float> %cw0, <4 x float> %cw1, <4 x float> %cw2, <4 x float> %cw3)
+  call void @conv_tile(ptr addrspace(1) %y, ptr addrspace(1) %filtered, i32 %row0, i32 %tb, i32 112, i32 %tid, <8 x float> %acc07, <8 x float> %acc17, <4 x float> %cw0, <4 x float> %cw1, <4 x float> %cw2, <4 x float> %cw3)
+  ret void
+plain_entry:
   %tb1 = add i32 %tb, 16
   %tb2 = add i32 %tb, 32
   %tb3 = add i32 %tb, 48
@@ -1179,22 +1257,7 @@ output:
   %tb5 = add i32 %tb, 80
   %tb6 = add i32 %tb, 96
   %tb7 = add i32 %tb, 112
-  %enabled = icmp ne ptr addrspace(1) %conv, null
-  %qkv = icmp ult i32 %mb, 8192
-  %fuse = and i1 %enabled, %qkv
-  br i1 %fuse, label %convolve, label %plain
-convolve:
-  call void @conv_tile(ptr addrspace(1) %y, ptr addrspace(1) %filtered, ptr addrspace(1) %conv, i32 %row0, i32 %tb, i32 0, i32 %tid, <8 x float> %acc00, <8 x float> %acc10)
-  call void @conv_tile(ptr addrspace(1) %y, ptr addrspace(1) %filtered, ptr addrspace(1) %conv, i32 %row0, i32 %tb, i32 16, i32 %tid, <8 x float> %acc01, <8 x float> %acc11)
-  call void @conv_tile(ptr addrspace(1) %y, ptr addrspace(1) %filtered, ptr addrspace(1) %conv, i32 %row0, i32 %tb, i32 32, i32 %tid, <8 x float> %acc02, <8 x float> %acc12)
-  call void @conv_tile(ptr addrspace(1) %y, ptr addrspace(1) %filtered, ptr addrspace(1) %conv, i32 %row0, i32 %tb, i32 48, i32 %tid, <8 x float> %acc03, <8 x float> %acc13)
-  call void @conv_tile(ptr addrspace(1) %y, ptr addrspace(1) %filtered, ptr addrspace(1) %conv, i32 %row0, i32 %tb, i32 64, i32 %tid, <8 x float> %acc04, <8 x float> %acc14)
-  call void @conv_tile(ptr addrspace(1) %y, ptr addrspace(1) %filtered, ptr addrspace(1) %conv, i32 %row0, i32 %tb, i32 80, i32 %tid, <8 x float> %acc05, <8 x float> %acc15)
-  call void @conv_tile(ptr addrspace(1) %y, ptr addrspace(1) %filtered, ptr addrspace(1) %conv, i32 %row0, i32 %tb, i32 96, i32 %tid, <8 x float> %acc06, <8 x float> %acc16)
-  call void @conv_tile(ptr addrspace(1) %y, ptr addrspace(1) %filtered, ptr addrspace(1) %conv, i32 %row0, i32 %tb, i32 112, i32 %tid, <8 x float> %acc07, <8 x float> %acc17)
-  ret void
-plain:
-  call void @save_qkv_pair(ptr addrspace(3) %scratch, ptr addrspace(1) %y, i32 %row0, i32 %rows, i32 %n, i32 %tb0, i32 %lane, i32 %parity, i32 %tokL, i32 %rowL, <8 x float> %acc00, <8 x float> %acc10)
+  call void @save_qkv_pair(ptr addrspace(3) %scratch, ptr addrspace(1) %y, i32 %row0, i32 %rows, i32 %n, i32 %tb, i32 %lane, i32 %parity, i32 %tokL, i32 %rowL, <8 x float> %acc00, <8 x float> %acc10)
   call void @save_qkv_pair(ptr addrspace(3) %scratch, ptr addrspace(1) %y, i32 %row0, i32 %rows, i32 %n, i32 %tb1, i32 %lane, i32 %parity, i32 %tokL, i32 %rowL, <8 x float> %acc01, <8 x float> %acc11)
   call void @save_qkv_pair(ptr addrspace(3) %scratch, ptr addrspace(1) %y, i32 %row0, i32 %rows, i32 %n, i32 %tb2, i32 %lane, i32 %parity, i32 %tokL, i32 %rowL, <8 x float> %acc02, <8 x float> %acc12)
   call void @save_qkv_pair(ptr addrspace(3) %scratch, ptr addrspace(1) %y, i32 %row0, i32 %rows, i32 %n, i32 %tb3, i32 %lane, i32 %parity, i32 %tokL, i32 %rowL, <8 x float> %acc03, <8 x float> %acc13)
@@ -1202,6 +1265,45 @@ plain:
   call void @save_qkv_pair(ptr addrspace(3) %scratch, ptr addrspace(1) %y, i32 %row0, i32 %rows, i32 %n, i32 %tb5, i32 %lane, i32 %parity, i32 %tokL, i32 %rowL, <8 x float> %acc05, <8 x float> %acc15)
   call void @save_qkv_pair(ptr addrspace(3) %scratch, ptr addrspace(1) %y, i32 %row0, i32 %rows, i32 %n, i32 %tb6, i32 %lane, i32 %parity, i32 %tokL, i32 %rowL, <8 x float> %acc06, <8 x float> %acc16)
   call void @save_qkv_pair(ptr addrspace(3) %scratch, ptr addrspace(1) %y, i32 %row0, i32 %rows, i32 %n, i32 %tb7, i32 %lane, i32 %parity, i32 %tokL, i32 %rowL, <8 x float> %acc07, <8 x float> %acc17)
+  ret void
+}
+
+; Fused vectorized SwiGLU + 16-row FP16 WMMA panel packing for shared experts.
+define amdgpu_kernel void @swiglu_half(ptr addrspace(1) %gate, ptr addrspace(1) %up, ptr addrspace(1) %out, i32 %cols, i32 %n) #0 {
+entry:
+  %k = call i32 @llvm.amdgcn.workgroup.id.x()
+  %b = call i32 @llvm.amdgcn.workgroup.id.y()
+  %l = call i32 @llvm.amdgcn.workitem.id.x()
+  %lane = and i32 %l, 15
+  %base = shl i32 %b, 4
+  %t = add i32 %base, %lane
+  %valid = icmp ult i32 %t, %n
+  %row = mul i32 %t, %cols
+  %col = shl i32 %k, 5
+  %half = and i32 %l, 16
+  %start = add i32 %row, %col
+  %idx = add i32 %start, %half
+  br i1 %valid, label %load, label %write
+load:
+  %gp = getelementptr float, ptr addrspace(1) %gate, i32 %idx
+  %up_ptr = getelementptr float, ptr addrspace(1) %up, i32 %idx
+  %gf = load <16 x float>, ptr addrspace(1) %gp, align 16
+  %uf = load <16 x float>, ptr addrspace(1) %up_ptr, align 16
+  %neg = fmul <16 x float> %gf, splat (float 0xBFF7154760000000)
+  %e = call <16 x float> @llvm.exp2.v16f32(<16 x float> %neg)
+  %den = fadd <16 x float> %e, splat (float 1.0)
+  %sig = fdiv <16 x float> splat (float 1.0), %den
+  %act = fmul <16 x float> %gf, %sig
+  %prod = fmul <16 x float> %act, %uf
+  %hv = fptrunc <16 x float> %prod to <16 x half>
+  br label %write
+write:
+  %a = phi <16 x half> [%hv,%load],[zeroinitializer,%entry]
+  %panel = mul i32 %b, %cols
+  %j = add i32 %panel, %col
+  %index = add i32 %j, %l
+  %dst = getelementptr <16 x half>, ptr addrspace(1) %out, i32 %index
+  store <16 x half> %a, ptr addrspace(1) %dst, align 16
   ret void
 }
 !725 = distinct !{!725,!726}
@@ -1403,7 +1505,59 @@ save:
 ; Reuse the GEMM input planes for 16 new positions + three prior rows.
 ; Four waves cover one 128-channel head, each wave normalizes four tokens.
 
-define internal void @conv_tile(ptr addrspace(1) %raw, ptr addrspace(1) %dst, ptr addrspace(1) %w, i32 %row, i32 %tb, i32 %j, i32 %tid, <8 x float> %a, <8 x float> %b) alwaysinline {
+define internal {<8 x float>, <8 x float>} @pick_qkv_tile(
+    i32 %ti,
+    <8 x float> %a0, <8 x float> %a1, <8 x float> %a2, <8 x float> %a3,
+    <8 x float> %a4, <8 x float> %a5, <8 x float> %a6, <8 x float> %a7,
+    <8 x float> %b0, <8 x float> %b1, <8 x float> %b2, <8 x float> %b3,
+    <8 x float> %b4, <8 x float> %b5, <8 x float> %b6, <8 x float> %b7) alwaysinline {
+  %odd = and i32 %ti, 1
+  %c0 = icmp ne i32 %odd, 0
+  %bit1 = and i32 %ti, 2
+  %c1 = icmp ne i32 %bit1, 0
+  %c2 = icmp uge i32 %ti, 4
+  %a01 = select i1 %c0, <8 x float> %a1, <8 x float> %a0
+  %a23 = select i1 %c0, <8 x float> %a3, <8 x float> %a2
+  %a45 = select i1 %c0, <8 x float> %a5, <8 x float> %a4
+  %a67 = select i1 %c0, <8 x float> %a7, <8 x float> %a6
+  %a03 = select i1 %c1, <8 x float> %a23, <8 x float> %a01
+  %a47 = select i1 %c1, <8 x float> %a67, <8 x float> %a45
+  %aSel = select i1 %c2, <8 x float> %a47, <8 x float> %a03
+  %b01 = select i1 %c0, <8 x float> %b1, <8 x float> %b0
+  %b23 = select i1 %c0, <8 x float> %b3, <8 x float> %b2
+  %b45 = select i1 %c0, <8 x float> %b5, <8 x float> %b4
+  %b67 = select i1 %c0, <8 x float> %b7, <8 x float> %b6
+  %b03 = select i1 %c1, <8 x float> %b23, <8 x float> %b01
+  %b47 = select i1 %c1, <8 x float> %b67, <8 x float> %b45
+  %bSel = select i1 %c2, <8 x float> %b47, <8 x float> %b03
+  %r0 = insertvalue {<8 x float>, <8 x float>} poison, <8 x float> %aSel, 0
+  %r1 = insertvalue {<8 x float>, <8 x float>} %r0, <8 x float> %bSel, 1
+  ret {<8 x float>, <8 x float>} %r1
+}
+
+define internal {<4 x float>, <4 x float>, <4 x float>, <4 x float>} @conv_load_weights(ptr addrspace(1) %w, i32 %row, i32 %tid) alwaysinline {
+  %wave = lshr i32 %tid, 5
+  %lane = and i32 %tid, 31
+  %half = and i32 %wave, 4
+  %head = shl i32 %half, 3
+  %ch = add i32 %head, %lane
+  %group = and i32 %row, -256
+  %col = lshr i32 %group, 2
+  %i = add i32 %col, %ch
+  %wp = getelementptr <16 x float>, ptr addrspace(1) %w, i32 %i
+  %weights = load <16 x float>, ptr addrspace(1) %wp, align 16
+  %w0 = shufflevector <16 x float> %weights, <16 x float> poison, <4 x i32> <i32 0, i32 4, i32 8, i32 12>
+  %w1 = shufflevector <16 x float> %weights, <16 x float> poison, <4 x i32> <i32 1, i32 5, i32 9, i32 13>
+  %w2 = shufflevector <16 x float> %weights, <16 x float> poison, <4 x i32> <i32 2, i32 6, i32 10, i32 14>
+  %w3 = shufflevector <16 x float> %weights, <16 x float> poison, <4 x i32> <i32 3, i32 7, i32 11, i32 15>
+  %r0 = insertvalue {<4 x float>, <4 x float>, <4 x float>, <4 x float>} poison, <4 x float> %w0, 0
+  %r1 = insertvalue {<4 x float>, <4 x float>, <4 x float>, <4 x float>} %r0, <4 x float> %w1, 1
+  %r2 = insertvalue {<4 x float>, <4 x float>, <4 x float>, <4 x float>} %r1, <4 x float> %w2, 2
+  %r3 = insertvalue {<4 x float>, <4 x float>, <4 x float>, <4 x float>} %r2, <4 x float> %w3, 3
+  ret {<4 x float>, <4 x float>, <4 x float>, <4 x float>} %r3
+}
+
+define internal void @conv_tile(ptr addrspace(1) %raw, ptr addrspace(1) %dst, i32 %row, i32 %tb, i32 %j, i32 %tid, <8 x float> %a, <8 x float> %b, <4 x float> %w0, <4 x float> %w1, <4 x float> %w2, <4 x float> %w3) alwaysinline {
 entry:
   %wave = lshr i32 %tid, 5
   %l = and i32 %tid, 15
@@ -1442,12 +1596,6 @@ ready:
   %qk = icmp ult i32 %row, 4096
   %col = lshr i32 %group, 2
   %i = add i32 %col, %ch
-  %wp = getelementptr <16 x float>, ptr addrspace(1) %w, i32 %i
-  %weights = load <16 x float>, ptr addrspace(1) %wp, align 4
-  %w0 = shufflevector <16 x float> %weights, <16 x float> poison, <4 x i32> <i32 0, i32 4, i32 8, i32 12>
-  %w1 = shufflevector <16 x float> %weights, <16 x float> poison, <4 x i32> <i32 1, i32 5, i32 9, i32 13>
-  %w2 = shufflevector <16 x float> %weights, <16 x float> poison, <4 x i32> <i32 2, i32 6, i32 10, i32 14>
-  %w3 = shufflevector <16 x float> %weights, <16 x float> poison, <4 x i32> <i32 3, i32 7, i32 11, i32 15>
   br label %loop
 loop:
   %r = phi i32 [0,%ready],[%next,%advance]

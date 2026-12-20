@@ -31,7 +31,7 @@ loop:
   %v = insertelement <16 x half> %vec, half %a, i32 %j
   %next = add i32 %j, 1
   %more = icmp ult i32 %next, 16
-  br i1 %more, label %loop, label %done, !llvm.loop !0
+  br i1 %more, label %loop, label %done, !llvm.loop !9501
 done:
   store <16 x half> %v, ptr addrspace(1) %op, align 16
   ret void
@@ -1056,7 +1056,7 @@ f32:
   ret <8 x half> %cv
 }
 
-define internal {<8 x half>, <8 x half>} @sparse_load_k(ptr addrspace(1) %keys, i32 %kvOff, i32 %history, <4 x i32> %entries, i32 %tid, i1 %halfKV) alwaysinline {
+define internal {<8 x half>, <8 x half>} @sparse_load_k(ptr addrspace(1) %keys, i32 %kvOff, i32 %history, <4 x i32> %entries, i32 %tid, i1 %halfKV, i1 %tiled) alwaysinline {
   %r0 = lshr i32 %tid, 5
   %lane = and i32 %tid, 31
   %d0 = shl i32 %lane, 3
@@ -1071,7 +1071,13 @@ define internal {<8 x half>, <8 x half>} @sparse_load_k(ptr addrspace(1) %keys, 
   %ok0 = icmp ult i32 %kp0, %history
   %kp0_64 = zext i32 %kp0 to i64
   %row0 = shl i64 %kp0_64, 9
-  %off0 = add i64 %row0, %col64
+  %blockOff0 = shl i32 %b0, 11
+  %within0 = shl i32 %rem0, 8
+  %planeOff0 = or i32 %blockOff0, %within0
+  %od0 = or i32 %planeOff0, %d0
+  %new0 = zext i32 %od0 to i64
+  %old0 = add i64 %row0, %col64
+  %off0 = select i1 %tiled, i64 %new0, i64 %old0
   %k0 = call <8 x half> @sparse_load_vec8(ptr addrspace(1) %keys, i64 %off0, i1 %ok0, i1 %halfKV)
   %r1 = add i32 %r0, 8
   %bi1 = lshr i32 %r1, 2
@@ -1083,14 +1089,134 @@ define internal {<8 x half>, <8 x half>} @sparse_load_k(ptr addrspace(1) %keys, 
   %ok1 = icmp ult i32 %kp1, %history
   %kp1_64 = zext i32 %kp1 to i64
   %row1 = shl i64 %kp1_64, 9
-  %off1 = add i64 %row1, %col64
+  %blockOff1 = shl i32 %b1, 11
+  %within1 = shl i32 %rem1, 8
+  %planeOff1 = or i32 %blockOff1, %within1
+  %od1 = or i32 %planeOff1, %d0
+  %new1 = zext i32 %od1 to i64
+  %old1 = add i64 %row1, %col64
+  %off1 = select i1 %tiled, i64 %new1, i64 %old1
   %k1 = call <8 x half> @sparse_load_vec8(ptr addrspace(1) %keys, i64 %off1, i1 %ok1, i1 %halfKV)
   %res0 = insertvalue {<8 x half>, <8 x half>} poison, <8 x half> %k0, 0
   %res1 = insertvalue {<8 x half>, <8 x half>} %res0, <8 x half> %k1, 1
   ret {<8 x half>, <8 x half>} %res1
 }
 
-define internal {<8 x half>, <8 x half>} @sparse_load_v(ptr addrspace(1) %values, i32 %kvOff, i32 %history, <4 x i32> %entries, i32 %tid, i1 %halfKV) alwaysinline {
+; Each group owns exactly four complete FP16 rows in each plane. The
+; original K and V planes become head 0 and head 1, each 4 KiB block
+; containing K[4][256] followed by V[256][4]. Read both planes before
+; overwriting either one. Reverse the permutation before tokenwise decode.
+define amdgpu_kernel void @transpose_sparse_kv(ptr addrspace(1) %keys, ptr addrspace(1) %values, i32 %reverse) #93 {
+  %b = call i32 @llvm.amdgcn.workgroup.id.x()
+  %t = call i32 @llvm.amdgcn.workitem.id.x()
+  %base = shl i32 %b, 10
+  %first = icmp ult i32 %t, 128
+  %plane = select i1 %first, ptr addrspace(1) %keys, ptr addrspace(1) %values
+  %pair = and i32 %t, 127
+  %flat = add i32 %base, %t
+  %packed = add i32 %base, %pair
+  %vp = shl i32 %pair, 2
+  %offset = add i32 %base, %vp
+  %start = add i32 %offset, 512
+  %pv = getelementptr i32, ptr addrspace(1) %plane, i32 %start
+  %undo = icmp ne i32 %reverse, 0
+  %i0 = add i32 %flat, 0
+  %j0 = add i32 %packed, 0
+  %rk0 = getelementptr i32, ptr addrspace(1) %keys, i32 %i0
+  %rv0 = getelementptr i32, ptr addrspace(1) %values, i32 %i0
+  %pk0 = getelementptr i32, ptr addrspace(1) %plane, i32 %j0
+  %src0 = select i1 %undo, ptr addrspace(1) %pk0, ptr addrspace(1) %rk0
+  %dst0 = select i1 %undo, ptr addrspace(1) %rk0, ptr addrspace(1) %pk0
+  %k0 = load i32, ptr addrspace(1) %src0, align 4
+  %i1 = add i32 %flat, 256
+  %j1 = add i32 %packed, 128
+  %rk1 = getelementptr i32, ptr addrspace(1) %keys, i32 %i1
+  %rv1 = getelementptr i32, ptr addrspace(1) %values, i32 %i1
+  %pk1 = getelementptr i32, ptr addrspace(1) %plane, i32 %j1
+  %src1 = select i1 %undo, ptr addrspace(1) %pk1, ptr addrspace(1) %rk1
+  %dst1 = select i1 %undo, ptr addrspace(1) %rk1, ptr addrspace(1) %pk1
+  %k1 = load i32, ptr addrspace(1) %src1, align 4
+  %i2 = add i32 %flat, 512
+  %j2 = add i32 %packed, 256
+  %rk2 = getelementptr i32, ptr addrspace(1) %keys, i32 %i2
+  %rv2 = getelementptr i32, ptr addrspace(1) %values, i32 %i2
+  %pk2 = getelementptr i32, ptr addrspace(1) %plane, i32 %j2
+  %src2 = select i1 %undo, ptr addrspace(1) %pk2, ptr addrspace(1) %rk2
+  %dst2 = select i1 %undo, ptr addrspace(1) %rk2, ptr addrspace(1) %pk2
+  %k2 = load i32, ptr addrspace(1) %src2, align 4
+  %i3 = add i32 %flat, 768
+  %j3 = add i32 %packed, 384
+  %rk3 = getelementptr i32, ptr addrspace(1) %keys, i32 %i3
+  %rv3 = getelementptr i32, ptr addrspace(1) %values, i32 %i3
+  %pk3 = getelementptr i32, ptr addrspace(1) %plane, i32 %j3
+  %src3 = select i1 %undo, ptr addrspace(1) %pk3, ptr addrspace(1) %rk3
+  %dst3 = select i1 %undo, ptr addrspace(1) %rk3, ptr addrspace(1) %pk3
+  %k3 = load i32, ptr addrspace(1) %src3, align 4
+  br i1 %undo, label %fromPanel, label %fromRows
+fromPanel:
+  %panel = load <8 x half>, ptr addrspace(1) %pv, align 16
+  %unpacked = shufflevector <8 x half> %panel, <8 x half> poison, <8 x i32> <i32 0,i32 4,i32 1,i32 5,i32 2,i32 6,i32 3,i32 7>
+  br label %sync
+fromRows:
+  %v0 = load i32, ptr addrspace(1) %rv0, align 4
+  %c0 = insertelement <4 x i32> poison, i32 %v0, i32 0
+  %v1 = load i32, ptr addrspace(1) %rv1, align 4
+  %c1 = insertelement <4 x i32> %c0, i32 %v1, i32 1
+  %v2 = load i32, ptr addrspace(1) %rv2, align 4
+  %c2 = insertelement <4 x i32> %c1, i32 %v2, i32 2
+  %v3 = load i32, ptr addrspace(1) %rv3, align 4
+  %c3 = insertelement <4 x i32> %c2, i32 %v3, i32 3
+  %rows = bitcast <4 x i32> %c3 to <8 x half>
+  %transposed = shufflevector <8 x half> %rows, <8 x half> poison, <8 x i32> <i32 0,i32 2,i32 4,i32 6,i32 1,i32 3,i32 5,i32 7>
+  br label %sync
+sync:
+  %v = phi <8 x half> [%transposed,%fromRows],[%unpacked,%fromPanel]
+  call void asm sideeffect "s_waitcnt vmcnt(0)", "~{memory}"()
+  call void @llvm.amdgcn.s.barrier()
+  call void asm sideeffect "", "~{memory}"()
+  store i32 %k0, ptr addrspace(1) %dst0, align 4
+  store i32 %k1, ptr addrspace(1) %dst1, align 4
+  store i32 %k2, ptr addrspace(1) %dst2, align 4
+  store i32 %k3, ptr addrspace(1) %dst3, align 4
+  br i1 %undo, label %toRows, label %toPanel
+toRows:
+  %raw = bitcast <8 x half> %v to <4 x i32>
+  %r0 = extractelement <4 x i32> %raw, i32 0
+  store i32 %r0, ptr addrspace(1) %rv0, align 4
+  %r1 = extractelement <4 x i32> %raw, i32 1
+  store i32 %r1, ptr addrspace(1) %rv1, align 4
+  %r2 = extractelement <4 x i32> %raw, i32 2
+  store i32 %r2, ptr addrspace(1) %rv2, align 4
+  %r3 = extractelement <4 x i32> %raw, i32 3
+  store i32 %r3, ptr addrspace(1) %rv3, align 4
+  ret void
+toPanel:
+  store <8 x half> %v, ptr addrspace(1) %pv, align 16
+  ret void
+}
+
+define internal {<8 x half>, <8 x half>} @sparse_load_v(ptr addrspace(1) %values, i32 %kvOff, i32 %history, <4 x i32> %entries, i32 %tid, i1 %halfKV, i1 %tiled) alwaysinline {
+  br i1 %tiled, label %panel, label %raw
+panel:
+  %block = lshr i32 %tid, 6
+  %entry = extractelement <4 x i32> %entries, i32 %block
+  %id = and i32 %entry, 268435455
+  %limit = add i32 %history, 3
+  %blocks = lshr i32 %limit, 2
+  %live = icmp ult i32 %id, %blocks
+  %safe = select i1 %live, i32 %id, i32 0
+  %base0 = shl i32 %safe, 8
+  %start = add i32 %base0, 128
+  %pair = and i32 %tid, 63
+  %idx = or i32 %start, %pair
+  %a = getelementptr <8 x half>, ptr addrspace(1) %values, i32 %idx
+  %c = getelementptr <8 x half>, ptr addrspace(1) %a, i32 64
+  %va = load <8 x half>, ptr addrspace(1) %a, align 16
+  %vc = load <8 x half>, ptr addrspace(1) %c, align 16
+  %ra = insertvalue {<8 x half>, <8 x half>} poison, <8 x half> %va, 0
+  %rc = insertvalue {<8 x half>, <8 x half>} %ra, <8 x half> %vc, 1
+  ret {<8 x half>, <8 x half>} %rc
+raw:
   ; Four groups of eight lanes load four key pairs per wave. The four
   ; pairs write different words in the same 16-byte LDS fragment.
   %pairIdx = lshr i32 %tid, 3
@@ -1139,8 +1265,39 @@ define internal void @sparse_stage_k(ptr addrspace(3) %klds, i32 %tid, <8 x half
   ret void
 }
 
-define internal void @sparse_stage_v(ptr addrspace(3) %vlds, i32 %tid, <8 x half> %v0, <8 x half> %v1) alwaysinline {
+define internal void @sparse_stage_v(i1 %tiled, ptr addrspace(3) %vlds, i32 %tid, <8 x half> %v0, <8 x half> %v1) alwaysinline {
 entry:
+  br i1 %tiled, label %panel, label %raw
+panel:
+  %block = lshr i32 %tid, 6
+  %off = shl i32 %block, 2
+  %p = and i32 %tid, 63
+  %ch = shl i32 %p, 1
+  %sw = lshr i32 %ch, 3
+  %dc = xor i32 %ch, %sw
+  %base = shl i32 %dc, 4
+  %flip = shl i32 %dc, 1
+  %bit = and i32 %flip, 8
+  %rawidx = or i32 %base, %off
+  %idx0 = xor i32 %rawidx, %bit
+  %idx1 = xor i32 %idx0, 0
+  %p0 = getelementptr half, ptr addrspace(3) %vlds, i32 %idx1
+  %c0 = shufflevector <8 x half> %v0, <8 x half> poison, <4 x i32> <i32 0,i32 1,i32 2,i32 3>
+  store <4 x half> %c0, ptr addrspace(3) %p0, align 8
+  %idx2 = xor i32 %idx0, 16
+  %p1 = getelementptr half, ptr addrspace(3) %vlds, i32 %idx2
+  %c1 = shufflevector <8 x half> %v0, <8 x half> poison, <4 x i32> <i32 4,i32 5,i32 6,i32 7>
+  store <4 x half> %c1, ptr addrspace(3) %p1, align 8
+  %idx3 = xor i32 %idx0, 2304
+  %p2 = getelementptr half, ptr addrspace(3) %vlds, i32 %idx3
+  %c2 = shufflevector <8 x half> %v1, <8 x half> poison, <4 x i32> <i32 0,i32 1,i32 2,i32 3>
+  store <4 x half> %c2, ptr addrspace(3) %p2, align 8
+  %idx4 = xor i32 %idx0, 2320
+  %p3 = getelementptr half, ptr addrspace(3) %vlds, i32 %idx4
+  %c3 = shufflevector <8 x half> %v1, <8 x half> poison, <4 x i32> <i32 4,i32 5,i32 6,i32 7>
+  store <4 x half> %c3, ptr addrspace(3) %p3, align 8
+  ret void
+raw:
   ; Four groups of eight lanes load four key pairs per wave. The four
   ; pairs write different words in the same 16-byte LDS fragment.
   %pairIdx = lshr i32 %tid, 3
@@ -1155,7 +1312,7 @@ entry:
   %keyInHalf = shl i32 %k, 1
   br label %loop
 loop:
-  %w = phi i32 [0,%entry],[%wnext,%loop]
+  %w = phi i32 [0,%raw],[%wnext,%loop]
   %a = extractelement <8 x half> %v0, i32 %w
   %b = extractelement <8 x half> %v1, i32 %w
   %lo = insertelement <2 x half> poison, half %a, i32 0
@@ -1355,7 +1512,12 @@ reduce_max:
   %isSeg0 = icmp eq i32 %seg, 0
   br i1 %isSeg0, label %write_scale, label %done
 write_scale:
-  %rsp = getelementptr float, ptr addrspace(3) %rowScale, i32 %rg
+  ; Group row scales by WMMA half-wave so PV reads two contiguous vectors.
+  %scaleHalf = and i32 %rg, 1
+  %scaleOffset = shl i32 %scaleHalf, 4
+  %scaleLane = lshr i32 %rg, 1
+  %scaleIndex = or i32 %scaleOffset, %scaleLane
+  %rsp = getelementptr float, ptr addrspace(3) %rowScale, i32 %scaleIndex
   store float %priorScale, ptr addrspace(3) %rsp, align 4
   br label %done
 done:
@@ -1375,7 +1537,7 @@ load:
   ret <16 x half> %h
 }
 
-define internal void @flash_sparse_impl(ptr addrspace(1) %q, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, i32 %n, ptr addrspace(1) %selection, i1 %halfKV) alwaysinline {
+define internal void @flash_sparse_impl(ptr addrspace(1) %q, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, i32 %n, ptr addrspace(1) %selection, i1 %halfKV, i1 %tiled) alwaysinline {
 entry:
   %wg = call i32 @llvm.amdgcn.workgroup.id.x()
   %tid = call i32 @llvm.amdgcn.workitem.id.x()
@@ -1446,23 +1608,27 @@ load_q:
   %qf6 = call <16 x half> @sparse_load_qfrag(ptr addrspace(1) %qRow, i32 %qd6, i1 %qLive)
   %qf7 = call <16 x half> @sparse_load_qfrag(ptr addrspace(1) %qRow, i32 %qd7, i1 %qLive)
 
+  %secondHead = icmp ne i32 %kv, 0
+  %plane = select i1 %secondHead, ptr addrspace(1) %values, ptr addrspace(1) %keys
+  %kcache = select i1 %tiled, ptr addrspace(1) %plane, ptr addrspace(1) %keys
+  %vcache = select i1 %tiled, ptr addrspace(1) %plane, ptr addrspace(1) %values
   %curEntries = load <4 x i32>, ptr addrspace(3) %union, align 16
-  %kInit = call {<8 x half>, <8 x half>} @sparse_load_k(ptr addrspace(1) %keys, i32 %kvOff, i32 %history, <4 x i32> %curEntries, i32 %tid, i1 %halfKV)
-  %vInit = call {<8 x half>, <8 x half>} @sparse_load_v(ptr addrspace(1) %values, i32 %kvOff, i32 %history, <4 x i32> %curEntries, i32 %tid, i1 %halfKV)
+  %kInit = call {<8 x half>, <8 x half>} @sparse_load_k(ptr addrspace(1) %kcache, i32 %kvOff, i32 %history, <4 x i32> %curEntries, i32 %tid, i1 %halfKV, i1 %tiled)
+  %vInit = call {<8 x half>, <8 x half>} @sparse_load_v(ptr addrspace(1) %vcache, i32 %kvOff, i32 %history, <4 x i32> %curEntries, i32 %tid, i1 %halfKV, i1 %tiled)
   %kr0_0 = extractvalue {<8 x half>, <8 x half>} %kInit, 0
   %kr1_0 = extractvalue {<8 x half>, <8 x half>} %kInit, 1
   %vr0_0 = extractvalue {<8 x half>, <8 x half>} %vInit, 0
   %vr1_0 = extractvalue {<8 x half>, <8 x half>} %vInit, 1
   call void @sparse_stage_k(ptr addrspace(3) %klds, i32 %tid, <8 x half> %kr0_0, <8 x half> %kr1_0)
-  call void @sparse_stage_v(ptr addrspace(3) %vlds, i32 %tid, <8 x half> %vr0_0, <8 x half> %vr1_0)
+  call void @sparse_stage_v(i1 %tiled, ptr addrspace(3) %vlds, i32 %tid, <8 x half> %vr0_0, <8 x half> %vr1_0)
 
   %gt1 = icmp ugt i32 %numTiles, 1
   br i1 %gt1, label %pre_load1, label %pre_sync1
 pre_load1:
   %up4 = getelementptr i32, ptr addrspace(3) %union, i32 4
   %e1 = load <4 x i32>, ptr addrspace(3) %up4, align 16
-  %kPre1 = call {<8 x half>, <8 x half>} @sparse_load_k(ptr addrspace(1) %keys, i32 %kvOff, i32 %history, <4 x i32> %e1, i32 %tid, i1 %halfKV)
-  %vPre1 = call {<8 x half>, <8 x half>} @sparse_load_v(ptr addrspace(1) %values, i32 %kvOff, i32 %history, <4 x i32> %e1, i32 %tid, i1 %halfKV)
+  %kPre1 = call {<8 x half>, <8 x half>} @sparse_load_k(ptr addrspace(1) %kcache, i32 %kvOff, i32 %history, <4 x i32> %e1, i32 %tid, i1 %halfKV, i1 %tiled)
+  %vPre1 = call {<8 x half>, <8 x half>} @sparse_load_v(ptr addrspace(1) %vcache, i32 %kvOff, i32 %history, <4 x i32> %e1, i32 %tid, i1 %halfKV, i1 %tiled)
   %kr0_1 = extractvalue {<8 x half>, <8 x half>} %kPre1, 0
   %kr1_1 = extractvalue {<8 x half>, <8 x half>} %kPre1, 1
   %vr0_1 = extractvalue {<8 x half>, <8 x half>} %vPre1, 0
@@ -1488,7 +1654,7 @@ pre_stage_k1:
 pre_load_k2:
   %up8 = getelementptr i32, ptr addrspace(3) %union, i32 8
   %e2 = load <4 x i32>, ptr addrspace(3) %up8, align 16
-  %kPre2 = call {<8 x half>, <8 x half>} @sparse_load_k(ptr addrspace(1) %keys, i32 %kvOff, i32 %history, <4 x i32> %e2, i32 %tid, i1 %halfKV)
+  %kPre2 = call {<8 x half>, <8 x half>} @sparse_load_k(ptr addrspace(1) %kcache, i32 %kvOff, i32 %history, <4 x i32> %e2, i32 %tid, i1 %halfKV, i1 %tiled)
   %kr0_2 = extractvalue {<8 x half>, <8 x half>} %kPre2, 0
   %kr1_2 = extractvalue {<8 x half>, <8 x half>} %kPre2, 1
   br label %pre_sync2
@@ -1541,24 +1707,12 @@ phase_a_scores:
   call void @sparse_scores(ptr addrspace(3) %klds, ptr addrspace(3) %slds, i32 %wave, i32 %sub, i32 %halfId, <16 x half> %qf0, <16 x half> %qf1, <16 x half> %qf2, <16 x half> %qf3, <16 x half> %qf4, <16 x half> %qf5, <16 x half> %qf6, <16 x half> %qf7)
   br label %phase_a_pv
 phase_a_pv:
-  br label %scale_load
-scale_load:
-  %si = phi i32 [0,%phase_a_pv],[%siNext,%scale_load]
-  %sc0Vec = phi <8 x float> [poison,%phase_a_pv],[%sc0Upd,%scale_load]
-  %sc1Vec = phi <8 x float> [poison,%phase_a_pv],[%sc1Upd,%scale_load]
-  %si2 = shl i32 %si, 1
-  %sr0 = add i32 %si2, %halfId
-  %sr1 = add i32 %sr0, 16
+  %sr0 = shl i32 %halfId, 4
+  %sr1 = add i32 %sr0, 8
   %sp0 = getelementptr float, ptr addrspace(3) %rowScale, i32 %sr0
   %sp1 = getelementptr float, ptr addrspace(3) %rowScale, i32 %sr1
-  %sf0 = load float, ptr addrspace(3) %sp0, align 4
-  %sf1 = load float, ptr addrspace(3) %sp1, align 4
-  %sc0Upd = insertelement <8 x float> %sc0Vec, float %sf0, i32 %si
-  %sc1Upd = insertelement <8 x float> %sc1Vec, float %sf1, i32 %si
-  %siNext = add i32 %si, 1
-  %siMore = icmp ult i32 %siNext, 8
-  br i1 %siMore, label %scale_load, label %do_pv, !llvm.loop !9501
-do_pv:
+  %sc0Upd = load <8 x float>, ptr addrspace(3) %sp0, align 16
+  %sc1Upd = load <8 x float>, ptr addrspace(3) %sp1, align 16
   %so00 = fmul <8 x float> %o00, %sc0Upd
   %so01 = fmul <8 x float> %o01, %sc0Upd
   %so10 = fmul <8 x float> %o10, %sc1Upd
@@ -1589,7 +1743,7 @@ phase_b:
   %smNext = call {float, float} @sparse_softmax(ptr addrspace(3) %slds, ptr addrspace(3) %plds, ptr addrspace(3) %rowScale, <4 x i32> %nextE, i32 %tid, i32 %queryStart, i32 %past, i32 %n, i32 %history, float %rmax, float %rsum)
   %nrmax = extractvalue {float, float} %smNext, 0
   %nrsum = extractvalue {float, float} %smNext, 1
-  call void @sparse_stage_v(ptr addrspace(3) %vlds, i32 %tid, <8 x half> %vr0, <8 x half> %vr1)
+  call void @sparse_stage_v(i1 %tiled, ptr addrspace(3) %vlds, i32 %tid, <8 x half> %vr0, <8 x half> %vr1)
   %T2 = add i32 %T, 2
   %hasT2 = icmp ult i32 %T2, %numTiles
   br i1 %hasT2, label %phase_b_t2, label %phase_b_done
@@ -1598,7 +1752,7 @@ phase_b_t2:
   %uIdx2 = shl i32 %T2, 2
   %upT2 = getelementptr i32, ptr addrspace(3) %union, i32 %uIdx2
   %eT2 = load <4 x i32>, ptr addrspace(3) %upT2, align 16
-  %vNext2 = call {<8 x half>, <8 x half>} @sparse_load_v(ptr addrspace(1) %values, i32 %kvOff, i32 %history, <4 x i32> %eT2, i32 %tid, i1 %halfKV)
+  %vNext2 = call {<8 x half>, <8 x half>} @sparse_load_v(ptr addrspace(1) %vcache, i32 %kvOff, i32 %history, <4 x i32> %eT2, i32 %tid, i1 %halfKV, i1 %tiled)
   %vr0_2 = extractvalue {<8 x half>, <8 x half>} %vNext2, 0
   %vr1_2 = extractvalue {<8 x half>, <8 x half>} %vNext2, 1
   %T3 = add i32 %T, 3
@@ -1608,7 +1762,7 @@ phase_b_t3:
   %uIdx3 = shl i32 %T3, 2
   %upT3 = getelementptr i32, ptr addrspace(3) %union, i32 %uIdx3
   %eT3 = load <4 x i32>, ptr addrspace(3) %upT3, align 16
-  %kNext3 = call {<8 x half>, <8 x half>} @sparse_load_k(ptr addrspace(1) %keys, i32 %kvOff, i32 %history, <4 x i32> %eT3, i32 %tid, i1 %halfKV)
+  %kNext3 = call {<8 x half>, <8 x half>} @sparse_load_k(ptr addrspace(1) %kcache, i32 %kvOff, i32 %history, <4 x i32> %eT3, i32 %tid, i1 %halfKV, i1 %tiled)
   %kr0_3 = extractvalue {<8 x half>, <8 x half>} %kNext3, 0
   %kr1_3 = extractvalue {<8 x half>, <8 x half>} %kNext3, 1
   br label %phase_b_done
@@ -1707,12 +1861,17 @@ done:
 }
 
 define amdgpu_kernel void @flash_sparse(ptr addrspace(1) %q, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, i32 %n, ptr addrspace(1) %selection) #93 {
-  call void @flash_sparse_impl(ptr addrspace(1) %q, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, i32 %n, ptr addrspace(1) %selection, i1 false)
+  call void @flash_sparse_impl(ptr addrspace(1) %q, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, i32 %n, ptr addrspace(1) %selection, i1 false, i1 false)
   ret void
 }
 
 define amdgpu_kernel void @flash_sparse_f16(ptr addrspace(1) %q, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, i32 %n, ptr addrspace(1) %selection) #94 {
-  call void @flash_sparse_impl(ptr addrspace(1) %q, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, i32 %n, ptr addrspace(1) %selection, i1 true)
+  call void @flash_sparse_impl(ptr addrspace(1) %q, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, i32 %n, ptr addrspace(1) %selection, i1 true, i1 false)
+  ret void
+}
+
+define amdgpu_kernel void @flash_sparse_tiled(ptr addrspace(1) %q, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, i32 %n, ptr addrspace(1) %selection) #94 {
+  call void @flash_sparse_impl(ptr addrspace(1) %q, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, i32 %n, ptr addrspace(1) %selection, i1 true, i1 true)
   ret void
 }
 

@@ -250,8 +250,8 @@ func (b *Batcher) tick() {
 			continue
 		}
 		tail := j.prompt[c.s.pos:]
-		if len(tail) > compute.MaxPrefillBatch {
-			c.s.consume(tail[:compute.MaxPrefillBatch])
+		if limit := c.s.prefillLimit(); len(tail) > limit {
+			c.s.consume(tail[:limit])
 			if c.s.err != nil {
 				b.finish(i, c.s.err)
 			}

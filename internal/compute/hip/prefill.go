@@ -145,26 +145,58 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 	gx, gy := rows, (n+3)/4
 	if pitch == m.Cols {
 		fn = p.shortProjection(fn, m.Kind, m.Cols, rows, n)
-	}
-	// 验证短批固定输入宽度和累加器数，避免通用内核补算到四行。
-	if !p.DisableVerifyProjections && n >= 2 && n <= 3 && p.verifyRows == uint32(n) && m.Cols == 2048 && pitch == 2048 && !p.DisableShortMM {
-		switch m.Kind {
-		case 0:
-			fn = p.verifyRouter[n-2]
-		case 30:
-			fn = p.verifyIndex[n-2]
+		if !p.DisableShortMM && m.Kind == 14 && m.Cols == 2048 && rows == maxFloats {
+			switch {
+			case n == 4 && p.headQ64 != 0:
+				fn, gy = p.headQ64, 1
+			case n >= 5 && n <= 8 && p.headQ68 != 0:
+				fn, gy = p.headQ68, 1
+			case n > 8:
+				// 16 行同时解包 Q6_K 会限制并发。拆成 8 行并让尾批走对应短核。
+				for start := 0; start < n; start += 8 {
+					if err := p.dense(m, x+uintptr(start*pitch*4), y+uintptr(start*rows*4), min(8, n-start), pitch, rows); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
 		}
 	}
-	// 大矩阵每个波前处理四个输出行，六行和八行验证在第二维均分。
-	// 五行拆成 3+2，七行拆成 4+3，每行只写一次。
-	if m.Kind == 8 && p.verifyRows == uint32(n) && n >= 2 && (n <= 8 || n%4 == 0) && rows >= 2048 && rows%4 == 0 && pitch%4 == 0 && x%16 == 0 && !p.DisableShortMM {
-		if fast := p.verifyQ8[min(n, 8)-2]; fast != 0 {
-			fn, gx = fast, rows/4
+	// 验证短批固定输入宽度和累加器数；5 行及以上单趟累加 8 个位置，避免重复扫描权重。
+	if !p.DisableVerifyProjections && !p.DisableShortMM && n >= 2 && p.verifyRows == uint32(n) {
+		switch m.Kind {
+		case 0:
+			if n <= 3 && m.Cols == 2048 && pitch == 2048 {
+				fn = p.verifyRouter[n-2]
+			} else if n >= 5 && p.verifyF328 != 0 {
+				fn, gy = p.verifyF328, (n+7)/8
+			}
+		case 30:
+			if n <= 3 && m.Cols == 2048 && pitch == 2048 {
+				fn = p.verifyIndex[n-2]
+			} else if n >= 5 && p.verifyBF168 != 0 {
+				fn, gy = p.verifyBF168, (n+7)/8
+			}
+		}
+	}
+	// 大矩阵每个波前处理四个输出行：2..8 行单趟扫完权重，更宽的复制验证按 8 行分块。
+	// 窄行数矩阵保持每波前一行以铺满 40 个 SIMD，仅在超过 4 个位置时扩为单趟 8 列。
+	if m.Kind == 8 && n >= 2 && !p.DisableShortMM {
+		if rows >= 2048 && rows%4 == 0 && pitch%4 == 0 && x%16 == 0 {
+			if (p.verifyRows == uint32(n) || p.verifyRows == 0) && n <= 8 {
+				if fast := p.verifyQ8[n-2]; fast != 0 {
+					fn, gx, gy = fast, rows/4, 1
+				}
+			} else if p.verifyRows == uint32(n) && n >= 9 && p.verifyQ8Tiles != 0 {
+				fn, gx, gy = p.verifyQ8Tiles, rows/4, (n+7)/8
+			}
+		} else if p.verifyRows == uint32(n) && rows >= 256 && n >= 5 && p.verifyQ8Small8 != 0 {
+			fn, gy = p.verifyQ8Small8, (n+7)/8
 		}
 	}
 	router := m.Kind == 0 && rows == 256
 	bf16 := m.Kind == 30 && (rows == 128 || rows == 512 || rows == 2048 || rows == 8192)
-	if p.narrowProjections && (router || bf16) && n >= 96 && p.stream == 0 && m.Cols == 2048 && pitch == 2048 && x%16 == 0 {
+	if p.verifyRows == 0 && p.narrowProjections && (router || bf16) && n >= 96 && p.stream == 0 && m.Cols == 2048 && pitch == 2048 && x%16 == 0 {
 		pw, px := p.halfWorkspace+workspace/2, p.halfWorkspace+workspace
 		fn, gx, gy = p.projectRouter, rows/16, (n+63)/64
 		if bf16 {
@@ -190,13 +222,13 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 			}
 		}
 		addr, x = pw, px
-	} else if m.Kind == 0 && rows == 256 && m.Cols == 2048 && n >= 32 {
+	} else if p.verifyRows == 0 && m.Kind == 0 && rows == 256 && m.Cols == 2048 && n >= 32 {
 		// 一个 wave 复用 8 行权重和 8 个位置的输入，旧模块仍按 4×4 启动。
 		fn, gx, gy = p.routerBlock, rows/4, (n+3)/4
 		if p.router8 != 0 {
 			fn, gx, gy = p.router8, rows/8, (n+7)/8
 		}
-	} else if m.Kind == 30 && m.Cols == 2048 && rows%4 == 0 && n >= 32 && p.bf16Block != 0 {
+	} else if p.verifyRows == 0 && m.Kind == 30 && m.Cols == 2048 && rows%4 == 0 && n >= 32 && p.bf16Block != 0 {
 		fn, gx = p.bf16Block, rows/4
 		if p.bf16Block8 != 0 && rows%8 == 0 {
 			fn, gx, gy = p.bf16Block8, rows/8, (n+7)/8
@@ -496,6 +528,9 @@ func (p *Packed) residual(b *compute.ResidualBatch, n int, normalized, fn uintpt
 		}
 	}
 	// 映射模式下原设备输入区空闲，BF16 与当前的 FP32 残差不能原地互相覆盖。
+	if p.hcW8A8Dst == p.projectionBuffer {
+		p.hcW8A8X, p.hcW8A8N, p.hcW8A8Dst = 0, 0, 0
+	}
 	bf := p.scratch + scratchSize + 2*workspace
 	if fn == p.defer16 && fn != 0 {
 		return p.kernelThreads(fn, uint32(n), 128, delta, coeff, weight, normalized, p.projectionBuffer, bf, p.savedDelta()+maxTokens*2048*4)
@@ -536,14 +571,31 @@ func (p *Packed) PrefillAttention(proj compute.PackedMatrix, qg, k, v, out []flo
 	if err := p.writeInput(values, v); err != nil {
 		return false, err
 	}
-	return p.causalProject(proj, p.x, keys, values, heads, p.y, n, history, out, 0)
+	return p.causalProject(proj, p.x, keys, values, heads, p.y, n, history, out, 0, nil)
 }
 
-func (p *Packed) causalProject(proj compute.PackedMatrix, q, keys, values, heads, dst uintptr, n, history int, out []float32, selection uintptr) (bool, error) {
-	if err := p.causalRows(q, keys, values, heads, n, history, selection); err != nil {
+func (p *Packed) causalProject(proj compute.PackedMatrix, q, keys, values, heads, dst uintptr, n, history int, out []float32, selection uintptr, tiled *attentionBank) (bool, error) {
+	var err error
+	if tiled != nil {
+		err = p.kernelThreads(p.flashTiled, uint32(n/4*2), 256, q, keys, values, heads, uintptr(history-n), uintptr(n), selection)
+	} else {
+		err = p.causalRows(q, keys, values, heads, n, history, selection)
+	}
+	if err != nil {
 		return false, err
 	}
-	if err := p.dense(proj, heads, dst, n, 4096, 2048); err != nil {
+	// 在末批输出投影的同时恢复行序，避免首次 Decode 等待整个历史的转换。
+	restore := tiled != nil && history == p.prefillEnd
+	if restore {
+		if err := p.startSide(true, func() error { return p.restoreKV(tiled) }); err != nil {
+			return false, err
+		}
+	}
+	err = p.dense(proj, heads, dst, n, 4096, 2048)
+	if restore {
+		err = errors.Join(err, p.joinSide())
+	}
+	if err != nil {
 		return false, err
 	}
 	if out == nil {
@@ -671,6 +723,18 @@ func (p *Packed) Attention(b compute.AttentionBatch, x, out []float32) (bool, er
 			return false, err
 		}
 	}
+	// 只在主干的完整四行块上复用转置布局。其余路径先恢复行序，
+	// 以便非整批追加、验证及 Decode 继续使用同一份 KV。
+	var tiled *attentionBank
+	if bank != nil && p.halfKV && !b.Draft && p.mixed && !p.Graphs && p.stream == 0 &&
+		!p.DisablePairedHeads && !p.DisableLongAttention && p.TiledKV && p.flashTiled != 0 &&
+		selection != 0 && n >= 1024 && history > 4096 && history <= p.prefillEnd && history%4 == 0 && n%4 == 0 {
+		tiled = bank
+	} else if bank != nil {
+		if err := p.restoreKV(bank); err != nil {
+			return false, err
+		}
+	}
 	var packing densePacking
 	query := p.y
 	if kvOnly {
@@ -702,6 +766,11 @@ func (p *Packed) Attention(b compute.AttentionBatch, x, out []float32) (bool, er
 			return false, err
 		}
 	}
+	if tiled != nil {
+		if err := p.tileKV(bank, history); err != nil {
+			return false, err
+		}
+	}
 	if kvOnly {
 		return true, p.finishMapped()
 	}
@@ -710,7 +779,7 @@ func (p *Packed) Attention(b compute.AttentionBatch, x, out []float32) (bool, er
 	if saved {
 		outDst = p.savedDelta()
 	}
-	if _, err := p.causalProject(b.Output, p.y, keys, values, heads, outDst, n, history, out, selection); err != nil {
+	if _, err := p.causalProject(b.Output, p.y, keys, values, heads, outDst, n, history, out, selection, tiled); err != nil {
 		return false, err
 	}
 	if b.Draft {

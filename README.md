@@ -16,6 +16,20 @@ Perch 是用 Go 学习文本推理引擎构建的项目，目前在 AMD Strix Ha
 ./scripts/perch serve qwen4-35b-a3b
 ```
 
+### 用一个文件管理启动参数
+
+首次使用执行 `cp -n perch.example.toml perch.toml`，编辑项目根目录的 `perch.toml` 后重启。这个文件已被 Git 忽略。[带中文注释的模板](perch.example.toml)列出了可用选项。比如在 `[common]` 里把 `ssd-cache` 改为 `"~/.cache/perch/qwen4"` 就能启用磁盘缓存，`ssd-cache-size` 控制总容量。只想给聊天启用时，把这两项移到 `[run]`。
+
+命令行参数优先，其次是模型目录环境变量 `PERCH_QWEN4_DIR`、当前命令的 `[run]` 或 `[serve]`、`[common]`、程序默认值。文件中使用完整参数名，路径相对配置文件解析，支持 `~/`。可用 `-config 文件路径` 或环境变量 `PERCH_CONFIG` 指定另一份文件，前者优先。未指定且没有本地文件时沿用内置默认值。
+
+```bash
+./scripts/perch run qwen4-35b-a3b -print-config     # 查看生效参数，不加载模型
+./scripts/perch serve qwen4-35b-a3b -config server.toml
+./scripts/perch run qwen4-35b-a3b -config=none      # 本次忽略配置文件
+```
+
+### 常用选项
+
 `run` 和 `serve` 默认生成到模型给出结束标记或上下文用完。用 `-c 32768`（`--context`）指定输入、历史和输出共享的窗口，用 `-n 1024`（`--max-tokens` 或 `-tokens`）单独限制每次回答。HTTP 请求可以用 `max_completion_tokens` 或 `max_tokens` 覆盖服务的默认输出长度。
 
 单请求可以加 `-kv-f16` 压缩键值缓存，可能改变输出。加 `-verify-graph` 可试用 MTP 验证子图，默认关闭。用 `./scripts/test-verify --graph` 对比两条路径的输出、接受数和吐字速度。
@@ -30,9 +44,9 @@ Perch 是用 Go 学习文本推理引擎构建的项目，目前在 AMD Strix Ha
 
 交互和服务启动时会先预热，再显示就绪，时间计入启动总耗时。用 `-warmup=false` 跳过。单次 `-prompt` 直接处理你的问题。
 
-普通 `run` 和 `serve` 的 HIP 设备解码默认使用 `-profile gufo`。参照 Gufo 0.43.0，预填充最大分块为 4096，每块最多 128 个专家槽，宽批使用 FP16 专家输出和 BF16 残差。单请求贪心 MTP 的继续预测阈值为 0.75。运行 `./scripts/test-prefill --gufo` 对照两套参数，使用 `./scripts/test-prefill --experts` 单独对比专家内核改动，4K Prefill 实测耗时缩短 6.49%，见[第 82 步](docs/learn_82.md)。
+普通 `run` 和 `serve` 默认开启混合精度计算（`mixed-precision = true`），每批预填充最多 4096 个词元（`prefill-batch`）。`expert-slots = 128` 表示同一专家每组最多处理 128 个路由条目，宽批使用 FP16 专家输出和 BF16 残差。单请求贪心 MTP 的继续预测阈值为 0.75。运行 `./scripts/test-prefill --gufo` 对照两套参数，使用 `./scripts/test-prefill --experts` 单独对比专家内核改动，4K Prefill 实测耗时缩短 6.49%，见[第 82 步](docs/learn_82.md)。
 
-`run` 和 `serve` 的默认配置 `-profile gufo` 在大批预填充时启用 [FP16 专家路由和 BF16 索引、PLE 投影](docs/learn_82.md#可选的-fp16-路由与-bf16-投影)和 GDN 融合乘加。舍入可能改变生成内容。可用 `-narrow-projections=false -gdn-fma=false` 恢复原有精度设置。运行 `./scripts/test-prefill --narrow` 对比开关前后的耗时与生成结果。
+128 槽模式在大批预填充时默认启用 [FP16 专家路由和 BF16 索引、PLE 投影](docs/learn_82.md#可选的-fp16-路由与-bf16-投影)和 GDN 融合乘加。舍入可能改变生成内容。可用 `-narrow-projections=false -gdn-fma=false` 恢复原有精度设置。运行 `./scripts/test-prefill --narrow` 对比开关前后的耗时与生成结果。
 
 [Gufo 0.43.0 性能对照](docs/benchmarks/gufo-0.43.0/comparison.csv)覆盖预填充、解码、MTP、DFlash2、上下文复用和并发。用 `./scripts/bench-reference --mtp-alignment` 单独复测[单请求 MTP](docs/learn_83.md#单请求-mtp-与-gufo-0430-对照)，核对输出、命中率和验证吞吐量。用 `./scripts/bench-reference --reuse-gufo` 读取已保存的 Gufo 结果，只重测 Perch。用 `./scripts/bench-reference` 重新采集两端。
 

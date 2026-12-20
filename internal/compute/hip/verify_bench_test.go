@@ -187,12 +187,11 @@ func TestVerifyKernels(t *testing.T) {
 		const output = 4 << 20
 		parts := p.scratch + output
 		size := n * (9*2048 + 1 + 9*512)
-		hidden := parts + uintptr(4*n*(9*2048+1))
 		layer := func(i int, on bool) {
 			p.DisableReuse = !on
 			p.table = p.scratch + uintptr(i*step)
 			p.x = p.table + 16384
-			check(p.decodeExperts(g.samples[n][i].w, hidden, parts, n))
+			check(p.decodeExperts(g.samples[n][i].w, parts, n))
 		}
 		for i := range g.samples[n] {
 			layer(i, false)
@@ -264,7 +263,7 @@ func TestVerifyKernels(t *testing.T) {
 			p.mixedTokens, p.mixedRows = n, 256
 			check(p.writeInput(p.y+uintptr(n*2048*4), inject))
 			check(p.routeTables(w.Routed, n, p.x+uintptr(n*2048*4)))
-			check(p.decodeExperts(w, p.scratch+uintptr(n*(9*2048+1)*4), p.scratch, n))
+			check(p.decodeExperts(w, p.scratch, n))
 			return read(p.scratch, size)
 		}
 		want := layer(false)
@@ -285,8 +284,8 @@ func TestVerifyQ8(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Close()
-	fast := p.verifyQ8
-	if slices.Contains(fast[:], uintptr(0)) {
+	fast, tiles, small := p.verifyQ8, p.verifyQ8Tiles, p.verifyQ8Small8
+	if tiles == 0 || small == 0 || slices.Contains(fast[:], uintptr(0)) {
 		t.Fatal("rebuild Q8 kernels")
 	}
 	check := func(err error) {
@@ -307,19 +306,19 @@ func TestVerifyQ8(t *testing.T) {
 		}
 		m := compute.PackedMatrix{Data: data, Kind: 8, Rows: rows, Cols: cols}
 		check(p.PreparePacked(data))
-		x := make([]float32, 8*pitch)
+		x := make([]float32, compute.MaxCopyRows*pitch)
 		for i := range x {
 			x[i] = rng.Float32()*2 - 1
 		}
 		check(p.writeInput(p.x, x))
-		for n := 2; n <= 8; n++ {
+		for _, n := range []int{2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 32, 64} {
 			p.verifyRows = uint32(n)
 			var want []float32
 			for run := 0; run <= 5; run++ {
 				for _, path := range []int{run % 2, 1 - run%2} {
-					p.verifyQ8 = [7]uintptr{}
+					p.verifyQ8, p.verifyQ8Tiles, p.verifyQ8Small8 = [7]uintptr{}, 0, 0
 					if path == 1 {
-						p.verifyQ8 = fast
+						p.verifyQ8, p.verifyQ8Tiles, p.verifyQ8Small8 = fast, tiles, small
 					}
 					project := func() { check(p.dense(m, p.x, p.y, n, pitch, rows)) }
 					if run == 0 {
@@ -412,6 +411,259 @@ func TestVerifyProjections(t *testing.T) {
 					check(p.check("sync", p.mapped.sync(0)))
 					fmt.Printf("PROJ,%d,%d,%d,%d,%d,%.3f\n", kind, rows, n, mode, run, float64(time.Since(start))/150000)
 				}
+			}
+		}
+	}
+}
+
+func TestVerifyWideParity(t *testing.T) {
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	rng := rand.New(rand.NewPCG(91, 37))
+	fillQuant := func(kind, rows, cols int) compute.PackedMatrix {
+		var stride int
+		switch kind {
+		case 0:
+			stride = cols * 4
+		case 8:
+			stride = cols / 32 * 34
+		case 12:
+			stride = cols / 256 * 144
+		case 13:
+			stride = cols / 256 * 176
+		case 14:
+			stride = cols / 256 * 210
+		case 30:
+			stride = cols * 2
+		}
+		data := make([]byte, rows*stride)
+		if kind == 0 || kind == 30 {
+			size := 4
+			if kind == 30 {
+				size = 2
+			}
+			for i := 0; i < len(data); i += size {
+				v := math.Float32bits(rng.Float32()*2 - 1)
+				for j := range size {
+					data[i+j] = byte(v >> (8 * (j + 4 - size)))
+				}
+			}
+		} else {
+			for i := range data {
+				data[i] = byte(rng.Uint32())
+			}
+			block := stride / (cols / 256)
+			if kind == 8 {
+				block = 34
+			}
+			for b := 0; b < len(data); b += block {
+				if kind == 14 {
+					data[b+209] = byte(32 + rng.IntN(24))
+				} else {
+					data[b+1] = byte(32 + rng.IntN(24))
+					if kind == 12 || kind == 13 {
+						data[b+3] = byte(32 + rng.IntN(24))
+					}
+				}
+			}
+		}
+		return compute.PackedMatrix{Data: data, Kind: kind, Rows: rows, Cols: cols}
+	}
+
+	x := make([]float32, 17*2048)
+	for i := range x {
+		x[i] = rng.Float32()*2 - 1
+	}
+	check(p.writeInput(p.x, x))
+
+	// 1. K-quant single-token vs Generic packed_mv (@unpack)
+	for _, kind := range []int{8, 12, 13, 14, 30, 0} {
+		rows := 2048
+		if kind == 0 {
+			rows = 256
+		}
+		m := fillQuant(kind, rows, 2048)
+		check(p.PreparePacked(m.Data))
+		p.Generic, p.DisableShortMM = true, true
+		check(p.dense(m, p.x, p.y, 1, 2048, rows))
+		want := make([]float32, rows)
+		check(p.readOutput(p.y, want))
+		p.Generic, p.DisableShortMM = false, false
+		got := make([]float32, rows)
+		check(p.writeInput(p.y, make([]float32, rows)))
+		check(p.dense(m, p.x, p.y, 1, 2048, rows))
+		check(p.readOutput(p.y, got))
+		for i := range want {
+			if math.Float32bits(want[i]) != math.Float32bits(got[i]) {
+				t.Fatalf("n=1 kind=%d i=%d want=%g got=%g", kind, i, want[i], got[i])
+			}
+		}
+	}
+
+	// 2. Verify projections with complete tiles and partial tails
+	for _, shape := range [][2]int{{8, 2048}, {8, 512}, {0, 256}, {30, 128}, {30, 2048}} {
+		m := fillQuant(shape[0], shape[1], 2048)
+		check(p.PreparePacked(m.Data))
+		for _, n := range []int{2, 3, 4, 5, 6, 7, 8, 9, 14, 16, 17} {
+			p.verifyRows = 0
+			p.DisableShortMM, p.DisableVerifyProjections = true, true
+			check(p.dense(m, p.x, p.y, n, 2048, shape[1]))
+			want := make([]float32, n*shape[1])
+			check(p.readOutput(p.y, want))
+
+			p.verifyRows = uint32(n)
+			p.DisableShortMM, p.DisableVerifyProjections = false, false
+			check(p.writeInput(p.y, make([]float32, n*shape[1])))
+			check(p.dense(m, p.x, p.y, n, 2048, shape[1]))
+			got := make([]float32, n*shape[1])
+			check(p.readOutput(p.y, got))
+			for i := range want {
+				if math.Float32bits(want[i]) != math.Float32bits(got[i]) {
+					t.Fatalf("proj shape=%v n=%d i=%d want=%g got=%g", shape, n, i, want[i], got[i])
+				}
+			}
+		}
+	}
+	p.verifyRows = 0
+
+	// 2b. Head Q6_K (248320 x 2048), including a single-row tail
+	head := fillQuant(14, maxFloats, 2048)
+	check(p.PreparePacked(head.Data))
+	for _, n := range []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 14, 16, 17} {
+		p.DisableShortMM = true
+		check(p.dense(head, p.x, p.scratch, n, 2048, maxFloats))
+		want := make([]float32, n*maxFloats)
+		check(p.check("read head", p.download(&want[0], p.scratch, uintptr(len(want)*4), deviceToHost)))
+		p.DisableShortMM = false
+		check(p.dense(head, p.x, p.scratch, n, 2048, maxFloats))
+		got := make([]float32, n*maxFloats)
+		check(p.check("read head", p.download(&got[0], p.scratch, uintptr(len(got)*4), deviceToHost)))
+		for i := range want {
+			if math.Float32bits(want[i]) != math.Float32bits(got[i]) {
+				t.Fatalf("head n=%d i=%d want=%g got=%g", n, i, want[i], got[i])
+			}
+		}
+	}
+
+	// 3. 4-way Routed + Shared Experts for n = 2..16
+	check(p.SetMapped(true))
+	expand := func(m compute.PackedMatrix, count int) compute.PackedMatrix {
+		buf := make([]byte, len(m.Data)*count)
+		for e := range count {
+			for i, b := range m.Data {
+				buf[e*len(m.Data)+i] = b ^ byte(e*3)
+			}
+		}
+		m.Data = buf
+		return m
+	}
+	shared := compute.ExpertFFN{
+		Gate: fillQuant(8, 512, 2048),
+		Up:   fillQuant(8, 512, 2048),
+		Down: fillQuant(8, 2048, 512),
+	}
+	sharedGate := fillQuant(0, 1, 2048)
+	for _, m := range []compute.PackedMatrix{shared.Gate, shared.Up, shared.Down, sharedGate} {
+		check(p.PreparePacked(m.Data))
+	}
+	ffns := [2]compute.ExpertFFN{
+		{Gate: expand(fillQuant(12, 512, 2048), 256), Up: expand(fillQuant(12, 512, 2048), 256), Down: expand(fillQuant(13, 2048, 512), 256)},
+		{Gate: expand(fillQuant(13, 512, 2048), 256), Up: expand(fillQuant(13, 512, 2048), 256), Down: expand(fillQuant(14, 2048, 512), 256)},
+	}
+	_, ok, err := p.PrepareExperts([]compute.PackedMatrix{ffns[0].Gate, ffns[0].Up, ffns[0].Down, ffns[1].Gate, ffns[1].Up, ffns[1].Down}, 256)
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	for _, routed := range ffns {
+		w := compute.ExpertWeights{Routed: routed, Shared: shared, SharedGate: sharedGate}
+		for _, n := range []int{2, 3, 4, 5, 6, 7, 8, 14, 16} {
+			inject := make([]float32, n*20)
+			for row := range n {
+				for j := range 8 {
+					// Top-8 IDs are unique per token; shift window across tokens to hit 1x..5x+ repeats.
+					inject[4*n+row*16+j] = float32((j + row%5) % 11)
+				}
+			}
+			size := n * (9*2048 + 1 + 9*512)
+			run := func(on bool) []float32 {
+				p.DisableReuse = !on
+				p.verifyRows = uint32(n)
+				check(p.writeInput(p.x, x[:n*2048]))
+				check(p.writeInput(p.y+uintptr(n*2048*4), inject))
+				p.mixedTokens, p.mixedRows = n, 256
+				check(p.routeTables(w.Routed, n, p.x+uintptr(n*2048*4)))
+				zero := make([]float32, size)
+				check(p.check("zero", p.upload(p.scratch, &zero[0], uintptr(size*4), hostToDevice)))
+				check(p.decodeExperts(w, p.scratch, n))
+				out := make([]float32, size)
+				check(p.check("read", p.download(&out[0], p.scratch, uintptr(size*4), deviceToHost)))
+				return out
+			}
+			want := run(false)
+			got := run(true)
+			for i := range want {
+				if math.Float32bits(want[i]) != math.Float32bits(got[i]) {
+					t.Fatalf("experts gate=%d n=%d i=%d want=%g got=%g", routed.Gate.Kind, n, i, want[i], got[i])
+				}
+			}
+		}
+	}
+	p.verifyRows = 0
+
+	// 4. Compare the two register kernels independently of the tiled fast path.
+	lds := p.deltaLDS
+	p.deltaLDS = 0
+	defer func() { p.deltaLDS = lds }()
+	check(p.EnableGDNFMA())
+	if p.deltaFMA2 == 0 {
+		t.Fatal("missing delta8_fma2")
+	}
+	for _, tokens := range []uint32{512, 523} {
+		in := make([]float32, int(tokens)*12288)
+		params := make([]float32, int(tokens)*64)
+		for i := range in {
+			in[i] = (rng.Float32()*2 - 1) * 0.1
+		}
+		for i := range params {
+			params[i] = 0.5 + rng.Float32()*0.4
+		}
+		check(p.check("in", p.upload(p.x, &in[0], uintptr(len(in)*4), hostToDevice)))
+		check(p.check("params", p.upload(p.x+uintptr(len(in)*4), &params[0], uintptr(len(params)*4), hostToDevice)))
+
+		fn2 := p.deltaFMA2
+		p.deltaFMA2 = 0
+		check(p.runDelta(0, true, p.x, p.y, p.x+uintptr(len(in)*4), tokens))
+		check(p.runDelta(0, false, p.x, p.y, p.x+uintptr(len(in)*4), tokens))
+		wantY := make([]float32, int(tokens)*4096)
+		wantS := make([]float32, 32*128*128)
+		check(p.check("read y", p.download(&wantY[0], p.y, uintptr(len(wantY)*4), deviceToHost)))
+		check(p.check("read s", p.download(&wantS[0], p.state, uintptr(len(wantS)*4), deviceToHost)))
+
+		p.deltaFMA2 = fn2
+		check(p.runDelta(0, true, p.x, p.y, p.x+uintptr(len(in)*4), tokens))
+		check(p.runDelta(0, false, p.x, p.y, p.x+uintptr(len(in)*4), tokens))
+		gotY := make([]float32, int(tokens)*4096)
+		gotS := make([]float32, 32*128*128)
+		check(p.check("read y2", p.download(&gotY[0], p.y, uintptr(len(gotY)*4), deviceToHost)))
+		check(p.check("read s2", p.download(&gotS[0], p.state, uintptr(len(gotS)*4), deviceToHost)))
+
+		for i := range wantY {
+			if math.Float32bits(wantY[i]) != math.Float32bits(gotY[i]) {
+				t.Fatalf("delta8_fma2 output tokens=%d i=%d want=%g got=%g", tokens, i, wantY[i], gotY[i])
+			}
+		}
+		for i := range wantS {
+			if math.Float32bits(wantS[i]) != math.Float32bits(gotS[i]) {
+				t.Fatalf("delta8_fma2 state tokens=%d i=%d want=%g got=%g", tokens, i, wantS[i], gotS[i])
 			}
 		}
 	}

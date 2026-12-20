@@ -19,6 +19,8 @@ func runQwen4(command string, args []string) error {
 		return fmt.Errorf("usage: perch %s %s [flags]", command, modelName)
 	}
 	flags := flag.NewFlagSet(command+" "+modelName, flag.ContinueOnError)
+	config := flags.String("config", os.Getenv("PERCH_CONFIG"), "TOML settings file (default perch.toml, none disables)")
+	show := flags.Bool("print-config", false, "print resolved settings and exit before loading weights")
 	path := os.Getenv("PERCH_QWEN4_DIR")
 	if path == "" {
 		path = filepath.Join(os.Getenv("HOME"), "gufo/models", modelName, "UD-Q4_K_XL")
@@ -30,11 +32,14 @@ func runQwen4(command string, args []string) error {
 	whole := flags.Bool("decode-graph", false, "replay the full ordinary decode step as a HIP graph")
 	flash := flags.String("dflash-model", "", "optional Qwen4 DFlash2 Q4_K_M GGUF for mixed GPU decode")
 	mtp := flags.Bool("mtp", true, "MTP on ordinary device decode")
-	gdnFMA := flags.Bool("gdn-fma", false, "use FP32 fused multiply-add for GDN prefill batches of 512 or more (default on for gufo, may change generated tokens)")
-	narrow := flags.Bool("narrow-projections", false, "use FP16 routing and BF16 index and PLE projections during prefill (default on for gufo, may change generated tokens)")
-	halfOutput := flags.Bool("half-output", false, "use FP16 expert output with -profile mixed (may change generated tokens)")
-	profile := flags.String("profile", "gufo", "GPU inference profile: gufo, mixed or legacy")
-	policy := flags.String("mtp-policy", "default", "MTP policy: default (gufo on gufo and mixed profiles, auto on legacy), auto or gufo")
+	gdnFMA := flags.Bool("gdn-fma", false, "use FP32 fused multiply-add for GDN prefill batches of 512 or more (default on with 128 expert slots, may change generated tokens)")
+	narrow := flags.Bool("narrow-projections", false, "use FP16 routing and BF16 index and PLE projections during prefill (default on with 128 expert slots, may change generated tokens)")
+	halfOutput := flags.Bool("half-output", false, "use FP16 expert output with 64 expert slots (may change generated tokens)")
+	profile := flags.String("profile", "", "compatibility preset for older commands")
+	precision := flags.Bool("mixed-precision", true, "enable FP16 / INT8 device prefill")
+	chunk := flags.Int("prefill-batch", 4096, "maximum input tokens per prefill batch (1..4096)")
+	slots := flags.Int("expert-slots", 128, "expert tile size: 64 or 128 (wide FP16 output, requires mixed precision)")
+	policy := flags.String("mtp-policy", "default", "MTP policy: default (greedy with mixed precision and automatic depth), auto or greedy")
 	depth := flags.Int("mtp-depth", 0, "MTP candidate limit (0 automatic, 1-3 manual)")
 	device := flags.Bool("device-decode", true, "keep decode residuals and KV on GPU")
 	ssdTokens := flags.Int("ssd-prefix-tokens", 0, "pin one prefix length instead of automatic checkpoints")
@@ -48,13 +53,19 @@ func runQwen4(command string, args []string) error {
 	flags.IntVar(limit, "n", qwen4.MaxContext, "alias for -tokens")
 	batch := 1
 	var addr, prompt string
-	if command == "serve" {
-		flags.IntVar(&batch, "batch-size", 1, "continuous greedy decode slots (2..8), 1 keeps single-request mode")
-		flags.StringVar(&addr, "addr", "127.0.0.1:8080", "HTTP listen address")
-	} else {
+	server := flag.NewFlagSet("serve", flag.ContinueOnError)
+	if command == "run" {
 		flags.StringVar(&prompt, "prompt", "", "answer once and exit")
 	}
+	server.IntVar(&batch, "batch-size", 1, "continuous greedy decode slots (2..8), 1 keeps single-request mode")
+	server.StringVar(&addr, "addr", "127.0.0.1:8080", "HTTP listen address")
+	if command == "serve" {
+		server.VisitAll(func(f *flag.Flag) { flags.Var(f.Value, f.Name, f.Usage) })
+	}
 	if err := flags.Parse(args[1:]); err != nil {
+		return err
+	}
+	if err := applyConfig(flags, server, command, *config); err != nil {
 		return err
 	}
 	supported := qwen4.MaxContext
@@ -63,19 +74,9 @@ func runQwen4(command string, args []string) error {
 	} else if *flash != "" {
 		supported = compute.QwenDFlashContext
 	}
-	explicitWindow, explicitNarrow, explicitFMA := false, false, false
-	flags.Visit(func(f *flag.Flag) {
-		if f.Name == "gdn-fma" {
-			explicitFMA = true
-		}
-		if f.Name == "narrow-projections" {
-			explicitNarrow = true
-		}
-		if f.Name == "context" || f.Name == "c" {
-			explicitWindow = true
-		}
-	})
-	if !explicitWindow {
+	supplied := map[string]bool{}
+	flags.Visit(func(f *flag.Flag) { supplied[configKey(f.Name)] = true })
+	if !supplied["context"] {
 		*window = supported
 	}
 	if *window < 1 || *window > supported {
@@ -88,16 +89,8 @@ func runQwen4(command string, args []string) error {
 	if batch < 1 || batch > 8 || batch > 1 && (*whole || !*device) {
 		return fmt.Errorf("-batch-size requires 1..8 and batched mode needs device decode without graphs")
 	}
-	if *whole || !*device || batch > 1 {
-		explicit := false
-		flags.Visit(func(f *flag.Flag) {
-			if f.Name == "mtp" {
-				explicit = true
-			}
-		})
-		if !explicit {
-			*mtp = false
-		}
+	if (*whole || !*device || batch > 1) && !supplied["mtp"] {
+		*mtp = false
 	}
 	ssdBytes, err := parseSSDSize(*ssdSize)
 	if err != nil {
@@ -112,10 +105,36 @@ func runQwen4(command string, args []string) error {
 	if batch > 1 && *mtp {
 		return fmt.Errorf("continuous batching cannot be combined with -mtp")
 	}
-	mixed, gufo, err := inferenceOptions(*profile, *policy, *device, *whole, *mtp, *depth)
+	if *policy == "gufo" {
+		*policy = "greedy"
+	}
+	// Legacy presets supply defaults only. New configurations set each option directly.
+	if *profile != "" && *profile != "gufo" && *profile != "mixed" && *profile != "legacy" {
+		return fmt.Errorf("unknown compatibility preset %q", *profile)
+	}
+	if *profile == "legacy" && !supplied["mixed-precision"] {
+		*precision = false
+	}
+	mixed, greedy, err := inferenceOptions(*precision, *policy, *device, *whole, *mtp, *depth)
 	if err != nil {
 		return err
 	}
+	*precision = mixed
+	if *chunk < 1 || *chunk > compute.MaxPrefillBatch {
+		return fmt.Errorf("-prefill-batch must be between 1 and %d", compute.MaxPrefillBatch)
+	}
+	if *slots != 64 && *slots != 128 {
+		return fmt.Errorf("-expert-slots must be 64 or 128")
+	}
+	if !mixed || *profile == "mixed" || *profile == "legacy" {
+		if !supplied["prefill-batch"] {
+			*chunk = 1024
+		}
+		if !supplied["expert-slots"] || !mixed {
+			*slots = 64
+		}
+	}
+	wide := *slots == 128
 	if *depth < 0 || *depth > 3 || !*mtp && *depth != 0 {
 		return fmt.Errorf("-mtp-depth requires MTP and a value from 0 to 3")
 	}
@@ -125,14 +144,29 @@ func runQwen4(command string, args []string) error {
 	if *mtp && !*device {
 		return fmt.Errorf("-mtp requires -device-decode")
 	}
-	if *flash != "" && (!mixed || !gufo) {
-		return fmt.Errorf("-dflash-model requires mixed device decode, automatic depth and default or gufo MTP policy")
+	if *flash != "" && (!mixed || !greedy) {
+		return fmt.Errorf("-dflash-model requires mixed device decode, automatic depth and default or greedy MTP policy")
 	}
 	if *verifyGraph && (!*mtp || *depth == 1) {
 		return fmt.Errorf("-verify-graph requires multi-row MTP verification")
 	}
 	if *halfKV && (batch != 1 || *whole || !*device) {
 		return fmt.Errorf("-kv-f16 requires single-session device decode without -decode-graph")
+	}
+	if wide {
+		*halfOutput = true
+		if !supplied["narrow-projections"] {
+			*narrow = true
+		}
+		if !supplied["gdn-fma"] {
+			*gdnFMA = true
+		}
+	}
+	if *show {
+		if greedy {
+			*policy = "greedy"
+		}
+		return printConfig(os.Stdout, flags, command)
 	}
 	start := time.Now()
 	fmt.Fprintln(os.Stderr, "Loading", modelName, "· HIP")
@@ -141,7 +175,7 @@ func runQwen4(command string, args []string) error {
 		return err
 	}
 	defer m.Close()
-	m.MTP, m.MTPDepth, m.GufoMTP = *mtp, *depth, gufo
+	m.MTP, m.MTPDepth, m.GufoMTP = *mtp, *depth, greedy
 	if m.MTP {
 		if *flash != "" {
 			fmt.Fprintln(os.Stderr, "DFlash2 · up to 7 draft tokens per step · Q6_K full vocabulary")
@@ -172,14 +206,6 @@ func runQwen4(command string, args []string) error {
 			return err
 		}
 	}
-	if mixed && *profile == "gufo" {
-		if !explicitNarrow {
-			*narrow = true
-		}
-		if !explicitFMA {
-			*gdnFMA = true
-		}
-	}
 	if *gdnFMA {
 		if err := p.EnableGDNFMA(); err != nil {
 			return err
@@ -192,15 +218,18 @@ func runQwen4(command string, args []string) error {
 		}
 		fmt.Fprintln(os.Stderr, "Prefill · FP16 router · BF16 index and PLE")
 	}
-	m.PrefillBatch = 1024
-	if mixed && *profile == "gufo" {
+	m.PrefillBatch = *chunk
+	m.Gufo043 = mixed && *profile != "mixed" && *profile != "legacy"
+	if wide {
 		if err := p.EnableGufoPrefill(); err != nil {
 			return err
 		}
-		m.Gufo043 = true
-		m.PrefillBatch = 4096
-		fmt.Fprintln(os.Stderr, "Prefill · batch 4096 · 128 expert slots · FP16 Down · BF16 residuals")
 	}
+	fmt.Fprintf(os.Stderr, "Prefill · batch %d · %d expert slots", *chunk, *slots)
+	if wide {
+		fmt.Fprint(os.Stderr, " · FP16 Down · BF16 residuals")
+	}
+	fmt.Fprintln(os.Stderr)
 	if err = m.Prepare(p); err != nil {
 		return err
 	}
@@ -289,22 +318,19 @@ func runQwen4(command string, args []string) error {
 }
 
 // 整步图和主机解码保持原来的精度。手动深度继续使用支持 1–3 个候选的策略。
-func inferenceOptions(profile, policy string, device, whole, mtp bool, depth int) (mixed, gufo bool, err error) {
-	if profile != "gufo" && profile != "mixed" && profile != "legacy" {
-		return false, false, fmt.Errorf("-profile must be gufo, mixed or legacy")
-	}
-	mixed = profile != "legacy" && device && !whole
+func inferenceOptions(precision bool, policy string, device, whole, mtp bool, depth int) (mixed, greedy bool, err error) {
+	mixed = precision && device && !whole
 	switch policy {
 	case "default":
-		gufo = mixed && mtp && depth == 0
-	case "gufo":
+		greedy = mixed && mtp && depth == 0
+	case "gufo", "greedy":
 		if !mtp || depth != 0 {
-			return false, false, fmt.Errorf("-mtp-policy gufo requires -mtp and -mtp-depth 0")
+			return false, false, fmt.Errorf("-mtp-policy greedy requires -mtp and -mtp-depth 0")
 		}
-		gufo = true
+		greedy = true
 	case "auto":
 	default:
-		return false, false, fmt.Errorf("-mtp-policy must be default, auto or gufo")
+		return false, false, fmt.Errorf("-mtp-policy must be default, auto or greedy")
 	}
-	return mixed, gufo, nil
+	return mixed, greedy, nil
 }

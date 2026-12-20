@@ -30,41 +30,85 @@ define internal float @mv_reduce(float %v, i32 %lane) alwaysinline {
 
 define internal float @mv_dot(ptr addrspace(1) %w, ptr addrspace(1) %x, i32 %kind, i32 %groups, i32 %lane) alwaysinline {
 entry:
-  br label %loop
+  %koff = sub i32 %kind, 12
+  %kquant = icmp ult i32 %koff, 3
+  br i1 %kquant, label %kpre, label %loop
+kpre:
+  %blocks = lshr i32 %groups, 3
+  br label %kloop
+kloop:
+  %kb = phi i32 [0,%kpre],[%kb_next,%kloop]
+  %kacc = phi float [0.0,%kpre],[%ksum,%kloop]
+  %kw = call <8 x float> @unpack_k_block(ptr addrspace(1) %w, i32 %lane, i32 %kind, i32 %kb)
+  %kstart = shl i32 %kb, 8
+  %kcol = add i32 %kstart, %lane
+  %ksum = call float @mac8(ptr addrspace(1) %x, i32 0, i32 %kcol, <8 x float> %kw, float %kacc)
+  %kb_next = add i32 %kb, 1
+  %kb_more = icmp ult i32 %kb_next, %blocks
+  br i1 %kb_more, label %kloop, label %done, !llvm.loop !725
 loop:
   %i = phi i32 [0,%entry],[%next,%loop]
   %acc = phi float [0.0,%entry],[%sum,%loop]
   %sum = call float @group(ptr addrspace(1) %w, ptr addrspace(1) %x, i32 0, i32 %lane, i32 %kind, i32 %i, float %acc)
   %next = add i32 %i, 1
   %more = icmp ult i32 %next, %groups
-  br i1 %more, label %loop, label %done, !llvm.loop !0
+  br i1 %more, label %loop, label %done, !llvm.loop !725
 done:
-  %result = call float @mv_reduce(float %sum, i32 %lane)
+  %total = phi float [%ksum,%kloop],[%sum,%loop]
+  %result = call float @mv_reduce(float %total, i32 %lane)
   ret float %result
 }
 
-define internal float @mv_pair(ptr addrspace(1) %gate, ptr addrspace(1) %up, ptr addrspace(1) %x, i32 %kind, i32 %lane) alwaysinline {
-entry:
-  br label %loop
-loop:
-  %i = phi i32 [0,%entry],[%next,%loop]
-  %a = phi float [0.0,%entry],[%g,%loop]
-  %b = phi float [0.0,%entry],[%u,%loop]
-  %g = call float @group(ptr addrspace(1) %gate, ptr addrspace(1) %x, i32 0, i32 %lane, i32 %kind, i32 %i, float %a)
-  %u = call float @group(ptr addrspace(1) %up, ptr addrspace(1) %x, i32 0, i32 %lane, i32 %kind, i32 %i, float %b)
-  %next = add i32 %i, 1
-  %more = icmp ult i32 %next, 64
-  br i1 %more, label %loop, label %done, !llvm.loop !0
-done:
+define internal float @swiglu_pair(float %g, float %u, i32 %lane) alwaysinline {
   %gr = call float @mv_reduce(float %g, i32 %lane)
   %ur = call float @mv_reduce(float %u, i32 %lane)
   %sig = call float @sigmoid(float %gr)
   %act = fmul float %gr, %sig
-  %result = fmul float %act, %ur
+  %res = fmul float %act, %ur
+  ret float %res
+}
+
+define internal float @mv_pair(ptr addrspace(1) %gate, ptr addrspace(1) %up, ptr addrspace(1) %x, i32 %kind, i32 %lane) alwaysinline {
+entry:
+  %koff = sub i32 %kind, 12
+  %kquant = icmp ult i32 %koff, 3
+  br i1 %kquant, label %kloop, label %loop
+kloop:
+  %kb = phi i32 [0,%entry],[%kb_next,%kloop]
+  %ka = phi float [0.0,%entry],[%kg,%kloop]
+  %kb_acc = phi float [0.0,%entry],[%ku,%kloop]
+  %kstart = shl i32 %kb, 8
+  %kcol = add i32 %kstart, %lane
+  %gw = call <8 x float> @unpack_k_block(ptr addrspace(1) %gate, i32 %lane, i32 %kind, i32 %kb)
+  %kg = call float @mac8(ptr addrspace(1) %x, i32 0, i32 %kcol, <8 x float> %gw, float %ka)
+  %uw = call <8 x float> @unpack_k_block(ptr addrspace(1) %up, i32 %lane, i32 %kind, i32 %kb)
+  %ku = call float @mac8(ptr addrspace(1) %x, i32 0, i32 %kcol, <8 x float> %uw, float %kb_acc)
+  %kb_next = add i32 %kb, 1
+  %kb_more = icmp ult i32 %kb_next, 8
+  br i1 %kb_more, label %kloop, label %done, !llvm.loop !725
+loop:
+  %i = phi i32 [0,%entry],[%next,%loop]
+  %a = phi float [0.0,%entry],[%g,%loop]
+  %b = phi float [0.0,%entry],[%u,%loop]
+  %start = shl i32 %i, 5
+  %col = add i32 %start, %lane
+  %xp = getelementptr float, ptr addrspace(1) %x, i32 %col
+  %xf = load float, ptr addrspace(1) %xp
+  %gw1 = call float @unpack(ptr addrspace(1) %gate, i32 %lane, i32 %kind, i32 %i)
+  %g = call float @llvm.fma.f32(float %xf, float %gw1, float %a)
+  %uw1 = call float @unpack(ptr addrspace(1) %up, i32 %lane, i32 %kind, i32 %i)
+  %u = call float @llvm.fma.f32(float %xf, float %uw1, float %b)
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, 64
+  br i1 %more, label %loop, label %done, !llvm.loop !725
+done:
+  %gf = phi float [%kg,%kloop],[%g,%loop]
+  %uf = phi float [%ku,%kloop],[%u,%loop]
+  %result = call float @swiglu_pair(float %gf, float %uf, i32 %lane)
   ret float %result
 }
 
-; A matched slot with a smaller index owns both outputs.
+; A matched slot with a smaller index owns up to four outputs.
 define internal i32 @partner(ptr addrspace(1) %table, i32 %slot) alwaysinline {
   %pairs = getelementptr i64, ptr addrspace(1) %table, i32 1536
   %p = getelementptr i32, ptr addrspace(1) %pairs, i32 %slot
@@ -74,7 +118,26 @@ define internal i32 @partner(ptr addrspace(1) %table, i32 %slot) alwaysinline {
 
 define internal <2 x float> @two_swiglu(ptr addrspace(1) %gate, ptr addrspace(1) %up, ptr addrspace(1) %x, i32 %kind, i32 %lane, i32 %distance) alwaysinline {
 entry:
-  br label %loop
+  %koff = sub i32 %kind, 12
+  %kquant = icmp ult i32 %koff, 3
+  br i1 %kquant, label %kloop, label %loop
+kloop:
+  %kb = phi i32 [0,%entry],[%kb_next,%kloop]
+  %ka = phi float [0.0,%entry],[%ka1,%kloop]
+  %kb_acc = phi float [0.0,%entry],[%kb1,%kloop]
+  %kc = phi float [0.0,%entry],[%kc1,%kloop]
+  %kd = phi float [0.0,%entry],[%kd1,%kloop]
+  %kstart = shl i32 %kb, 8
+  %kcol = add i32 %kstart, %lane
+  %gw = call <8 x float> @unpack_k_block(ptr addrspace(1) %gate, i32 %lane, i32 %kind, i32 %kb)
+  %ka1 = call float @mac8(ptr addrspace(1) %x, i32 0, i32 %kcol, <8 x float> %gw, float %ka)
+  %kc1 = call float @mac8(ptr addrspace(1) %x, i32 %distance, i32 %kcol, <8 x float> %gw, float %kc)
+  %uw = call <8 x float> @unpack_k_block(ptr addrspace(1) %up, i32 %lane, i32 %kind, i32 %kb)
+  %kb1 = call float @mac8(ptr addrspace(1) %x, i32 0, i32 %kcol, <8 x float> %uw, float %kb_acc)
+  %kd1 = call float @mac8(ptr addrspace(1) %x, i32 %distance, i32 %kcol, <8 x float> %uw, float %kd)
+  %kb_next = add i32 %kb, 1
+  %kb_more = icmp ult i32 %kb_next, 8
+  br i1 %kb_more, label %kloop, label %done, !llvm.loop !725
 loop:
   %i = phi i32 [0,%entry],[%next,%loop]
   %a = phi float [0.0,%entry],[%a1,%loop]
@@ -83,34 +146,122 @@ loop:
   %d = phi float [0.0,%entry],[%d1,%loop]
   %start = shl i32 %i, 5
   %col = add i32 %start, %lane
+  %xp0 = getelementptr float, ptr addrspace(1) %x, i32 %col
+  %xf0 = load float, ptr addrspace(1) %xp0
+  %c1Idx = add i32 %distance, %col
+  %xp1 = getelementptr float, ptr addrspace(1) %x, i32 %c1Idx
+  %xf1 = load float, ptr addrspace(1) %xp1
   %g = call float @unpack(ptr addrspace(1) %gate, i32 %lane, i32 %kind, i32 %i)
+  %a1 = call float @llvm.fma.f32(float %xf0, float %g, float %a)
+  %c1 = call float @llvm.fma.f32(float %xf1, float %g, float %c)
   %u = call float @unpack(ptr addrspace(1) %up, i32 %lane, i32 %kind, i32 %i)
-  %a1 = call float @mac(ptr addrspace(1) %x, i32 0, i32 %col, float %g, float %a)
-  %b1 = call float @mac(ptr addrspace(1) %x, i32 0, i32 %col, float %u, float %b)
-  %c1 = call float @mac(ptr addrspace(1) %x, i32 %distance, i32 %col, float %g, float %c)
-  %d1 = call float @mac(ptr addrspace(1) %x, i32 %distance, i32 %col, float %u, float %d)
+  %b1 = call float @llvm.fma.f32(float %xf0, float %u, float %b)
+  %d1 = call float @llvm.fma.f32(float %xf1, float %u, float %d)
   %next = add i32 %i, 1
   %more = icmp ult i32 %next, 64
-  br i1 %more, label %loop, label %done, !llvm.loop !0
+  br i1 %more, label %loop, label %done, !llvm.loop !725
 done:
-  %a2 = call float @mv_reduce(float %a1, i32 %lane)
-  %b2 = call float @mv_reduce(float %b1, i32 %lane)
-  %c2 = call float @mv_reduce(float %c1, i32 %lane)
-  %d2 = call float @mv_reduce(float %d1, i32 %lane)
-  %sig0 = call float @sigmoid(float %a2)
-  %act0 = fmul float %a2, %sig0
-  %res0 = fmul float %act0, %b2
+  %fa = phi float [%ka1,%kloop],[%a1,%loop]
+  %fb = phi float [%kb1,%kloop],[%b1,%loop]
+  %fc = phi float [%kc1,%kloop],[%c1,%loop]
+  %fd = phi float [%kd1,%kloop],[%d1,%loop]
+  %res0 = call float @swiglu_pair(float %fa, float %fb, i32 %lane)
   %v0 = insertelement <2 x float> poison, float %res0, i32 0
-  %sig1 = call float @sigmoid(float %c2)
-  %act1 = fmul float %c2, %sig1
-  %res1 = fmul float %act1, %d2
+  %res1 = call float @swiglu_pair(float %fc, float %fd, i32 %lane)
   %v1 = insertelement <2 x float> %v0, float %res1, i32 1
   ret <2 x float> %v1
 }
 
+define internal <4 x float> @four_swiglu(ptr addrspace(1) %gate, ptr addrspace(1) %up, ptr addrspace(1) %inputs, i32 %kind, i32 %lane, i32 %o0, i32 %o1, i32 %o2, i32 %o3) alwaysinline {
+entry:
+  %koff = sub i32 %kind, 12
+  %kquant = icmp ult i32 %koff, 3
+  br i1 %kquant, label %kloop, label %loop
+kloop:
+  %kb = phi i32 [0,%entry],[%kb_next,%kloop]
+  %kg0 = phi float [0.0,%entry],[%kg0_n,%kloop]
+  %ku0 = phi float [0.0,%entry],[%ku0_n,%kloop]
+  %kg1 = phi float [0.0,%entry],[%kg1_n,%kloop]
+  %ku1 = phi float [0.0,%entry],[%ku1_n,%kloop]
+  %kg2 = phi float [0.0,%entry],[%kg2_n,%kloop]
+  %ku2 = phi float [0.0,%entry],[%ku2_n,%kloop]
+  %kg3 = phi float [0.0,%entry],[%kg3_n,%kloop]
+  %ku3 = phi float [0.0,%entry],[%ku3_n,%kloop]
+  %kstart = shl i32 %kb, 8
+  %kcol = add i32 %kstart, %lane
+  %gw = call <8 x float> @unpack_k_block(ptr addrspace(1) %gate, i32 %lane, i32 %kind, i32 %kb)
+  %kg0_n = call float @mac8(ptr addrspace(1) %inputs, i32 %o0, i32 %kcol, <8 x float> %gw, float %kg0)
+  %kg1_n = call float @mac8(ptr addrspace(1) %inputs, i32 %o1, i32 %kcol, <8 x float> %gw, float %kg1)
+  %kg2_n = call float @mac8(ptr addrspace(1) %inputs, i32 %o2, i32 %kcol, <8 x float> %gw, float %kg2)
+  %kg3_n = call float @mac8(ptr addrspace(1) %inputs, i32 %o3, i32 %kcol, <8 x float> %gw, float %kg3)
+  %uw = call <8 x float> @unpack_k_block(ptr addrspace(1) %up, i32 %lane, i32 %kind, i32 %kb)
+  %ku0_n = call float @mac8(ptr addrspace(1) %inputs, i32 %o0, i32 %kcol, <8 x float> %uw, float %ku0)
+  %ku1_n = call float @mac8(ptr addrspace(1) %inputs, i32 %o1, i32 %kcol, <8 x float> %uw, float %ku1)
+  %ku2_n = call float @mac8(ptr addrspace(1) %inputs, i32 %o2, i32 %kcol, <8 x float> %uw, float %ku2)
+  %ku3_n = call float @mac8(ptr addrspace(1) %inputs, i32 %o3, i32 %kcol, <8 x float> %uw, float %ku3)
+  %kb_next = add i32 %kb, 1
+  %kb_more = icmp ult i32 %kb_next, 8
+  br i1 %kb_more, label %kloop, label %done, !llvm.loop !725
+loop:
+  %i = phi i32 [0,%entry],[%next,%loop]
+  %g0 = phi float [0.0,%entry],[%g0_n,%loop]
+  %u0 = phi float [0.0,%entry],[%u0_n,%loop]
+  %g1 = phi float [0.0,%entry],[%g1_n,%loop]
+  %u1 = phi float [0.0,%entry],[%u1_n,%loop]
+  %g2 = phi float [0.0,%entry],[%g2_n,%loop]
+  %u2 = phi float [0.0,%entry],[%u2_n,%loop]
+  %g3 = phi float [0.0,%entry],[%g3_n,%loop]
+  %u3 = phi float [0.0,%entry],[%u3_n,%loop]
+  %start = shl i32 %i, 5
+  %col = add i32 %start, %lane
+  %i0 = add i32 %o0, %col
+  %i1 = add i32 %o1, %col
+  %i2 = add i32 %o2, %col
+  %i3 = add i32 %o3, %col
+  %p0 = getelementptr float, ptr addrspace(1) %inputs, i32 %i0
+  %p1 = getelementptr float, ptr addrspace(1) %inputs, i32 %i1
+  %p2 = getelementptr float, ptr addrspace(1) %inputs, i32 %i2
+  %p3 = getelementptr float, ptr addrspace(1) %inputs, i32 %i3
+  %x0 = load float, ptr addrspace(1) %p0
+  %x1 = load float, ptr addrspace(1) %p1
+  %x2 = load float, ptr addrspace(1) %p2
+  %x3 = load float, ptr addrspace(1) %p3
+  %g = call float @unpack(ptr addrspace(1) %gate, i32 %lane, i32 %kind, i32 %i)
+  %g0_n = call float @llvm.fma.f32(float %x0, float %g, float %g0)
+  %g1_n = call float @llvm.fma.f32(float %x1, float %g, float %g1)
+  %g2_n = call float @llvm.fma.f32(float %x2, float %g, float %g2)
+  %g3_n = call float @llvm.fma.f32(float %x3, float %g, float %g3)
+  %u = call float @unpack(ptr addrspace(1) %up, i32 %lane, i32 %kind, i32 %i)
+  %u0_n = call float @llvm.fma.f32(float %x0, float %u, float %u0)
+  %u1_n = call float @llvm.fma.f32(float %x1, float %u, float %u1)
+  %u2_n = call float @llvm.fma.f32(float %x2, float %u, float %u2)
+  %u3_n = call float @llvm.fma.f32(float %x3, float %u, float %u3)
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, 64
+  br i1 %more, label %loop, label %done, !llvm.loop !725
+done:
+  %fg0 = phi float [%kg0_n,%kloop],[%g0_n,%loop]
+  %fu0 = phi float [%ku0_n,%kloop],[%u0_n,%loop]
+  %fg1 = phi float [%kg1_n,%kloop],[%g1_n,%loop]
+  %fu1 = phi float [%ku1_n,%kloop],[%u1_n,%loop]
+  %fg2 = phi float [%kg2_n,%kloop],[%g2_n,%loop]
+  %fu2 = phi float [%ku2_n,%kloop],[%u2_n,%loop]
+  %fg3 = phi float [%kg3_n,%kloop],[%g3_n,%loop]
+  %fu3 = phi float [%ku3_n,%kloop],[%u3_n,%loop]
+  %r0 = call float @swiglu_pair(float %fg0, float %fu0, i32 %lane)
+  %v0 = insertelement <4 x float> poison, float %r0, i32 0
+  %r1 = call float @swiglu_pair(float %fg1, float %fu1, i32 %lane)
+  %v1 = insertelement <4 x float> %v0, float %r1, i32 1
+  %r2 = call float @swiglu_pair(float %fg2, float %fu2, i32 %lane)
+  %v2 = insertelement <4 x float> %v1, float %r2, i32 2
+  %r3 = call float @swiglu_pair(float %fg3, float %fu3, i32 %lane)
+  %v3 = insertelement <4 x float> %v2, float %r3, i32 3
+  ret <4 x float> %v3
+}
+
 ; The last wave of each position computes the shared expert's scalar gate. Store it just
 ; before the 9 x 512 activations, next to the final shared output.
-define internal void @mv_gate_up(ptr addrspace(1) %table, ptr addrspace(1) %inputs, ptr addrspace(1) %out, ptr addrspace(1) %sg, ptr addrspace(1) %su, ptr addrspace(1) %scalar, i32 %kind, i32 %stride, i32 %n, i1 %reuse) alwaysinline {
+define internal void @mv_gate_up(ptr addrspace(1) %table, ptr addrspace(1) %inputs, ptr addrspace(1) %out, ptr addrspace(1) %sg, ptr addrspace(1) %su, ptr addrspace(1) %scalar, i32 %kind, i32 %stride, i32 %n, i1 %reuse, i1 %allowQuad) alwaysinline {
 entry:
   ; First 8*N routed activations, then N shared activations.
   %raw = call i32 @llvm.amdgcn.workgroup.id.x()
@@ -142,21 +293,30 @@ routed:
   %up = getelementptr i8, ptr addrspace(1) %u, i32 %off
   br i1 %reuse, label %check, label %single
 check:
-  %peer = call i32 @partner(ptr addrspace(1) %table, i32 %expert)
-  %alone = icmp eq i32 %peer, -1
+  %code = call i32 @partner(ptr addrspace(1) %table, i32 %expert)
+  %owned = icmp eq i32 %code, -2
+  br i1 %owned, label %end, label %check_single
+check_single:
+  %alone = icmp eq i32 %code, -1
   br i1 %alone, label %single, label %matched
 matched:
-  %owner = icmp ult i32 %expert, %peer
-  br i1 %owner, label %dual, label %end
+  %peer1 = and i32 %code, 1023
+  %c2 = lshr i32 %code, 10
+  %peer2 = and i32 %c2, 1023
+  %peer3 = lshr i32 %code, 20
+  %noQuad = xor i1 %allowQuad, true
+  %is2 = icmp eq i32 %peer2, 1023
+  %only2 = or i1 %noQuad, %is2
+  br i1 %only2, label %dual, label %quad
 dual:
-  %peerToken = lshr i32 %peer, 3
+  %peerToken = lshr i32 %peer1, 3
   %gap = sub i32 %peerToken, %rt
   %distance = shl i32 %gap, 11
   %both = call <2 x float> @two_swiglu(ptr addrspace(1) %gp, ptr addrspace(1) %up, ptr addrspace(1) %x, i32 %kind, i32 %lane, i32 %distance)
   %leader = icmp eq i32 %lane, 0
-  br i1 %leader, label %put, label %end
-put:
-  %pbase = shl i32 %peer, 9
+  br i1 %leader, label %put2, label %end
+put2:
+  %pbase = shl i32 %peer1, 9
   %pr = add i32 %pbase, %row
   %p0 = getelementptr float, ptr addrspace(1) %out, i32 %r
   %p1 = getelementptr float, ptr addrspace(1) %out, i32 %pr
@@ -164,6 +324,40 @@ put:
   %v1 = extractelement <2 x float> %both, i32 1
   store float %v0, ptr addrspace(1) %p0
   store float %v1, ptr addrspace(1) %p1
+  br label %end
+quad:
+  %tok1 = lshr i32 %peer1, 3
+  %tok2 = lshr i32 %peer2, 3
+  %tok3 = lshr i32 %peer3, 3
+  %has3 = icmp ult i32 %peer3, 1023
+  %o1 = shl i32 %tok1, 11
+  %o2 = shl i32 %tok2, 11
+  %raw_o3 = shl i32 %tok3, 11
+  %o3 = select i1 %has3, i32 %raw_o3, i32 %offset
+  %four = call <4 x float> @four_swiglu(ptr addrspace(1) %gp, ptr addrspace(1) %up, ptr addrspace(1) %inputs, i32 %kind, i32 %lane, i32 %offset, i32 %o1, i32 %o2, i32 %o3)
+  %qleader = icmp eq i32 %lane, 0
+  br i1 %qleader, label %put4, label %end
+put4:
+  %qp0 = getelementptr float, ptr addrspace(1) %out, i32 %r
+  %qb1 = shl i32 %peer1, 9
+  %qr1 = add i32 %qb1, %row
+  %qp1 = getelementptr float, ptr addrspace(1) %out, i32 %qr1
+  %qb2 = shl i32 %peer2, 9
+  %qr2 = add i32 %qb2, %row
+  %qp2 = getelementptr float, ptr addrspace(1) %out, i32 %qr2
+  %qv0 = extractelement <4 x float> %four, i32 0
+  %qv1 = extractelement <4 x float> %four, i32 1
+  %qv2 = extractelement <4 x float> %four, i32 2
+  store float %qv0, ptr addrspace(1) %qp0
+  store float %qv1, ptr addrspace(1) %qp1
+  store float %qv2, ptr addrspace(1) %qp2
+  br i1 %has3, label %put4_last, label %end
+put4_last:
+  %qb3 = shl i32 %peer3, 9
+  %qr3 = add i32 %qb3, %row
+  %qp3 = getelementptr float, ptr addrspace(1) %out, i32 %qr3
+  %qv3 = extractelement <4 x float> %four, i32 3
+  store float %qv3, ptr addrspace(1) %qp3
   br label %end
 single:
   %v = call float @mv_pair(ptr addrspace(1) %gp, ptr addrspace(1) %up, ptr addrspace(1) %x, i32 %kind, i32 %lane)
@@ -181,14 +375,21 @@ shared:
   %sup = getelementptr i8, ptr addrspace(1) %su, i32 %so
   br i1 %reuse, label %shared_check, label %shared_single
 shared_check:
-  %shared_other = xor i32 %st, 1
-  %shared_alone = icmp uge i32 %shared_other, %n
-  br i1 %shared_alone, label %shared_single, label %shared_matched
-shared_matched:
-  %shared_owner = icmp ult i32 %st, %shared_other
-  br i1 %shared_owner, label %shared_dual, label %end
+  %srem = and i32 %st, 3
+  %sowner = icmp eq i32 %srem, 0
+  br i1 %sowner, label %shared_group, label %end
+shared_group:
+  %st1 = add i32 %st, 1
+  %shared_alone = icmp uge i32 %st1, %n
+  br i1 %shared_alone, label %shared_single, label %shared_multi
+shared_multi:
+  %st2 = add i32 %st, 2
+  %snoQuad = xor i1 %allowQuad, true
+  %sis2 = icmp uge i32 %st2, %n
+  %shared_only2 = or i1 %snoQuad, %sis2
+  br i1 %shared_only2, label %shared_dual, label %shared_quad
 shared_dual:
-  %shared_peer = add i32 %slots, %shared_other
+  %shared_peer = add i32 %slots, %st1
   %shared_both = call <2 x float> @two_swiglu(ptr addrspace(1) %sgp, ptr addrspace(1) %sup, ptr addrspace(1) %x, i32 8, i32 %lane, i32 2048)
   %shared_leader = icmp eq i32 %lane, 0
   br i1 %shared_leader, label %shared_put, label %end
@@ -201,6 +402,35 @@ shared_put:
   %shared_v1 = extractelement <2 x float> %shared_both, i32 1
   store float %shared_v0, ptr addrspace(1) %shared_p0
   store float %shared_v1, ptr addrspace(1) %shared_p1
+  br label %end
+shared_quad:
+  %st3 = add i32 %st, 3
+  %shas3 = icmp ult i32 %st3, %n
+  %so1 = add i32 %offset, 2048
+  %so2 = add i32 %offset, 4096
+  %sraw3 = add i32 %offset, 6144
+  %so3 = select i1 %shas3, i32 %sraw3, i32 %offset
+  %sfour = call <4 x float> @four_swiglu(ptr addrspace(1) %sgp, ptr addrspace(1) %sup, ptr addrspace(1) %inputs, i32 8, i32 %lane, i32 %offset, i32 %so1, i32 %so2, i32 %so3)
+  %sqleader = icmp eq i32 %lane, 0
+  br i1 %sqleader, label %shared_put4, label %end
+shared_put4:
+  %sp0 = getelementptr float, ptr addrspace(1) %out, i32 %r
+  %sr1 = add i32 %r, 512
+  %sr2 = add i32 %r, 1024
+  %sp_1 = getelementptr float, ptr addrspace(1) %out, i32 %sr1
+  %sp_2 = getelementptr float, ptr addrspace(1) %out, i32 %sr2
+  %sv0 = extractelement <4 x float> %sfour, i32 0
+  %sv1 = extractelement <4 x float> %sfour, i32 1
+  %sv2 = extractelement <4 x float> %sfour, i32 2
+  store float %sv0, ptr addrspace(1) %sp0
+  store float %sv1, ptr addrspace(1) %sp_1
+  store float %sv2, ptr addrspace(1) %sp_2
+  br i1 %shas3, label %shared_put4_last, label %end
+shared_put4_last:
+  %sr3 = add i32 %r, 1536
+  %sp_3 = getelementptr float, ptr addrspace(1) %out, i32 %sr3
+  %sv3 = extractelement <4 x float> %sfour, i32 3
+  store float %sv3, ptr addrspace(1) %sp_3
   br label %end
 shared_single:
   %sv = call float @mv_pair(ptr addrspace(1) %sgp, ptr addrspace(1) %sup, ptr addrspace(1) %x, i32 8, i32 %lane)
@@ -239,15 +469,25 @@ routed:
   %wp = getelementptr i8, ptr addrspace(1) %w, i32 %off
   br i1 %reuse, label %check, label %single
 check:
-  %peer = call i32 @partner(ptr addrspace(1) %table, i32 %expert)
-  %alone = icmp eq i32 %peer, -1
-  br i1 %alone, label %single, label %matched
-matched:
-  %owner = icmp ult i32 %expert, %peer
-  br i1 %owner, label %dual, label %end
+  %code = call i32 @partner(ptr addrspace(1) %table, i32 %expert)
+  %owned = icmp eq i32 %code, -2
+  br i1 %owned, label %end, label %check_single
+check_single:
+  %alone = icmp eq i32 %code, -1
+  br i1 %alone, label %single, label %dual
 dual:
-  %poff = shl i32 %peer, 9
-  call void @dot4rows(ptr addrspace(1) %wp, ptr addrspace(1) %x, ptr addrspace(1) %out, i32 %row, i32 2048, i32 512, i32 %kind, i32 %lane, i32 %slots, i32 %expert, i32 %peer, i32 %slots, i32 %slots, i32 %base, i32 %poff, i32 0, i32 0)
+  %peer1 = and i32 %code, 1023
+  %c2 = lshr i32 %code, 10
+  %peer2 = and i32 %c2, 1023
+  %peer3 = lshr i32 %code, 20
+  %poff1 = shl i32 %peer1, 9
+  %has2 = icmp ult i32 %peer2, %slots
+  %s2 = shl i32 %peer2, 9
+  %poff2 = select i1 %has2, i32 %s2, i32 %base
+  %has3 = icmp ult i32 %peer3, %slots
+  %s3 = shl i32 %peer3, 9
+  %poff3 = select i1 %has3, i32 %s3, i32 %base
+  call void @dot4rows(ptr addrspace(1) %wp, ptr addrspace(1) %x, ptr addrspace(1) %out, i32 %row, i32 2048, i32 512, i32 %kind, i32 %lane, i32 %slots, i32 %expert, i32 %peer1, i32 %peer2, i32 %peer3, i32 %base, i32 %poff1, i32 %poff2, i32 %poff3)
   br label %end
 single:
   %v = call float @mv_dot(ptr addrspace(1) %wp, ptr addrspace(1) %input, i32 %kind, i32 16, i32 %lane)
@@ -258,17 +498,30 @@ common:
   br i1 %reuse, label %shared_check, label %shared_single
 shared_check:
   %shared_pos = sub i32 %expert, %slots
-  %shared_other = xor i32 %shared_pos, 1
-  %shared_alone = icmp uge i32 %shared_other, %n
-  br i1 %shared_alone, label %shared_single, label %shared_matched
-shared_matched:
-  %shared_owner = icmp ult i32 %shared_pos, %shared_other
-  br i1 %shared_owner, label %shared_dual, label %end
+  %srem = and i32 %shared_pos, 3
+  %sowner = icmp eq i32 %srem, 0
+  br i1 %sowner, label %shared_group, label %end
+shared_group:
+  %sp1 = add i32 %shared_pos, 1
+  %shared_alone = icmp uge i32 %sp1, %n
+  br i1 %shared_alone, label %shared_single, label %shared_dual
 shared_dual:
-  %shared_peer = add i32 %slots, %shared_other
-  %shared_poff = shl i32 %shared_peer, 9
   %total = mul i32 %n, 9
-  call void @dot4rows(ptr addrspace(1) %sp, ptr addrspace(1) %x, ptr addrspace(1) %out, i32 %row, i32 2048, i32 512, i32 8, i32 %lane, i32 %total, i32 %expert, i32 %shared_peer, i32 %total, i32 %total, i32 %base, i32 %shared_poff, i32 0, i32 0)
+  %t1 = add i32 %expert, 1
+  %o1 = add i32 %base, 512
+  %sp2 = add i32 %shared_pos, 2
+  %has2s = icmp ult i32 %sp2, %n
+  %e2 = add i32 %expert, 2
+  %t2 = select i1 %has2s, i32 %e2, i32 %total
+  %b2 = add i32 %base, 1024
+  %o2 = select i1 %has2s, i32 %b2, i32 %base
+  %sp3 = add i32 %shared_pos, 3
+  %has3s = icmp ult i32 %sp3, %n
+  %e3 = add i32 %expert, 3
+  %t3 = select i1 %has3s, i32 %e3, i32 %total
+  %b3 = add i32 %base, 1536
+  %o3 = select i1 %has3s, i32 %b3, i32 %base
+  call void @dot4rows(ptr addrspace(1) %sp, ptr addrspace(1) %x, ptr addrspace(1) %out, i32 %row, i32 2048, i32 512, i32 8, i32 %lane, i32 %total, i32 %expert, i32 %t1, i32 %t2, i32 %t3, i32 %base, i32 %o1, i32 %o2, i32 %o3)
   br label %end
 shared_single:
   %sv = call float @mv_dot(ptr addrspace(1) %sp, ptr addrspace(1) %input, i32 8, i32 16, i32 %lane)
@@ -287,13 +540,13 @@ end:
 
 define amdgpu_kernel void @mv_gate_up_12(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %sg, ptr addrspace(1) %su, ptr addrspace(1) %scalar, i64 %positions) #0 {
   %n = trunc i64 %positions to i32
-  call void @mv_gate_up(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %sg, ptr addrspace(1) %su, ptr addrspace(1) %scalar, i32 12, i32 1152, i32 %n, i1 false)
+  call void @mv_gate_up(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %sg, ptr addrspace(1) %su, ptr addrspace(1) %scalar, i32 12, i32 1152, i32 %n, i1 false, i1 false)
   ret void
 }
 
 define amdgpu_kernel void @mv_gate_up_13(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %sg, ptr addrspace(1) %su, ptr addrspace(1) %scalar, i64 %positions) #0 {
   %n = trunc i64 %positions to i32
-  call void @mv_gate_up(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %sg, ptr addrspace(1) %su, ptr addrspace(1) %scalar, i32 13, i32 1408, i32 %n, i1 false)
+  call void @mv_gate_up(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %sg, ptr addrspace(1) %su, ptr addrspace(1) %scalar, i32 13, i32 1408, i32 %n, i1 false, i1 false)
   ret void
 }
 
@@ -309,15 +562,27 @@ define amdgpu_kernel void @mv_down_14(ptr addrspace(1) %table, ptr addrspace(1) 
   ret void
 }
 
+define amdgpu_kernel void @pair_gate_up_12(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %sg, ptr addrspace(1) %su, ptr addrspace(1) %scalar, i64 %positions) #0 {
+  %n = trunc i64 %positions to i32
+  call void @mv_gate_up(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %sg, ptr addrspace(1) %su, ptr addrspace(1) %scalar, i32 12, i32 1152, i32 %n, i1 true, i1 false)
+  ret void
+}
+
+define amdgpu_kernel void @pair_gate_up_13(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %sg, ptr addrspace(1) %su, ptr addrspace(1) %scalar, i64 %positions) #0 {
+  %n = trunc i64 %positions to i32
+  call void @mv_gate_up(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %sg, ptr addrspace(1) %su, ptr addrspace(1) %scalar, i32 13, i32 1408, i32 %n, i1 true, i1 false)
+  ret void
+}
+
 define amdgpu_kernel void @reuse_gate_up_12(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %sg, ptr addrspace(1) %su, ptr addrspace(1) %scalar, i64 %positions) #0 {
   %n = trunc i64 %positions to i32
-  call void @mv_gate_up(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %sg, ptr addrspace(1) %su, ptr addrspace(1) %scalar, i32 12, i32 1152, i32 %n, i1 true)
+  call void @mv_gate_up(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %sg, ptr addrspace(1) %su, ptr addrspace(1) %scalar, i32 12, i32 1152, i32 %n, i1 true, i1 true)
   ret void
 }
 
 define amdgpu_kernel void @reuse_gate_up_13(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %sg, ptr addrspace(1) %su, ptr addrspace(1) %scalar, i64 %positions) #0 {
   %n = trunc i64 %positions to i32
-  call void @mv_gate_up(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %sg, ptr addrspace(1) %su, ptr addrspace(1) %scalar, i32 13, i32 1408, i32 %n, i1 true)
+  call void @mv_gate_up(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %sg, ptr addrspace(1) %su, ptr addrspace(1) %scalar, i32 13, i32 1408, i32 %n, i1 true, i1 true)
   ret void
 }
 

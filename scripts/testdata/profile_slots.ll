@@ -22,18 +22,18 @@ check:
   %end = icmp eq i16 %h, -1
   br i1 %end, label %compute, label %skip
 compute:
-  call void @dispatch_pair(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 %five, i1 false, i1 true, i32 8)
+  call void @wide_dispatch_k45(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 %five, i1 false, i1 false)
   ret void
 skip:
   ret void
 }
 
-define amdgpu_kernel void @profile_gate_12(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %lo, i32 %hi) #93 {
+define amdgpu_kernel void @profile_gate_12(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %lo, i32 %hi) #94 {
   call void @filter_gate(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 false, i32 %lo, i32 %hi)
   ret void
 }
 
-define amdgpu_kernel void @profile_gate_13(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %lo, i32 %hi) #93 {
+define amdgpu_kernel void @profile_gate_13(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %lo, i32 %hi) #94 {
   call void @filter_gate(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i1 true, i32 %lo, i32 %hi)
   ret void
 }

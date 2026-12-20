@@ -252,13 +252,29 @@ func (m *Model) Scores(prefix []int) ([]float32, error) {
 	return logits, nil
 }
 
-func (s *session) prefill(ids []int) vector {
+func (s *session) prefillLimit() int {
 	batch := compute.MaxPrefillBatch
 	if s.PrefillBatch > 0 {
 		batch = min(batch, s.PrefillBatch)
 	}
 	if s.SerialPrefill || s.SplitMix || s.SplitDelta || s.SplitMoE {
 		batch = 1
+	}
+	return batch
+}
+
+func (s *session) prefill(ids []int) vector {
+	batch := s.prefillLimit()
+	if s.indexed && len(ids) > batch {
+		if r, ok := s.gpu.(interface{ ReserveContext(int, int, int, bool) error }); ok {
+			draftPos := 0
+			if s.draft != nil {
+				draftPos = s.draft.pos
+			}
+			if s.err = r.ReserveContext(s.pos, draftPos, s.pos+len(ids), s.draft != nil); s.err != nil {
+				return nil
+			}
+		}
 	}
 	var res vector
 	for len(ids) > 0 {

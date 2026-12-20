@@ -1,5 +1,4 @@
 ; Short dense projections. Four lanes per Q8_0 block, one wave per Q6_K block.
-declare float @llvm.fma.f32(float, float, float)
 
 define internal float @probe_scale(ptr addrspace(1) %p) alwaysinline {
   %h = load half, ptr addrspace(1) %p, align 2

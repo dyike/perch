@@ -98,6 +98,9 @@ func (p *Packed) PrefixState(from, n, total int, mtp bool, src io.Reader, dst io
 			capacity--
 		}
 		b := &p.banks[i]
+		if err := p.restoreKV(b); err != nil {
+			return err
+		}
 		base := rows &^ 3
 		if src != nil {
 			// Allocate once for the complete chain, before uploading any rows.

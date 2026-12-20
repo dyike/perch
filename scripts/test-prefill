@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export PERCH_CONFIG=none
 cd "$(dirname "$0")/.."
 source scripts/prefill-prompts
 export PERCH_COMPARE_TAILS=0 PERCH_COMPARE_ROUTER=0 PERCH_COMPARE_INPUT_REUSE=0 PERCH_SERIAL_PROFILE=0
-export PERCH_PROFILE_128K=0 PERCH_PROFILE_SLOTS=0 PERCH_COMPARE_EXPERTS=0 PERCH_GUFO_ALIGNED=0 PERCH_COMPARE_HALF=0 PERCH_COMPARE_FACTORS=0 PERCH_PROFILE_KERNELS=0 PERCH_COMPARE_WMMA=0 PERCH_COMPARE_BATCH=0
-export PERCH_COMPARE_GDN=0 PERCH_COMPARE_4K=0 PERCH_COMPARE_INDEX=0 PERCH_COMPARE_NARROW=0 PERCH_COMPARE_RECURRENT=0 PERCH_COMPARE_QKV=0 PERCH_COMPARE_KERNELS=0 PERCH_PROFILE_VERIFY=0 PERCH_PROFILE_LONG=0 PERCH_VERIFY_COMPARE=0
+export PERCH_PROFILE_Z=0 PERCH_PROFILE_128K=0 PERCH_PROFILE_SLOTS=0 PERCH_COMPARE_EXPERTS=0 PERCH_GUFO_ALIGNED=0 PERCH_COMPARE_HALF=0 PERCH_COMPARE_FACTORS=0 PERCH_PROFILE_KERNELS=0 PERCH_COMPARE_WMMA=0 PERCH_COMPARE_BATCH=0
+export PERCH_COMPARE_GDN_LDS=0 PERCH_COMPARE_GDN=0 PERCH_COMPARE_4K=0 PERCH_COMPARE_INDEX=0 PERCH_COMPARE_NARROW=0 PERCH_COMPARE_RECURRENT=0 PERCH_COMPARE_QKV=0 PERCH_COMPARE_KERNELS=0 PERCH_PROFILE_VERIFY=0 PERCH_PROFILE_LONG=0 PERCH_VERIFY_COMPARE=0
 case ${1:-} in
     --expert-attention|--expert-attention-scale|--expert-attention-stages) export PERCH_GUFO_ALIGNED=1 PERCH_PREFILL_ALIGNED=1 PERCH_PROFILE_KERNELS=1 ;;
+    --z-profile) export PERCH_PROFILE_Z=1 PERCH_GUFO_ALIGNED=1 PERCH_PREFILL_ALIGNED=1 PERCH_PROFILE_KERNELS=1 ;;
+    --gdn-lds) export PERCH_COMPARE_GDN_LDS=1 PERCH_COMPARE_GDN=1 PERCH_COMPARE_4K=1 PERCH_GUFO_ALIGNED=1 PERCH_PROFILE_KERNELS=1 PERCH_PREFILL_ALIGNED=1 PERCH_4K_NARROW=1 ;;
     --gdn) export PERCH_COMPARE_GDN=1 PERCH_COMPARE_4K=1 PERCH_GUFO_ALIGNED=1 PERCH_PROFILE_KERNELS=1 ;;
     --4k) export PERCH_COMPARE_4K=1 PERCH_GUFO_ALIGNED=1 PERCH_PROFILE_KERNELS=1 ;;
     --index) export PERCH_COMPARE_INDEX=1 PERCH_GUFO_ALIGNED=1 PERCH_PROFILE_KERNELS=1 ;;
@@ -52,22 +55,50 @@ case ${1:-} in
     --batch) export PERCH_COMPARE_BATCH=1 ;;
     --wmma) export PERCH_COMPARE_WMMA=1 ;;
     "") ;;
-    *) echo "usage: $0 [--expert-attention|--expert-attention-scale|--expert-attention-stages|--gdn|--4k|--index|--narrow-check|--narrow|--recurrent|--qkv|--kernel-compare|--verify-compare|--verify-profile|--128k-profile|--long-profile|--serial-profile|--router-profile|--tails|--router|--reuse|--slots|--experts|--batch|--wmma|--profile|--factors|--half-output|--gufo|--gufo-profile]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--expert-attention|--expert-attention-scale|--expert-attention-stages|--z-profile|--gdn-lds|--gdn|--4k|--index|--narrow-check|--narrow|--recurrent|--qkv|--kernel-compare|--verify-compare|--verify-profile|--128k-profile|--long-profile|--serial-profile|--router-profile|--tails|--router|--reuse|--slots|--experts|--batch|--wmma|--profile|--factors|--half-output|--gufo|--gufo-profile]" >&2; exit 2 ;;
 esac
 export PERCH_QWEN4_DIR=${PERCH_QWEN4_DIR:-"$HOME/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"}
-./scripts/build-quant
+mkdir -p build
 out=$(mktemp -d build/prefill-XXXXXX)
 echo "Results: $out"
+# Snapshot an existing module before the build can overwrite build/quant.hsaco.
+if [[ ${1:-} == --expert-attention* && -f ${PERCH_STAGE_BASE:-} ]]; then
+    mkdir -p "$out/base/build"
+    cp "$PERCH_STAGE_BASE" "$out/base/build/quant.hsaco"
+fi
+./scripts/build-quant
+if [[ $PERCH_PROFILE_Z == 1 ]]; then
+    PERCH_CONTEXT_PROMPT="${prompts[3]}" PERCH_PREFILL_COMPARE=1 ./scripts/hip-go test -timeout 20m -v -count=1 ./internal/compute/hip -run '^TestPrefillComparison$' | tee "$out/run.log"
+    awk 'BEGIN {print "tokens,run,mode,qkv_ms,z_ms,pre_delta_ms,delta_ms,join_ms,total_ms,ttft_ms"}
+         /^ZPROFILE,/ {sub(/^ZPROFILE,/, ""); print; rows++}
+         END {if (!rows) exit 1}' "$out/run.log" > "$out/z-profile.csv"
+    exit 0
+fi
 if [[ ${1:-} == --expert-attention* ]]; then
-    # Keep the current module ABI and build both variants with the same compiler.
-    kernels=internal/compute/hip/kernels
-    mkdir -p "$out/base/scripts" "$out/base/$kernels"
-    cp scripts/build-quant "$out/base/scripts/"
-    cp "$kernels"/*.ll "$out/base/$kernels/"
-    for file in pair.ll flash_prefill.ll; do
-        git show "18adb2379a44ffd3800f13240408cd247560a9a3:$kernels/$file" >"$out/base/$kernels/$file"
-    done
-    (cd "$out/base" && ./scripts/build-quant)
+    export PERCH_COMPARE_HOT="$PWD/$out/base/build/quant.hsaco"
+    # Compare the built-in row and tiled layouts with identical code generation.
+    if [[ ${PERCH_STAGE_BASE:-} == rows ]]; then
+        mkdir -p "$out/base/build"
+        cp build/quant.hsaco "$PERCH_COMPARE_HOT"
+    fi
+    if [[ ! -f $PERCH_COMPARE_HOT ]]; then
+        # Keep the current module ABI and build both variants with the same compiler.
+        kernels=internal/compute/hip/kernels
+        mkdir -p "$out/base/scripts" "$out/base/$kernels"
+        cp scripts/build-quant "$out/base/scripts/"
+        cp "$kernels"/*.ll "$out/base/$kernels/"
+        rev=18adb2379a44ffd3800f13240408cd247560a9a3
+        files=(pair.ll flash_prefill.ll)
+        if [[ -n ${PERCH_STAGE_BASE:-} ]]; then
+            rev=$(git rev-parse --verify --end-of-options "${PERCH_STAGE_BASE}^{commit}")
+            if [[ $1 == --expert-attention-stages ]]; then files+=(index_prefill.ll); fi
+        fi
+        for file in "${files[@]}"; do
+            git show "$rev:$kernels/$file" >"$out/base/$kernels/$file"
+        done
+        (cd "$out/base" && ./scripts/build-quant)
+    fi
+    sha256sum "$PERCH_COMPARE_HOT" build/quant.hsaco >"$out/kernels.sha256"
     if [[ $1 == --expert-attention-scale ]]; then
         # The same test binary resolves ../../../build/quant.hsaco from each working directory.
         source scripts/hip-env
@@ -75,16 +106,31 @@ if [[ ${1:-} == --expert-attention* ]]; then
         binary="$PWD/$out/scale.test"
         ./scripts/hip-go test -c -o "$binary" ./internal/model/qwen4
         mkdir -p "$out/base/internal/model/qwen4"
+        export PERCH_COMPARE_TOKEN_IDS=1
         echo 'optimized,window,index_optimized,turn,input,cached,ttft_ms,decode_ms,decode_tps,accepted' >"$out/scale.csv"
-        for optimized in false true; do
+        echo 'run,optimized,window,index_optimized,input,cached,prefill_ms,ttft_ms,prefill_tps' >"$out/cold.csv"
+        order=(false true)
+        # Repeat in reverse order to check clock drift across cold processes.
+        if [[ ${PERCH_SCALE_ABBA:-0} == 1 ]]; then order+=(true false); fi
+        for i in "${!order[@]}"; do
+            optimized=${order[i]}
+            run=$((i+1))
+            label=$optimized
+            if ((run>2)); then label="$optimized-reverse"; fi
             dir=internal/model/qwen4
             if [[ $optimized == false ]]; then dir="$out/base/$dir"; fi
-            (cd "$dir" && "$binary" -test.v -test.timeout 4h -test.run '^TestContextScale$') | tee "$out/$optimized.log"
-            grep "^SCALE," "$out/$optimized.log" | sed "s/^SCALE,/$optimized,/" >>"$out/scale.csv"
+            tiled_kv=0
+            if [[ $optimized == true ]]; then tiled_kv=${PERCH_TEST_TILED_KV:-1}; fi
+            panels=0
+            if [[ $optimized == true ]]; then panels=${PERCH_TEST_GATE_PANELS:-0}; fi
+            (cd "$dir" && PERCH_TEST_TILED_KV="$tiled_kv" PERCH_TEST_GATE_PANELS="$panels" "$binary" -test.v -test.timeout 4h -test.run '^TestContextScale$') | tee "$out/$label.log"
+            grep "^SCALE," "$out/$label.log" | sed "s/^SCALE,/$optimized,/" >>"$out/scale.csv"
+            sed -n "s/^COLD,/$run,$optimized,/p" "$out/$label.log" >>"$out/cold.csv"
+            grep '^SCALE_IDS,' "$out/$label.log" >"$out/$label.ids"
+            if ((run>1)); then diff -u "$out/false.ids" "$out/$label.ids"; fi
         done
         exit
     fi
-    export PERCH_COMPARE_HOT="$PWD/$out/base/build/quant.hsaco"
     if [[ $1 == --expert-attention-stages ]]; then
         export PERCH_HOT_STAGES=1
     else
@@ -93,17 +139,17 @@ if [[ ${1:-} == --expert-attention* ]]; then
     PERCH_CONTEXT_PROMPT="${prompts[3]}" PERCH_PREFILL_COMPARE=1 ./scripts/hip-go test -timeout 20m -v -count=1 ./internal/compute/hip -run '^TestPrefillComparison$' | tee "$out/run.log"
     if [[ $1 == --expert-attention-stages ]]; then
         {
-            echo 'pass,history_end,optimized,gate_up_ms,down_ms,flash_ms'
+            echo 'pass,history_end,optimized,gate_up_ms,down_ms,flash_ms,qkv_gdn_ms,dense_ms,index_repair_ms'
             grep '^STAGE,' "$out/run.log" | cut -d, -f2-
         } >"$out/stages.csv"
-        awk -F, '
-            NR>1 { n[$3]++; gate[$3]+=$4; down[$3]+=$5; flash[$3]+=$6 }
+        awk -F, -v batches="${PERCH_STAGE_BATCHES:-32}" '
+            NR>1 { n[$3]++; gate[$3]+=$4; down[$3]+=$5; flash[$3]+=$6; gdn[$3]+=$7; dense[$3]+=$8; repair[$3]+=$9 }
             END {
-                print "optimized,batches,gate_up_ms,down_ms,flash_ms"
+                print "optimized,batches,gate_up_ms,down_ms,flash_ms,qkv_gdn_ms,dense_ms,index_repair_ms"
                 for(i=0;i<2;i++) {
                     key=i?"true":"false"
-                    if(n[key]!=32) exit 1
-                    printf "%s,%d,%.3f,%.3f,%.3f\n", key,n[key],gate[key],down[key],flash[key]
+                    if(n[key]!=batches) exit 1
+                    printf "%s,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f\n", key,n[key],gate[key],down[key],flash[key],gdn[key],dense[key],repair[key]
                 }
             }' "$out/stages.csv" | tee "$out/totals.csv"
         exit
@@ -113,7 +159,7 @@ if [[ ${1:-} == --expert-attention* ]]; then
         /^KERNEL,/ && $4=="main" {
             if ($5~/^wide_gate_/) gate[$3]+=$7
             if ($5~/^wide_down_/) down[$3]+=$7
-            if ($5=="flash_sparse_f16") flash[$3]+=$7
+            if ($5=="flash_sparse_f16" || $5=="flash_sparse_tiled") flash[$3]+=$7
         }
         END {
             print "run,optimized,gate_up_ms,down_ms,flash_ms,prefill_ms"
@@ -130,7 +176,7 @@ if [[ $PERCH_PROFILE_KERNELS == 1 ]]; then
         echo "Diagnostic only. Five filtered Gate + Up launches per wide layer include launch and filter overhead."
     fi
     if [[ $PERCH_COMPARE_4K == 1 ]]; then
-        echo "4K prefill, GDN comparison=$PERCH_COMPARE_GDN, narrow=${PERCH_4K_NARROW:-0}"
+        echo "4K prefill, GDN comparison=$PERCH_COMPARE_GDN, LDS=$PERCH_COMPARE_GDN_LDS, narrow flag=${PERCH_4K_NARROW:-0}"
     elif [[ $PERCH_COMPARE_INDEX == 1 ]]; then
         echo "Sparse attention scoring and selection, narrow=${PERCH_INDEX_NARROW:-0}"
     elif [[ $PERCH_COMPARE_NARROW == 1 ]]; then

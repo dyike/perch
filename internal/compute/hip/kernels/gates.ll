@@ -77,16 +77,17 @@ match:
   %i = add i32 %base, %lane
   %ip = getelementptr float, ptr addrspace(1) %ids, i32 %i
   %id = load float, ptr addrspace(1) %ip
-  ; Pair consecutive occurrences of this expert, even across nonadjacent tokens.
-  ; For n=2 only the opposite token needs to be inspected.
-  %two = icmp eq i32 %n, 2
-  %other = xor i32 %t, 1
-  %begin = select i1 %two, i32 %other, i32 0
+  ; Group up to four occurrences of this expert across all tokens in the batch.
+  ; Owner stores peer1 | (peer2 << 10) | (peer3 << 20) (1023 = empty);
+  ; followers store -2, and an unmatched singleton stores -1.
   br label %scan
 scan:
-  %r = phi i32 [%begin,%match],[%next,%scan]
-  %pending = phi i32 [-1,%match],[%carry,%scan]
-  %paired = phi i32 [-1,%match],[%result,%scan]
+  %r = phi i32 [0,%match],[%next,%scan]
+  %count = phi i32 [0,%match],[%countNext,%scan]
+  %myRank = phi i32 [0,%match],[%rankNext,%scan]
+  %p1 = phi i32 [1023,%match],[%p1Next,%scan]
+  %p2 = phi i32 [1023,%match],[%p2Next,%scan]
+  %p3 = phi i32 [1023,%match],[%p3Next,%scan]
   %offset = shl i32 %r, 4
   %op = getelementptr float, ptr addrspace(1) %ids, i32 %offset
   %targets = load <8 x float>, ptr addrspace(1) %op, align 4
@@ -99,21 +100,35 @@ scan:
   %found = icmp ne i32 %mask, 0
   %baseSlot = shl i32 %r, 3
   %peer = add i32 %baseSlot, %j
-  %empty = icmp eq i32 %pending, -1
-  %push = select i1 %empty, i32 %peer, i32 -1
-  %carry = select i1 %found, i32 %push, i32 %pending
   %self = icmp eq i32 %r, %t
-  %owner = lshr i32 %pending, 3
-  %wasSelf = icmp eq i32 %owner, %t
-  %take = or i1 %wasSelf, %two
-  %candidate = select i1 %take, i32 %peer, i32 %paired
-  %pick = select i1 %self, i32 %pending, i32 %candidate
-  %result = select i1 %found, i32 %pick, i32 %paired
+  %rankNext = select i1 %self, i32 %count, i32 %myRank
+  %after = icmp ugt i32 %r, %t
+  %hitAfter = and i1 %found, %after
+  %delta = sub i32 %count, %rankNext
+  %is1 = icmp eq i32 %delta, 1
+  %take1 = and i1 %hitAfter, %is1
+  %p1Next = select i1 %take1, i32 %peer, i32 %p1
+  %is2 = icmp eq i32 %delta, 2
+  %take2 = and i1 %hitAfter, %is2
+  %p2Next = select i1 %take2, i32 %peer, i32 %p2
+  %is3 = icmp eq i32 %delta, 3
+  %take3 = and i1 %hitAfter, %is3
+  %p3Next = select i1 %take3, i32 %peer, i32 %p3
+  %inc = zext i1 %found to i32
+  %countNext = add i32 %count, %inc
   %next = add i32 %r, 1
-  %last = icmp eq i32 %next, %n
-  %done = or i1 %last, %two
+  %done = icmp eq i32 %next, %n
   br i1 %done, label %save, label %scan
 save:
+  %rem = and i32 %rankNext, 3
+  %isOwner = icmp eq i32 %rem, 0
+  %hasPeer = icmp ne i32 %p1Next, 1023
+  %s2 = shl i32 %p2Next, 10
+  %s3 = shl i32 %p3Next, 20
+  %pack12 = or i32 %p1Next, %s2
+  %packed = or i32 %pack12, %s3
+  %ownerVal = select i1 %hasPeer, i32 %packed, i32 -1
+  %result = select i1 %isOwner, i32 %ownerVal, i32 -2
   %start = shl i32 %t, 3
   %slot = add i32 %start, %lane
   ; Reserve 3 x 64 x 8 addresses before the partner indices.

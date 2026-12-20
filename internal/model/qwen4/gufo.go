@@ -1,6 +1,7 @@
 package qwen4
 
 import (
+	"slices"
 	"time"
 
 	"github.com/dyike/perch/internal/compute"
@@ -182,6 +183,8 @@ func (p *gufoPolicy) lookup043(history, chain []int, room, minimum int) []int {
 		return chain[i-len(source)]
 	}
 	best, start, seen := 0, 0, 0
+	openingStart, matches := 0, 0
+	consensus := true
 	j := len(source) - 1
 	indexed := len(source) >= 4096
 	if indexed {
@@ -207,12 +210,24 @@ func (p *gufoPolicy) lookup043(history, chain []int, room, minimum int) []int {
 		}
 		seen++
 		resume := p.resume > 0 && j+8 >= p.resume && j <= p.resume+512
+		// 短开头只允许唯一匹配，或至少三个匹配给出相同的完整续文。
+		// 后者可提前一词开始，避免对重复输入反复运行草稿层。
+		if k < 12 && k == context-p.requestStart && j+room <= p.requestStart {
+			matches++
+			if openingStart > 0 && !slices.Equal(source[j:j+room], source[openingStart:openingStart+room]) {
+				consensus = false
+			}
+			openingStart = j
+		}
 		if k > best && (k >= 12 || resume && k >= 5) {
 			best, start = k, j
 			if best == limit {
 				break
 			}
 		}
+	}
+	if best == 0 && matches == seen && (matches == 1 && limit >= 6 || matches >= 3 && consensus) {
+		start, best = openingStart, limit
 	}
 	if best == 0 {
 		return nil
@@ -288,6 +303,7 @@ func (s *session) gufoStep(id, remaining int, history []int, policy *gufoPolicy,
 		return x, s.err
 	}
 	copied := 0
+	structured := false
 	if lookup {
 		copyLimit := limit
 		if s.Gufo043 && policy.copyRows > 8 {
@@ -295,7 +311,12 @@ func (s *session) gufoStep(id, remaining int, history []int, policy *gufoPolicy,
 				copyLimit = min(remaining-1, policy.copyRows-1)
 			}
 		}
-		if tail := find(history, chain, copyLimit, 3); len(tail) > 0 {
+		tail := find(history, chain, copyLimit, 3)
+		if len(tail) == 0 && s.Gufo043 {
+			tail = sequenceDraft(history[policy.requestStart:], min(copyLimit, 7), s.tokens)
+			structured = len(tail) > 0
+		}
+		if len(tail) > 0 {
 			if _, err := s.draft.predict(hidden, chain, true); err != nil {
 				return nil, err
 			}
@@ -331,7 +352,9 @@ func (s *session) gufoStep(id, remaining int, history []int, policy *gufoPolicy,
 		}
 		hidden = s.draft.rows
 	}
-	r.Copied += copied
+	if !structured {
+		r.Copied += copied
+	}
 	r.Draft += copied
 	r.DraftTime += time.Since(start)
 	s.draft.pos = s.pos
@@ -347,8 +370,10 @@ func (s *session) gufoStep(id, remaining int, history []int, policy *gufoPolicy,
 		accepted := r.Accepted - before
 		neural := len(chain) - 1 - copied
 		if s.Gufo043 {
-			policy.observeCopy(copied, max(0, accepted-neural))
-			if neural == 0 {
+			if !structured {
+				policy.observeCopy(copied, max(0, accepted-neural))
+			}
+			if neural == 0 && !structured {
 				policy.observeWidth(len(chain), accepted)
 			}
 		}

@@ -53,6 +53,9 @@ type Packed struct {
 	narrowProjections                                                bool
 	narrow                                                           matrixTiles
 	verifyQ8                                                         [7]uintptr
+	verifyQ81, verifyQ8Tiles, verifyQ8Small8                         uintptr
+	mvBF16, verifyBF168, verifyF328                                  uintptr
+	headQ64, headQ68                                                 uintptr
 	maskExtended, compactExtended, compactLocal                      uintptr
 	compactMasks, compactFlash, valueFour                            uintptr
 	screenCollect, screenSelect                                      uintptr
@@ -61,6 +64,10 @@ type Packed struct {
 	verifyAttention, mergeAttention, indexFour                       uintptr
 	flash4096                                                        uintptr
 	flashSparse, flashSparse16                                       uintptr
+	transposeKV, flashTiled, packGate                                uintptr
+	panelGate                                                        [2]uintptr
+	panels                                                           map[uintptr]uintptr
+	panelPool                                                        uintptr
 	valueTiles, maskSet, maskClear, flashPrefill, flashGate          uintptr
 	maskLong, flashLong                                              uintptr
 	bf16Block                                                        uintptr
@@ -71,6 +78,8 @@ type Packed struct {
 	DisableIndexTiles                                                bool // 对照按查询顺序扫描全部历史键。
 	DisableLongIndex                                                 bool // 测试长上下文选块的旧路径。
 	DisableLongAttention                                             bool // 用于对照 4K 后的 FP32 路径。
+	prefillEnd                                                       int
+	TiledKV                                                          bool // 实验性 FP16 KV 分头布局。
 	DisablePairedHeads                                               bool // 对照测试时每个波前只计算一个查询头。
 	pairedHeads                                                      uintptr
 	sequences                                                        [8]sequence
@@ -116,7 +125,7 @@ type Packed struct {
 	draftNorm, draftExtra, draftHalf, draftAdd, draftWMMA uintptr
 	SplitDecodeExperts                                    bool // 单位置解码及多位置验证时保留分开投影，用于数值与性能对照。
 	mvGate, mvDown                                        [2]uintptr
-	reuseGate, reuseDown                                  [2]uintptr
+	pairGate, reuseGate, reuseDown                        [2]uintptr
 	pairedRoutes                                          uintptr
 	headQ6                                                [3]uintptr
 	shortQ8                                               [3][3]uintptr
@@ -129,69 +138,71 @@ type Packed struct {
 	kv, indexAngles                                       uintptr
 	indexAngleCapacity, indexAngleRows                    int
 	*api
-	side                                sideQueue
-	registered                          registeredExperts
-	ParallelCopies                      bool            // 在映射区并行搬运未命中专家。
-	Timing                              *TransferTiming // 仅在分项测量时设置。
-	Projections                         *ProjectionTiming
-	WMMA                                bool // 仅预填充，使用半精度操作数和单精度累加。
-	DotExperts                          bool // 将路由专家输入按 16 个数一组量化，用整数点积。
-	SerialExperts                       bool // 对照测试时顺序执行共享专家和路由专家。
-	deltaGates                          uintptr
-	PairExperts                         bool // 试验半精度 Gate、Up 和 SwiGLU 融合。
-	HalfDown                            bool // 融合激活直接写半精度，交给矩阵指令处理 Down。
-	pairHalf, downHalf                  [2]uintptr
-	pairInput, pairInputGate            uintptr
-	pairKernel                          [2]uintptr
-	packX8, packSwiGLU                  uintptr
-	routerBlock, router8, bf16Block8    uintptr
-	dotDown, routeTop8                  uintptr
-	pleGate, pleConv                    uintptr
-	mixedTokens, mixedRows              int // 上一次 MixStreams 留在输入区的批大小和附加投影行数。
-	hcReadyX                            uintptr
-	hcReadyN                            int
-	hcHasBF16                           bool
-	HostPLE                             bool // 对照实验保留原有的主机门控与卷积。
-	MMQ                                 bool // 试验 16 个路由槽共用一块整数矩阵。
-	mmq                                 [14]uintptr
-	dotRoute                            [15]uintptr
-	rotateHeads                         uintptr
-	packHalf, packQ8                    uintptr
-	tileMM                              [3]uintptr
-	wmmaHCMix                           uintptr
-	tiles                               matrixTiles
-	wmmaQ8, causalHeads                 uintptr
-	mmQ8Pair, mmQ6Pair                  uintptr
-	mmK                                 [3]uintptr
-	mmQ8, mmF32, mmBF16                 uintptr
-	SerialState                         bool // 对照模式，每个位置单独提交循环状态更新。
-	VerifyGraphs                        bool
-	verifyLaunches                      uint64
-	Graphs                              bool // 实验选项，只在映射缓冲区上捕获残差混合和循环层。
-	graph                               graphCache
-	stream                              uintptr
-	mapped                              mappedBuffers
-	special                             [15]uintptr
-	routed                              [15]uintptr
-	argmax, draftMass, draftProbability uintptr
-	Generic                             bool // 仅用于对照通用投影内核。
-	convHeads, headW8A8, headHalf       uintptr
-	conv, normalize, halfWorkspace      uintptr
-	residualNorm, addDelta              uintptr
-	activateHC, mixHC                   uintptr
-	swiglu, mix                         uintptr
-	delta8, deltaFMA                    uintptr
-	gdnFMA                              bool
-	delta, state, table                 uintptr
-	resident                            residency
-	pool, used, capacity                uintptr
-	experts                             map[*byte]uintptr
-	Hits, Requests, Uploaded            uint64
-	mod, fn, x, y, scratch              uintptr
-	cache                               map[*byte]uintptr
-	uploadBytes                         func(uintptr, *byte, uintptr, int32) int32
-	launch                              func(uintptr, uint32, uint32, uint32, uint32, uint32, uint32, uint32, uintptr, *unsafe.Pointer, uintptr) int32
-	unload                              func(uintptr) int32
+	side                                  sideQueue
+	registered                            registeredExperts
+	ParallelCopies                        bool            // 在映射区并行搬运未命中专家。
+	Timing                                *TransferTiming // 仅在分项测量时设置。
+	Projections                           *ProjectionTiming
+	WMMA                                  bool // 仅预填充，使用半精度操作数和单精度累加。
+	DotExperts                            bool // 将路由专家输入按 16 个数一组量化，用整数点积。
+	SerialExperts                         bool // 对照测试时顺序执行共享专家和路由专家。
+	deltaGates                            uintptr
+	PairExperts                           bool // 试验半精度 Gate、Up 和 SwiGLU 融合。
+	HalfDown                              bool // 融合激活直接写半精度，交给矩阵指令处理 Down。
+	pairHalf, downHalf                    [2]uintptr
+	pairInput, pairInputGate              uintptr
+	pairKernel                            [2]uintptr
+	packX8, packSwiGLU                    uintptr
+	routerBlock, router8, bf16Block8      uintptr
+	dotDown, routeTop8                    uintptr
+	pleGate, pleConv                      uintptr
+	mixedTokens, mixedRows                int // 上一次 MixStreams 留在输入区的批大小和附加投影行数。
+	hcReadyX                              uintptr
+	hcReadyN                              int
+	hcHasBF16                             bool
+	hcW8A8X, hcW8A8Dst                    uintptr
+	hcW8A8N                               int
+	HostPLE                               bool // 对照实验保留原有的主机门控与卷积。
+	MMQ                                   bool // 试验 16 个路由槽共用一块整数矩阵。
+	mmq                                   [14]uintptr
+	dotRoute                              [15]uintptr
+	rotateHeads                           uintptr
+	packHalf, packQ8                      uintptr
+	tileMM                                [3]uintptr
+	wmmaHCMix                             uintptr
+	tiles                                 matrixTiles
+	wmmaQ8, causalHeads                   uintptr
+	mmQ8Pair, mmQ6Pair                    uintptr
+	mmK                                   [3]uintptr
+	mmQ8, mmF32, mmBF16                   uintptr
+	SerialState                           bool // 对照模式，每个位置单独提交循环状态更新。
+	VerifyGraphs                          bool
+	verifyLaunches                        uint64
+	Graphs                                bool // 实验选项，只在映射缓冲区上捕获残差混合和循环层。
+	graph                                 graphCache
+	stream                                uintptr
+	mapped                                mappedBuffers
+	special                               [15]uintptr
+	routed                                [15]uintptr
+	argmax, draftMass, draftProbability   uintptr
+	Generic                               bool // 仅用于对照通用投影内核。
+	convHeads, headW8A8, headHalf         uintptr
+	conv, normalize, halfWorkspace        uintptr
+	residualNorm, addDelta                uintptr
+	activateHC, mixHC                     uintptr
+	swiglu, swigluHalf, mix               uintptr
+	delta8, deltaFMA, deltaFMA2, deltaLDS uintptr
+	gdnFMA                                bool
+	delta, state, table                   uintptr
+	resident                              residency
+	pool, used, capacity                  uintptr
+	experts                               map[*byte]uintptr
+	Hits, Requests, Uploaded              uint64
+	mod, fn, x, y, scratch                uintptr
+	cache                                 map[*byte]uintptr
+	uploadBytes                           func(uintptr, *byte, uintptr, int32) int32
+	launch                                func(uintptr, uint32, uint32, uint32, uint32, uint32, uint32, uint32, uintptr, *unsafe.Pointer, uintptr) int32
+	unload                                func(uintptr) int32
 }
 
 // 同一次投影最多 256 个不同专家，重复路由共享存储。
@@ -282,8 +293,19 @@ func OpenPacked(path string) (*Packed, error) {
 		p.compactFlash = 0
 	}
 	for i := range p.verifyQ8 {
-		if getFunction(&p.verifyQ8[i], p.mod, fmt.Sprintf("verify_q8_%d", [...]int{2, 3, 4, 5, 3, 7, 4}[i])) != 0 {
+		if getFunction(&p.verifyQ8[i], p.mod, fmt.Sprintf("verify_q8_%d", i+2)) != 0 {
 			p.verifyQ8[i] = 0
+		}
+	}
+	for name, fn := range map[string]*uintptr{
+		"verify_q8_1": &p.verifyQ81, "verify_q8_tiles": &p.verifyQ8Tiles, "verify_q8_small8": &p.verifyQ8Small8,
+		"mv_bf16": &p.mvBF16, "verify_bf16_8": &p.verifyBF168, "verify_f32_8": &p.verifyF328,
+		"head4": &p.headQ64, "head8": &p.headQ68,
+		"pair_gate_up_12": &p.pairGate[0], "pair_gate_up_13": &p.pairGate[1],
+		"swiglu_half": &p.swigluHalf,
+	} {
+		if getFunction(fn, p.mod, name) != 0 {
+			*fn = 0
 		}
 	}
 	if getFunction(&p.maskLong, p.mod, "mask_set_long") != 0 || getFunction(&p.flashLong, p.mod, "flash_prefill_long") != 0 {
@@ -307,8 +329,20 @@ func OpenPacked(path string) (*Packed, error) {
 	if getFunction(&p.deltaFMA, p.mod, "delta8_fma") != 0 {
 		p.deltaFMA = 0
 	}
+	if getFunction(&p.deltaLDS, p.mod, "delta8_lds") != 0 {
+		p.deltaLDS = 0
+	}
+	if getFunction(&p.deltaFMA2, p.mod, "delta8_fma2") != 0 {
+		p.deltaFMA2 = 0
+	}
 	if getFunction(&p.flash4096, p.mod, "flash_prefill_4096") != 0 {
 		p.flash4096 = 0
+	}
+	if getFunction(&p.transposeKV, p.mod, "transpose_sparse_kv") != 0 || getFunction(&p.flashTiled, p.mod, "flash_sparse_tiled") != 0 {
+		p.transposeKV, p.flashTiled = 0, 0
+	}
+	if getFunction(&p.packGate, p.mod, "pack_gate_panel") != 0 || getFunction(&p.panelGate[0], p.mod, "panel_gate_12") != 0 || getFunction(&p.panelGate[1], p.mod, "panel_gate_13") != 0 {
+		p.packGate = 0
 	}
 	if getFunction(&p.flashSparse, p.mod, "flash_sparse") != 0 || getFunction(&p.flashSparse16, p.mod, "flash_sparse_f16") != 0 {
 		p.flashSparse, p.flashSparse16 = 0, 0
@@ -495,6 +529,10 @@ func (p *Packed) Close() error {
 		err = errors.Join(err, p.check("hipFree", p.free(addr)))
 	}
 	p.cache = nil
+	if p.panelPool != 0 {
+		err = errors.Join(err, p.check("release expert panels", p.free(p.panelPool)))
+		p.panelPool, p.panels = 0, nil
+	}
 	p.draftQ4 = compute.PackedMatrix{}
 	p.draftScripts, p.draftHan, p.draftVocab = nil, nil, draftVocabulary{}
 	p.mixed = false
@@ -753,13 +791,21 @@ func (p *Packed) launchProjection(addr, x, y uintptr, m compute.PackedMatrix, st
 		args[i+3] = unsafe.Pointer(&dims[i])
 	}
 	fn := p.fn
-	if !p.Generic && cols%256 == 0 && kind < len(p.special) && p.special[kind] != 0 {
-		fn = p.special[kind]
-		if !indirect && ny == rows {
-			fn = p.shortProjection(fn, kind, cols, rows, 1)
+	gx := uint32(ny)
+	if !p.Generic && cols%256 == 0 {
+		if kind < len(p.special) && p.special[kind] != 0 {
+			fn = p.special[kind]
+			if !indirect && ny == rows {
+				fn = p.shortProjection(fn, kind, cols, rows, 1)
+			}
+		} else if kind == 30 && p.mvBF16 != 0 {
+			fn = p.mvBF16
+		}
+		if !indirect && ny == rows && !p.DisableShortMM && kind == 8 && rows >= 2048 && rows%4 == 0 && x%16 == 0 && p.verifyQ81 != 0 {
+			fn, gx = p.verifyQ81, uint32(rows/4)
 		}
 	}
-	status := p.launch(fn, uint32(ny), 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+	status := p.launch(fn, gx, 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
 	runtime.KeepAlive(args)
 	if err := p.check("packed_mv", status); err != nil {
 		return err
@@ -808,15 +854,22 @@ func (p *Packed) EnableGDNFMA() error {
 func (p *Packed) runDelta(layer int, reset bool, x, y, params uintptr, tokens uint32) error {
 	// 预填充时每八个线程处理一行，单步解码沿用 32 线程版本。
 	if p.gdnFMA && tokens >= 512 {
-		return p.launchDelta(p.deltaFMA, 1024, layer, reset, x, y, params, tokens)
+		// 每组四个波前合作加载四个词元。非整窗批次沿用逐词元循环。
+		if p.deltaLDS != 0 && tokens%4 == 0 {
+			return p.launchDelta(p.deltaLDS, 128, 128, layer, reset, x, y, params, tokens)
+		}
+		if p.deltaFMA2 != 0 {
+			return p.launchDelta(p.deltaFMA2, 512, 32, layer, reset, x, y, params, tokens)
+		}
+		return p.launchDelta(p.deltaFMA, 1024, 32, layer, reset, x, y, params, tokens)
 	}
-	if tokens > 8 && p.verifyRows == 0 {
-		return p.launchDelta(p.delta8, 1024, layer, reset, x, y, params, tokens)
+	if tokens > 8 && (p.verifyRows == 0 || p.verifyRows > 8) {
+		return p.launchDelta(p.delta8, 1024, 32, layer, reset, x, y, params, tokens)
 	}
-	return p.launchDelta(p.delta, 4096, layer, reset, x, y, params, tokens)
+	return p.launchDelta(p.delta, 4096, 32, layer, reset, x, y, params, tokens)
 }
 
-func (p *Packed) launchDelta(fn uintptr, waves uint32, layer int, reset bool, x, y, params uintptr, tokens uint32) error {
+func (p *Packed) launchDelta(fn uintptr, groups, threads uint32, layer int, reset bool, x, y, params uintptr, tokens uint32) error {
 	state := p.state + uintptr(layer)*stateBytes
 	var clearState uint32
 	if reset {
@@ -827,7 +880,7 @@ func (p *Packed) launchDelta(fn uintptr, waves uint32, layer int, reset bool, x,
 	for i := range backup {
 		args[len(args)-len(backup)+i] = unsafe.Pointer(&backup[i])
 	}
-	status := p.launch(fn, waves, 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+	status := p.launch(fn, groups, 1, 1, threads, 1, 1, 0, p.stream, &args[0], 0)
 	runtime.KeepAlive(args)
 	if err := p.check("delta", status); err != nil {
 		return err
@@ -867,7 +920,6 @@ func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []flo
 	parts := p.y
 	shared := parts + uintptr(4*len(y)*count)
 	scalar := shared + uintptr(4*len(y))
-	gate := scalar + uintptr(4*tokens)
 	deviceRoute := w.Next != nil && w.Next.DeviceRoute
 	if deviceRoute && (tokens <= 8 || p.verifyRows > 8) {
 		if err := p.routeTables(w.Routed, tokens, coeff); err != nil {
@@ -882,10 +934,15 @@ func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []flo
 		}
 	}
 	if deviceRoute && (tokens <= 8 || p.verifyRows > 8) && !p.SplitDecodeExperts && !p.Generic && p.Projections == nil && decodeExpertShape(w) {
-		if err := p.decodeExperts(w, gate, parts, tokens); err != nil {
+		if err := p.decodeExperts(w, parts, tokens); err != nil {
 			return err
 		}
 		return p.finishExperts(w, y, time.Time{}, false)
+	}
+	// 从 64 行开始填充对齐。更短的批次保留紧凑布局，非对齐共享专家 Down 继续使用 FP32 输入。
+	gate := scalar + uintptr(4*tokens)
+	if tokens >= 64 {
+		gate = (gate + 15) &^ 15
 	}
 	// 单请求贪心预填充只消费末层最后一行。MTP 和合批需要全部位置。
 	lastOnly := deviceRoute && tokens > 8 && len(w.Next.Last) == 8192 && p.lastRoutes != 0 && !p.step.recording
@@ -985,19 +1042,43 @@ func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []flo
 				}
 				start = time.Now()
 			}
-			// Gate、Up 共享输入。切换到 Down 时仅在激活已直接量化后复用。
+			// Gate、Up 共享输入。切换到 Down 时仅在激活已直接量化或直接打包半精度面板后复用。
 			packed = p.DotExperts && !p.Generic && len(ids) >= 8*9 && dotDownShape(f.Down)
-			fn := p.swiglu
-			if packed {
-				fn = p.packSwiGLU
-			}
-			values := p.halfWorkspace
-			stats := values + workspace
-			args := [4]unsafe.Pointer{unsafe.Pointer(&gate), unsafe.Pointer(&up), unsafe.Pointer(&values), unsafe.Pointer(&stats)}
-			status := p.launch(fn, uint32(n/32), 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
-			runtime.KeepAlive(args)
-			if err := p.check("swiglu", status); err != nil {
-				return err
+			sharedInput = unpackedInput
+			if !packed && len(ids) == 0 && gate%16 == 0 && p.swigluHalf != 0 && !p.disableInputReuse && p.verifyRows == 0 && p.WMMA && tokens > 8 && width >= 256 && f.Down.Kind == 8 && len(f.Down.Data) > 0 && p.tiles.weights[tileKey{p.cache[&f.Down.Data[0]], width, hidden}] != 0 {
+				tiles := 1
+				if tokens >= 32 && width >= 1024 {
+					tiles = 2
+					if (tokens >= 128 && width >= 8192 && hidden >= 2048) || (tokens >= 256 && hidden == 4096 && width >= 2048) {
+						tiles = 4
+					}
+				}
+				panels := uint32(((tokens+15)/16 + tiles - 1) / tiles * tiles)
+				tmp := p.halfWorkspace
+				if p.stream != 0 && p.stream == p.side.stream {
+					tmp += workspace + workspace/2
+				}
+				cols, rows := uint32(hidden), uint32(tokens)
+				shArgs := [5]unsafe.Pointer{unsafe.Pointer(&gate), unsafe.Pointer(&up), unsafe.Pointer(&tmp), unsafe.Pointer(&cols), unsafe.Pointer(&rows)}
+				status := p.launch(p.swigluHalf, cols/32, panels, 1, 32, 1, 1, 0, p.stream, &shArgs[0], 0)
+				runtime.KeepAlive(shArgs)
+				if err := p.check("swiglu_half", status); err != nil {
+					return err
+				}
+				sharedInput = packedFP16
+			} else {
+				fn := p.swiglu
+				if packed {
+					fn = p.packSwiGLU
+				}
+				values := p.halfWorkspace
+				stats := values + workspace
+				args := [4]unsafe.Pointer{unsafe.Pointer(&gate), unsafe.Pointer(&up), unsafe.Pointer(&values), unsafe.Pointer(&stats)}
+				status := p.launch(fn, uint32(n/32), 1, 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+				runtime.KeepAlive(args)
+				if err := p.check("swiglu", status); err != nil {
+					return err
+				}
 			}
 			if measure {
 				if err := p.markProjection(&p.Projections.Activation, start); err != nil {
@@ -1006,7 +1087,6 @@ func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []flo
 				start = time.Now()
 			}
 		}
-		sharedInput = unpackedInput // Down 读取激活后的新输入。
 		if plan.kernel != 0 {
 			if err := p.projectHalf(plan, gate, out, len(ids)); err != nil {
 				return err
@@ -1031,7 +1111,12 @@ func (p *Packed) Experts(w compute.ExpertWeights, ids []int, weights, x, y []flo
 	// 共享专家只读主向量，使用独立缓冲区。设备路由时通过事件等待主向量就绪。
 	overlap := !p.SerialExperts && p.DotExperts && p.WMMA && tokens >= 32 && p.mapped.active && p.stream == 0 && !p.Graphs && w.Routed.Gate.Rows == 512 && w.Shared.Gate.Rows == 512
 	if overlap {
-		if err := p.startSide(deviceRoute, func() error { return sharedFFN(gate + uintptr(8*512*len(ids))) }); err != nil {
+		// 128 行描述符包含尾块。短批的补齐空间可能超过原始槽数。
+		routedBytes := 8 * 512 * len(ids)
+		if deviceRoute && p.GufoPrefill && p.compactWide != 0 && p.useHalfOutput(tokens, lastOnly) {
+			routedBytes = max(routedBytes, widePairTiles(len(ids))*128*512*2)
+		}
+		if err := p.startSide(deviceRoute, func() error { return sharedFFN(gate + uintptr(routedBytes)) }); err != nil {
 			return err
 		}
 	}
@@ -1159,6 +1244,7 @@ func (p *Packed) mixStreams(down, up, router compute.PackedMatrix, x, out []floa
 	}
 	p.mixedTokens, p.mixedRows = 0, 0
 	p.hcReadyX, p.hcReadyN, p.hcHasBF16 = 0, 0, false
+	p.hcW8A8X, p.hcW8A8N, p.hcW8A8Dst = 0, 0, 0
 	if keep && router.Rows == 0 && !p.DevicePrefill() {
 		return errors.New("missing projection for device mix input")
 	}
@@ -1302,28 +1388,35 @@ func (p *Packed) mixStreams(down, up, router compute.PackedMatrix, x, out []floa
 			}
 			mixFn := p.wmmaHCMix
 			gx, mixGy, mixThreads := uint32(width/16), gy, uint32(32)
-			var fp16Out, bf16Out uintptr
+			var fp16Out, bf16Out, w8a8Out uintptr
 			if halfNorm {
 				mixFn = p.hcHalf
 				if p.hcWide != 0 && tokens >= 32 && tokens%32 == 0 {
-					mixFn, gx, mixGy, mixThreads = p.hcWide, width/16, uint32((tokens+63)/64), 32
+					mixFn, gx, mixGy, mixThreads = p.hcWide, width/32, uint32((tokens+63)/64), 64
 					if keep && !draft && normWeight == 0 && p.stream == 0 && !p.Graphs && !p.step.recording && !p.disableInputReuse {
 						fp16Out = p.hcPackedFP16()
 						if p.narrowProjections && router.Rows == 0 {
 							bf16Out = p.hcPackedBF16()
 						}
+						if p.useWideInt8(tokens) && p.projectionBuffer != 0 {
+							if router.Rows == 0 {
+								w8a8Out = p.projectionBuffer
+							} else if router.Rows == 256 {
+								w8a8Out = p.projectionBuffer + maxTokens*8192*4
+							}
+						}
 					}
 				}
 			}
-			args := [7]unsafe.Pointer{
+			args := [8]unsafe.Pointer{
 				unsafe.Pointer(&upPanel), unsafe.Pointer(&tmp), unsafe.Pointer(&normalized),
-				unsafe.Pointer(&mixed), unsafe.Pointer(&n), unsafe.Pointer(&fp16Out), unsafe.Pointer(&bf16Out),
+				unsafe.Pointer(&mixed), unsafe.Pointer(&n), unsafe.Pointer(&fp16Out), unsafe.Pointer(&bf16Out), unsafe.Pointer(&w8a8Out),
 			}
 			if normWeight != 0 {
 				res := p.x + 2*workspace
 				mixFn = p.hcFactors
-				fp16Out, bf16Out = 0, 0
-				args = [7]unsafe.Pointer{
+				fp16Out, bf16Out, w8a8Out = 0, 0, 0
+				args = [8]unsafe.Pointer{
 					unsafe.Pointer(&upPanel), unsafe.Pointer(&tmp), unsafe.Pointer(&res),
 					unsafe.Pointer(&normalized), unsafe.Pointer(&normWeight), unsafe.Pointer(&mixed), unsafe.Pointer(&n),
 				}
@@ -1335,6 +1428,9 @@ func (p *Packed) mixStreams(down, up, router compute.PackedMatrix, x, out []floa
 			}
 			if fp16Out != 0 {
 				p.hcReadyX, p.hcReadyN, p.hcHasBF16 = mixed, tokens, bf16Out != 0
+			}
+			if w8a8Out != 0 {
+				p.hcW8A8X, p.hcW8A8N, p.hcW8A8Dst = mixed, tokens, w8a8Out
 			}
 		} else {
 			act := [3]unsafe.Pointer{unsafe.Pointer(&z), unsafe.Pointer(&inject), unsafe.Pointer(&rows)}
@@ -1442,6 +1538,9 @@ func (p *Packed) canPackHeads(out compute.PackedMatrix, tokens int) bool {
 
 // 直接生成投影所需的 32 词元分块。尾块复制末行，和 pack_w8a8 一致。
 func (p *Packed) packHeads(delta, gate, norm uintptr, count uint32) error {
+	if p.hcW8A8Dst == p.projectionBuffer {
+		p.hcW8A8X, p.hcW8A8N, p.hcW8A8Dst = 0, 0, 0
+	}
 	packed := p.projectionBuffer
 	head := [5]unsafe.Pointer{unsafe.Pointer(&delta), unsafe.Pointer(&gate), unsafe.Pointer(&norm), unsafe.Pointer(&packed), unsafe.Pointer(&count)}
 	status := p.launch(p.headW8A8, 32, (count+31)/32*32, 1, 32, 1, 1, 0, p.stream, &head[0], 0)

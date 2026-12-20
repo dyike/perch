@@ -42,7 +42,7 @@ func TestDeltaPrefill(t *testing.T) {
 			launch := func() {
 				var err error
 				if layer == 0 {
-					err = p.launchDelta(p.delta, 4096, layer, true, p.x, p.y, params, n)
+					err = p.launchDelta(p.delta, 4096, 32, layer, true, p.x, p.y, params, n)
 				} else {
 					err = p.runDelta(layer, true, p.x, p.y, params, n)
 				}
@@ -115,7 +115,12 @@ func TestGDNFMA(t *testing.T) {
 	}
 	check(p.writeInput(p.x, x))
 	check(p.writeInput(params, coeff))
-	for _, n := range []uint32{511, 512, 513, 4096} {
+	lds := p.deltaLDS
+	compareLDS := os.Getenv("PERCH_COMPARE_GDN_LDS") == "1"
+	if compareLDS && (lds == 0 || p.deltaFMA2 == 0) {
+		t.Fatal("rebuild GDN kernels")
+	}
+	for _, n := range []uint32{511, 512, 513, 516, 4092, 4096} {
 		run := func(fused bool) []float32 {
 			p.gdnFMA = fused
 			check(p.runDelta(0, true, p.x, p.y, params, n))
@@ -127,6 +132,28 @@ func TestGDNFMA(t *testing.T) {
 			return out
 		}
 		ref, got := run(false), run(true)
+		if compareLDS && n >= 512 {
+			// 先核对清空状态的输出、状态和下一步解码，再从非零状态续算。
+			continued := func() []float32 {
+				check(p.runDelta(0, false, p.x, p.y, params, n))
+				out := make([]float32, n*4096+stateBytes/4)
+				check(p.readOutput(p.y, out[:n*4096]))
+				check(p.readOutput(p.state, out[n*4096:]))
+				return out
+			}
+			equal := func(phase string, a, b []float32) {
+				for i, v := range a {
+					if math.Float32bits(v) != math.Float32bits(b[i]) {
+						t.Fatalf("GDN LDS %s n=%d at %d: %g vs %g", phase, n, i, v, b[i])
+					}
+				}
+			}
+			next := continued()
+			p.deltaLDS = 0
+			equal("reset", got, run(true))
+			equal("continue", next, continued())
+			p.deltaLDS = lds
+		}
 		bounds := []int{0, int(n) * 4096, len(ref) - 4096, len(ref)}
 		for j, name := range []string{"output", "state", "decode"} {
 			var diff, norm float64
@@ -147,7 +174,11 @@ func TestGDNFMA(t *testing.T) {
 	// 整模共有 30 层 GDN。对照组和融合组轮换，同步后才停止计时。
 	for round := 0; round <= 7; round++ {
 		for _, path := range []int{round % 2, 1 - round%2} {
-			p.gdnFMA = path == 1
+			p.gdnFMA = compareLDS || path == 1
+			p.deltaLDS = lds
+			if compareLDS && path == 0 {
+				p.deltaLDS = 0
+			}
 			start := time.Now()
 			for layer := range 30 {
 				check(p.runDelta(layer, true, p.x, p.y, params, maxTokens))

@@ -110,7 +110,21 @@ func TestIndexScreenEdges(t *testing.T) {
 		t.Fatal("missing screen")
 	}
 	const n = 2067
-	const past = 65536 - 35
+	// Cross both the new 2048-query limit at 8K and the score-buffer limit at 64K.
+	for _, past := range []int{8192 - n, 65536 - 35} {
+		t.Run(fmt.Sprintf("past-%d", past), func(t *testing.T) {
+			checkScreenEdges(t, p, past, n)
+		})
+	}
+}
+
+func checkScreenEdges(t *testing.T, p *Packed, past, n int) {
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	q := make([]float32, n*512)
 	k := make([]float32, ((past+n)/4+32)*128)
 	rng := rand.New(rand.NewPCG(33, 54))
@@ -131,7 +145,7 @@ func TestIndexScreenEdges(t *testing.T) {
 			v[26] = 70000
 		}
 	}
-	for _, test := range []string{"random", "ties", "unrounded", "partial-overflow"} {
+	for _, test := range []string{"random", "ties", "unrounded", "partial-overflow", "band", "saturated"} {
 		if test == "ties" {
 			for i := 0; i < len(k)/128; i++ {
 				copy(k[i*128:], k[(i%8)*128:(i%8+1)*128])
@@ -147,6 +161,27 @@ func TestIndexScreenEdges(t *testing.T) {
 			clear(q)
 			for i := range n {
 				q[i*512] = 1
+			}
+		} else if test == "band" || test == "saturated" {
+			// 511 个确定命中，最后一名由大批同分键竞争。高分键放在后面，
+			// 检查溢出回退、按位置打破同分以及直方图末桶饱和。
+			clear(k)
+			clear(q)
+			for i := range n {
+				q[i*512] = 1
+			}
+			scale := float32(1)
+			if test == "saturated" {
+				scale = 8192
+				for i := range n {
+					q[i*512] = 16
+				}
+			}
+			for i := 0; i < len(k)/128; i++ {
+				k[i*128] = scale
+				if i >= 800 && i < 800+511 {
+					k[i*128] = 2 * scale
+				}
 			}
 		}
 		check(p.writeInput(p.x, q))

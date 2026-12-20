@@ -1,0 +1,7 @@
+case,input,output,accepted,drafted,greedy_tps,mtp_tps
+arithmetic,63,64,39,57,49.70,76.29
+rates,59,64,40,59,49.61,76.36
+west-lake,29,64,31,59,48.47,67.64
+chinese,32,59,22,49,49.71,61.19
+sequence,38,64,54,62,49.87,127.29
+context,4096,64,57,57,35.85,149.14

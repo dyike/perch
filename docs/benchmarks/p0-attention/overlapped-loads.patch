@@ -1,0 +1,183 @@
+--- a/internal/compute/hip/kernels/pair.ll
++++ b/internal/compute/hip/kernels/pair.ll
+@@ -1161,8 +1161,19 @@
+   ret <16 x half> %v
+ }
+ 
++; Down keeps more packed weight data live. Limit the scheduler to
++; one token tile at a time here, keeping activation fragments in VGPRs.
++define internal void @wide_down_schedule(i1 %down) alwaysinline {
++  br i1 %down, label %limit, label %done
++limit:
++  call void @llvm.amdgcn.sched.barrier(i32 0)
++  br label %done
++done:
++  ret void
++}
++
+ define internal {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} @wide_step_tiles(
+-    ptr addrspace(3) %planePtr, i32 %lane, i32 %kBase,
++    ptr addrspace(3) %planePtr, i32 %lane, i32 %kBase, i1 %down,
+     <16 x half> %a, <16 x half> %b,
+     i1 %has2, i1 %has3, i1 %has4, i1 %has5, i1 %has6, i1 %has7, i1 %has8,
+     <8 x float> %acc0, <8 x float> %acc1, <8 x float> %acc2, <8 x float> %acc3,
+@@ -1173,6 +1184,7 @@
+   %x10 = call <16 x half> @wide_act_read(ptr addrspace(3) %planePtr, i32 %lane, i32 0, i32 %kSide1)
+   %tmp0 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a, <16 x half> %x00, <8 x float> %acc0)
+   %y0 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %b, <16 x half> %x10, <8 x float> %tmp0)
++  call void @wide_down_schedule(i1 %down)
+   br i1 %has2, label %t1, label %done
+ t1:
+   %x01 = call <16 x half> @wide_act_read(ptr addrspace(3) %planePtr, i32 %lane, i32 16, i32 %kBase)
+@@ -1186,6 +1198,7 @@
+   %x12 = call <16 x half> @wide_act_read(ptr addrspace(3) %planePtr, i32 %lane, i32 32, i32 %kSide1)
+   %tmp2 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a, <16 x half> %x02, <8 x float> %acc2)
+   %y2 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %b, <16 x half> %x12, <8 x float> %tmp2)
++  call void @wide_down_schedule(i1 %down)
+   br i1 %has4, label %t3, label %done
+ t3:
+   %x03 = call <16 x half> @wide_act_read(ptr addrspace(3) %planePtr, i32 %lane, i32 48, i32 %kBase)
+@@ -1199,6 +1212,7 @@
+   %x14 = call <16 x half> @wide_act_read(ptr addrspace(3) %planePtr, i32 %lane, i32 64, i32 %kSide1)
+   %tmp4 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a, <16 x half> %x04, <8 x float> %acc4)
+   %y4 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %b, <16 x half> %x14, <8 x float> %tmp4)
++  call void @wide_down_schedule(i1 %down)
+   br i1 %has6, label %t5, label %done
+ t5:
+   %x05 = call <16 x half> @wide_act_read(ptr addrspace(3) %planePtr, i32 %lane, i32 80, i32 %kBase)
+@@ -1212,6 +1226,7 @@
+   %x16 = call <16 x half> @wide_act_read(ptr addrspace(3) %planePtr, i32 %lane, i32 96, i32 %kSide1)
+   %tmp6 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a, <16 x half> %x06, <8 x float> %acc6)
+   %y6 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %b, <16 x half> %x16, <8 x float> %tmp6)
++  call void @wide_down_schedule(i1 %down)
+   br i1 %has8, label %t7, label %done
+ t7:
+   %x07 = call <16 x half> @wide_act_read(ptr addrspace(3) %planePtr, i32 %lane, i32 112, i32 %kBase)
+@@ -1597,7 +1612,6 @@
+   %dstPtr = getelementptr <8 x half>, ptr addrspace(3) %planePtr, i32 %dstLocal
+   call void @wide_commit_act(ptr addrspace(3) %dstPtr, i1 %has3, i1 %has5, i1 %has7,
+       <8 x half> %c0, <8 x half> %c1, <8 x half> %c2, <8 x half> %c3)
+-  call void @wide_lds_sync()
+ 
+   %next_k64 = add i32 %k64, 2
+   %more = icmp ult i32 %next_k64, %groups
+@@ -1648,6 +1662,10 @@
+   %head_next = phi <4 x i32> [poison,%loop],[%head_next_pf,%keep_sb_done]
+   %flags_next = phi <4 x i32> [poison,%loop],[%flags_next_pf,%keep_sb_done]
+   %bits_next = phi <4 x i32> [poison,%loop],[%bits_next_pf,%keep_sb_done]
++  ; The producer writes one of two alternating LDS planes. Issue the
++  ; next global loads before waiting for the current plane. Every wave
++  ; reaches this barrier, including the last iteration without prefetch.
++  call void @wide_lds_sync()
+   call void @llvm.amdgcn.sched.barrier(i32 0)
+ 
+   %r0 = insertvalue %raw64 poison, <4 x i32> %head_cur, 0
+@@ -1657,7 +1675,7 @@
+   %a0 = call <16 x half> @wide_decode_k45(%raw64 %raw_cur, i32 %k64, i1 %five, i1 %panel)
+   %b0 = call <16 x half> @swap_half16(<16 x half> %a0)
+   %step0 = call {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} @wide_step_tiles(
+-      ptr addrspace(3) %planePtr, i32 %lane, i32 0, <16 x half> %a0, <16 x half> %b0,
++      ptr addrspace(3) %planePtr, i32 %lane, i32 0, i1 %down, <16 x half> %a0, <16 x half> %b0,
+       i1 %has2, i1 %has3, i1 %has4, i1 %has5, i1 %has6, i1 %has7, i1 %has8,
+       <8 x float> %acc0, <8 x float> %acc1, <8 x float> %acc2, <8 x float> %acc3,
+       <8 x float> %acc4, <8 x float> %acc5, <8 x float> %acc6, <8 x float> %acc7)
+@@ -1675,7 +1693,7 @@
+   %a1 = call <16 x half> @wide_decode_k45(%raw64 %raw_cur, i32 %k64_odd, i1 %five, i1 %panel)
+   %b1 = call <16 x half> @swap_half16(<16 x half> %a1)
+   %step1 = call {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} @wide_step_tiles(
+-      ptr addrspace(3) %planePtr, i32 %lane, i32 4, <16 x half> %a1, <16 x half> %b1,
++      ptr addrspace(3) %planePtr, i32 %lane, i32 4, i1 %down, <16 x half> %a1, <16 x half> %b1,
+       i1 %has2, i1 %has3, i1 %has4, i1 %has5, i1 %has6, i1 %has7, i1 %has8,
+       <8 x float> %m0, <8 x float> %m1, <8 x float> %m2, <8 x float> %m3,
+       <8 x float> %m4, <8 x float> %m5, <8 x float> %m6, <8 x float> %m7)
+@@ -1842,7 +1860,6 @@
+   %dstPtr = getelementptr <8 x half>, ptr addrspace(3) %planePtr, i32 %dstLocal
+   call void @wide_commit_act(ptr addrspace(3) %dstPtr, i1 %has3, i1 %has5, i1 %has7,
+       <8 x half> %c0, <8 x half> %c1, <8 x half> %c2, <8 x half> %c3)
+-  call void @wide_lds_sync()
+ 
+   %next_k64 = add i32 %k64, 2
+   %more = icmp ult i32 %next_k64, 16
+@@ -1903,13 +1920,17 @@
+   %low0_next = phi <4 x i32> [poison,%loop],[%low0_next_pf,%pf_done]
+   %low1_next = phi <4 x i32> [poison,%loop],[%low1_next_pf,%pf_done]
+   %high_next = phi <4 x i32> [poison,%loop],[%high_next_pf,%pf_done]
++  ; The producer writes one of two alternating LDS planes. Issue the
++  ; next global loads before waiting for the current plane. Every wave
++  ; reaches this barrier, including the last iteration without prefetch.
++  call void @wide_lds_sync()
+   call void @llvm.amdgcn.sched.barrier(i32 0)
+ 
+   %g0 = and i32 %k64, 7
+   %a0 = call <16 x half> @decode_q6_half(float %d6_cur, <4 x i32> %sc_cur, <4 x i32> %low0_cur, <4 x i32> %high_cur, i32 %g0, i32 %chunk)
+   %b0 = call <16 x half> @swap_half16(<16 x half> %a0)
+   %step0 = call {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} @wide_step_tiles(
+-      ptr addrspace(3) %planePtr, i32 %lane, i32 0, <16 x half> %a0, <16 x half> %b0,
++      ptr addrspace(3) %planePtr, i32 %lane, i32 0, i1 true, <16 x half> %a0, <16 x half> %b0,
+       i1 %has2, i1 %has3, i1 %has4, i1 %has5, i1 %has6, i1 %has7, i1 %has8,
+       <8 x float> %acc0, <8 x float> %acc1, <8 x float> %acc2, <8 x float> %acc3,
+       <8 x float> %acc4, <8 x float> %acc5, <8 x float> %acc6, <8 x float> %acc7)
+@@ -1927,7 +1948,7 @@
+   %a1 = call <16 x half> @decode_q6_half(float %d6_cur, <4 x i32> %sc_cur, <4 x i32> %low1_cur, <4 x i32> %high_cur, i32 %g1, i32 %chunk)
+   %b1 = call <16 x half> @swap_half16(<16 x half> %a1)
+   %step1 = call {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} @wide_step_tiles(
+-      ptr addrspace(3) %planePtr, i32 %lane, i32 4, <16 x half> %a1, <16 x half> %b1,
++      ptr addrspace(3) %planePtr, i32 %lane, i32 4, i1 true, <16 x half> %a1, <16 x half> %b1,
+       i1 %has2, i1 %has3, i1 %has4, i1 %has5, i1 %has6, i1 %has7, i1 %has8,
+       <8 x float> %m0, <8 x float> %m1, <8 x float> %m2, <8 x float> %m3,
+       <8 x float> %m4, <8 x float> %m5, <8 x float> %m6, <8 x float> %m7)
+--- a/internal/compute/hip/kernels/flash_prefill.ll
++++ b/internal/compute/hip/kernels/flash_prefill.ll
+@@ -1498,6 +1498,8 @@
+   %kr1_2 = extractvalue {<8 x half>, <8 x half>} %kPre2, 1
+   br label %pre_sync2
+ pre_sync2:
++  ; Keep the merged block IDs from the K prefetch for the following V load.
++  %ahead = phi <4 x i32> [%nextE_init,%pre_sync1],[%nextE_init,%pre_stage_k1],[%e2,%pre_load_k2]
+   %kr0_b = phi <8 x half> [%kr0_a,%pre_sync1],[%kr0_a,%pre_stage_k1],[%kr0_2,%pre_load_k2]
+   %kr1_b = phi <8 x half> [%kr1_a,%pre_sync1],[%kr1_a,%pre_stage_k1],[%kr1_2,%pre_load_k2]
+   call void @sparse_sync()
+@@ -1533,6 +1535,7 @@
+   %o11 = phi <8 x float> [zeroinitializer,%pre_sync2],[%no11,%phase_b_done]
+   %rmax = phi float [%rmax0,%pre_sync2],[%nrmax,%phase_b_done]
+   %rsum = phi float [%rsum0,%pre_sync2],[%nrsum,%phase_b_done]
++  %eT2 = phi <4 x i32> [%ahead,%pre_sync2],[%nextKeys,%phase_b_done]
+   %nextE = phi <4 x i32> [%nextE_init,%pre_sync2],[%nNextE,%phase_b_done]
+   %kr0 = phi <8 x half> [%kr0_b,%pre_sync2],[%nkr0,%phase_b_done]
+   %kr1 = phi <8 x half> [%kr1_b,%pre_sync2],[%nkr1,%phase_b_done]
+@@ -1579,18 +1582,13 @@
+   br i1 %hasNext, label %phase_b, label %epilogue
+ 
+ phase_b:
+-  %smNext = call {float, float} @sparse_softmax(ptr addrspace(3) %slds, ptr addrspace(3) %plds, ptr addrspace(3) %rowScale, <4 x i32> %nextE, i32 %tid, i32 %queryStart, i32 %past, i32 %n, i32 %history, float %rmax, float %rsum)
+-  %nrmax = extractvalue {float, float} %smNext, 0
+-  %nrsum = extractvalue {float, float} %smNext, 1
++  ; Start V(T+2) and K(T+3) before computing the softmax for T+1.
+   call void @sparse_stage_v(i1 %tiled, ptr addrspace(3) %vlds, i32 %tid, <8 x half> %vr0, <8 x half> %vr1)
+   %T2 = add i32 %T, 2
+   %hasT2 = icmp ult i32 %T2, %numTiles
+   br i1 %hasT2, label %phase_b_t2, label %phase_b_done
+ phase_b_t2:
+   call void @sparse_stage_k(ptr addrspace(3) %klds, i32 %tid, <8 x half> %kr0, <8 x half> %kr1)
+-  %uIdx2 = shl i32 %T2, 2
+-  %upT2 = getelementptr i32, ptr addrspace(3) %union, i32 %uIdx2
+-  %eT2 = load <4 x i32>, ptr addrspace(3) %upT2, align 16
+   %vNext2 = call {<8 x half>, <8 x half>} @sparse_load_v(ptr addrspace(1) %vcache, i32 %kvOff, i32 %history, <4 x i32> %eT2, i32 %tid, i1 %halfKV, i1 %tiled)
+   %vr0_2 = extractvalue {<8 x half>, <8 x half>} %vNext2, 0
+   %vr1_2 = extractvalue {<8 x half>, <8 x half>} %vNext2, 1
+@@ -1606,11 +1604,15 @@
+   %kr1_3 = extractvalue {<8 x half>, <8 x half>} %kNext3, 1
+   br label %phase_b_done
+ phase_b_done:
++  %nextKeys = phi <4 x i32> [%eT2,%phase_b],[%eT2,%phase_b_t2],[%eT3,%phase_b_t3]
+   %nNextE = phi <4 x i32> [%nextE,%phase_b],[%eT2,%phase_b_t2],[%eT2,%phase_b_t3]
+   %nvr0 = phi <8 x half> [%vr0,%phase_b],[%vr0_2,%phase_b_t2],[%vr0_2,%phase_b_t3]
+   %nvr1 = phi <8 x half> [%vr1,%phase_b],[%vr1_2,%phase_b_t2],[%vr1_2,%phase_b_t3]
+   %nkr0 = phi <8 x half> [%kr0,%phase_b],[%kr0,%phase_b_t2],[%kr0_3,%phase_b_t3]
+   %nkr1 = phi <8 x half> [%kr1,%phase_b],[%kr1,%phase_b_t2],[%kr1_3,%phase_b_t3]
++  %smNext = call {float, float} @sparse_softmax(ptr addrspace(3) %slds, ptr addrspace(3) %plds, ptr addrspace(3) %rowScale, <4 x i32> %nextE, i32 %tid, i32 %queryStart, i32 %past, i32 %n, i32 %history, float %rmax, float %rsum)
++  %nrmax = extractvalue {float, float} %smNext, 0
++  %nrsum = extractvalue {float, float} %smNext, 1
+   call void @sparse_sync()
+   br label %tile_loop, !llvm.loop !9502
+ 

@@ -300,3 +300,54 @@ func TestVerifyGraphs(t *testing.T) {
 		t.Fatal("no graph launched")
 	}
 }
+
+// Independent prompts check the generated tokens, including rejected drafts.
+func TestVerifyTasks(t *testing.T) {
+	if os.Getenv("PERCH_VERIFY_TASKS") != "1" {
+		t.Skip("run scripts/test-verify --tasks")
+	}
+	m := openMTP(t)
+	m.GufoMTP = true
+	m.ReusePrefix = false
+	if err := m.PrepareMixed(); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, text string }{
+		{"arithmetic", "仓库原有 135 箱货物，运出三分之一后又收到 4 车，每车 18 箱。现在有多少箱？先给出答案再简述算式。"},
+		{"rates", "一辆车去程时速 60 公里，原路返回时速 40 公里，中间不停留。往返平均时速是多少？先给答案再解释。"},
+		{"west-lake", "用三句话介绍西湖。"},
+		{"chinese", "请用两句话解释为什么雨后会出现彩虹。"},
+		{"sequence", "List the integers from 7 to 26, separated by commas."},
+		{"context", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ids, err := m.ChatIDs([]Message{{"user", tc.text}})
+			if tc.name == "context" {
+				ids, err = m.Encode(os.Getenv("PERCH_CONTEXT_PROMPT"))
+				if err != nil || len(ids) != 256 {
+					t.Fatal(err, len(ids))
+				}
+				ids = slices.Repeat(ids, 16)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.MTP, m.GufoMTP = false, false
+			want, err := m.RunIDs(ids, 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.MTP, m.GufoMTP = true, true
+			got, err := m.RunIDs(ids, 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got.IDs) < 2 || got.Cached != 0 || want.Cached != 0 || !slices.Equal(want.IDs, got.IDs) {
+				t.Fatalf("cached=%d/%d greedy=%q MTP=%q", want.Cached, got.Cached, m.Decode(want.IDs), m.Decode(got.IDs))
+			}
+			generated := float64(len(got.IDs) - 1)
+			fmt.Printf("TASK,%s,%d,%d,%d,%d,%.2f,%.2f\n", tc.name, len(ids), len(got.IDs), got.Accepted, got.Draft, generated/want.Decode.Seconds(), generated/got.Decode.Seconds())
+			t.Logf("output=%q", m.Decode(got.IDs))
+		})
+	}
+}

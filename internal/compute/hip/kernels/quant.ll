@@ -58,6 +58,7 @@ define internal float @add_peer(float %s, i32 %lane, i32 %mask) alwaysinline {
 
 ; batch of experts, with either one input vector or a vector per expert.
 declare void @llvm.assume(i1)
+declare float @llvm.fma.f32(float, float, float)
 !0 = distinct !{!0, !1}
 !1 = !{!"llvm.loop.unroll.count", i32 8}
 !2 = distinct !{!2, !3}
@@ -87,6 +88,10 @@ define amdgpu_kernel void @mv_q5k(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr 
 }
 define amdgpu_kernel void @mv_q6k(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %kind, i32 %rows, i32 %xstride, i32 %indirect) #0 {
   call void @project(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 14, i32 %rows, i32 %xstride, i32 %indirect, i1 false)
+  ret void
+}
+define amdgpu_kernel void @mv_bf16(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %kind, i32 %rows, i32 %xstride, i32 %indirect) #0 {
+  call void @project(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 30, i32 %rows, i32 %xstride, i32 %indirect, i1 false)
   ret void
 }
 define internal void @project(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %kind, i32 %rows, i32 %xstride, i32 %indirect, i1 %generic) alwaysinline {
@@ -137,14 +142,31 @@ wide:
   %run = icmp ult i32 %incr, 256
   br i1 %run, label %wide, label %reduce, !llvm.loop !2
 tile:
-  %j = phi i32 [0,%choose],[%inc,%tile]
-  %partial = phi float [0.0,%choose],[%b,%tile]
+  %koff = sub i32 %kind, 12
+  %kquant = icmp ult i32 %koff, 3
+  br i1 %kquant, label %ktile_pre, label %gtile
+ktile_pre:
+  %kblocks = lshr i32 %cols, 8
+  br label %ktile
+ktile:
+  %kb = phi i32 [0,%ktile_pre],[%kb_next,%ktile]
+  %kacc = phi float [0.0,%ktile_pre],[%kacc8,%ktile]
+  %kw8 = call <8 x float> @unpack_k_block(ptr addrspace(1) %base, i32 %lane, i32 %kind, i32 %kb)
+  %kcol0 = shl i32 %kb, 8
+  %kc0 = add i32 %kcol0, %lane
+  %kacc8 = call float @mac8(ptr addrspace(1) %x, i32 %xbase, i32 %kc0, <8 x float> %kw8, float %kacc)
+  %kb_next = add i32 %kb, 1
+  %kb_again = icmp ult i32 %kb_next, %kblocks
+  br i1 %kb_again, label %ktile, label %reduce, !llvm.loop !725
+gtile:
+  %j = phi i32 [0,%tile],[%inc,%gtile]
+  %partial = phi float [0.0,%tile],[%b,%gtile]
   %b = call float @group(ptr addrspace(1) %base, ptr addrspace(1) %x, i32 %xbase, i32 %lane, i32 %kind, i32 %j, float %partial)
   %inc = add i32 %j, 1
   %again = icmp ult i32 %inc, %n
-  br i1 %again, label %tile, label %reduce, !llvm.loop !0
+  br i1 %again, label %gtile, label %reduce, !llvm.loop !0
 reduce:
-  %acc = phi float [%a,%single],[%b,%tile],[%c,%wide]
+  %acc = phi float [%a,%single],[%b,%gtile],[%kacc8,%ktile],[%c,%wide]
   %v16 = call float @add_peer(float %acc, i32 %lane, i32 16)
   %v8s = call float @add_peer(float %v16, i32 %lane, i32 8)
   %v4 = call float @add_peer(float %v8s, i32 %lane, i32 4)
@@ -166,8 +188,7 @@ define internal float @group(ptr addrspace(1) %base, ptr addrspace(1) %x, i32 %x
   %xp = getelementptr float, ptr addrspace(1) %x, i32 %xi
   %input = load float, ptr addrspace(1) %xp
   %weight = call float @unpack(ptr addrspace(1) %base, i32 %lane, i32 %kind, i32 %i)
-  %prod = fmul contract float %input, %weight
-  %acc = fadd contract float %sum, %prod
+  %acc = call float @llvm.fma.f32(float %input, float %weight, float %sum)
   ret float %acc
 }
 
@@ -288,6 +309,199 @@ q45:
 join:
   %weight = phi float [%w8,%q8],[%w6,%q6],[%w45,%q45],[%fw,%fp32],[%bf,%bf16]
   ret float %weight
+}
+
+define internal float @q6_elem(i32 %ql, i32 %lshift, i32 %qh, i32 %hshift, i16 %spair, i16 %sshift, float %d6) alwaysinline {
+  %l0 = lshr i32 %ql, %lshift
+  %l = and i32 %l0, 15
+  %hb = lshr i32 %qh, %hshift
+  %hb1 = and i32 %hb, 3
+  %hb2 = shl i32 %hb1, 4
+  %unsigned = or i32 %l, %hb2
+  %signed = sub i32 %unsigned, 32
+  %fv = sitofp i32 %signed to float
+  %sb16 = lshr i16 %spair, %sshift
+  %s6 = trunc i16 %sb16 to i8
+  %sf = sitofp i8 %s6 to float
+  %mul = fmul float %sf, %d6
+  %w6 = fmul float %mul, %fv
+  ret float %w6
+}
+
+define internal <8 x float> @unpack_q6_block(ptr addrspace(1) %base, i32 %lane, i32 %b) alwaysinline {
+  %o6 = mul i32 %b, 210
+  %p6 = getelementptr i8, ptr addrspace(1) %base, i32 %o6
+  %d6 = call float @scale(ptr addrspace(1) %p6, i32 208)
+  %sp192 = getelementptr i8, ptr addrspace(1) %p6, i32 192
+  %scales = load <8 x i16>, ptr addrspace(1) %sp192, align 2
+  %half = lshr i32 %lane, 4
+  %sshift32 = shl i32 %half, 3
+  %sshift = trunc i32 %sshift32 to i16
+  %ql0 = call i32 @byte(ptr addrspace(1) %p6, i32 %lane)
+  %li1 = add i32 %lane, 32
+  %ql1 = call i32 @byte(ptr addrspace(1) %p6, i32 %li1)
+  %li2 = add i32 %lane, 64
+  %ql2 = call i32 @byte(ptr addrspace(1) %p6, i32 %li2)
+  %li3 = add i32 %lane, 96
+  %ql3 = call i32 @byte(ptr addrspace(1) %p6, i32 %li3)
+  %hi0 = add i32 %lane, 128
+  %qh0 = call i32 @byte(ptr addrspace(1) %p6, i32 %hi0)
+  %hi1 = add i32 %lane, 160
+  %qh1 = call i32 @byte(ptr addrspace(1) %p6, i32 %hi1)
+  %sc0 = extractelement <8 x i16> %scales, i32 0
+  %w0 = call float @q6_elem(i32 %ql0, i32 0, i32 %qh0, i32 0, i16 %sc0, i16 %sshift, float %d6)
+  %v0 = insertelement <8 x float> poison, float %w0, i32 0
+  %sc1 = extractelement <8 x i16> %scales, i32 1
+  %w1 = call float @q6_elem(i32 %ql1, i32 0, i32 %qh0, i32 2, i16 %sc1, i16 %sshift, float %d6)
+  %v1 = insertelement <8 x float> %v0, float %w1, i32 1
+  %sc2 = extractelement <8 x i16> %scales, i32 2
+  %w2 = call float @q6_elem(i32 %ql0, i32 4, i32 %qh0, i32 4, i16 %sc2, i16 %sshift, float %d6)
+  %v2 = insertelement <8 x float> %v1, float %w2, i32 2
+  %sc3 = extractelement <8 x i16> %scales, i32 3
+  %w3 = call float @q6_elem(i32 %ql1, i32 4, i32 %qh0, i32 6, i16 %sc3, i16 %sshift, float %d6)
+  %v3 = insertelement <8 x float> %v2, float %w3, i32 3
+  %sc4 = extractelement <8 x i16> %scales, i32 4
+  %w4 = call float @q6_elem(i32 %ql2, i32 0, i32 %qh1, i32 0, i16 %sc4, i16 %sshift, float %d6)
+  %v4 = insertelement <8 x float> %v3, float %w4, i32 4
+  %sc5 = extractelement <8 x i16> %scales, i32 5
+  %w5 = call float @q6_elem(i32 %ql3, i32 0, i32 %qh1, i32 2, i16 %sc5, i16 %sshift, float %d6)
+  %v5 = insertelement <8 x float> %v4, float %w5, i32 5
+  %sc6 = extractelement <8 x i16> %scales, i32 6
+  %w6 = call float @q6_elem(i32 %ql2, i32 4, i32 %qh1, i32 4, i16 %sc6, i16 %sshift, float %d6)
+  %v6 = insertelement <8 x float> %v5, float %w6, i32 6
+  %sc7 = extractelement <8 x i16> %scales, i32 7
+  %w7 = call float @q6_elem(i32 %ql3, i32 4, i32 %qh1, i32 6, i16 %sc7, i16 %sshift, float %d6)
+  %v7 = insertelement <8 x float> %v6, float %w7, i32 7
+  ret <8 x float> %v7
+}
+
+define internal i32 @q45_scale_hi(i32 %sbyte, i32 %c4) alwaysinline {
+  %top = lshr i32 %sbyte, 6
+  %hi = shl i32 %top, 4
+  %res = or i32 %hi, %c4
+  ret i32 %res
+}
+
+define internal float @q45_elem(i32 %bits, i32 %lshift, i32 %flags, i32 %g, i1 %five, i32 %su, i32 %mu, half %dh0, half %dh1) alwaysinline {
+  %d = fpext half %dh0 to float
+  %dm = fpext half %dh1 to float
+  %lb = lshr i32 %bits, %lshift
+  %ln = and i32 %lb, 15
+  %fl = lshr i32 %flags, %g
+  %flag = and i32 %fl, 1
+  %bit = shl i32 %flag, 4
+  %bit5 = select i1 %five, i32 %bit, i32 0
+  %raw = or i32 %ln, %bit5
+  %q = uitofp i32 %raw to float
+  %s = uitofp i32 %su to float
+  %m = uitofp i32 %mu to float
+  %ds = fmul float %d, %s
+  %scaled = fmul float %ds, %q
+  %bias = fmul float %dm, %m
+  %w45 = fsub float %scaled, %bias
+  ret float %w45
+}
+
+define internal <8 x float> @unpack_q45_block(ptr addrspace(1) %base, i32 %lane, i1 %five, i32 %b) alwaysinline {
+entry:
+  %blocksize = select i1 %five, i32 176, i32 144
+  %off = mul i32 %b, %blocksize
+  %p = getelementptr i8, ptr addrspace(1) %base, i32 %off
+  %dh = load <2 x half>, ptr addrspace(1) %p, align 2
+  %dh0 = extractelement <2 x half> %dh, i32 0
+  %dh1 = extractelement <2 x half> %dh, i32 1
+  %p4 = getelementptr i8, ptr addrspace(1) %p, i32 4
+  %sc3 = load <3 x i32>, ptr addrspace(1) %p4, align 4
+  %wsa = extractelement <3 x i32> %sc3, i32 0
+  %wsb = extractelement <3 x i32> %sc3, i32 1
+  %wsc = extractelement <3 x i32> %sc3, i32 2
+  br i1 %five, label %load_qh, label %after_qh
+load_qh:
+  %hbidx = add i32 %lane, 16
+  %fl5 = call i32 @byte(ptr addrspace(1) %p, i32 %hbidx)
+  br label %after_qh
+after_qh:
+  %flags = phi i32 [0,%entry],[%fl5,%load_qh]
+  %qs = select i1 %five, i32 48, i32 16
+  %qbase = add i32 %qs, %lane
+  %bits0 = call i32 @byte(ptr addrspace(1) %p, i32 %qbase)
+  %qi1 = add i32 %qbase, 32
+  %bits1 = call i32 @byte(ptr addrspace(1) %p, i32 %qi1)
+  %qi2 = add i32 %qbase, 64
+  %bits2 = call i32 @byte(ptr addrspace(1) %p, i32 %qi2)
+  %qi3 = add i32 %qbase, 96
+  %bits3 = call i32 @byte(ptr addrspace(1) %p, i32 %qi3)
+  %sa0 = and i32 %wsa, 255
+  %sb0 = and i32 %wsb, 255
+  %sc0 = and i32 %wsc, 255
+  %su0 = and i32 %sa0, 63
+  %mu0 = and i32 %sb0, 63
+  %sa1_s = lshr i32 %wsa, 8
+  %sb1_s = lshr i32 %wsb, 8
+  %sc1_s = lshr i32 %wsc, 8
+  %sa1 = and i32 %sa1_s, 255
+  %sb1 = and i32 %sb1_s, 255
+  %sc1 = and i32 %sc1_s, 255
+  %su1 = and i32 %sa1, 63
+  %mu1 = and i32 %sb1, 63
+  %sa2_s = lshr i32 %wsa, 16
+  %sb2_s = lshr i32 %wsb, 16
+  %sc2_s = lshr i32 %wsc, 16
+  %sa2 = and i32 %sa2_s, 255
+  %sb2 = and i32 %sb2_s, 255
+  %sc2 = and i32 %sc2_s, 255
+  %su2 = and i32 %sa2, 63
+  %mu2 = and i32 %sb2, 63
+  %sa3 = lshr i32 %wsa, 24
+  %sb3 = lshr i32 %wsb, 24
+  %sc3b = lshr i32 %wsc, 24
+  %su3 = and i32 %sa3, 63
+  %mu3 = and i32 %sb3, 63
+  %sc0_lo = and i32 %sc0, 15
+  %sc0_hi = lshr i32 %sc0, 4
+  %su4 = call i32 @q45_scale_hi(i32 %sa0, i32 %sc0_lo)
+  %mu4 = call i32 @q45_scale_hi(i32 %sb0, i32 %sc0_hi)
+  %sc1_lo = and i32 %sc1, 15
+  %sc1_hi = lshr i32 %sc1, 4
+  %su5 = call i32 @q45_scale_hi(i32 %sa1, i32 %sc1_lo)
+  %mu5 = call i32 @q45_scale_hi(i32 %sb1, i32 %sc1_hi)
+  %sc2_lo = and i32 %sc2, 15
+  %sc2_hi = lshr i32 %sc2, 4
+  %su6 = call i32 @q45_scale_hi(i32 %sa2, i32 %sc2_lo)
+  %mu6 = call i32 @q45_scale_hi(i32 %sb2, i32 %sc2_hi)
+  %sc3_lo = and i32 %sc3b, 15
+  %sc3_hi = lshr i32 %sc3b, 4
+  %su7 = call i32 @q45_scale_hi(i32 %sa3, i32 %sc3_lo)
+  %mu7 = call i32 @q45_scale_hi(i32 %sb3, i32 %sc3_hi)
+  %w0 = call float @q45_elem(i32 %bits0, i32 0, i32 %flags, i32 0, i1 %five, i32 %su0, i32 %mu0, half %dh0, half %dh1)
+  %v0 = insertelement <8 x float> poison, float %w0, i32 0
+  %w1 = call float @q45_elem(i32 %bits0, i32 4, i32 %flags, i32 1, i1 %five, i32 %su1, i32 %mu1, half %dh0, half %dh1)
+  %v1 = insertelement <8 x float> %v0, float %w1, i32 1
+  %w2 = call float @q45_elem(i32 %bits1, i32 0, i32 %flags, i32 2, i1 %five, i32 %su2, i32 %mu2, half %dh0, half %dh1)
+  %v2 = insertelement <8 x float> %v1, float %w2, i32 2
+  %w3 = call float @q45_elem(i32 %bits1, i32 4, i32 %flags, i32 3, i1 %five, i32 %su3, i32 %mu3, half %dh0, half %dh1)
+  %v3 = insertelement <8 x float> %v2, float %w3, i32 3
+  %w4 = call float @q45_elem(i32 %bits2, i32 0, i32 %flags, i32 4, i1 %five, i32 %su4, i32 %mu4, half %dh0, half %dh1)
+  %v4 = insertelement <8 x float> %v3, float %w4, i32 4
+  %w5 = call float @q45_elem(i32 %bits2, i32 4, i32 %flags, i32 5, i1 %five, i32 %su5, i32 %mu5, half %dh0, half %dh1)
+  %v5 = insertelement <8 x float> %v4, float %w5, i32 5
+  %w6 = call float @q45_elem(i32 %bits3, i32 0, i32 %flags, i32 6, i1 %five, i32 %su6, i32 %mu6, half %dh0, half %dh1)
+  %v6 = insertelement <8 x float> %v5, float %w6, i32 6
+  %w7 = call float @q45_elem(i32 %bits3, i32 4, i32 %flags, i32 7, i1 %five, i32 %su7, i32 %mu7, half %dh0, half %dh1)
+  %v7 = insertelement <8 x float> %v6, float %w7, i32 7
+  ret <8 x float> %v7
+}
+
+define internal <8 x float> @unpack_k_block(ptr addrspace(1) %base, i32 %lane, i32 %kind, i32 %b) alwaysinline {
+  %is6 = icmp eq i32 %kind, 14
+  br i1 %is6, label %q6, label %q45
+q6:
+  %v6 = call <8 x float> @unpack_q6_block(ptr addrspace(1) %base, i32 %lane, i32 %b)
+  ret <8 x float> %v6
+q45:
+  %five = icmp eq i32 %kind, 13
+  %v45 = call <8 x float> @unpack_q45_block(ptr addrspace(1) %base, i32 %lane, i1 %five, i32 %b)
+  ret <8 x float> %v45
 }
 
 attributes #0 = { "amdgpu-flat-work-group-size"="32,32" }
@@ -955,9 +1169,35 @@ define internal float @mac(ptr addrspace(1) %x, i32 %offset, i32 %col, float %w,
   %k = add i32 %offset, %col
   %p = getelementptr float, ptr addrspace(1) %x, i32 %k
   %v = load float, ptr addrspace(1) %p
-  %prod = fmul contract float %v, %w
-  %result = fadd contract float %sum, %prod
+  %result = call float @llvm.fma.f32(float %v, float %w, float %sum)
   ret float %result
+}
+
+define internal float @mac8(ptr addrspace(1) %x, i32 %offset, i32 %col0, <8 x float> %w, float %sum) alwaysinline {
+  %w0 = extractelement <8 x float> %w, i32 0
+  %s0 = call float @mac(ptr addrspace(1) %x, i32 %offset, i32 %col0, float %w0, float %sum)
+  %c1 = add i32 %col0, 32
+  %w1 = extractelement <8 x float> %w, i32 1
+  %s1 = call float @mac(ptr addrspace(1) %x, i32 %offset, i32 %c1, float %w1, float %s0)
+  %c2 = add i32 %col0, 64
+  %w2 = extractelement <8 x float> %w, i32 2
+  %s2 = call float @mac(ptr addrspace(1) %x, i32 %offset, i32 %c2, float %w2, float %s1)
+  %c3 = add i32 %col0, 96
+  %w3 = extractelement <8 x float> %w, i32 3
+  %s3 = call float @mac(ptr addrspace(1) %x, i32 %offset, i32 %c3, float %w3, float %s2)
+  %c4 = add i32 %col0, 128
+  %w4 = extractelement <8 x float> %w, i32 4
+  %s4 = call float @mac(ptr addrspace(1) %x, i32 %offset, i32 %c4, float %w4, float %s3)
+  %c5 = add i32 %col0, 160
+  %w5 = extractelement <8 x float> %w, i32 5
+  %s5 = call float @mac(ptr addrspace(1) %x, i32 %offset, i32 %c5, float %w5, float %s4)
+  %c6 = add i32 %col0, 192
+  %w6 = extractelement <8 x float> %w, i32 6
+  %s6 = call float @mac(ptr addrspace(1) %x, i32 %offset, i32 %c6, float %w6, float %s5)
+  %c7 = add i32 %col0, 224
+  %w7 = extractelement <8 x float> %w, i32 7
+  %s7 = call float @mac(ptr addrspace(1) %x, i32 %offset, i32 %c7, float %w7, float %s6)
+  ret float %s7
 }
 
 define internal void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %t, i32 %n, i32 %lane, float %sum) alwaysinline {
@@ -1006,14 +1246,40 @@ entry:
 ; Dense and routed projections use the same FP32 order for every output.
 define internal void @dot4rows(ptr addrspace(1) %base, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %cols, i32 %kind, i32 %lane, i32 %n, i32 %t0, i32 %t1, i32 %t2, i32 %t3, i32 %o0, i32 %o1, i32 %o2, i32 %o3) alwaysinline {
 entry:
+  %koff = sub i32 %kind, 12
+  %kquant = icmp ult i32 %koff, 3
+  %aligned = and i32 %cols, 255
+  %kaligned = icmp eq i32 %aligned, 0
+  %usek = and i1 %kquant, %kaligned
+  br i1 %usek, label %kpre, label %gpre
+kpre:
+  %blocks = lshr i32 %cols, 8
+  br label %kloop
+kloop:
+  %kb = phi i32 [0,%kpre],[%kb_next,%kloop]
+  %ka = phi float [0.0,%kpre],[%ka1,%kloop]
+  %kb_acc = phi float [0.0,%kpre],[%kb1,%kloop]
+  %kc = phi float [0.0,%kpre],[%kc1,%kloop]
+  %kd = phi float [0.0,%kpre],[%kd1,%kloop]
+  %kw = call <8 x float> @unpack_k_block(ptr addrspace(1) %base, i32 %lane, i32 %kind, i32 %kb)
+  %kstart = shl i32 %kb, 8
+  %kcol = add i32 %kstart, %lane
+  %ka1 = call float @mac8(ptr addrspace(1) %x, i32 %o0, i32 %kcol, <8 x float> %kw, float %ka)
+  %kb1 = call float @mac8(ptr addrspace(1) %x, i32 %o1, i32 %kcol, <8 x float> %kw, float %kb_acc)
+  %kc1 = call float @mac8(ptr addrspace(1) %x, i32 %o2, i32 %kcol, <8 x float> %kw, float %kc)
+  %kd1 = call float @mac8(ptr addrspace(1) %x, i32 %o3, i32 %kcol, <8 x float> %kw, float %kd)
+  %kb_next = add i32 %kb, 1
+  %kb_more = icmp ult i32 %kb_next, %blocks
+  br i1 %kb_more, label %kloop, label %save, !llvm.loop !725
+gpre:
   %groups = lshr i32 %cols, 5
   br label %loop
 loop:
-  %i = phi i32 [0,%entry],[%next,%loop]
-  %a = phi float [0.0,%entry],[%a1,%loop]
-  %b = phi float [0.0,%entry],[%b1,%loop]
-  %c = phi float [0.0,%entry],[%c1,%loop]
-  %d = phi float [0.0,%entry],[%d1,%loop]
+  %i = phi i32 [0,%gpre],[%next,%loop]
+  %a = phi float [0.0,%gpre],[%a1,%loop]
+  %b = phi float [0.0,%gpre],[%b1,%loop]
+  %c = phi float [0.0,%gpre],[%c1,%loop]
+  %d = phi float [0.0,%gpre],[%d1,%loop]
   %start = shl i32 %i, 5
   %col = add i32 %start, %lane
   %v = call float @unpack(ptr addrspace(1) %base, i32 %lane, i32 %kind, i32 %i)
@@ -1025,10 +1291,14 @@ loop:
   %more = icmp ult i32 %next, %groups
   br i1 %more, label %loop, label %save, !llvm.loop !0
 save:
-  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %t0, i32 %n, i32 %lane, float %a1)
-  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %t1, i32 %n, i32 %lane, float %b1)
-  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %t2, i32 %n, i32 %lane, float %c1)
-  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %t3, i32 %n, i32 %lane, float %d1)
+  %sa = phi float [%ka1,%kloop],[%a1,%loop]
+  %sb = phi float [%kb1,%kloop],[%b1,%loop]
+  %sc = phi float [%kc1,%kloop],[%c1,%loop]
+  %sd = phi float [%kd1,%kloop],[%d1,%loop]
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %t0, i32 %n, i32 %lane, float %sa)
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %t1, i32 %n, i32 %lane, float %sb)
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %t2, i32 %n, i32 %lane, float %sc)
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %t3, i32 %n, i32 %lane, float %sd)
   ret void
 }
 
@@ -1155,24 +1425,165 @@ define internal void @short_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr add
   %offset = mul i32 %r, %stride
   %base = getelementptr i8, ptr addrspace(1) %w, i32 %offset
   %o2 = shl i32 %cols, 1
-  call void @dot4rows(ptr addrspace(1) %base, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %cols, i32 %kind, i32 %lane, i32 %n, i32 0, i32 1, i32 2, i32 3, i32 0, i32 %cols, i32 %o2, i32 0)
+  %o3 = mul i32 %cols, 3
+  %has3 = icmp ugt i32 %n, 3
+  %s3 = select i1 %has3, i32 %o3, i32 0
+  call void @dot4rows(ptr addrspace(1) %base, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %cols, i32 %kind, i32 %lane, i32 %n, i32 0, i32 1, i32 2, i32 3, i32 0, i32 %cols, i32 %o2, i32 %s3)
   ret void
 }
 
 define amdgpu_kernel void @head1(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %kind, i32 %rows, i32 %xstride, i32 %indirect) #0 {
-  call void @short_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 2048, i32 1680, i32 248320, i32 14, i32 1)
+  %r = call i32 @llvm.amdgcn.workgroup.id.x()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %offset = mul i32 %r, 1680
+  %base = getelementptr i8, ptr addrspace(1) %w, i32 %offset
+  br label %loop
+loop:
+  %b = phi i32 [0,%0],[%next,%loop]
+  %a0 = phi float [0.0,%0],[%s0,%loop]
+  %w8 = call <8 x float> @unpack_q6_block(ptr addrspace(1) %base, i32 %lane, i32 %b)
+  %c0 = shl i32 %b, 8
+  %col = add i32 %c0, %lane
+  %s0 = call float @mac8(ptr addrspace(1) %x, i32 0, i32 %col, <8 x float> %w8, float %a0)
+  %next = add i32 %b, 1
+  %more = icmp ult i32 %next, 8
+  br i1 %more, label %loop, label %save, !llvm.loop !711
+save:
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 248320, i32 0, i32 1, i32 %lane, float %s0)
   ret void
 }
 
 define amdgpu_kernel void @head2(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
-  call void @short_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 2048, i32 1680, i32 248320, i32 14, i32 2)
+  %r = call i32 @llvm.amdgcn.workgroup.id.x()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %offset = mul i32 %r, 1680
+  %base = getelementptr i8, ptr addrspace(1) %w, i32 %offset
+  br label %loop
+loop:
+  %b = phi i32 [0,%0],[%next,%loop]
+  %a0 = phi float [0.0,%0],[%s0,%loop]
+  %a1 = phi float [0.0,%0],[%s1,%loop]
+  %w8 = call <8 x float> @unpack_q6_block(ptr addrspace(1) %base, i32 %lane, i32 %b)
+  %c0 = shl i32 %b, 8
+  %col = add i32 %c0, %lane
+  %s0 = call float @mac8(ptr addrspace(1) %x, i32 0, i32 %col, <8 x float> %w8, float %a0)
+  %s1 = call float @mac8(ptr addrspace(1) %x, i32 2048, i32 %col, <8 x float> %w8, float %a1)
+  %next = add i32 %b, 1
+  %more = icmp ult i32 %next, 8
+  br i1 %more, label %loop, label %save, !llvm.loop !711
+save:
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 248320, i32 0, i32 2, i32 %lane, float %s0)
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 248320, i32 1, i32 2, i32 %lane, float %s1)
   ret void
 }
 
 define amdgpu_kernel void @head3(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
-  call void @short_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 2048, i32 1680, i32 248320, i32 14, i32 3)
+  %r = call i32 @llvm.amdgcn.workgroup.id.x()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %offset = mul i32 %r, 1680
+  %base = getelementptr i8, ptr addrspace(1) %w, i32 %offset
+  br label %loop
+loop:
+  %b = phi i32 [0,%0],[%next,%loop]
+  %a0 = phi float [0.0,%0],[%s0,%loop]
+  %a1 = phi float [0.0,%0],[%s1,%loop]
+  %a2 = phi float [0.0,%0],[%s2,%loop]
+  %w8 = call <8 x float> @unpack_q6_block(ptr addrspace(1) %base, i32 %lane, i32 %b)
+  %c0 = shl i32 %b, 8
+  %col = add i32 %c0, %lane
+  %s0 = call float @mac8(ptr addrspace(1) %x, i32 0, i32 %col, <8 x float> %w8, float %a0)
+  %s1 = call float @mac8(ptr addrspace(1) %x, i32 2048, i32 %col, <8 x float> %w8, float %a1)
+  %s2 = call float @mac8(ptr addrspace(1) %x, i32 4096, i32 %col, <8 x float> %w8, float %a2)
+  %next = add i32 %b, 1
+  %more = icmp ult i32 %next, 8
+  br i1 %more, label %loop, label %save, !llvm.loop !711
+save:
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 248320, i32 0, i32 3, i32 %lane, float %s0)
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 248320, i32 1, i32 3, i32 %lane, float %s1)
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 248320, i32 2, i32 3, i32 %lane, float %s2)
   ret void
 }
+
+define amdgpu_kernel void @head4(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  %r = call i32 @llvm.amdgcn.workgroup.id.x()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %offset = mul i32 %r, 1680
+  %base = getelementptr i8, ptr addrspace(1) %w, i32 %offset
+  br label %loop
+loop:
+  %b = phi i32 [0,%0],[%next,%loop]
+  %a0 = phi float [0.0,%0],[%s0,%loop]
+  %a1 = phi float [0.0,%0],[%s1,%loop]
+  %a2 = phi float [0.0,%0],[%s2,%loop]
+  %a3 = phi float [0.0,%0],[%s3,%loop]
+  %w8 = call <8 x float> @unpack_q6_block(ptr addrspace(1) %base, i32 %lane, i32 %b)
+  %c0 = shl i32 %b, 8
+  %col = add i32 %c0, %lane
+  %s0 = call float @mac8(ptr addrspace(1) %x, i32 0, i32 %col, <8 x float> %w8, float %a0)
+  %s1 = call float @mac8(ptr addrspace(1) %x, i32 2048, i32 %col, <8 x float> %w8, float %a1)
+  %s2 = call float @mac8(ptr addrspace(1) %x, i32 4096, i32 %col, <8 x float> %w8, float %a2)
+  %s3 = call float @mac8(ptr addrspace(1) %x, i32 6144, i32 %col, <8 x float> %w8, float %a3)
+  %next = add i32 %b, 1
+  %more = icmp ult i32 %next, 8
+  br i1 %more, label %loop, label %save, !llvm.loop !711
+save:
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 248320, i32 0, i32 4, i32 %lane, float %s0)
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 248320, i32 1, i32 4, i32 %lane, float %s1)
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 248320, i32 2, i32 4, i32 %lane, float %s2)
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 248320, i32 3, i32 4, i32 %lane, float %s3)
+  ret void
+}
+
+define amdgpu_kernel void @head8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+entry:
+  %r = call i32 @llvm.amdgcn.workgroup.id.x()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %offset = mul i32 %r, 1680
+  %base = getelementptr i8, ptr addrspace(1) %w, i32 %offset
+  %last = sub i32 %n, 1
+  %k5 = call i32 @llvm.umin.i32(i32 5, i32 %last)
+  %k6 = call i32 @llvm.umin.i32(i32 6, i32 %last)
+  %k7 = call i32 @llvm.umin.i32(i32 7, i32 %last)
+  %o5 = shl i32 %k5, 11
+  %o6 = shl i32 %k6, 11
+  %o7 = shl i32 %k7, 11
+  br label %loop
+loop:
+  %b = phi i32 [0,%entry],[%next,%loop]
+  %a0 = phi float [0.0,%entry],[%s0,%loop]
+  %a1 = phi float [0.0,%entry],[%s1,%loop]
+  %a2 = phi float [0.0,%entry],[%s2,%loop]
+  %a3 = phi float [0.0,%entry],[%s3,%loop]
+  %a4 = phi float [0.0,%entry],[%s4,%loop]
+  %a5 = phi float [0.0,%entry],[%s5,%loop]
+  %a6 = phi float [0.0,%entry],[%s6,%loop]
+  %a7 = phi float [0.0,%entry],[%s7,%loop]
+  %w8 = call <8 x float> @unpack_q6_block(ptr addrspace(1) %base, i32 %lane, i32 %b)
+  %c0 = shl i32 %b, 8
+  %col = add i32 %c0, %lane
+  %s0 = call float @mac8(ptr addrspace(1) %x, i32 0, i32 %col, <8 x float> %w8, float %a0)
+  %s1 = call float @mac8(ptr addrspace(1) %x, i32 2048, i32 %col, <8 x float> %w8, float %a1)
+  %s2 = call float @mac8(ptr addrspace(1) %x, i32 4096, i32 %col, <8 x float> %w8, float %a2)
+  %s3 = call float @mac8(ptr addrspace(1) %x, i32 6144, i32 %col, <8 x float> %w8, float %a3)
+  %s4 = call float @mac8(ptr addrspace(1) %x, i32 8192, i32 %col, <8 x float> %w8, float %a4)
+  %s5 = call float @mac8(ptr addrspace(1) %x, i32 %o5, i32 %col, <8 x float> %w8, float %a5)
+  %s6 = call float @mac8(ptr addrspace(1) %x, i32 %o6, i32 %col, <8 x float> %w8, float %a6)
+  %s7 = call float @mac8(ptr addrspace(1) %x, i32 %o7, i32 %col, <8 x float> %w8, float %a7)
+  %next = add i32 %b, 1
+  %more = icmp ult i32 %next, 8
+  br i1 %more, label %loop, label %save, !llvm.loop !4
+save:
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 248320, i32 0, i32 %n, i32 %lane, float %s0)
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 248320, i32 1, i32 %n, i32 %lane, float %s1)
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 248320, i32 2, i32 %n, i32 %lane, float %s2)
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 248320, i32 3, i32 %n, i32 %lane, float %s3)
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 248320, i32 4, i32 %n, i32 %lane, float %s4)
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 248320, i32 5, i32 %n, i32 %lane, float %s5)
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 248320, i32 6, i32 %n, i32 %lane, float %s6)
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 248320, i32 7, i32 %n, i32 %lane, float %s7)
+  ret void
+}
+
 
 define amdgpu_kernel void @short_q8_2048_1(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %kind, i32 %rows, i32 %xstride, i32 %indirect) #0 {
   call void @short_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 2048, i32 2176, i32 %rows, i32 8, i32 1)
@@ -1356,29 +1767,309 @@ define amdgpu_kernel void @verify_q8_4(ptr addrspace(1) %w, ptr addrspace(1) %x,
 !711 = distinct !{!711, !712}
 !712 = !{!"llvm.loop.unroll.count", i32 4}
 
-define amdgpu_kernel void @verify_q8_5(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
-  %batch = call i32 @llvm.amdgcn.workgroup.id.y()
-  %first = icmp eq i32 %batch, 0
-  br i1 %first, label %left, label %right
-left:
-  call void @verify_q8_rows(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 3, i32 3)
+define internal <4 x float> @verify_load4(ptr addrspace(1) %base, i32 %i, i32 %start, i32 %code, i32 %kind) alwaysinline {
+  switch i32 %kind, label %f32 [i32 8, label %q8 i32 30, label %bf16]
+q8:
+  %wo = mul i32 %i, 34
+  %block = getelementptr i8, ptr addrspace(1) %base, i32 %wo
+  %d = call float @scale(ptr addrspace(1) %block, i32 0)
+  %q = getelementptr i8, ptr addrspace(1) %block, i32 %code
+  %bytes = load <4 x i8>, ptr addrspace(1) %q, align 2
+  %wf = sitofp <4 x i8> %bytes to <4 x float>
+  %d0 = insertelement <4 x float> poison, float %d, i32 0
+  %scale = shufflevector <4 x float> %d0, <4 x float> poison, <4 x i32> zeroinitializer
+  %wq = fmul <4 x float> %wf, %scale
+  ret <4 x float> %wq
+bf16:
+  %cb = shl i32 %i, 5
+  %ib = add i32 %cb, %start
+  %bp = getelementptr i16, ptr addrspace(1) %base, i32 %ib
+  %bv = load <4 x i16>, ptr addrspace(1) %bp, align 8
+  %bw = zext <4 x i16> %bv to <4 x i32>
+  %bt = shl <4 x i32> %bw, splat (i32 16)
+  %wb = bitcast <4 x i32> %bt to <4 x float>
+  ret <4 x float> %wb
+f32:
+  %cf = shl i32 %i, 5
+  %if = add i32 %cf, %start
+  %fp = getelementptr float, ptr addrspace(1) %base, i32 %if
+  %wf32 = load <4 x float>, ptr addrspace(1) %fp, align 16
+  ret <4 x float> %wf32
+}
+
+declare <4 x float> @llvm.fma.v4f32(<4 x float>, <4 x float>, <4 x float>)
+define internal <4 x float> @verify_mac4(ptr addrspace(1) %input, i32 %off, i32 %idx, <4 x float> %weight, <4 x float> %acc) alwaysinline {
+  %pos = add i32 %off, %idx
+  %xp = getelementptr float, ptr addrspace(1) %input, i32 %pos
+  %v = load <4 x float>, ptr addrspace(1) %xp, align 16
+  %sum = call <4 x float> @llvm.fma.v4f32(<4 x float> %v, <4 x float> %weight, <4 x float> %acc)
+  ret <4 x float> %sum
+}
+
+define internal void @verify_vec4_1(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %kind) alwaysinline {
+entry:
+  %group = call i32 @llvm.amdgcn.workgroup.id.x()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %row0 = shl i32 %group, 2
+  %r = lshr i32 %lane, 3
+  %row = add i32 %row0, %r
+  %offset = mul i32 %row, %stride
+  %base = getelementptr i8, ptr addrspace(1) %w, i32 %offset
+  %sub = and i32 %lane, 7
+  %start = shl i32 %sub, 2
+  %code = add i32 %start, 2
+  %groups = lshr i32 %cols, 5
+  br label %loop
+loop:
+  %i = phi i32 [0,%entry],[%next,%loop]
+  %acc0 = phi <4 x float> [zeroinitializer,%entry],[%sum0,%loop]
+  %weight = call <4 x float> @verify_load4(ptr addrspace(1) %base, i32 %i, i32 %start, i32 %code, i32 %kind)
+  %col = shl i32 %i, 5
+  %idx = add i32 %col, %start
+  %sum0 = call <4 x float> @verify_mac4(ptr addrspace(1) %x, i32 0, i32 %idx, <4 x float> %weight, <4 x float> %acc0)
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, %groups
+  br i1 %more, label %loop, label %save, !llvm.loop !0
+save:
+  call void @verify_save4(ptr addrspace(1) %y, i32 %row, i32 %lane, <4 x float> %sum0)
   ret void
-right:
-  call void @verify_q8_rows(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 2, i32 3)
+}
+
+define amdgpu_kernel void @verify_q8_1(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %kind, i32 %rows, i32 %xstride, i32 %indirect) #0 {
+  call void @verify_vec4_1(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 8)
+  ret void
+}
+
+define amdgpu_kernel void @verify_bf16_1(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %kind, i32 %rows, i32 %xstride, i32 %indirect) #0 {
+  call void @verify_vec4_1(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 30)
+  ret void
+}
+
+define amdgpu_kernel void @verify_f32_1(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %kind, i32 %rows, i32 %xstride, i32 %indirect) #0 {
+  call void @verify_vec4_1(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 0)
+  ret void
+}
+
+define internal void @verify_vec4_rows8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 %fixed, i32 %kind) alwaysinline {
+entry:
+  %group = call i32 @llvm.amdgcn.workgroup.id.x()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %batch = call i32 @llvm.amdgcn.workgroup.id.y()
+  %isfixed = icmp ne i32 %fixed, 0
+  %bstart = shl i32 %batch, 3
+  %first = select i1 %isfixed, i32 0, i32 %bstart
+  %rem = sub i32 %n, %first
+  %clamped = call i32 @llvm.umin.i32(i32 %rem, i32 8)
+  %width = select i1 %isfixed, i32 %fixed, i32 %clamped
+  %xoff = mul i32 %first, %pitch
+  %yoff = mul i32 %first, %rows
+  %input = getelementptr float, ptr addrspace(1) %x, i32 %xoff
+  %output = getelementptr float, ptr addrspace(1) %y, i32 %yoff
+  %row0 = shl i32 %group, 2
+  %r = lshr i32 %lane, 3
+  %row = add i32 %row0, %r
+  %offset = mul i32 %row, %stride
+  %base = getelementptr i8, ptr addrspace(1) %w, i32 %offset
+  %sub = and i32 %lane, 7
+  %start = shl i32 %sub, 2
+  %code = add i32 %start, 2
+  %groups = lshr i32 %cols, 5
+  %has1 = icmp ugt i32 %width, 1
+  %has2 = icmp ugt i32 %width, 2
+  %has3 = icmp ugt i32 %width, 3
+  %has4 = icmp ugt i32 %width, 4
+  %has5 = icmp ugt i32 %width, 5
+  %has6 = icmp ugt i32 %width, 6
+  %has7 = icmp ugt i32 %width, 7
+  %o1 = select i1 %has1, i32 %pitch, i32 0
+  %p2 = shl i32 %pitch, 1
+  %o2 = select i1 %has2, i32 %p2, i32 0
+  %p3 = mul i32 %pitch, 3
+  %o3 = select i1 %has3, i32 %p3, i32 0
+  %p4 = shl i32 %pitch, 2
+  %o4 = select i1 %has4, i32 %p4, i32 0
+  %p5 = mul i32 %pitch, 5
+  %o5 = select i1 %has5, i32 %p5, i32 0
+  %p6 = mul i32 %pitch, 6
+  %o6 = select i1 %has6, i32 %p6, i32 0
+  %p7 = mul i32 %pitch, 7
+  %o7 = select i1 %has7, i32 %p7, i32 0
+  br label %loop
+loop:
+  %i = phi i32 [0,%entry],[%next,%loop]
+  %acc0 = phi <4 x float> [zeroinitializer,%entry],[%sum0,%loop]
+  %acc1 = phi <4 x float> [zeroinitializer,%entry],[%sum1,%loop]
+  %acc2 = phi <4 x float> [zeroinitializer,%entry],[%sum2,%loop]
+  %acc3 = phi <4 x float> [zeroinitializer,%entry],[%sum3,%loop]
+  %acc4 = phi <4 x float> [zeroinitializer,%entry],[%sum4,%loop]
+  %acc5 = phi <4 x float> [zeroinitializer,%entry],[%sum5,%loop]
+  %acc6 = phi <4 x float> [zeroinitializer,%entry],[%sum6,%loop]
+  %acc7 = phi <4 x float> [zeroinitializer,%entry],[%sum7,%loop]
+  %weight = call <4 x float> @verify_load4(ptr addrspace(1) %base, i32 %i, i32 %start, i32 %code, i32 %kind)
+  %col = shl i32 %i, 5
+  %idx = add i32 %col, %start
+  %sum0 = call <4 x float> @verify_mac4(ptr addrspace(1) %input, i32 0, i32 %idx, <4 x float> %weight, <4 x float> %acc0)
+  %sum1 = call <4 x float> @verify_mac4(ptr addrspace(1) %input, i32 %o1, i32 %idx, <4 x float> %weight, <4 x float> %acc1)
+  %sum2 = call <4 x float> @verify_mac4(ptr addrspace(1) %input, i32 %o2, i32 %idx, <4 x float> %weight, <4 x float> %acc2)
+  %sum3 = call <4 x float> @verify_mac4(ptr addrspace(1) %input, i32 %o3, i32 %idx, <4 x float> %weight, <4 x float> %acc3)
+  %sum4 = call <4 x float> @verify_mac4(ptr addrspace(1) %input, i32 %o4, i32 %idx, <4 x float> %weight, <4 x float> %acc4)
+  %sum5 = call <4 x float> @verify_mac4(ptr addrspace(1) %input, i32 %o5, i32 %idx, <4 x float> %weight, <4 x float> %acc5)
+  %sum6 = call <4 x float> @verify_mac4(ptr addrspace(1) %input, i32 %o6, i32 %idx, <4 x float> %weight, <4 x float> %acc6)
+  %sum7 = call <4 x float> @verify_mac4(ptr addrspace(1) %input, i32 %o7, i32 %idx, <4 x float> %weight, <4 x float> %acc7)
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, %groups
+  br i1 %more, label %loop, label %save, !llvm.loop !711
+save:
+  call void @verify_save4(ptr addrspace(1) %output, i32 %row, i32 %lane, <4 x float> %sum0)
+  br i1 %has1, label %s1, label %end
+s1:
+  %r1 = add i32 %row, %rows
+  call void @verify_save4(ptr addrspace(1) %output, i32 %r1, i32 %lane, <4 x float> %sum1)
+  br i1 %has2, label %s2, label %end
+s2:
+  %b2 = shl i32 %rows, 1
+  %r2 = add i32 %row, %b2
+  call void @verify_save4(ptr addrspace(1) %output, i32 %r2, i32 %lane, <4 x float> %sum2)
+  br i1 %has3, label %s3, label %end
+s3:
+  %b3 = mul i32 %rows, 3
+  %r3 = add i32 %row, %b3
+  call void @verify_save4(ptr addrspace(1) %output, i32 %r3, i32 %lane, <4 x float> %sum3)
+  br i1 %has4, label %s4, label %end
+s4:
+  %b4 = shl i32 %rows, 2
+  %r4 = add i32 %row, %b4
+  call void @verify_save4(ptr addrspace(1) %output, i32 %r4, i32 %lane, <4 x float> %sum4)
+  br i1 %has5, label %s5, label %end
+s5:
+  %b5 = mul i32 %rows, 5
+  %r5 = add i32 %row, %b5
+  call void @verify_save4(ptr addrspace(1) %output, i32 %r5, i32 %lane, <4 x float> %sum5)
+  br i1 %has6, label %s6, label %end
+s6:
+  %b6 = mul i32 %rows, 6
+  %r6 = add i32 %row, %b6
+  call void @verify_save4(ptr addrspace(1) %output, i32 %r6, i32 %lane, <4 x float> %sum6)
+  br i1 %has7, label %s7, label %end
+s7:
+  %b7 = mul i32 %rows, 7
+  %r7 = add i32 %row, %b7
+  call void @verify_save4(ptr addrspace(1) %output, i32 %r7, i32 %lane, <4 x float> %sum7)
+  br label %end
+end:
+  ret void
+}
+
+define amdgpu_kernel void @verify_q8_5(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @verify_vec4_rows8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 5, i32 8)
+  ret void
+}
+
+define amdgpu_kernel void @verify_q8_6(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @verify_vec4_rows8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 6, i32 8)
   ret void
 }
 
 define amdgpu_kernel void @verify_q8_7(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
-  %batch = call i32 @llvm.amdgcn.workgroup.id.y()
-  %first = icmp eq i32 %batch, 0
-  br i1 %first, label %left, label %right
-left:
-  call void @verify_q8_rows(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 4, i32 4)
-  ret void
-right:
-  call void @verify_q8_rows(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 3, i32 4)
+  call void @verify_vec4_rows8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 7, i32 8)
   ret void
 }
+
+define amdgpu_kernel void @verify_q8_8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @verify_vec4_rows8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 8, i32 8)
+  ret void
+}
+define amdgpu_kernel void @verify_q8_tiles(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @verify_vec4_rows8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 0, i32 8)
+  ret void
+}
+
+define internal void @dot8rows(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %kind, i32 %rows, i32 %pitch, i32 %n) alwaysinline {
+entry:
+  %r = call i32 @llvm.amdgcn.workgroup.id.x()
+  %tile = call i32 @llvm.amdgcn.workgroup.id.y()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %offset = mul i32 %r, %stride
+  %base = getelementptr i8, ptr addrspace(1) %w, i32 %offset
+  %t0 = shl i32 %tile, 3
+  %t1 = add i32 %t0, 1
+  %t2 = add i32 %t0, 2
+  %t3 = add i32 %t0, 3
+  %t4 = add i32 %t0, 4
+  %t5 = add i32 %t0, 5
+  %t6 = add i32 %t0, 6
+  %t7 = add i32 %t0, 7
+  %last = sub i32 %n, 1
+  %k0 = call i32 @llvm.umin.i32(i32 %t0, i32 %last)
+  %k1 = call i32 @llvm.umin.i32(i32 %t1, i32 %last)
+  %k2 = call i32 @llvm.umin.i32(i32 %t2, i32 %last)
+  %k3 = call i32 @llvm.umin.i32(i32 %t3, i32 %last)
+  %k4 = call i32 @llvm.umin.i32(i32 %t4, i32 %last)
+  %k5 = call i32 @llvm.umin.i32(i32 %t5, i32 %last)
+  %k6 = call i32 @llvm.umin.i32(i32 %t6, i32 %last)
+  %k7 = call i32 @llvm.umin.i32(i32 %t7, i32 %last)
+  %o0 = mul i32 %k0, %pitch
+  %o1 = mul i32 %k1, %pitch
+  %o2 = mul i32 %k2, %pitch
+  %o3 = mul i32 %k3, %pitch
+  %o4 = mul i32 %k4, %pitch
+  %o5 = mul i32 %k5, %pitch
+  %o6 = mul i32 %k6, %pitch
+  %o7 = mul i32 %k7, %pitch
+  %groups = lshr i32 %cols, 5
+  br label %loop
+loop:
+  %i = phi i32 [0,%entry],[%next,%loop]
+  %a0 = phi float [0.0,%entry],[%s0,%loop]
+  %a1 = phi float [0.0,%entry],[%s1,%loop]
+  %a2 = phi float [0.0,%entry],[%s2,%loop]
+  %a3 = phi float [0.0,%entry],[%s3,%loop]
+  %a4 = phi float [0.0,%entry],[%s4,%loop]
+  %a5 = phi float [0.0,%entry],[%s5,%loop]
+  %a6 = phi float [0.0,%entry],[%s6,%loop]
+  %a7 = phi float [0.0,%entry],[%s7,%loop]
+  %start = shl i32 %i, 5
+  %col = add i32 %start, %lane
+  %v = call float @unpack(ptr addrspace(1) %base, i32 %lane, i32 %kind, i32 %i)
+  %s0 = call float @mac(ptr addrspace(1) %x, i32 %o0, i32 %col, float %v, float %a0)
+  %s1 = call float @mac(ptr addrspace(1) %x, i32 %o1, i32 %col, float %v, float %a1)
+  %s2 = call float @mac(ptr addrspace(1) %x, i32 %o2, i32 %col, float %v, float %a2)
+  %s3 = call float @mac(ptr addrspace(1) %x, i32 %o3, i32 %col, float %v, float %a3)
+  %s4 = call float @mac(ptr addrspace(1) %x, i32 %o4, i32 %col, float %v, float %a4)
+  %s5 = call float @mac(ptr addrspace(1) %x, i32 %o5, i32 %col, float %v, float %a5)
+  %s6 = call float @mac(ptr addrspace(1) %x, i32 %o6, i32 %col, float %v, float %a6)
+  %s7 = call float @mac(ptr addrspace(1) %x, i32 %o7, i32 %col, float %v, float %a7)
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, %groups
+  br i1 %more, label %loop, label %save, !llvm.loop !711
+save:
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %t0, i32 %n, i32 %lane, float %s0)
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %t1, i32 %n, i32 %lane, float %s1)
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %t2, i32 %n, i32 %lane, float %s2)
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %t3, i32 %n, i32 %lane, float %s3)
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %t4, i32 %n, i32 %lane, float %s4)
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %t5, i32 %n, i32 %lane, float %s5)
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %t6, i32 %n, i32 %lane, float %s6)
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %t7, i32 %n, i32 %lane, float %s7)
+  ret void
+}
+
+define amdgpu_kernel void @verify_bf16_8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @dot8rows(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 30, i32 %rows, i32 %pitch, i32 %n)
+  ret void
+}
+
+define amdgpu_kernel void @verify_f32_8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @dot8rows(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 0, i32 %rows, i32 %pitch, i32 %n)
+  ret void
+}
+
+define amdgpu_kernel void @verify_q8_small8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @dot8rows(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 8, i32 %rows, i32 %pitch, i32 %n)
+  ret void
+}
+
+
 
 define amdgpu_kernel void @verify_router_2(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
   call void @short_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 2048, i32 8192, i32 %rows, i32 0, i32 2)

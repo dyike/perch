@@ -229,30 +229,33 @@ func TestPairKernel(t *testing.T) {
 			// 两个 FP16 槽值打包在一个字里。复用 FP32 参考区的两半比较全部原始位。
 			before, after := ref[:len(ref)/2], ref[len(ref)/2:]
 			module := os.Getenv("PERCH_COMPARE_HOT")
+			old := p
 			if module != "" {
-				old, err := OpenPacked(module)
+				var err error
+				old, err = OpenPacked(module)
 				if err != nil {
 					t.Fatal(err)
 				}
 				defer old.Close()
-				runWide(old)
-				if err := p.readOutput(dst, before); err != nil {
-					t.Fatal(err)
-				}
-				clear(after)
-				if err := p.writeInput(dst, after); err != nil {
-					t.Fatal(err)
-				}
+			}
+			runWide(old)
+			if err := p.readOutput(dst, before); err != nil {
+				t.Fatal(err)
+			}
+			clear(after)
+			if err := p.writeInput(dst, after); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := p.PrepareGatePanels([]compute.PackedMatrix{f.Gate, f.Up, f.Down}); err != nil {
+				t.Fatal(err)
 			}
 			runWide(p)
-			if module != "" {
-				if err := p.readOutput(dst, after); err != nil {
-					t.Fatal(err)
-				}
-				for i, v := range after {
-					if math.Float32bits(v) != math.Float32bits(before[i]) {
-						t.Fatalf("wide projection word %d: got %08x want %08x", i, math.Float32bits(v), math.Float32bits(before[i]))
-					}
+			if err := p.readOutput(dst, after); err != nil {
+				t.Fatal(err)
+			}
+			for i, v := range after {
+				if math.Float32bits(v) != math.Float32bits(before[i]) {
+					t.Fatalf("wide projection word %d: got %08x want %08x", i, math.Float32bits(v), math.Float32bits(before[i]))
 				}
 			}
 			weights := make([]float32, len(ids))
@@ -312,6 +315,35 @@ func TestPairKernel(t *testing.T) {
 				}
 				if math.Float32bits(v) != math.Float32bits(ref[i]) {
 					t.Fatalf("last route slot=%d col=%d want=%g got=%g", i/2048, i%2048, v, ref[i])
+				}
+			}
+
+			// 一行命中八个不同专家。32 行刚好产生 256 个单行尾块，
+			// 检查按原始槽数分配会覆盖的共享专家区。
+			const small = 32
+			routes := make([]float32, small*20)
+			for j := range small * 8 {
+				routes[4*small+j/8*16+j%8] = float32(j)
+			}
+			guard := p.y + uintptr(widePairTiles(small*8)*128*512*2)
+			sentinel := []float32{13, 17, 19, 23}
+			if err := p.writeInput(guard, sentinel); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.writeInput(p.y+small*2048*4, routes); err != nil {
+				t.Fatal(err)
+			}
+			p.mixedTokens, p.mixedRows = small, 256
+			if err := p.devicePairs(f, small, p.x+small*2048*4, p.y, dst, false, p.wideDown, 0, 0); err != nil {
+				t.Fatal(err)
+			}
+			var check [4]float32
+			if err := p.readOutput(guard, check[:]); err != nil {
+				t.Fatal(err)
+			}
+			for j, v := range check {
+				if v != sentinel[j] {
+					t.Fatalf("wide projection overwrote shared workspace: %v", check)
 				}
 			}
 

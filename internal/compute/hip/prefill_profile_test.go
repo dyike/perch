@@ -8,7 +8,9 @@ import (
 	"os"
 	"runtime"
 	"slices"
+	"strconv"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/dyike/perch/internal/model/qwen4"
@@ -27,6 +29,10 @@ func profilePrefill(t *testing.T, p *Packed, m *qwen4.Model, ids []int) {
 	var elapsed func(*float32, uintptr, uintptr) int32
 	if err := bind(lib, "hipEventElapsedTime", &elapsed); err != nil {
 		t.Fatal(err)
+	}
+	if os.Getenv("PERCH_PROFILE_Z") == "1" {
+		profileZ(t, p, m, ids, elapsed)
+		return
 	}
 	var kernelName func(uintptr) string
 	if err := bind(lib, "hipKernelNameRef", &kernelName); err != nil {
@@ -82,6 +88,7 @@ func profilePrefill(t *testing.T, p *Packed, m *qwen4.Model, ids []int) {
 	}
 	var baseline *Packed
 	if module := os.Getenv("PERCH_COMPARE_HOT"); module != "" {
+		p.TiledKV = true
 		baseline, err = OpenPacked(module)
 		if err != nil {
 			t.Fatal(err)
@@ -211,7 +218,14 @@ func profilePrefill(t *testing.T, p *Packed, m *qwen4.Model, ids []int) {
 	if baseline != nil {
 		rounds = 4
 	}
+	tiled := p.flashTiled
 	for round := 1; round <= rounds; round++ {
+		if baseline != nil {
+			p.flashTiled = tiled
+			if round == 1 || round == 4 {
+				p.flashTiled = 0
+			}
+		}
 		if baseline != nil && (round == 1 || round == 2 || round == 4) {
 			p.wideGate, baseline.wideGate = baseline.wideGate, p.wideGate
 			p.wideDown, baseline.wideDown = baseline.wideDown, p.wideDown
@@ -276,20 +290,64 @@ func profilePrefill(t *testing.T, p *Packed, m *qwen4.Model, ids []int) {
 // 用两轮独立请求交错交换每批的内核，避免重复读取刚刚访问过的权重和 KV。
 // 只给目标内核插入事件，不在批次之间同步 GPU。固定 Qwen4 的 40 层、10 个注意力层。
 func profileExpertAttention(t *testing.T, p, old *Packed, m *qwen4.Model, ids []int, elapsed func(*float32, uintptr, uintptr) int32) {
-	const batches = 32
-	const gate, down, flash = 0, 1, 2
+	batches := 32
+	if v := os.Getenv("PERCH_STAGE_BATCHES"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 2 || n > 32 {
+			t.Fatal("PERCH_STAGE_BATCHES must be 2..32")
+		}
+		batches = n
+	}
+	const gate, down, flash, conv, dense, repair = 0, 1, 2, 3, 4, 5
+	// 40 层各一次主流输出投影，10 层注意力另有 QKV 投影。
+	perBatch := [...]int{40, 40, 10, 30, 50, 0}
+	// 筛选从第二个 4096 批次开始，复核次数随分数区行容量改变。
+	expected := [len(perBatch)]int{}
+	for i, count := range perBatch {
+		expected[i] = batches * count
+	}
+	expected[flash] -= 10
+	for batch := 2; batch <= batches; batch++ {
+		rows := min(2048, (indexScoreBytes/(batch*1024*2))&^7)
+		// 不足 64 行的尾批由原始打分内核处理。
+		for left := 4096; left >= 64; left -= rows {
+			expected[repair] += 10
+		}
+	}
 	type target struct {
 		kind  int
 		prior uintptr
 	}
+	if old.screenFloor == 0 || p.screenFloor == 0 || p.headHalf == 0 {
+		t.Fatal("stage comparison requires index thresholds and FP16 head packing")
+	}
 	targets := map[uintptr]target{p.flashSparse16: {flash, old.flashSparse16}}
+	if p.flashTiled != 0 {
+		targets[p.flashTiled] = target{flash, old.flashSparse16}
+	}
+	if os.Getenv("PERCH_TEST_GATE_PANELS") == "1" {
+		start := time.Now()
+		bytes, err := p.PrepareGatePanels(m.RoutedMatrices()[:40*3])
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Printf("GATE_PANELS,%d,%.3f\n", bytes, float64(time.Since(start))/1e6)
+		for i, fn := range p.panelGate {
+			targets[fn] = target{gate, old.wideGate[i]}
+		}
+	}
+	tiled, panels := p.flashTiled, p.panels
+	defer func() { p.flashTiled, p.panels = tiled, panels }()
+	targets[p.screenRepair] = target{repair, old.screenRepair}
+	targets[p.convQKV] = target{conv, p.convQKV}
+	targets[p.wideQKV] = target{dense, p.wideQKV}
 	for i := range p.wideGate {
 		targets[p.wideGate[i]] = target{gate, old.wideGate[i]}
 		targets[p.wideDown[i]] = target{down, old.wideDown[i]}
 	}
 	for fn, k := range targets {
 		if fn == 0 || k.prior == 0 {
-			t.Fatal("missing expert or attention kernel")
+			t.Fatal("missing expert, attention, index or projection kernel")
 		}
 	}
 	if len(ids) != 4096 {
@@ -301,7 +359,11 @@ func profileExpertAttention(t *testing.T, p, old *Packed, m *qwen4.Model, ids []
 		start, stop uintptr
 		batch, kind int
 	}
-	events := make([]span, batches*(40+40+10))
+	eventCount := 0
+	for _, c := range expected {
+		eventCount += c
+	}
+	events := make([]span, eventCount)
 	defer func() {
 		p.launch = launch
 		for _, e := range events {
@@ -323,9 +385,32 @@ func profileExpertAttention(t *testing.T, p, old *Packed, m *qwen4.Model, ids []
 	}
 	var ref []int
 	for pass := range 2 {
-		var calls [3]int
+		var calls [len(perBatch)]int
+		var active *span
 		n := 0
 		p.launch = func(fn uintptr, gx, gy, gz, bx, by, bz, shared uint32, stream uintptr, args *unsafe.Pointer, extra uintptr) int32 {
+			// 只测主流。用门控输入打包的开始时间标记 QKV、卷积和循环状态更新全部完成。
+			if stream != 0 {
+				return launch(fn, gx, gy, gz, bx, by, bz, shared, stream, args, extra)
+			}
+			// 每批第一层是循环层。在构建专家描述符和处理注意力之前，
+			// 先选择与内核匹配的物理布局，不能仅替换启动地址。
+			if fn == p.clearBins && calls[gate]%40 == 0 {
+				p.flashTiled, p.panels = tiled, panels
+				if (calls[gate]/40+pass)%2 == 0 {
+					p.flashTiled, p.panels = 0, nil
+				}
+			}
+			if fn == p.headHalf && active != nil {
+				if rc := p.side.record(active.stop, stream); rc != 0 {
+					return rc
+				}
+				active = nil
+			}
+			// 阈值和复核内核共享数据布局，必须同时切换。
+			if fn == p.screenFloor && (calls[gate]/40+pass)%2 == 0 {
+				return launch(old.screenFloor, gx, gy, gz, bx, by, bz, shared, stream, args, extra)
+			}
 			k, ok := targets[fn]
 			if !ok {
 				return launch(fn, gx, gy, gz, bx, by, bz, shared, stream, args, extra)
@@ -336,14 +421,25 @@ func profileExpertAttention(t *testing.T, p, old *Packed, m *qwen4.Model, ids []
 			e := &events[n]
 			n++
 			e.kind = k.kind
-			e.batch = calls[k.kind] / 40
+			if k.kind == repair {
+				e.batch = calls[gate] / 40
+			} else {
+				e.batch = calls[k.kind] / perBatch[k.kind]
+			}
 			// 第一批没有历史，使用稠密注意力。
 			if k.kind == flash {
-				e.batch = 1 + calls[flash]/10
+				e.batch++
 			}
 			calls[k.kind]++
 			if (e.batch+pass)%2 == 0 {
+				if fn == tiled || fn == p.panelGate[0] || fn == p.panelGate[1] {
+					t.Fatal("baseline received tiled input")
+				}
 				fn = k.prior
+			} else if k.kind == flash && tiled != 0 && fn != tiled {
+				t.Fatal("optimized attention did not consume tiled KV")
+			} else if k.kind == gate && panels != nil && fn != p.panelGate[0] && fn != p.panelGate[1] {
+				t.Fatal("optimized gate did not consume prepacked weights")
 			}
 			if rc := p.side.record(e.start, stream); rc != 0 {
 				return rc
@@ -351,12 +447,19 @@ func profileExpertAttention(t *testing.T, p, old *Packed, m *qwen4.Model, ids []
 			if rc := launch(fn, gx, gy, gz, bx, by, bz, shared, stream, args, extra); rc != 0 {
 				return rc
 			}
+			if k.kind == conv {
+				if active != nil {
+					t.Fatal("missing head packing after recurrent projection")
+				}
+				active = e
+				return 0
+			}
 			return p.side.record(e.stop, stream)
 		}
 		m.ClearPrefix()
 		r, err := m.RunIDs(ids, 1)
 		p.launch = launch
-		if err != nil || r.Cached != 0 || len(r.IDs) != 1 || calls != [3]int{40 * batches, 40 * batches, 10 * (batches - 1)} {
+		if active != nil || err != nil || r.Cached != 0 || len(r.IDs) != 1 || calls != expected {
 			t.Fatalf("calls=%v cached=%d ids=%v err=%v", calls, r.Cached, r.IDs, err)
 		}
 		if pass == 0 {
@@ -367,7 +470,7 @@ func profileExpertAttention(t *testing.T, p, old *Packed, m *qwen4.Model, ids []
 		if err := p.check("finish profile", p.mapped.sync(0)); err != nil {
 			t.Fatal(err)
 		}
-		var totals [batches][3]float64
+		totals := make([][len(perBatch)]float64, batches)
 		for _, e := range events[:n] {
 			var ms float32
 			if err := p.check("elapsed GPU time", elapsed(&ms, e.start, e.stop)); err != nil {
@@ -376,7 +479,7 @@ func profileExpertAttention(t *testing.T, p, old *Packed, m *qwen4.Model, ids []
 			totals[e.batch][e.kind] += float64(ms)
 		}
 		for batch, cost := range totals {
-			fmt.Printf("STAGE,%d,%d,%t,%.3f,%.3f,%.3f\n", pass+1, (batch+1)*4096, (batch+pass)%2 != 0, cost[gate], cost[down], cost[flash])
+			fmt.Printf("STAGE,%d,%d,%t,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f\n", pass+1, (batch+1)*4096, (batch+pass)%2 != 0, cost[gate], cost[down], cost[flash], cost[conv], cost[dense], cost[repair])
 		}
 	}
 }

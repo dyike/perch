@@ -1,0 +1,44 @@
+# 复制为项目根目录的 perch.toml，改完重启生效。行首 # 表示注释。
+# 留在注释里的参数跟随程序自动选择。路径支持 ~/，相对路径从此文件所在目录算起。
+[common]
+# dir = "~/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL"  # 模型分片目录
+# Prefill 先并行处理输入，再开始逐个生成词元。
+prefill-batch = 4096    # 每批最多处理多少个输入词元，范围 1 到 4096
+mixed-precision = true  # GPU 上混用 FP16 和 INT8 做矩阵计算，可能改变输出
+expert-slots = 128      # 同一专家每组处理的路由条目数，可选 64 或 128
+# 128 槽启用宽批内核、FP16 专家输出和 BF16 残差。关闭混合精度时回退到 64 槽。
+warmup = true     # 交互和服务启动时预热
+reuse = true      # 在内存中复用相同的对话前缀
+kv-f16 = false    # 改为 true 可减半键值缓存占用，可能改变输出
+
+# SSD 缓存只加速已有的相同前缀。填入目录即可启用，目录里会保存对话相关数据。
+ssd-cache = ""    # 示例 "~/.cache/perch/qwen4"
+ssd-cache-size = "100GiB"  # 整个目录共享的上限，按需写入，超限淘汰旧数据
+ssd-prefix-tokens = 0     # 0 自动选择保存位置，通常不用改
+
+# context = 131072  # 输入、历史、输出共享窗口，省略则跟随模式上限
+# tokens = 4096     # 每次回答的最大长度，省略则由结束标记或窗口决定
+
+# MTP 先猜多个词元再一起验证。单路设备解码默认开启，多路服务自动关闭。
+# mtp = true
+mtp-policy = "default" # 混合精度且深度为 0 时用 greedy，每步最多猜 7 个词元，再由主模型验证
+# 也可指定 greedy 强制使用该策略，或 auto 自适应预测最多 3 个词元。
+mtp-depth = 0     # 自动，手动可填 1 到 3
+# dflash-model = "models/dflash.gguf"  # 可选草稿模型
+
+# 高级选项。前两项在 128 槽下默认开启。
+# gdn-fma = true            # 循环层融合乘加
+# narrow-projections = true # 降低路由和索引投影精度
+half-output = false         # 64 槽下可单独开启 FP16 专家输出
+device-decode = true        # 在 GPU 上生成
+verify-graph = false        # 用 HIP 图回放部分 MTP 验证计算
+decode-graph = false        # 整步图回放，窗口最多 2048，关闭 MTP
+
+[run]
+# 只在命令行聊天时覆盖 common 中的同名配置
+# tokens = 2048
+
+[serve]
+addr = "127.0.0.1:8080"
+batch-size = 1   # 2 到 8 为并发贪心解码，需关闭 SSD、kv-f16 和 MTP
+# tokens = 8192

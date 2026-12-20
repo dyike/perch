@@ -139,6 +139,11 @@ func (p *Packed) projectHalf(plan downPlan, x, y uintptr, slots int) error {
 	return nil
 }
 
+// 每个专家至多多占一个不满 128 行的尾块。网格和中间缓冲区共用此上界。
+func widePairTiles(slots int) int {
+	return min(slots, 256+slots/128)
+}
+
 // GPU 按专家收集槽号，工作区中每个专家最多收到每个位置一个槽。
 // 每个非空专家先占一块，此后每满 64 或 128 个槽才可能再占一块。
 func (p *Packed) devicePairs(f compute.ExpertFFN, tokens int, weights, gate, parts uintptr, lastOnly bool, down [2]uintptr, gateWeight, scalar uintptr) error {
@@ -177,7 +182,16 @@ func (p *Packed) devicePairs(f compute.ExpertFFN, tokens int, weights, gate, par
 	if wide {
 		compact = p.compactWide
 	}
-	if err := p.decodeKernel(compact, 256, bins, table, addr[0], addr[1], addr[2], uintptr(len(f.Gate.Data)/256), uintptr(len(f.Down.Data)/256)); err != nil {
+	fn := p.wideGate[f.Gate.Kind-12]
+	size := uintptr(len(f.Gate.Data) / 256)
+	if wide && p.panels != nil {
+		if g, u := p.panels[addr[0]], p.panels[addr[1]]; g != 0 && u != 0 {
+			addr[0], addr[1] = g, u
+			fn = p.panelGate[f.Gate.Kind-12]
+			size += panelExtra
+		}
+	}
+	if err := p.decodeKernel(compact, 256, bins, table, addr[0], addr[1], addr[2], size, uintptr(len(f.Down.Data)/256)); err != nil {
 		return err
 	}
 	if gateWeight != 0 {
@@ -194,9 +208,9 @@ func (p *Packed) devicePairs(f compute.ExpertFFN, tokens int, weights, gate, par
 	}
 	groups, threads := uint32(32), uint32(128)
 	if wide {
-		tiles = 256 + uint32(tokens*8/128)
+		tiles = uint32(widePairTiles(tokens * 8))
 		groups, threads = 16, 256
-		if err := p.launchPairProjection(p.wideGate[f.Gate.Kind-12], table, p.halfWorkspace, gate, 8, tiles, threads); err != nil {
+		if err := p.launchPairProjection(fn, table, p.halfWorkspace, gate, 8, tiles, threads); err != nil {
 			return err
 		}
 	} else if err := p.launchPairGate(table, tiles, f.Gate.Kind, p.halfWorkspace, gate); err != nil {
@@ -225,4 +239,62 @@ func (p *Packed) launchPairProjection(fn, table, x, y uintptr, groups, tiles, th
 	status := p.launch(fn, groups, tiles, 1, threads, 1, 1, 0, 0, &args[0], 0)
 	runtime.KeepAlive(args)
 	return p.check("device expert pairs", status)
+}
+
+// 每个专家有 512 行，每行 8 个量化块。将每块 16 字节头展开为
+// 8 对 FP16 缩放与偏移，保留全部原始 4/5 位编码。
+const panelExtra = 512 * 8 * (32 - 16)
+
+// PrepareGatePanels 在预载完成后显式建立 Gate、Up 的只读副本。
+// 仅供大批次实验。按 Gate、Up、Down 三元组传入，Decode 沿用原始权重。
+func (p *Packed) PrepareGatePanels(weights []compute.PackedMatrix) (uintptr, error) {
+	if p.packGate == 0 || p.panelPool != 0 || len(weights) == 0 || len(weights)%3 != 0 || p.stream != 0 || p.step.recording {
+		return 0, errors.New("invalid expert panel setup")
+	}
+	type panel struct{ src, size, kind uintptr }
+	var list []panel
+	var bytes uintptr
+	for i, w := range weights {
+		if i%3 == 2 {
+			continue
+		}
+		if w.Kind < 12 || w.Kind > 13 || w.Rows != 512 || w.Cols != 2048 || len(w.Data) != 256*512*8*(144+32*(w.Kind-12)) {
+			return 0, errors.New("invalid gate panel shape")
+		}
+		block, ok := p.resident.whole[&w.Data[0]]
+		if !ok || block.end-block.next != uintptr(len(w.Data)) {
+			return 0, errors.New("missing resident gate weights")
+		}
+		size := uintptr(len(w.Data)) + 256*panelExtra
+		list = append(list, panel{block.next, size, uintptr(w.Kind)})
+		bytes += size
+	}
+	free, err := p.available(0)
+	if err != nil {
+		return 0, err
+	}
+	if bytes > free {
+		return 0, errors.New("insufficient memory for expert panels")
+	}
+	var pool uintptr
+	if err := p.check("allocate expert panels", p.malloc(&pool, bytes)); err != nil {
+		return 0, err
+	}
+	dst := pool
+	panels := make(map[uintptr]uintptr, len(list))
+	for _, w := range list {
+		// 每组处理 4 个 8 行面板，矩阵含 256 个专家、每行 8 个量化块。
+		if err := p.kernelThreads(p.packGate, 256*512*8/(4*8), 256, w.src, dst, w.kind); err != nil {
+			p.free(pool)
+			return 0, err
+		}
+		panels[w.src] = dst
+		dst += w.size
+	}
+	if err := p.check("prepare expert panels", p.mapped.sync(0)); err != nil {
+		p.free(pool)
+		return 0, err
+	}
+	p.panelPool, p.panels = pool, panels
+	return bytes, nil
 }

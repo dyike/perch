@@ -29,7 +29,10 @@ func (p *Packed) FusedExpertCalls() uint64 { return p.fusedExpertCalls }
 
 // routeTables 已在设备上排好 Gate、Up、Down 的三组地址。
 // 先统一生成九份 SwiGLU 和共享门，再将九个结果投影回主干宽度。
-func (p *Packed) decodeExperts(w compute.ExpertWeights, hidden, parts uintptr, tokens int) error {
+func (p *Packed) decodeExperts(w compute.ExpertWeights, parts uintptr, tokens int) error {
+	// mv_gate_up writes the shared scalar gates at hidden[-tokens:].
+	// These must immediately follow the 8 routed and 1 shared outputs.
+	hidden := parts + uintptr(tokens*(9*2048+1)*4)
 	p.fusedExpertCalls++
 	addr := func(m compute.PackedMatrix) uintptr { return p.cache[&m.Data[0]] }
 	gate, up, down, scalar := addr(w.Shared.Gate), addr(w.Shared.Up), addr(w.Shared.Down), addr(w.SharedGate)
@@ -40,6 +43,9 @@ func (p *Packed) decodeExperts(w compute.ExpertWeights, hidden, parts uintptr, t
 	gateFn, downFn := p.mvGate, p.mvDown
 	if tokens > 1 && p.pairedRoutes != 0 && !p.DisableReuse {
 		gateFn, downFn = p.reuseGate, p.reuseDown
+		if tokens == 2 && p.pairGate[0] != 0 && p.pairGate[1] != 0 {
+			gateFn = p.pairGate
+		}
 	}
 	if p.Probe&ProbeExperts != 0 {
 		if err := p.probeInput(&input, tokens, 2048, 2048); err != nil {

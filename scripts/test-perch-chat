@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 用真实 HIP 模型检查多轮、清空和两种 HTTP 返回。系统分配空闲端口。
 set -euo pipefail
+export PERCH_CONFIG=none
 cd "$(dirname "$0")/.."
 reply=$(mktemp)
 trap 'rm -f "$reply"' EXIT
