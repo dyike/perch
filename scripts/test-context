@@ -18,14 +18,58 @@ case ${1:-} in
         python3 scripts/testdata/reference.py "$root" scale | tee "$out/run.log"
         exit ;;
     --extended) export PERCH_GUFO_ALIGNED=1 PERCH_EXTENDED_CONTEXT=1 ;;
-    --scale|--draft|--embedding) export PERCH_GUFO_ALIGNED=1 PERCH_PREFILL_ALIGNED=${PERCH_PREFILL_ALIGNED:-1} ;;
+    --scale|--ssd-cache|--ssd|--draft|--embedding) export PERCH_GUFO_ALIGNED=1 PERCH_PREFILL_ALIGNED=${PERCH_PREFILL_ALIGNED:-1} ;;
     --gufo|--attention) export PERCH_GUFO_ALIGNED=1 ;;
     ""|--bench|--index) ;;
-    *) echo "usage: $0 [--index|--bench|--gufo|--attention|--extended|--scale|--draft|--embedding|--gufo-scale]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--index|--bench|--gufo|--attention|--extended|--scale|--ssd-cache|--ssd|--draft|--embedding|--gufo-scale]" >&2; exit 2 ;;
 esac
 ./scripts/build-quant
 out=$(mktemp -d build/context-XXXXXX)
 echo "Results: $out"
+if [[ ${1:-} == --ssd-cache ]]; then
+    PERCH_SSD_DIR="$PWD/$out" PERCH_CONTEXT_PROMPT="${prompts[3]}" PERCH_TEST_MTP=1 PERCH_KV_F16=1 \
+        ./scripts/hip-go test -timeout 10m -v -count=1 ./internal/model/qwen4 -run '^TestPrefix(RoundTrip|File|Eviction|Fallback)$' | tee "$out/run.log"
+    # Use separate CLI processes so a previous live session cannot mask a disk miss.
+    cache="$out/restart"
+    trap 'rm -rf -- "$cache/perch-v2"' EXIT
+    doc=""
+    for ((j=0;j<18;j++)); do doc+="${prompts[3]}"; done
+    for i in 0 1 2 3; do
+        question="Document A. $doc Name the landmark."
+        if [[ $i == 1 ]]; then question="Document B. $doc Name the landmark."; fi
+        if [[ $i == 3 ]]; then question="Document A. $doc Describe the journey."; fi
+        ./scripts/perch run qwen4-35b-a3b -ssd-cache "$cache" -ssd-cache-size 1GB -kv-f16 \
+            -tokens 16 -prompt "$question" >"$out/$i.txt" 2>"$out/$i.log"
+        tail -1 "$out/$i.log"
+    done
+    grep -q 'Cached Tokens 0 .*SSD save' "$out/1.log"
+    grep -q 'Prefill Tokens 0 .*SSD restore' "$out/2.log"
+    cmp "$out/0.txt" "$out/2.txt"
+    grep -q 'Cached Tokens 4096 .*SSD restore' "$out/3.log"
+    exit
+fi
+if [[ ${1:-} == --ssd ]]; then
+    export PERCH_SSD_DIR="$PWD/$out" PERCH_CONTEXT_PROMPT="${prompts[3]}" PERCH_TEST_MTP=1 PERCH_KV_F16=1
+    unset PERCH_SSD_READ
+    # The shared cache occupies about 28 GiB. Keep only the logs and CSV.
+    trap 'rm -rf -- "$PERCH_SSD_DIR"/perch-v2' EXIT
+    ./scripts/hip-go test -timeout 4h -v -count=1 ./internal/model/qwen4 -run '^TestPrefixSSD$' | tee "$out/write.log"
+    for window in 131072 262144 524288 1048576; do
+        PERCH_SSD_READ="$window" ./scripts/hip-go test -timeout 10m -v -count=1 ./internal/model/qwen4 -run '^TestPrefixSSD$' | tee "$out/read-$window.log"
+    done
+    ./scripts/hip-go test -timeout 10m -v -count=1 ./internal/model/qwen4 -run '^TestPrefixRoundTrip$' | tee "$out/roundtrip.log"
+    awk -F, '
+        /^SSDWRITE,/ { input[$2]=$3; cold[$2]=$4; save[$2]=$5; bytes[$2]=$6; ram[$2]=$7; first[$2]=$8 }
+        /^SSDREAD,/ { cached[$2]=$3; load[$2]=$4; hit[$2]=$5; token[$2]=$6; disk[$2]=$9 }
+        END {
+            print "window,input,cached,cache_bytes,read_bytes,cold_cumulative_s,save_cumulative_s,ram_suffix_s,restore_s,ssd_ttft_s,speedup,first_token"
+            for (w=131072;w<=1048576;w*=2) {
+                if (!hit[w] || !cold[w] || cached[w]!=input[w]-16 || token[w]!=first[w]) exit 1
+                printf "%d,%d,%d,%s,%s,%.3f,%.3f,%.3f,%.3f,%.3f,%.2f,%d\n",w,input[w],cached[w],bytes[w],disk[w],cold[w],save[w],ram[w],load[w],hit[w],cold[w]/hit[w],token[w]
+            }
+        }' "$out/write.log" "$out"/read-*.log | tee "$out/ssd.csv"
+    exit
+fi
 if [[ ${1:-} == --draft || ${1:-} == --embedding ]]; then
     comparison=device
     if [[ $1 == --embedding ]]; then

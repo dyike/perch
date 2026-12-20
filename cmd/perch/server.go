@@ -127,6 +127,9 @@ func api(m generator, limit, window int) http.Handler {
 			}
 			return
 		}
+		if result.SSDError != nil {
+			fmt.Fprintln(os.Stderr, "SSD cache warning", result.SSDError)
+		}
 		reason := "length"
 		if result.Stopped {
 			reason = "stop"

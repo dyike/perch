@@ -24,6 +24,8 @@ Perch 是用 Go 学习文本推理引擎构建的项目，目前在 AMD Strix Ha
 
 普通 HIP 融合路径按本地模型的原生窗口设置上限（1,048,576 个词元），缓存按需扩容，实际可用长度取决于内存。默认 FP32 KV 整模验证到 128K。用 `-kv-f16` 已跑通 1M 整模，重复输入分段读入累计约 10 分 52 秒，缓存后追加一个词元的首词等待约 37 毫秒。DFlash2 模式仍限 16K，整步 HIP Graph 和主机解码仍限 2K。运行 `./scripts/test-context --extended` 检查 32K 整模推理、缓存复用和 MTP。见[长上下文验证范围](docs/learn_66.md#原生窗口与验证范围)。
 
+用 `./scripts/perch run qwen4-35b-a3b -kv-f16 -ssd-cache "$HOME/.cache/perch/qwen4" -ssd-cache-size 100GB` 启用[多会话 SSD 前缀缓存](docs/learn_66.md#ssd-前缀缓存)。切换文档或重启后自动匹配最长可用前缀，分支共享已有 KV 块。容量不足时先淘汰最久未用的恢复点。运行 `./scripts/test-context --ssd-cache` 验证切换和淘汰，`./scripts/test-context --ssd` 复测 128K 到 1M。
+
 多人服务可用 `./scripts/perch serve qwen4-35b-a3b -batch-size 4` 开启[连续合批](docs/learn_68.md)和[多会话缓存](docs/learn_69.md)。2 到 8 路使用贪心解码。个人聊天默认仍使用原生 MTP。可选 [DFlash2 草稿模型](docs/learn_67.md)用 `./scripts/download-dflash` 下载，运行时通过 `-dflash-model` 指定 GGUF 文件。
 
 交互和服务启动时会先预热，再显示就绪，时间计入启动总耗时。用 `-warmup=false` 跳过。单次 `-prompt` 直接处理你的问题。

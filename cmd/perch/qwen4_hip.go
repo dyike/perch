@@ -37,6 +37,9 @@ func runQwen4(command string, args []string) error {
 	policy := flags.String("mtp-policy", "default", "MTP policy: default (gufo on gufo and mixed profiles, auto on legacy), auto or gufo")
 	depth := flags.Int("mtp-depth", 0, "MTP candidate limit (0 automatic, 1-3 manual)")
 	device := flags.Bool("device-decode", true, "keep decode residuals and KV on GPU")
+	ssdTokens := flags.Int("ssd-prefix-tokens", 0, "pin one prefix length instead of automatic checkpoints")
+	ssdSize := flags.String("ssd-cache-size", "100GiB", "disk cache capacity including shared blocks and private state")
+	ssd := flags.String("ssd-cache", "", "private directory for persistent prefix chunks")
 	reuse := flags.Bool("reuse", true, "reuse exact token prefixes")
 	window := flags.Int("context", qwen4.MaxContext, "context window including history, prompt and output")
 	flags.IntVar(window, "c", qwen4.MaxContext, "alias for -context")
@@ -95,6 +98,16 @@ func runQwen4(command string, args []string) error {
 		if !explicit {
 			*mtp = false
 		}
+	}
+	ssdBytes, err := parseSSDSize(*ssdSize)
+	if err != nil {
+		return err
+	}
+	if *ssdTokens != 0 && *ssd == "" {
+		return fmt.Errorf("-ssd-prefix-tokens requires -ssd-cache")
+	}
+	if *ssd != "" && batch > 1 {
+		return fmt.Errorf("-ssd-cache requires a single session")
 	}
 	if batch > 1 && *mtp {
 		return fmt.Errorf("continuous batching cannot be combined with -mtp")
@@ -234,6 +247,16 @@ func runQwen4(command string, args []string) error {
 		if err = m.EnableDecodeGraph(); err != nil {
 			return err
 		}
+	}
+	if *ssd != "" {
+		if err := m.ConfigureSSDCache(*ssd, *ssdTokens, ssdBytes); err != nil {
+			return err
+		}
+		used, checkpoints, blocks, err := m.SSDUsage()
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "SSD prefix cache · %s · %.2f GiB used · %s limit · %d checkpoints · %d KV blocks\n", *ssd, float64(used)/(1<<30), *ssdSize, checkpoints, blocks)
 	}
 	if *warmup && prompt == "" {
 		fmt.Fprintf(os.Stderr, "Weights loaded · %.2fs · Warming up\n", time.Since(start).Seconds())

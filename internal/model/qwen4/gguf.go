@@ -54,6 +54,10 @@ type prefillBuffers struct {
 }
 
 type Model struct {
+	ssdTokens           int
+	ssdPath             string
+	ssdLimit            int64
+	artifact            string
 	disableShortBuffers bool // 仅用于固定验证轨迹的基准对照。
 	fixedDraftVocab     bool // 对照固定前缀和最近四词的汉字回退。
 	// 同一模型的 GPU 工作区串行使用。只复用单次 trunk 内消费完的临时向量。
@@ -127,6 +131,11 @@ func (m *Model) mapFile(path string, size int64, header int, digest string) erro
 	if info.Size() != size {
 		return fmt.Errorf("expected %d bytes, got %d", size, info.Size())
 	}
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	m.artifact += fmt.Sprintf("%s/%d/%d/%s;", absolute, size, info.ModTime().UnixNano(), digest)
 	data, err := mmap.Map(f, mmap.RDONLY, 0)
 	if err != nil {
 		return err

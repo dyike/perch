@@ -11,6 +11,8 @@ import (
 )
 
 type Result struct {
+	SSDLoad, SSDSave                   time.Duration
+	SSDError                           error
 	DFlash                             bool
 	Cached                             int
 	Stopped                            bool
@@ -71,18 +73,10 @@ func (m *Model) Generate(prompt []int, count int, emit func(string) error) (Resu
 			defer vocab.SyncDraftHistory(nil)
 		}
 	}
-	s := m.cached
-	if m.ReusePrefix && s != nil && (s.draft != nil) == m.MTP && len(prompt) > len(m.prefix) && slices.Equal(prompt[:len(m.prefix)], m.prefix) {
-		result.Cached = len(m.prefix)
-		// 运行期间撤销旧缓存，任何错误（包括取消请求）都不能发布半写状态。
-		m.ClearPrefix()
-	} else {
-		s = m.newSession()
-		if m.MTP {
-			s.draft = &session{Model: m}
-		}
+	s, x := m.prefillPrompt(prompt, &result)
+	if s.err != nil {
+		return Result{}, s.err
 	}
-	x := s.prefill(prompt[result.Cached:])
 	var id int
 	var first time.Time
 	var graphSteps int
@@ -274,6 +268,9 @@ func (s *session) prefill(ids []int) vector {
 			return nil
 		}
 		ids = ids[n:]
+	}
+	if s.ssdPath != "" && !s.MTP {
+		s.rows = res
 	}
 	x, _ := s.mix("output_hc", res)
 	return x

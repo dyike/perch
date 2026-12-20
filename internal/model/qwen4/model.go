@@ -24,6 +24,7 @@ type state struct {
 	conv, k, v vector
 }
 type session struct {
+	chunks     []prefixChunk
 	peers      []*session // 合批时每行对应独立会话。
 	recording  bool
 	confidence float32 // 草稿层选中词在候选词表内的概率。

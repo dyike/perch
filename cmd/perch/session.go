@@ -83,6 +83,15 @@ func interact(in io.Reader, out, log io.Writer, m generator, prompt string, limi
 		}
 		fmt.Fprintf(log, "Input Tokens %d · Output Tokens %d · TTFT %.1f ms", len(ids), len(r.IDs), r.First.Seconds()*1000)
 		fmt.Fprintf(log, " · Cached Tokens %d · Prefill Tokens %d", r.Cached, len(ids)-r.Cached)
+		if r.SSDLoad > 0 {
+			fmt.Fprintf(log, " · SSD restore %.1f ms", r.SSDLoad.Seconds()*1000)
+		}
+		if r.SSDSave > 0 {
+			fmt.Fprintf(log, " · SSD save %.1f ms", r.SSDSave.Seconds()*1000)
+		}
+		if r.SSDError != nil {
+			fmt.Fprintf(log, " · SSD cache warning %v", r.SSDError)
+		}
 		if r.Draft > 0 {
 			draft := "MTP"
 			if r.DFlash {
