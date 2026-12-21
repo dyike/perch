@@ -61,6 +61,7 @@ type Packed struct {
 	screenCollect, screenSelect                                      uintptr
 	screenPack, screenBound, screenScore, screenFloor, screenRepair  uintptr
 	indexPair, indexCached, indexRadix, indexNarrow, indexTiled      uintptr
+	indexPackDecode, indexDecode                                     uintptr
 	verifyAttention, mergeAttention, indexFour                       uintptr
 	flash4096                                                        uintptr
 	flashSparse, flashSparse16                                       uintptr
@@ -75,6 +76,7 @@ type Packed struct {
 	group4, wideQKV, wideDraft                                       uintptr
 	DisableAsyncAttention                                            bool // 对照测试时每层读回注意力写入系数。
 	DisableIndexScreen                                               bool // 对照原始 FP32 打分和选块。
+	DisableDecodeIndex                                               bool // 对照长上下文短批的原始索引打分。
 	DisableIndexTiles                                                bool // 对照按查询顺序扫描全部历史键。
 	DisableLongIndex                                                 bool // 测试长上下文选块的旧路径。
 	DisableLongAttention                                             bool // 用于对照 4K 后的 FP32 路径。
@@ -270,6 +272,10 @@ func OpenPacked(path string) (*Packed, error) {
 		getFunction(&p.screenCollect, p.mod, "index_collect") != 0 ||
 		getFunction(&p.screenSelect, p.mod, "index_shortlist") != 0 {
 		p.screenScore = 0
+	}
+	if getFunction(&p.indexPackDecode, p.mod, "index_pack_decode") != 0 ||
+		getFunction(&p.indexDecode, p.mod, "index_decode") != 0 {
+		p.indexDecode = 0
 	}
 	if getFunction(&p.indexTiled, p.mod, "index_pair_tiled") != 0 {
 		p.indexTiled = 0

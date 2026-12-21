@@ -258,3 +258,58 @@ func TestSequenceDraft(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestOpeningCopy(t *testing.T) {
+	key := []int{1, 2, 3, 4, 5, 6, 7, 8}
+	tail := []int{9, 10, 11, 12, 13, 14, 15}
+	block := append(slices.Clone(key), tail...)
+	for _, tc := range []struct {
+		name string
+		n    int
+		edit func([]int)
+		room int
+		want []int
+	}{
+		{"consistent", 4, nil, 7, tail},
+		{"short budget", 4, nil, 3, tail[:3]},
+		{"too short", 4, nil, 2, nil},
+		{"too few", 3, nil, 7, nil},
+		{"conflict", 5, func(h []int) { h[len(key)]++ }, 7, nil},
+		{"control", 4, func(h []int) {
+			for j := len(key); j < len(h); j += len(block) {
+				h[j] = 248046
+			}
+		}, 7, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prompt := slices.Repeat(block, tc.n)
+			if tc.edit != nil {
+				tc.edit(prompt)
+			}
+			history := append(prompt, key...)
+			var p gufoPolicy
+			got := p.openingCopy(history, tc.room)
+			if !slices.Equal(got, tc.want) || len(got) > 0 && p.copyStart != len(prompt)-len(tail) {
+				t.Fatal(got, p.copyStart)
+			}
+		})
+	}
+}
+
+func TestOpeningCopyBoundaries(t *testing.T) {
+	key := []int{1, 2, 3, 4, 5, 6, 7, 8}
+	block := append(slices.Clone(key), 9, 10, 11, 12, 13, 14, 15)
+	repeated := slices.Repeat(block, 4)
+	for name, history := range map[string][]int{
+		"short":                 key[:3],
+		"incomplete":            slices.Repeat([]int{1}, 80),
+		"outside search window": append(append(slices.Clone(repeated), make([]int, 4096)...), key...),
+		// 连续重复的键有六个可用匹配，完整且不重叠的区间只有三个。
+		"overlapping": append(append(make([]int, 16), slices.Repeat(key, 6)...), key...),
+	} {
+		var p gufoPolicy
+		if got := p.openingCopy(history, 7); got != nil || p.copyStart != 0 {
+			t.Fatal(name, got, p.copyStart)
+		}
+	}
+}

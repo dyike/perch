@@ -205,6 +205,8 @@ func TestContextScale(t *testing.T) {
 		}
 		fmt.Printf("GATE_PANELS,%d,%.3f\n", bytes, float64(time.Since(start))/1e6)
 	}
+	gpu.DisableDecodeIndex = os.Getenv("PERCH_TEST_DECODE_INDEX") == "0"
+	cold := os.Getenv("PERCH_CONTEXT_COLD") == "1"
 	compareScreen := os.Getenv("PERCH_CONTEXT_BASELINE") == "screen"
 	gpu.DisableIndexTiles = os.Getenv("PERCH_CONTEXT_UNTILED") == "1"
 	window := 131072
@@ -226,6 +228,11 @@ func TestContextScale(t *testing.T) {
 		}
 		sizes = []int{window}
 	}
+	if cold {
+		if _, err := m.RunIDs(ids[:4096], count); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, size := range sizes {
 		var ref []int
 		paths := []bool{false}
@@ -239,7 +246,7 @@ func TestContextScale(t *testing.T) {
 			prompt := ids[:size-64]
 			cached := 0
 			// 超长输入按 64K 留下进度点。单词探测不写回生成词，下一段只接着消费原文。
-			for end := 65536; size > 131072 && end < len(prompt); end += 65536 {
+			for end := 65536; !cold && size > 131072 && end < len(prompt); end += 65536 {
 				r, err := m.RunIDs(prompt[:end], 1)
 				if err != nil || r.Cached != cached {
 					t.Fatal("prefix", end, err, r.Cached, cached)

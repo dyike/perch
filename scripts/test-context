@@ -91,6 +91,7 @@ if [[ ${1:-} == --scale ]]; then
     echo "prefill_aligned=$PERCH_PREFILL_ALIGNED" >>"$out/config.txt"
     echo "host_embedding=${PERCH_HOST_EMBEDDING:-0}" >>"$out/config.txt"
     echo "wide_int8=${PERCH_WIDE_INT8:-0}" >>"$out/config.txt"
+    printf 'cold=%s\ndecode_index=%s\n' "${PERCH_CONTEXT_COLD:-0}" "${PERCH_TEST_DECODE_INDEX:-1}" >>"$out/config.txt"
     PERCH_CONTEXT_SCALE=1 PERCH_CONTEXT_PROMPT="${prompts[3]}" PERCH_TEST_MTP=1 ./scripts/hip-go test -timeout 4h -v -count=1 ./internal/model/qwen4 -run '^TestContextScale$' | tee "$out/run.log"
     {
         echo 'window,index_optimized,turn,input,cached,ttft_ms,decode_ms,decode_tps,accepted,prefill_aligned,kv_f16,host_embedding'
@@ -113,7 +114,7 @@ if [[ ${1:-} == --scale ]]; then
     exit
 fi
 if [[ ${1:-} == --index ]]; then
-    PERCH_INDEX_BENCH=1 PERCH_TEST_CONTEXT=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^(TestSparseValueTraffic|TestSparseKVLayout|TestLocalMasks|TestIndexBench|TestIndexTiles|TestIndexScreen|TestIndexScreenEdges|TestLongIndexBench|TestIndexSelection|TestVerifyAttention)$' | tee "$out/run.log"
+    PERCH_INDEX_BENCH=1 PERCH_TEST_CONTEXT=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^(TestSparseValueTraffic|TestSparseKVLayout|TestLocalMasks|TestIndexBench|TestDecodeIndex|TestIndexTiles|TestIndexScreen|TestIndexScreenEdges|TestLongIndexBench|TestIndexSelection|TestVerifyAttention)$' | tee "$out/run.log"
     {
         echo 'past,stage,optimized,run,us'
         sed -n 's/^INDEX,//p' "$out/run.log"

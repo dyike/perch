@@ -405,7 +405,7 @@ func TestExtendedIndexBatches(t *testing.T) {
 	}
 	check(p.writeInput(p.x, q))
 	check(p.writeInput(p.y, keys))
-	ptr, err := p.selectIndexBlocks(p.x, p.y, end-n, n)
+	ptr, err := p.selectIndexBlocks(p.x, p.y, 0, end-n, n)
 	check(err)
 	out := make([]float32, n*513)
 	check(p.readOutput(ptr, out))
@@ -457,7 +457,8 @@ func TestKVSize(t *testing.T) {
 		if full-bank.bytes() != uintptr(rows*2048) || bank.pooled()+uintptr(rows*32*4) != bank.bytes() {
 			t.Fatal("bad FP16 layout", rows)
 		}
-		t.Logf("rows=%d fp32=%.2f MiB fp16=%.2f MiB", rows, float64(full*11)/(1<<20), float64(bank.bytes()*11)/(1<<20))
+		t.Logf("rows=%d fp32=%.2f MiB fp16=%.2f MiB decode keys=%.2f MiB", rows,
+			float64(full*11)/(1<<20), float64(bank.bytes()*11)/(1<<20), float64(bank.decodeBytes()*11)/(1<<20))
 	}
 }
 

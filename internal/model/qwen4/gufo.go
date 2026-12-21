@@ -279,6 +279,51 @@ func (p *gufoPolicy) observeWidth(rows, accepted int) {
 	}
 }
 
+// 首轮还没有足够的回答历史。把已选出的首词和提示末尾拼成八词后缀，
+// 只在最近 4096 词中有至少四段互不重叠的相同续文时提出候选。
+// 任一匹配不完整或续文有分歧就交给神经草稿，候选仍由主干验证。
+func (p *gufoPolicy) openingCopy(history []int, room int) []int {
+	const keyLen = 8
+	end := len(history) - 1
+	if room < 3 || end < 4*(keyLen+room) {
+		return nil
+	}
+	key := history[len(history)-keyLen:]
+	for _, id := range key {
+		if id >= 248044 {
+			return nil
+		}
+	}
+	start, hits, boundary := 0, 0, end
+	for j := end; j >= max(0, end-4096)+keyLen; j-- {
+		if history[j-1] != key[keyLen-1] || !slices.Equal(history[j-keyLen:j], key) {
+			continue
+		}
+		if j+room > end {
+			return nil
+		}
+		if start == 0 {
+			start = j
+			for _, id := range history[j : j+room] {
+				if id >= 248044 {
+					return nil
+				}
+			}
+		} else if !slices.Equal(history[start:start+room], history[j:j+room]) {
+			return nil
+		}
+		if j+room <= boundary {
+			hits++
+			boundary = j - keyLen
+		}
+	}
+	if hits < 4 {
+		return nil
+	}
+	p.copyStart = start
+	return history[start : start+room]
+}
+
 func (s *session) gufoStep(id, remaining int, history []int, policy *gufoPolicy, r *Result) (vector, error) {
 	start := time.Now()
 	chain := []int{id}
@@ -304,6 +349,7 @@ func (s *session) gufoStep(id, remaining int, history []int, policy *gufoPolicy,
 	}
 	copied := 0
 	structured := false
+	var tail []int
 	if lookup {
 		copyLimit := limit
 		if s.Gufo043 && policy.copyRows > 8 {
@@ -311,18 +357,20 @@ func (s *session) gufoStep(id, remaining int, history []int, policy *gufoPolicy,
 				copyLimit = min(remaining-1, policy.copyRows-1)
 			}
 		}
-		tail := find(history, chain, copyLimit, 3)
+		tail = find(history, chain, copyLimit, 3)
 		if len(tail) == 0 && s.Gufo043 {
 			tail = sequenceDraft(history[policy.requestStart:], min(copyLimit, 7), s.tokens)
 			structured = len(tail) > 0
 		}
-		if len(tail) > 0 {
-			if _, err := s.draft.predict(hidden, chain, true); err != nil {
-				return nil, err
-			}
-			copied = len(tail)
-			chain = append(chain, tail...)
+	} else if s.Gufo043 {
+		tail = policy.openingCopy(history, limit)
+	}
+	if len(tail) > 0 {
+		if _, err := s.draft.predict(hidden, chain, true); err != nil {
+			return nil, err
 		}
+		copied = len(tail)
+		chain = append(chain, tail...)
 	}
 	for copied == 0 && len(chain) <= limit {
 		candidate, err := s.draft.predict(hidden, chain[len(chain)-1:], false, history[max(0, len(history)-4):]...)

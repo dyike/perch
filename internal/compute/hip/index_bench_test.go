@@ -224,3 +224,100 @@ func TestIndexTiles(t *testing.T) {
 		}
 	}
 }
+
+// 长历史短批必须保留原打分的 FP32 加法顺序和同分时的选块顺序。
+func TestDecodeIndex(t *testing.T) {
+	if os.Getenv("PERCH_INDEX_BENCH") != "1" {
+		t.Skip("run scripts/test-context --index")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(err)
+	defer p.Close()
+	if p.indexDecode == 0 {
+		t.Fatal("rebuild decode index kernels")
+	}
+	check(p.EnableHalfKV())
+	b := &p.banks[1]
+	rng := rand.New(rand.NewPCG(92, 23))
+	q := make([]float32, 16*512)
+	for i := range q {
+		q[i] = rng.Float32()*2 - 1
+	}
+	check(p.writeInput(p.x, q))
+	// 先跨容量增长，再重写末块，模拟验证失败后从部分块继续。
+	prev := 0
+	for _, end := range []int{131072, 262144, 1048576} {
+		b.rawBase = prev // 整块边界上没有未完成的原始键。
+		check(p.growBank(b, prev, end))
+		if b.decodeKeys == 0 {
+			t.Fatal("missing packed keys")
+		}
+		stride := end / 4
+		keys := make([]float32, (end-prev)*32)
+		for i := range keys {
+			keys[i] = float32(rng.IntN(2049)-1024) / 1024
+		}
+		check(p.writeInput(b.pooled()+uintptr(prev)*128, keys))
+		check(p.packDecodeKeys(b, prev/4, stride))
+		check(p.writeInput(b.pooled()+uintptr(stride-1)*512, keys[:128]))
+		check(p.packDecodeKeys(b, stride-1, stride))
+		prev = end
+		for _, n := range []int{1, 2, 3, 4, 5, 6, 7, 8, 16} {
+			past := end - n - n%4
+			if n == 3 {
+				past -= 156 // 最后一个 256 键分块和分数行都不满。
+			}
+			pitch := ((past+n)/4 + 31) &^ 31
+			var ref, selected []float32
+			for run := 0; run <= 5; run++ {
+				for _, path := range []int{run % 2, 1 - run%2} {
+					var packed uintptr
+					if path == 1 {
+						packed = b.decodeKeys
+					}
+					scores := p.scratch + indexListOffset - indexScoreBytes
+					var got []float32
+					if run == 0 {
+						got = make([]float32, n*pitch)
+						for j := range got {
+							got[j] = float32(math.NaN())
+						}
+						check(p.writeInput(scores, got))
+						check(p.writeInput(p.scratch+indexListOffset, got[:n*513]))
+					}
+					start := time.Now()
+					list, e := p.selectIndexBlocks(p.x, b.pooled(), packed, past, n)
+					check(e)
+					check(p.check("sync decode index", p.mapped.sync(0)))
+					if run > 0 {
+						fmt.Printf("INDEX,%d,decode_%d,%d,%d,%.3f\n", past, n, path, run, float64(time.Since(start))/1e3)
+						continue
+					}
+					check(p.readOutput(scores, got))
+					blocks := make([]float32, n*513)
+					check(p.readOutput(list, blocks))
+					if path == 0 {
+						ref, selected = got, blocks
+						continue
+					}
+					for j := range n {
+						lo := j * pitch
+						hi := lo + (past+j+1)/4
+						if !slices.Equal(got[lo:hi], ref[lo:hi]) {
+							t.Fatalf("different scores end=%d n=%d row=%d", end, n, j)
+						}
+					}
+					if !slices.Equal(selected, blocks) {
+						t.Fatalf("different blocks end=%d n=%d", end, n)
+					}
+				}
+			}
+		}
+	}
+}
