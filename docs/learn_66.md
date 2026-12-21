@@ -40,6 +40,12 @@ PERCH_CONTEXT_WINDOW=131072 PERCH_VERIFY_GRAPH=1 ./scripts/test-context --extend
 PERCH_KV_F16=1 PERCH_VERIFY_GRAPH=1 ./scripts/test-context --extended
 ```
 
+### 单请求长上下文对照
+
+[同机三档记录](benchmarks/p0-attention/single-cold.csv)使用 Radeon 8060S、Qwen4-35B-A3B UD-Q4_K_XL 和 MTP。Perch 开启 FP16 KV、TiledKV、4096 分块。两端各用 4096 词元热身，再把 `scripts/prefill-prompts` 中的 256 词元按 ID 重复到窗口长度减 64，清空前缀，一次提交并生成 16 个词元。复测时在 [TestContextScale](../internal/model/qwen4/context_hip_test.go) 跳过 65536 进度点，在 [TestReferenceCases](../internal/model/qwen4/reference_hip_test.go) 使用相同长度并按 `scripts/test-context --gufo-scale` 启动 Gufo 0.43.0。各档仅一次，生成文本均相同。
+
+1M 预填充耗时分别为 442.36 和 538.25 秒，但首词之后 Perch 只有 47.03 词元/秒，Gufo 为 84.15。128K 时两端都在 109 左右。Perch 以进程内计时，Gufo 用流式响应首末片段间隔。重复文本容易命中历史复制，短输出对首末批次敏感，需分开测长历史打分、选块和主干验证。
+
 ### 1M 整模实测
 
 Radeon 8060S 上运行 Qwen4-35B-A3B UD-Q4_K_XL，使用单请求 MTP 和 FP16 KV。模型加载后，把同一段 256 词元文本重复到目标长度。每次追加 65536 个词元，生成一个词检查进度，下一段继续使用原文。每次都核对缓存长度。[整模记录](benchmarks/p0-attention/long-screen-fp16.csv)中 `turn=-1` 是进度点，`turn=0` 是最后一段，`turn=1` 是续写，`turn=2` 检查窗口上限。

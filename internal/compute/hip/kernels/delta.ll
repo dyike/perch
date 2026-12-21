@@ -421,8 +421,37 @@ entry:
   %spB_2 = getelementptr <4 x float>, ptr addrspace(1) %spB_0, i32 16
   %spB_3 = getelementptr <4 x float>, ptr addrspace(1) %spB_0, i32 24
 
+  %gi = add i32 %off, %tid
+  %vbase = shl i32 %wg, 4
+  %vr = and i32 %tid, 15
+  %vh = and i32 %tid, 16
+  %vhalf = shl i32 %vh, 7
+  %vrow = add i32 %vbase, %vr
+  %vi = add i32 %vrow, %vhalf
+  %vix = add i32 %vi, 4096
+  %vrid = lshr i32 %local, 3
+
+  ; Prologue: load first 4-token window (t=0..3) into LDS slot 0.
+  %go0 = mul i32 %sub, 3072
+  %gix0 = add i32 %go0, %gi
+  %gqp0 = getelementptr <4 x float>, ptr addrspace(1) %inputs, i32 %gix0
+  %gkp0 = getelementptr <4 x float>, ptr addrspace(1) %gqp0, i32 512
+  %gq0 = load <4 x float>, ptr addrspace(1) %gqp0, align 16
+  %gk0 = load <4 x float>, ptr addrspace(1) %gkp0, align 16
+  %vgo0 = mul i32 %sub, 12288
+  %vindex0 = add i32 %vgo0, %vix
+  %vgp0 = getelementptr float, ptr addrspace(1) %inputs, i32 %vindex0
+  %vg0 = load float, ptr addrspace(1) %vgp0, align 4
+  %lqp0 = getelementptr <4 x float>, ptr addrspace(3) @gdn_window, i32 %local
+  %lkp0 = getelementptr <4 x float>, ptr addrspace(3) %lqp0, i32 128
+  store <4 x float> %gq0, ptr addrspace(3) %lqp0, align 16
+  store <4 x float> %gk0, ptr addrspace(3) %lkp0, align 16
+  %vlid0 = add i32 %local, 2048
+  %vlp0 = getelementptr float, ptr addrspace(3) @gdn_window, i32 %vlid0
+  store float %vg0, ptr addrspace(3) %vlp0, align 4
+
   %zero = icmp ne i32 %reset, 0
-  br i1 %zero, label %steps, label %history
+  br i1 %zero, label %sync_init, label %history
 
 history:
   %iA_0 = load <4 x float>, ptr addrspace(1) %spA_0, align 16
@@ -433,72 +462,73 @@ history:
   %iB_1 = load <4 x float>, ptr addrspace(1) %spB_1, align 16
   %iB_2 = load <4 x float>, ptr addrspace(1) %spB_2, align 16
   %iB_3 = load <4 x float>, ptr addrspace(1) %spB_3, align 16
+  br label %sync_init
+
+sync_init:
+  %initA_0 = phi <4 x float> [zeroinitializer,%entry],[%iA_0,%history]
+  %initA_1 = phi <4 x float> [zeroinitializer,%entry],[%iA_1,%history]
+  %initA_2 = phi <4 x float> [zeroinitializer,%entry],[%iA_2,%history]
+  %initA_3 = phi <4 x float> [zeroinitializer,%entry],[%iA_3,%history]
+  %initB_0 = phi <4 x float> [zeroinitializer,%entry],[%iB_0,%history]
+  %initB_1 = phi <4 x float> [zeroinitializer,%entry],[%iB_1,%history]
+  %initB_2 = phi <4 x float> [zeroinitializer,%entry],[%iB_2,%history]
+  %initB_3 = phi <4 x float> [zeroinitializer,%entry],[%iB_3,%history]
+  call void asm sideeffect "s_waitcnt lgkmcnt(0)", "~{memory}"()
+  call void @llvm.amdgcn.s.barrier()
+  call void asm sideeffect "", "~{memory}"()
   br label %steps
 
 steps:
-  %t = phi i32 [0,%entry],[0,%history],[%next,%window_end]
-  %startA_0 = phi <4 x float> [zeroinitializer,%entry],[%iA_0,%history],[%nA_0,%window_end]
-  %startA_1 = phi <4 x float> [zeroinitializer,%entry],[%iA_1,%history],[%nA_1,%window_end]
-  %startA_2 = phi <4 x float> [zeroinitializer,%entry],[%iA_2,%history],[%nA_2,%window_end]
-  %startA_3 = phi <4 x float> [zeroinitializer,%entry],[%iA_3,%history],[%nA_3,%window_end]
-  %startB_0 = phi <4 x float> [zeroinitializer,%entry],[%iB_0,%history],[%nB_0,%window_end]
-  %startB_1 = phi <4 x float> [zeroinitializer,%entry],[%iB_1,%history],[%nB_1,%window_end]
-  %startB_2 = phi <4 x float> [zeroinitializer,%entry],[%iB_2,%history],[%nB_2,%window_end]
-  %startB_3 = phi <4 x float> [zeroinitializer,%entry],[%iB_3,%history],[%nB_3,%window_end]
+  %t = phi i32 [0,%sync_init],[%next,%stage_next]
+  %startA_0 = phi <4 x float> [%initA_0,%sync_init],[%nA_0,%stage_next]
+  %startA_1 = phi <4 x float> [%initA_1,%sync_init],[%nA_1,%stage_next]
+  %startA_2 = phi <4 x float> [%initA_2,%sync_init],[%nA_2,%stage_next]
+  %startA_3 = phi <4 x float> [%initA_3,%sync_init],[%nA_3,%stage_next]
+  %startB_0 = phi <4 x float> [%initB_0,%sync_init],[%nB_0,%stage_next]
+  %startB_1 = phi <4 x float> [%initB_1,%sync_init],[%nB_1,%stage_next]
+  %startB_2 = phi <4 x float> [%initB_2,%sync_init],[%nB_2,%stage_next]
+  %startB_3 = phi <4 x float> [%initB_3,%sync_init],[%nB_3,%stage_next]
 
-  ; Each of the four waves reads a complete 128-element Q/K pair.
-  %gt = add i32 %t, %sub
+  %slot = and i32 %t, 4
+  %buf = mul i32 %slot, 64
+  %vbuf = mul i32 %slot, 32
+  %vboff = add i32 %vbuf, %vrid
+
+  ; Prefetch next 4-token window from global memory while computing current window.
+  %next = add i32 %t, 4
+  %more = icmp ult i32 %next, %tokens
+  br i1 %more, label %prefetch, label %token_enter
+
+prefetch:
+  %gt = add i32 %next, %sub
   %go = mul i32 %gt, 3072
-  %gi = add i32 %off, %tid
   %gix = add i32 %go, %gi
   %gqp = getelementptr <4 x float>, ptr addrspace(1) %inputs, i32 %gix
   %gkp = getelementptr <4 x float>, ptr addrspace(1) %gqp, i32 512
-  %gq = load <4 x float>, ptr addrspace(1) %gqp, align 16
-  %gk = load <4 x float>, ptr addrspace(1) %gkp, align 16
-  ; Lanes 0..15 read head h, lanes 16..31 read h+16 (2048 floats later).
-  %vbase = shl i32 %wg, 4
-  %vr = and i32 %tid, 15
-  %vh = and i32 %tid, 16
-  %vhalf = shl i32 %vh, 7
-  %vrow = add i32 %vbase, %vr
-  %vi = add i32 %vrow, %vhalf
-  %vix = add i32 %vi, 4096
+  %gqP = load <4 x float>, ptr addrspace(1) %gqp, align 16
+  %gkP = load <4 x float>, ptr addrspace(1) %gkp, align 16
   %vgo = mul i32 %gt, 12288
   %vindex = add i32 %vgo, %vix
   %vgp = getelementptr float, ptr addrspace(1) %inputs, i32 %vindex
-  %vg = load float, ptr addrspace(1) %vgp, align 4
+  %vgP = load float, ptr addrspace(1) %vgp, align 4
+  br label %token_enter
 
-  ; Q/K offsets count float4 vectors. V starts after both slots at float 2048.
-  %slot = and i32 %t, 4
-  %buf = mul i32 %slot, 64
-  %li = add i32 %buf, %local
-  %lqp = getelementptr <4 x float>, ptr addrspace(3) @gdn_window, i32 %li
-  %lkp = getelementptr <4 x float>, ptr addrspace(3) %lqp, i32 128
-  store <4 x float> %gq, ptr addrspace(3) %lqp, align 16
-  store <4 x float> %gk, ptr addrspace(3) %lkp, align 16
-  %vbuf = mul i32 %slot, 32
-  %vli = add i32 %vbuf, %local
-  %vlid = add i32 %vli, 2048
-  %vlp = getelementptr float, ptr addrspace(3) @gdn_window, i32 %vlid
-  store float %vg, ptr addrspace(3) %vlp, align 4
-  %vrid = lshr i32 %local, 3
-  %vboff = add i32 %vbuf, %vrid
-  fence syncscope("workgroup") release
-  call void @llvm.amdgcn.s.barrier()
-  fence syncscope("workgroup") acquire
-
+token_enter:
+  %gqNext = phi <4 x float> [zeroinitializer,%steps],[%gqP,%prefetch]
+  %gkNext = phi <4 x float> [zeroinitializer,%steps],[%gkP,%prefetch]
+  %vgNext = phi float [0.0,%steps],[%vgP,%prefetch]
   br label %token
 
 token:
-  %j = phi i32 [0,%steps],[%inc,%advance]
-  %sA_0 = phi <4 x float> [%startA_0,%steps],[%nA_0,%advance]
-  %sA_1 = phi <4 x float> [%startA_1,%steps],[%nA_1,%advance]
-  %sA_2 = phi <4 x float> [%startA_2,%steps],[%nA_2,%advance]
-  %sA_3 = phi <4 x float> [%startA_3,%steps],[%nA_3,%advance]
-  %sB_0 = phi <4 x float> [%startB_0,%steps],[%nB_0,%advance]
-  %sB_1 = phi <4 x float> [%startB_1,%steps],[%nB_1,%advance]
-  %sB_2 = phi <4 x float> [%startB_2,%steps],[%nB_2,%advance]
-  %sB_3 = phi <4 x float> [%startB_3,%steps],[%nB_3,%advance]
+  %j = phi i32 [0,%token_enter],[%inc,%advance]
+  %sA_0 = phi <4 x float> [%startA_0,%token_enter],[%nA_0,%advance]
+  %sA_1 = phi <4 x float> [%startA_1,%token_enter],[%nA_1,%advance]
+  %sA_2 = phi <4 x float> [%startA_2,%token_enter],[%nA_2,%advance]
+  %sA_3 = phi <4 x float> [%startA_3,%token_enter],[%nA_3,%advance]
+  %sB_0 = phi <4 x float> [%startB_0,%token_enter],[%nB_0,%advance]
+  %sB_1 = phi <4 x float> [%startB_1,%token_enter],[%nB_1,%advance]
+  %sB_2 = phi <4 x float> [%startB_2,%token_enter],[%nB_2,%advance]
+  %sB_3 = phi <4 x float> [%startB_3,%token_enter],[%nB_3,%advance]
   ; Each eight-lane subgroup owns the same pair of state rows across windows.
   %tt = add i32 %t, %j
   %row = mul i32 %j, 32
@@ -584,9 +614,25 @@ advance:
   br i1 %again, label %token, label %window_end, !llvm.loop !9690
 
 window_end:
-  %next = add i32 %t, 4
-  %more = icmp ult i32 %next, %tokens
-  br i1 %more, label %steps, label %done, !llvm.loop !9692
+  br i1 %more, label %stage_next, label %done
+
+stage_next:
+  %nextSlot = and i32 %next, 4
+  %nextBuf = mul i32 %nextSlot, 64
+  %li = add i32 %nextBuf, %local
+  %lqp = getelementptr <4 x float>, ptr addrspace(3) @gdn_window, i32 %li
+  %lkp = getelementptr <4 x float>, ptr addrspace(3) %lqp, i32 128
+  store <4 x float> %gqNext, ptr addrspace(3) %lqp, align 16
+  store <4 x float> %gkNext, ptr addrspace(3) %lkp, align 16
+  %nextVbuf = mul i32 %nextSlot, 32
+  %vli = add i32 %nextVbuf, %local
+  %vlid = add i32 %vli, 2048
+  %vlp = getelementptr float, ptr addrspace(3) @gdn_window, i32 %vlid
+  store float %vgNext, ptr addrspace(3) %vlp, align 4
+  call void asm sideeffect "s_waitcnt lgkmcnt(0)", "~{memory}"()
+  call void @llvm.amdgcn.s.barrier()
+  call void asm sideeffect "", "~{memory}"()
+  br label %steps, !llvm.loop !9692
 
 done:
   store <4 x float> %nA_0, ptr addrspace(1) %spA_0, align 16

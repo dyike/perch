@@ -14,10 +14,18 @@ export PERCH_DFLASH_MODEL=${PERCH_DFLASH_MODEL:-"$(dirname "$PERCH_QWEN4_DIR")/Q
 test_ref() {
     ./scripts/hip-go test -timeout 45m -count=1 -v ./internal/model/qwen4 -run "^$1$"
 }
+if [[ ${1:-} == --single ]]; then
+    if [[ -e "$root/cases.json" ]]; then
+        echo "Use a fresh REFERENCE_OUT for --single" >&2
+        exit 1
+    fi
+    export PERCH_REFERENCE_SINGLE=1 PERCH_KV_F16=1 PERCH_VERIFY_GRAPH=0
+    export PERCH_HOST_EMBEDDING=0 PERCH_PREFILL_ALIGNED=1 PERCH_WIDE_INT8=0
+fi
 if [[ ! -f "$root/cases.json" ]]; then
     PERCH_REFERENCE=cases test_ref TestReferenceCases
     weights=("$PERCH_QWEN4_DIR"/*.gguf)
-    if [[ ${1:-} != --mtp-alignment ]]; then weights+=("$PERCH_DFLASH_MODEL"); fi
+    if [[ ${1:-} != --mtp-alignment && ${1:-} != --single ]]; then weights+=("$PERCH_DFLASH_MODEL"); fi
     {
         date -Iseconds
         git describe --always --dirty
@@ -41,6 +49,14 @@ collect() (
 reuse=false
 case ${1:-} in
     "") set -- off mtp dflash2 batch profile perch summary ;;
+    --single)
+        echo "single mtp=1 kv_f16=1 verify_graph=0 prefill_batch=4096" >>"$root/manifest.txt"
+        collect mtp
+        ./scripts/build-quant
+        sha256sum build/quant.hsaco > "$root/perch-kernel.txt"
+        PERCH_REFERENCE=perch PERCH_TEST_MTP=1 PERCH_GUFO_ALIGNED=1 test_ref 'TestReferencePerch$/^mtp' | tee "$root/perch.log"
+        python3 scripts/testdata/reference_summary.py "$root" --single
+        exit ;;
     --mtp-alignment)
         python3 scripts/testdata/reference_restore.py docs/benchmarks/gufo-0.43.0 "$root"
         ./scripts/build-quant

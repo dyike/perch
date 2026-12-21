@@ -364,7 +364,7 @@ func (p *Packed) screenedScores(q, pooled, scores uintptr, stride, past, offset,
 		unsafe.Pointer(&floors), unsafe.Pointer(&stride), unsafe.Pointer(&past),
 		unsafe.Pointer(&masks), unsafe.Pointer(&codes),
 	}
-	status = p.launch(p.screenRepair, (words+7)/8, uint32(count), 1, 32, 1, 1, 0, p.stream, &repairArgs[0], 0)
+	status = p.launch(p.screenRepair, uint32(count), (words+7)/8, 1, 32, 1, 1, 0, p.stream, &repairArgs[0], 0)
 	runtime.KeepAlive(repairArgs)
 	return p.check("repair index scores", status)
 }

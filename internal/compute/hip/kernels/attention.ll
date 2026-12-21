@@ -301,19 +301,45 @@ entry:
   %wo = select i1 %isq, i32 0, i32 256
   %wi = add i32 %wo, %lane
   %wp = getelementptr float, ptr addrspace(1) %w, i32 %wi
-  br label %norm
-norm:
-  %i = phi i32 [0,%entry],[%next,%norm]
-  %acc = phi double [0.0,%entry],[%sum,%norm]
-  %xp = getelementptr float, ptr addrspace(1) %v, i32 %i
-  %x = load float, ptr addrspace(1) %xp
-  %f = fpext float %x to double
-  %sq = fmul double %f, %f
-  %sum = fadd double %acc, %sq
-  %next = add i32 %i, 32
-  %more = icmp ult i32 %next, 256
-  br i1 %more, label %norm, label %reduce, !llvm.loop !0
-reduce:
+  %p0 = getelementptr float, ptr addrspace(1) %v, i32 0
+  %p1 = getelementptr float, ptr addrspace(1) %v, i32 32
+  %p2 = getelementptr float, ptr addrspace(1) %v, i32 64
+  %p3 = getelementptr float, ptr addrspace(1) %v, i32 96
+  %p4 = getelementptr float, ptr addrspace(1) %v, i32 128
+  %p5 = getelementptr float, ptr addrspace(1) %v, i32 160
+  %p6 = getelementptr float, ptr addrspace(1) %v, i32 192
+  %p7 = getelementptr float, ptr addrspace(1) %v, i32 224
+  %x0 = load float, ptr addrspace(1) %p0, align 4
+  %x1 = load float, ptr addrspace(1) %p1, align 4
+  %x2 = load float, ptr addrspace(1) %p2, align 4
+  %x3 = load float, ptr addrspace(1) %p3, align 4
+  %x4 = load float, ptr addrspace(1) %p4, align 4
+  %x5 = load float, ptr addrspace(1) %p5, align 4
+  %x6 = load float, ptr addrspace(1) %p6, align 4
+  %x7 = load float, ptr addrspace(1) %p7, align 4
+  %d0 = fpext float %x0 to double
+  %sq0 = fmul double %d0, %d0
+  %d1 = fpext float %x1 to double
+  %sq1 = fmul double %d1, %d1
+  %sum1 = fadd double %sq0, %sq1
+  %d2 = fpext float %x2 to double
+  %sq2 = fmul double %d2, %d2
+  %sum2 = fadd double %sum1, %sq2
+  %d3 = fpext float %x3 to double
+  %sq3 = fmul double %d3, %d3
+  %sum3 = fadd double %sum2, %sq3
+  %d4 = fpext float %x4 to double
+  %sq4 = fmul double %d4, %d4
+  %sum4 = fadd double %sum3, %sq4
+  %d5 = fpext float %x5 to double
+  %sq5 = fmul double %d5, %d5
+  %sum5 = fadd double %sum4, %sq5
+  %d6 = fpext float %x6 to double
+  %sq6 = fmul double %d6, %d6
+  %sum6 = fadd double %sum5, %sq6
+  %d7 = fpext float %x7 to double
+  %sq7 = fmul double %d7, %d7
+  %sum = fadd double %sum6, %sq7
   %s16 = call double @peer64(double %sum, i32 %lane, i32 16)
   %s8 = call double @peer64(double %s16, i32 %lane, i32 8)
   %s4 = call double @peer64(double %s8, i32 %lane, i32 4)
@@ -330,38 +356,54 @@ reduce:
   %ai = add i32 %tb, %lane
   %sp = getelementptr float, ptr addrspace(1) %angles, i32 %ai
   %cp = getelementptr float, ptr addrspace(1) %sp, i32 32
-  %sn = load float, ptr addrspace(1) %sp
-  %cs = load float, ptr addrspace(1) %cp
-  br label %pair
-pair:
-  %j = phi i32 [0,%reduce],[%inc,%pair]
-  %ap = getelementptr float, ptr addrspace(1) %v, i32 %j
-  %bp = getelementptr float, ptr addrspace(1) %ap, i32 32
-  %wa = getelementptr float, ptr addrspace(1) %wp, i32 %j
-  %wb = getelementptr float, ptr addrspace(1) %wa, i32 32
-  %a0 = load float, ptr addrspace(1) %ap
-  %b0 = load float, ptr addrspace(1) %bp
-  %aw = load float, ptr addrspace(1) %wa
-  %bw = load float, ptr addrspace(1) %wb
-  %ax = fmul float %a0, %scale
-  %bx = fmul float %b0, %scale
-  %a = fmul float %ax, %aw
-  %b = fmul float %bx, %bw
-  %ac = fmul float %a, %cs
-  %bc = fmul float %b, %cs
-  %as = fmul float %a, %sn
-  %bs = fmul float %b, %sn
+  %sn = load float, ptr addrspace(1) %sp, align 4
+  %cs = load float, ptr addrspace(1) %cp, align 4
+  %wp0 = getelementptr float, ptr addrspace(1) %wp, i32 0
+  %wp1 = getelementptr float, ptr addrspace(1) %wp, i32 32
+  %wp2 = getelementptr float, ptr addrspace(1) %wp, i32 64
+  %wp3 = getelementptr float, ptr addrspace(1) %wp, i32 96
+  %wp4 = getelementptr float, ptr addrspace(1) %wp, i32 128
+  %wp5 = getelementptr float, ptr addrspace(1) %wp, i32 160
+  %wp6 = getelementptr float, ptr addrspace(1) %wp, i32 192
+  %wp7 = getelementptr float, ptr addrspace(1) %wp, i32 224
+  %w0 = load float, ptr addrspace(1) %wp0, align 4
+  %w1 = load float, ptr addrspace(1) %wp1, align 4
+  %w2 = load float, ptr addrspace(1) %wp2, align 4
+  %w3 = load float, ptr addrspace(1) %wp3, align 4
+  %w4 = load float, ptr addrspace(1) %wp4, align 4
+  %w5 = load float, ptr addrspace(1) %wp5, align 4
+  %w6 = load float, ptr addrspace(1) %wp6, align 4
+  %w7 = load float, ptr addrspace(1) %wp7, align 4
+  %ax0 = fmul float %x0, %scale
+  %bx0 = fmul float %x1, %scale
+  %a0 = fmul float %ax0, %w0
+  %b0 = fmul float %bx0, %w1
+  %ac = fmul float %a0, %cs
+  %bc = fmul float %b0, %cs
+  %as = fmul float %a0, %sn
+  %bs = fmul float %b0, %sn
   %ra = fsub float %ac, %bs
   %rb = fadd float %as, %bc
-  %first = icmp eq i32 %j, 0
-  %ao = select i1 %first, float %ra, float %a
-  %bo = select i1 %first, float %rb, float %b
-  store float %ao, ptr addrspace(1) %ap
-  store float %bo, ptr addrspace(1) %bp
-  %inc = add i32 %j, 64
-  %again = icmp ult i32 %inc, 256
-  br i1 %again, label %pair, label %done, !llvm.loop !0
-done:
+  store float %ra, ptr addrspace(1) %p0, align 4
+  store float %rb, ptr addrspace(1) %p1, align 4
+  %ax2 = fmul float %x2, %scale
+  %y2 = fmul float %ax2, %w2
+  store float %y2, ptr addrspace(1) %p2, align 4
+  %ax3 = fmul float %x3, %scale
+  %y3 = fmul float %ax3, %w3
+  store float %y3, ptr addrspace(1) %p3, align 4
+  %ax4 = fmul float %x4, %scale
+  %y4 = fmul float %ax4, %w4
+  store float %y4, ptr addrspace(1) %p4, align 4
+  %ax5 = fmul float %x5, %scale
+  %y5 = fmul float %ax5, %w5
+  store float %y5, ptr addrspace(1) %p5, align 4
+  %ax6 = fmul float %x6, %scale
+  %y6 = fmul float %ax6, %w6
+  store float %y6, ptr addrspace(1) %p6, align 4
+  %ax7 = fmul float %x7, %scale
+  %y7 = fmul float %ax7, %w7
+  store float %y7, ptr addrspace(1) %p7, align 4
   ret void
 }
 

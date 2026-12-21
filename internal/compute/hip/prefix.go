@@ -13,7 +13,7 @@ import (
 
 func (p *Packed) PrefixFormat() string {
 	// Increment this version when layout or inference semantics change.
-	format := fmt.Sprintf("hip-v1/half=%t/narrow=%t/fma=%t/gufo=%t/int8=%t/mixed=%t/halfdown=%t", p.halfKV, p.narrowProjections, p.gdnFMA, p.GufoPrefill, p.WideInt8, p.mixed, p.HalfDown)
+	format := fmt.Sprintf("hip-v2/half=%t/narrow=%t/fma=%t/gufo=%t/int8=%t/mixed=%t/halfdown=%t", p.halfKV, p.narrowProjections, p.gdnFMA, p.GufoPrefill, p.WideInt8, p.mixed, p.HalfDown)
 	if !p.GufoPrefill && p.HalfOutput {
 		format += "/half-output"
 	}

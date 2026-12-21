@@ -340,6 +340,8 @@ func OpenPacked(path string) (*Packed, error) {
 	}
 	if getFunction(&p.transposeKV, p.mod, "transpose_sparse_kv") != 0 || getFunction(&p.flashTiled, p.mod, "flash_sparse_tiled") != 0 {
 		p.transposeKV, p.flashTiled = 0, 0
+	} else {
+		p.TiledKV = true
 	}
 	if getFunction(&p.packGate, p.mod, "pack_gate_panel") != 0 || getFunction(&p.panelGate[0], p.mod, "panel_gate_12") != 0 || getFunction(&p.panelGate[1], p.mod, "panel_gate_13") != 0 {
 		p.packGate = 0
@@ -854,9 +856,15 @@ func (p *Packed) EnableGDNFMA() error {
 func (p *Packed) runDelta(layer int, reset bool, x, y, params uintptr, tokens uint32) error {
 	// 预填充时每八个线程处理一行，单步解码沿用 32 线程版本。
 	if p.gdnFMA && tokens >= 512 {
-		// 每组四个波前合作加载四个词元。非整窗批次沿用逐词元循环。
-		if p.deltaLDS != 0 && tokens%4 == 0 {
-			return p.launchDelta(p.deltaLDS, 128, 128, layer, reset, x, y, params, tokens)
+		// 每组四个波前合作加载四个词元，剩余 1..3 行在同一流接着更新状态。
+		if p.deltaLDS != 0 && (tokens%4 == 0 || p.deltaFMA2 != 0) {
+			full := tokens &^ 3
+			if err := p.launchDelta(p.deltaLDS, 128, 128, layer, reset, x, y, params, full); err != nil || full == tokens {
+				return err
+			}
+			offset := uintptr(full) * 4
+			return p.launchDelta(p.deltaFMA2, 512, 32, layer, false,
+				x+offset*12288, y+offset*4096, params+offset*64, tokens-full)
 		}
 		if p.deltaFMA2 != 0 {
 			return p.launchDelta(p.deltaFMA2, 512, 32, layer, reset, x, y, params, tokens)

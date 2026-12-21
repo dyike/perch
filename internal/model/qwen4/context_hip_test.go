@@ -194,7 +194,9 @@ func TestContextScale(t *testing.T) {
 		t.Fatal(err, len(base))
 	}
 	gpu := m.gpu.(*hip.Packed)
-	gpu.TiledKV = os.Getenv("PERCH_TEST_TILED_KV") == "1"
+	if v, ok := os.LookupEnv("PERCH_TEST_TILED_KV"); ok {
+		gpu.TiledKV = v == "1"
+	}
 	if os.Getenv("PERCH_TEST_GATE_PANELS") == "1" {
 		start := time.Now()
 		bytes, err := gpu.PrepareGatePanels(m.RoutedMatrices()[:40*3])
@@ -293,7 +295,9 @@ func TestDeviceDraftPrefill(t *testing.T) {
 		t.Fatal(err, len(base))
 	}
 	gpu := m.gpu.(*hip.Packed)
-	gpu.TiledKV = os.Getenv("PERCH_TEST_TILED_KV") == "1"
+	if v, ok := os.LookupEnv("PERCH_TEST_TILED_KV"); ok {
+		gpu.TiledKV = v == "1"
+	}
 	embeddingOnly := os.Getenv("PERCH_TEST_EMBEDDING") == "1"
 	if embeddingOnly && !gpu.UsePackedEmbedding() {
 		t.Fatal("packed embedding unavailable")
