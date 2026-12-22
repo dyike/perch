@@ -517,6 +517,7 @@ func OpenPacked(path string) (*Packed, error) {
 		}
 	}
 	for name, fn := range map[string]*uintptr{
+		"gdn_q8_4_4":    &p.gdn27.q8,
 		"verify_conv27": &p.gdn27.verifyConv, "verify_delta27": &p.gdn27.verifyDelta,
 		"conv_norm27": &p.gdn27.conv, "gates27": &p.gdn27.gates, "delta27": &p.gdn27.delta, "head27": &p.gdn27.head,
 		"dense_mv_12": &p.denseMVK[0], "dense_mv_13": &p.denseMVK[1], "dense_mv_14": &p.denseMVK[2],
@@ -524,6 +525,7 @@ func OpenPacked(path string) (*Packed, error) {
 		"dense_mv_nl":   &p.denseMVNL,
 		"wmma_dense_12": &p.denseWMMA[0], "wmma_dense_13": &p.denseWMMA[1], "wmma_dense_14": &p.denseWMMA[2],
 		"flash27_kv": &p.attn27.flash, "pack_v27": &p.attn27.packV,
+		"flash27_pair": &p.attn27.flashPair, "pack_v27_pair": &p.attn27.packVPair,
 		"rotate27": &p.attn27.rotate, "heads27": &p.attn27.heads, "split27": &p.attn27.split,
 		"rms27": &p.gdn27.rms, "add27": &p.gdn27.add,
 	} {

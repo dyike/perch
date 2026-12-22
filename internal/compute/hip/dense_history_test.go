@@ -5,6 +5,7 @@ package hip
 import (
 	"math"
 	"os"
+	"slices"
 	"testing"
 	"time"
 	"unsafe"
@@ -37,12 +38,16 @@ func TestDense27LastQuery(t *testing.T) {
 		batches := 8
 		if history == "128k" {
 			batches = 32
+		} else if history == "256k" {
+			batches = 64
 		}
 		chunks = nil
 		for range batches {
 			chunks = append(chunks, 4096)
 		}
-		chunks = append(chunks, 325)
+		if batches < 64 {
+			chunks = append(chunks, 325)
+		}
 	}
 	capacity := 0
 	for _, n := range chunks {
@@ -58,11 +63,15 @@ func TestDense27LastQuery(t *testing.T) {
 	launch := p.launch
 	flashRows := 0
 	p.launch = func(fn uintptr, gx, gy, gz, bx, by, bz, shared uint32, stream uintptr, args *unsafe.Pointer, extra uintptr) int32 {
-		if fn == p.attn27.flash {
-			if gy != 4 || gx%6 != 0 {
+		if fn == p.attn27.flash || fn == p.attn27.flashPair {
+			heads := uint32(4)
+			if fn == p.attn27.flashPair {
+				heads = 2
+			}
+			if gy != heads || gx%6 != 0 {
 				t.Fatalf("unexpected KV grid %d x %d", gx, gy)
 			}
-			flashRows += int(gx / 6 * 16)
+			flashRows += int(gx / 6 * 16 * gy / 4)
 		}
 		return launch(fn, gx, gy, gz, bx, by, bz, shared, stream, args, extra)
 	}
@@ -78,11 +87,25 @@ func TestDense27LastQuery(t *testing.T) {
 		check(a.Forward(past == 0, x[:size], y[:size]))
 		elapsed := time.Since(start)
 		want := n &^ 15
-		if past+want < 256 || past+want > 131072 {
+		if past+want < 256 {
 			want = 0
 		}
 		if flashRows != want {
 			t.Fatalf("past=%d n=%d flash rows=%d want %d", past, n, flashRows, want)
+		}
+		// Force two passes on a short history so we can compare every
+		// projected row (including both halves of the gate) bit for bit.
+		if past+want >= 256 && past <= 4096 {
+			ref := slices.Clone(y[:size])
+			full := p.attn27.flash
+			a.pos = past
+			p.attn27.flash = 0
+			flashRows = 0
+			check(a.Forward(past == 0, x[:size], y[:size]))
+			p.attn27.flash = full
+			if flashRows != want || !slices.Equal(ref, y[:size]) {
+				t.Fatalf("paired flash mismatch past=%d rows=%d", past, n)
+			}
 		}
 		a.pos = past
 		check(p.writeInput(p.x, x[:size]))

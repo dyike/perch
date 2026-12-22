@@ -18,7 +18,7 @@ const (
 )
 
 type denseGDNKernels struct {
-	verifyConv, verifyDelta            uintptr
+	verifyConv, verifyDelta, q8        uintptr
 	conv, gates, delta, head, rms, add uintptr
 }
 

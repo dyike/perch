@@ -12,6 +12,7 @@ import (
 type denseAttentionKernels struct {
 	rotate, heads, split uintptr
 	flash, packV         uintptr
+	flashPair, packVPair uintptr
 	angles               uintptr
 	rows                 int
 }
@@ -165,45 +166,58 @@ func (a *DenseAttention) prefillHeads(q, out uintptr, past, n int) error {
 	const outBytes = 6144 * 4
 	rows := n &^ 15
 	history := past + rows
-	const kvRowBytes = 1024 * 2
-	flashReady := p.WMMA && !p.DisablePairedHeads && p.attn27.flash != 0 &&
-		p.attn27.packV != 0 && p.pack16 != 0 && p.packHalf != 0
-	if flashReady && past%16 == 0 && rows >= 64 && history >= 256 && history*kvRowBytes <= scratchSize &&
-		rows*qBytes/2+history*kvRowBytes <= (workspace-n*denseWidth)*4 {
-		// Reuse the consumed projection input for packed Q, below the residual.
-		// Keep K in scratch and V after packed Q, below the residual.
-		// This fits 128K history without growing either buffer.
+	// Pack only two KV heads at a time when all four would exceed scratch.
+	// Every query still sees its entire causal history.
+	heads, flash, packV := 4, p.attn27.flash, p.attn27.packV
+	if history*1024*2 > scratchSize || flash == 0 || packV == 0 {
+		heads, flash, packV = 2, p.attn27.flashPair, p.attn27.packVPair
+	}
+	kvCols := heads * 256
+	kvBytes := history * kvCols * 2
+	flashReady := p.WMMA && !p.DisablePairedHeads && flash != 0 && packV != 0 && p.pack16 != 0 && p.packHalf != 0
+	if flashReady && past%16 == 0 && rows >= 64 && history >= 256 && kvBytes <= scratchSize &&
+		rows*qBytes/2+kvBytes <= (workspace-n*denseWidth)*4 {
 		keys := p.scratch
 		values := p.x + uintptr(rows*qBytes/2)
-		pack := func(fn, src, dst uintptr, width, count uint32) error {
-			args := [5]unsafe.Pointer{unsafe.Pointer(&src), unsafe.Pointer(&dst), unsafe.Pointer(&width), unsafe.Pointer(&width), unsafe.Pointer(&count)}
+		pack := func(fn, src, dst uintptr, width, pitch, count uint32) error {
+			args := [5]unsafe.Pointer{unsafe.Pointer(&src), unsafe.Pointer(&dst), unsafe.Pointer(&width), unsafe.Pointer(&pitch), unsafe.Pointer(&count)}
 			return p.check("pack dense attention", p.launch(fn, width/32, count/16, 1, 32, 1, 1, 0, p.stream, &args[0], 0))
 		}
-		if err := pack(p.packHalf, q, p.x, 12288, uint32(rows)); err != nil {
+		if err := pack(p.packHalf, q, p.x, 12288, 12288, uint32(rows)); err != nil {
 			return err
 		}
-		if err := pack(p.pack16, a.keys, keys, 1024, uint32(history)); err != nil {
-			return err
+		// Keep the grid at 360 waves for short histories and 288 for
+		// long ones on gfx1151. Halving the head count doubles the rows.
+		limit := 240
+		if history > 32768 {
+			limit = 192 * 4 / heads
 		}
-		if err := p.decodeKernel(p.attn27.packV, uint32(history/16*1024/32), a.values, values); err != nil {
-			return err
-		}
-		for i := 0; i < rows; {
-			// Keep 15 query panels per dispatch for KV locality on gfx1151.
-			// Bound total query-key pairs as the history grows.
-			size := min(240, (1<<24/history)&^15, rows-i)
-			// Schedule all six query heads sharing a KV head together.
-			packedQ := p.x + uintptr(i*qBytes/2)
-			args := [6]unsafe.Pointer{unsafe.Pointer(&packedQ), unsafe.Pointer(&keys), unsafe.Pointer(&values), unsafe.Pointer(&out), unsafe.Pointer(&past), unsafe.Pointer(&q)}
-			if err := p.check("dense flash", p.launch(p.attn27.flash, uint32(size/16*6), 4, 1, 32, 1, 1, 0, p.stream, &args[0], 0)); err != nil {
+		for first := 0; first < 4; first += heads {
+			off := uintptr(first * 256 * 2)
+			if err := pack(p.pack16, a.keys+off, keys, uint32(kvCols), 1024, uint32(history)); err != nil {
 				return err
 			}
-			i += size
-			past += size
-			n -= size
-			q += uintptr(size * qBytes)
-			out += uintptr(size * outBytes)
+			if err := p.decodeKernel(packV, uint32(history/16*kvCols/32), a.values+off, values); err != nil {
+				return err
+			}
+			// Each KV head serves six query heads. Packed Q stores 16 rows
+			// per head, raw Q includes gates, and output has 256 columns.
+			for i := 0; i < rows; i += limit {
+				size := min(limit, rows-i)
+				packedQ := p.x + uintptr(i*qBytes/2+first*6*512*16*2)
+				raw := q + uintptr(i*qBytes+first*6*512*4)
+				dst := out + uintptr(i*outBytes+first*6*256*4)
+				pos := past + i
+				args := [6]unsafe.Pointer{unsafe.Pointer(&packedQ), unsafe.Pointer(&keys), unsafe.Pointer(&values), unsafe.Pointer(&dst), unsafe.Pointer(&pos), unsafe.Pointer(&raw)}
+				if err := p.check("dense flash", p.launch(flash, uint32(size/16*6), uint32(heads), 1, 32, 1, 1, 0, p.stream, &args[0], 0)); err != nil {
+					return err
+				}
+			}
 		}
+		past += rows
+		n -= rows
+		q += uintptr(rows * qBytes)
+		out += uintptr(rows * outBytes)
 	}
 	// Limit scalar launches to roughly two million query/key pairs per head.
 	for n > 0 {

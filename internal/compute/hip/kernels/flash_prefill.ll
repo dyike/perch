@@ -1,28 +1,35 @@
 ; One wave consumes 16 keys at a time for two adjacent tokens and eight
 ; queries sharing one KV head. V is transposed only within each key tile.
 define amdgpu_kernel void @pack_value_tiles(ptr addrspace(1) %src, ptr addrspace(1) %dst) #0 {
-  call void @pack_value_tiles_impl(ptr addrspace(1) %src, ptr addrspace(1) %dst, i1 false, i32 9)
+  call void @pack_value_tiles_impl(ptr addrspace(1) %src, ptr addrspace(1) %dst, i1 false, i32 9, i32 9)
   ret void
 }
 
 define amdgpu_kernel void @pack_value_tiles_f16(ptr addrspace(1) %src, ptr addrspace(1) %dst) #0 {
-  call void @pack_value_tiles_impl(ptr addrspace(1) %src, ptr addrspace(1) %dst, i1 true, i32 9)
+  call void @pack_value_tiles_impl(ptr addrspace(1) %src, ptr addrspace(1) %dst, i1 true, i32 9, i32 9)
   ret void
 }
 
 define amdgpu_kernel void @pack_v27(ptr addrspace(1) %src, ptr addrspace(1) %dst) #0 {
-  call void @pack_value_tiles_impl(ptr addrspace(1) %src, ptr addrspace(1) %dst, i1 true, i32 10)
+  call void @pack_value_tiles_impl(ptr addrspace(1) %src, ptr addrspace(1) %dst, i1 true, i32 10, i32 10)
   ret void
 }
 
-define internal void @pack_value_tiles_impl(ptr addrspace(1) %src, ptr addrspace(1) %dst, i1 %small, i32 %shift) alwaysinline {
+define amdgpu_kernel void @pack_v27_pair(ptr addrspace(1) %src, ptr addrspace(1) %dst) #0 {
+  call void @pack_value_tiles_impl(ptr addrspace(1) %src, ptr addrspace(1) %dst, i1 true, i32 9, i32 10)
+  ret void
+}
+
+define internal void @pack_value_tiles_impl(ptr addrspace(1) %src, ptr addrspace(1) %dst, i1 %small, i32 %shift, i32 %sourceShift) alwaysinline {
 entry:
   %i = call i32 @feature()
   %width = shl i32 1, %shift
   %mask = sub i32 %width, 1
   %ch = and i32 %i, %mask
   %base = sub i32 %i, %ch
-  %start = shl i32 %base, 4
+  %tile = lshr i32 %base, %shift
+  %srcBase = shl i32 %tile, %sourceShift
+  %start = shl i32 %srcBase, 4
   %idx = add i32 %start, %ch
   %pitch = select i1 %small, i32 2, i32 4
   %op = getelementptr <16 x half>, ptr addrspace(1) %dst, i32 %i
@@ -30,7 +37,7 @@ entry:
 loop:
   %j = phi i32 [0,%entry],[%next,%loop]
   %vec = phi <16 x half> [poison,%entry],[%v,%loop]
-  %off = shl i32 %j, %shift
+  %off = shl i32 %j, %sourceShift
   %at = add i32 %idx, %off
   %bytes = mul i32 %at, %pitch
   %p = getelementptr i8, ptr addrspace(1) %src, i32 %bytes
@@ -123,31 +130,36 @@ done:
 }
 
 define amdgpu_kernel void @flash_prefill(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask) #0 {
-  call void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask, i32 10, i1 false, ptr addrspace(1) null, i1 false, i1 false)
+  call void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask, i32 10, i1 false, ptr addrspace(1) null, i1 false, i1 false, i32 5)
   ret void
 }
 
 define amdgpu_kernel void @flash_prefill_4096(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask, ptr addrspace(1) %raw) #0 {
-  call void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask, i32 10, i1 true, ptr addrspace(1) %raw, i1 false, i1 false)
+  call void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask, i32 10, i1 true, ptr addrspace(1) %raw, i1 false, i1 false, i32 5)
   ret void
 }
 
 define amdgpu_kernel void @flash_prefill_long(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask) #0 {
-  call void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask, i32 12, i1 false, ptr addrspace(1) null, i1 false, i1 false)
+  call void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask, i32 12, i1 false, ptr addrspace(1) null, i1 false, i1 false, i32 5)
   ret void
 }
 
 define amdgpu_kernel void @flash_prefill_compact(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask) #0 {
-  call void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask, i32 12, i1 false, ptr addrspace(1) null, i1 true, i1 false)
+  call void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask, i32 12, i1 false, ptr addrspace(1) null, i1 true, i1 false, i32 5)
   ret void
 }
 
 define amdgpu_kernel void @flash27_kv(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %raw) #0 {
-  call void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) null, i32 10, i1 false, ptr addrspace(1) %raw, i1 false, i1 true)
+  call void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) null, i32 10, i1 false, ptr addrspace(1) %raw, i1 false, i1 true, i32 6)
   ret void
 }
 
-define internal void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask, i32 %maskShift, i1 %full4k, ptr addrspace(1) %raw, i1 %packedKeys, i1 %dense27) alwaysinline {
+define amdgpu_kernel void @flash27_pair(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %raw) #0 {
+  call void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) null, i32 10, i1 false, ptr addrspace(1) %raw, i1 false, i1 true, i32 5)
+  ret void
+}
+
+define internal void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask, i32 %maskShift, i1 %full4k, ptr addrspace(1) %raw, i1 %packedKeys, i1 %dense27, i32 %kvShift) alwaysinline {
 entry:
   ; Start long causal rows first. Only a full 4096-group grid reverses IDs.
   %physical = call i32 @llvm.amdgcn.workgroup.id.x()
@@ -192,7 +204,6 @@ entry:
   %qBase27 = add i32 %panelOffset, %headOffset
   %qi27 = add i32 %qBase27, %lane
   %qi = select i1 %dense27, i32 %qi27, i32 %qi16
-  %kvShift = select i1 %dense27, i32 6, i32 5
   %q = getelementptr <16 x half>, ptr addrspace(1) %queries, i32 %qi
   %ks = shl i32 %kv, 8
   %ko = add i32 %ks, %lane

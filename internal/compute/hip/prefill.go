@@ -296,7 +296,10 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 	// 大矩阵每个波前处理四个输出行：2..8 行单趟扫完权重，更宽的复制验证按 8 行分块。
 	// 窄行数矩阵保持每波前一行以铺满 40 个 SIMD，仅在超过 4 个位置时扩为单趟 8 列。
 	if m.Kind == 8 && n >= 2 && !p.DisableShortMM {
-		if rows >= 2048 && rows%4 == 0 && pitch%4 == 0 && x%16 == 0 {
+		if rows == gdnHeads && m.Cols == denseWidth && pitch == denseWidth && n >= 128 && p.gdn27.q8 != 0 {
+			// Share each input load across four alpha or beta coefficients.
+			fn, gx = p.gdn27.q8, rows/4
+		} else if rows >= 2048 && rows%4 == 0 && pitch%4 == 0 && x%16 == 0 {
 			if (p.verifyRows == uint32(n) || p.verifyRows == 0) && n <= 8 {
 				if fast := p.verifyQ8[n-2]; fast != 0 {
 					fn, gx, gy = fast, rows/4, 1

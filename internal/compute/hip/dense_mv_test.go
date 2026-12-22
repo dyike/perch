@@ -397,8 +397,8 @@ func TestDense27LayerChain(t *testing.T) {
 	for i := range x {
 		x[i] = float32((i*17+i/31)%97-48) / 32
 	}
-	wide := p.wideQKV
-	if wide == 0 || p.packQ8 == 0 {
+	wide, coeff := p.wideQKV, p.gdn27.q8
+	if coeff == 0 || wide == 0 || p.packQ8 == 0 {
 		t.Fatal("missing wide Q8")
 	}
 	for _, i := range []int{0, 11, 63} {
@@ -422,6 +422,24 @@ func TestDense27LayerChain(t *testing.T) {
 			}
 			gdn, err := p.NewDenseGDN(g)
 			check(err)
+			// Check coefficient projections before sigmoid and softplus can
+			// hide a difference. The last tile has one live position.
+			check(p.writeInput(p.x, x))
+			for _, m := range []compute.PackedMatrix{g.Alpha, g.Beta} {
+				if m.Kind != 8 {
+					t.Fatal("missing Q8 coefficient matrix")
+				}
+				project := func(fn uintptr) []float32 {
+					p.gdn27.q8 = fn
+					check(p.dense(m, p.x, p.y, n, denseWidth, gdnHeads))
+					y := make([]float32, n*gdnHeads)
+					check(p.readOutput(p.y, y))
+					return y
+				}
+				if !slices.Equal(project(0), project(coeff)) {
+					t.Fatal("GDN coefficient mismatch")
+				}
+			}
 			l.run = gdn.run
 			l.before = gdn.before
 			l.after = gdn.after
@@ -439,9 +457,9 @@ func TestDense27LayerChain(t *testing.T) {
 			check(p.readOutput(p.x, y))
 			return y
 		}
-		p.wideQKV = 0
+		p.wideQKV, p.gdn27.q8 = 0, 0
 		ref := run(false)
-		p.wideQKV = wide
+		p.wideQKV, p.gdn27.q8 = wide, coeff
 		if !slices.Equal(ref, run(true)) {
 			t.Fatalf("layer %d differs", i)
 		}

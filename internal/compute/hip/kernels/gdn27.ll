@@ -160,3 +160,99 @@ define amdgpu_kernel void @verify_conv27(ptr addrspace(1) %inputs, ptr addrspace
   call void @conv_norm_impl(ptr addrspace(1) %inputs, ptr addrspace(1) %w, ptr addrspace(1) %history, i32 %reset, i32 %tokens, ptr addrspace(1) %first, ptr addrspace(1) %second, ptr addrspace(1) %third, ptr addrspace(1) null, ptr addrspace(1) null, ptr addrspace(1) null, ptr addrspace(1) null, i32 2560, i32 2560)
   ret void
 }
+
+; Process 4 GDN coefficients across 4 positions with the original FP32 reduction.
+define amdgpu_kernel void @gdn_q8_4_4(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+entry:
+  %rx = call i32 @llvm.amdgcn.workgroup.id.x()
+  %ty = call i32 @llvm.amdgcn.workgroup.id.y()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %rb = mul i32 %rx, 4
+  %tb = mul i32 %ty, 4
+  %last = sub i32 %n, 1
+  %r0 = add i32 %rb, 0
+  %off0 = mul i32 %r0, 5440
+  %w0 = getelementptr i8, ptr addrspace(1) %w, i32 %off0
+  %r1 = add i32 %rb, 1
+  %off1 = mul i32 %r1, 5440
+  %w1 = getelementptr i8, ptr addrspace(1) %w, i32 %off1
+  %r2 = add i32 %rb, 2
+  %off2 = mul i32 %r2, 5440
+  %w2 = getelementptr i8, ptr addrspace(1) %w, i32 %off2
+  %r3 = add i32 %rb, 3
+  %off3 = mul i32 %r3, 5440
+  %w3 = getelementptr i8, ptr addrspace(1) %w, i32 %off3
+  %t0 = add i32 %tb, 0
+  %o0 = mul i32 %t0, 5120
+  %t1 = add i32 %tb, 1
+  %k1 = call i32 @llvm.umin.i32(i32 %t1, i32 %last)
+  %o1 = mul i32 %k1, 5120
+  %t2 = add i32 %tb, 2
+  %k2 = call i32 @llvm.umin.i32(i32 %t2, i32 %last)
+  %o2 = mul i32 %k2, 5120
+  %t3 = add i32 %tb, 3
+  %k3 = call i32 @llvm.umin.i32(i32 %t3, i32 %last)
+  %o3 = mul i32 %k3, 5120
+  br label %loop
+loop:
+  %i = phi i32 [0,%entry],[%next,%loop]
+  %a00 = phi float [0.0,%entry],[%s00,%loop]
+  %a01 = phi float [0.0,%entry],[%s01,%loop]
+  %a02 = phi float [0.0,%entry],[%s02,%loop]
+  %a03 = phi float [0.0,%entry],[%s03,%loop]
+  %a10 = phi float [0.0,%entry],[%s10,%loop]
+  %a11 = phi float [0.0,%entry],[%s11,%loop]
+  %a12 = phi float [0.0,%entry],[%s12,%loop]
+  %a13 = phi float [0.0,%entry],[%s13,%loop]
+  %a20 = phi float [0.0,%entry],[%s20,%loop]
+  %a21 = phi float [0.0,%entry],[%s21,%loop]
+  %a22 = phi float [0.0,%entry],[%s22,%loop]
+  %a23 = phi float [0.0,%entry],[%s23,%loop]
+  %a30 = phi float [0.0,%entry],[%s30,%loop]
+  %a31 = phi float [0.0,%entry],[%s31,%loop]
+  %a32 = phi float [0.0,%entry],[%s32,%loop]
+  %a33 = phi float [0.0,%entry],[%s33,%loop]
+  %base = shl i32 %i, 5
+  %col = add i32 %base, %lane
+  %v0 = call float @dense_unpack(ptr addrspace(1) %w0, i32 %lane, i32 8, i32 %i)
+  %s00 = call float @mac(ptr addrspace(1) %x, i32 %o0, i32 %col, float %v0, float %a00)
+  %s01 = call float @mac(ptr addrspace(1) %x, i32 %o1, i32 %col, float %v0, float %a01)
+  %s02 = call float @mac(ptr addrspace(1) %x, i32 %o2, i32 %col, float %v0, float %a02)
+  %s03 = call float @mac(ptr addrspace(1) %x, i32 %o3, i32 %col, float %v0, float %a03)
+  %v1 = call float @dense_unpack(ptr addrspace(1) %w1, i32 %lane, i32 8, i32 %i)
+  %s10 = call float @mac(ptr addrspace(1) %x, i32 %o0, i32 %col, float %v1, float %a10)
+  %s11 = call float @mac(ptr addrspace(1) %x, i32 %o1, i32 %col, float %v1, float %a11)
+  %s12 = call float @mac(ptr addrspace(1) %x, i32 %o2, i32 %col, float %v1, float %a12)
+  %s13 = call float @mac(ptr addrspace(1) %x, i32 %o3, i32 %col, float %v1, float %a13)
+  %v2 = call float @dense_unpack(ptr addrspace(1) %w2, i32 %lane, i32 8, i32 %i)
+  %s20 = call float @mac(ptr addrspace(1) %x, i32 %o0, i32 %col, float %v2, float %a20)
+  %s21 = call float @mac(ptr addrspace(1) %x, i32 %o1, i32 %col, float %v2, float %a21)
+  %s22 = call float @mac(ptr addrspace(1) %x, i32 %o2, i32 %col, float %v2, float %a22)
+  %s23 = call float @mac(ptr addrspace(1) %x, i32 %o3, i32 %col, float %v2, float %a23)
+  %v3 = call float @dense_unpack(ptr addrspace(1) %w3, i32 %lane, i32 8, i32 %i)
+  %s30 = call float @mac(ptr addrspace(1) %x, i32 %o0, i32 %col, float %v3, float %a30)
+  %s31 = call float @mac(ptr addrspace(1) %x, i32 %o1, i32 %col, float %v3, float %a31)
+  %s32 = call float @mac(ptr addrspace(1) %x, i32 %o2, i32 %col, float %v3, float %a32)
+  %s33 = call float @mac(ptr addrspace(1) %x, i32 %o3, i32 %col, float %v3, float %a33)
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, 160
+  br i1 %more, label %loop, label %save, !llvm.loop !40
+save:
+  call void @save_row(ptr addrspace(1) %y, i32 %r0, i32 48, i32 %t0, i32 %n, i32 %lane, float %s00)
+  call void @save_row(ptr addrspace(1) %y, i32 %r0, i32 48, i32 %t1, i32 %n, i32 %lane, float %s01)
+  call void @save_row(ptr addrspace(1) %y, i32 %r0, i32 48, i32 %t2, i32 %n, i32 %lane, float %s02)
+  call void @save_row(ptr addrspace(1) %y, i32 %r0, i32 48, i32 %t3, i32 %n, i32 %lane, float %s03)
+  call void @save_row(ptr addrspace(1) %y, i32 %r1, i32 48, i32 %t0, i32 %n, i32 %lane, float %s10)
+  call void @save_row(ptr addrspace(1) %y, i32 %r1, i32 48, i32 %t1, i32 %n, i32 %lane, float %s11)
+  call void @save_row(ptr addrspace(1) %y, i32 %r1, i32 48, i32 %t2, i32 %n, i32 %lane, float %s12)
+  call void @save_row(ptr addrspace(1) %y, i32 %r1, i32 48, i32 %t3, i32 %n, i32 %lane, float %s13)
+  call void @save_row(ptr addrspace(1) %y, i32 %r2, i32 48, i32 %t0, i32 %n, i32 %lane, float %s20)
+  call void @save_row(ptr addrspace(1) %y, i32 %r2, i32 48, i32 %t1, i32 %n, i32 %lane, float %s21)
+  call void @save_row(ptr addrspace(1) %y, i32 %r2, i32 48, i32 %t2, i32 %n, i32 %lane, float %s22)
+  call void @save_row(ptr addrspace(1) %y, i32 %r2, i32 48, i32 %t3, i32 %n, i32 %lane, float %s23)
+  call void @save_row(ptr addrspace(1) %y, i32 %r3, i32 48, i32 %t0, i32 %n, i32 %lane, float %s30)
+  call void @save_row(ptr addrspace(1) %y, i32 %r3, i32 48, i32 %t1, i32 %n, i32 %lane, float %s31)
+  call void @save_row(ptr addrspace(1) %y, i32 %r3, i32 48, i32 %t2, i32 %n, i32 %lane, float %s32)
+  call void @save_row(ptr addrspace(1) %y, i32 %r3, i32 48, i32 %t3, i32 %n, i32 %lane, float %s33)
+  ret void
+}

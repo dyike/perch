@@ -157,7 +157,7 @@ PERCH_DENSE_LENGTHS=1024,4096,8192,16384,lookup ./scripts/hip-go test -count=1 -
 
 ### 27B 分块 Flash Attention
 
-[HIP 调度](../internal/compute/hip/dense_attention.go)在 WMMA 开启、历史起点按 16 行对齐、完整行数至少 64 且连同历史达到 256 行时，将 FP16 K 打包到 256 MiB 临时区，V 放在已打包的 Q 与末端残差之间。两个缓冲区保持原大小，快速路径容量从 65536 行扩至 131072 行。解码 KV 保持原布局。[flash27_kv](../internal/compute/hip/kernels/flash_prefill.ll) 每个波前计算同一查询头的 16 个连续位置，六个相邻查询头共用一个 KV 头，逐位置应用因果遮罩。按 KV 头划分网格的 Y 维，X 维遍历同一 KV 头的六个查询头和各位置分块。单次调度最多 240 个查询位置，按历史长度限制每头每次调度最多 2²⁴ 对查询与键，尾行、未对齐的前缀和超出临时区的历史走分段逐行路径。
+[HIP 调度](../internal/compute/hip/dense_attention.go)在 WMMA 开启、历史起点按 16 行对齐、完整行数至少 64 且连同历史达到 256 行时，将 FP16 K 打包到 256 MiB 临时区，V 放在已打包的 Q 与末端残差之间。两个缓冲区保持原大小，四个 KV 头同批时，快速路径容量从 65536 行扩至 131072 行。更长的历史按两个 KV 头一组打包两次，每组仍覆盖所有可见位置。解码 KV 保持原布局。[flash27_kv](../internal/compute/hip/kernels/flash_prefill.ll) 每个波前计算同一查询头的 16 个连续位置，六个相邻查询头共用一个 KV 头，逐位置应用因果遮罩。按 KV 头划分网格的 Y 维，X 维遍历同一 KV 头的六个查询头和各位置分块。历史至 32K 时每次调度最多 240 个查询位置，32K 至 128K 为 192 个，更长历史的双头分组为 384 个，尾行、未对齐的前缀和超出临时区的历史走分段逐行路径。
 
 [单层对照](../internal/model/qwen4/attention27_hip_test.go)覆盖 256、1031 和 4096 行，1031 行拆成 512 和 519 两批。最大逐行相对 L2 误差为 0.000399 以内。4096 行包含投影和数据传输的单层耗时由约 184 ms 降到 66 ms。整模沿用上一节的提示和计时方法，各档单次实测。
 
@@ -177,7 +177,7 @@ PERCH_DENSE_LENGTHS=4096,lookup,8192,16384 ./scripts/hip-go test -count=1 -v ./i
 
 扩大临时区可用范围并按 KV 头调度后，同一台 Radeon 8060S 上第 63 层已有 28672 行、追加 4096 行时，[单层历史测试](../internal/compute/hip/dense_history_test.go)的三次耗时中位数从 `cab3338` 的 254.17 ms 降至 241.86 ms。128K 模式逐批核对实际调度行数，32 批完整的 4096 行均走 Flash，随后 325 行走逐行路径。各批末行相对独立单查询的最大相对 L2 误差为 0.000477 以内。
 
-整模检索使用 4500 条记录共 66444 个词元，跨过原有上限。单次进程内首词 174.94 秒（379.82 tok/s），第 17、2249、4483 条的编号 1530、5874、5652 全部取回。128K 只验证了单层。
+整模检索使用 4500 条记录共 66444 个词元，跨过原有上限。单次进程内首词 174.94 秒（379.82 tok/s），第 17、2249、4483 条的编号 1530、5874、5652 全部取回。
 
 ```bash
 PERCH_DENSE_HISTORY=128k PERCH_DENSE_LENGTHS=lookup-4500 ./scripts/test-dense27
@@ -271,3 +271,12 @@ PERCH_DENSE_HISTORY=1 ./scripts/hip-go test -count=3 -v ./internal/compute/hip -
 ```
 
 合并三项改动后，单次 32768 词元固定问题的首词耗时 66.08 秒（495.88 tok/s），首词到下一批 253 ms。4096 词元的同一等待时间为 207 ms。15443 词元检索首词 28.44 秒，三个编号均正确。运行 `PERCH_DENSE_HISTORY=128k PERCH_DENSE_LENGTHS=4096,lookup-1100,32768 ./scripts/test-dense27` 可复现。
+
+[长历史测试](../internal/compute/hip/dense_history_test.go)在短前缀上强制切换两轮打包，与四头同时计算的所有输出逐元素一致。在 256K 模式下连续追加 64 批 4096 行，核对 Flash 网格和各批最后一行。新分组策略下各批末行最大相对 L2 误差为 0.000656 以内。对比同样两轮打包但按历史长度持续缩小网格的实现，第 64 批单层从 3.83 秒降至 1.48 秒。这里计时包含投影和传输。256K 只验证了单层。
+
+[GDN 系数投影](../internal/compute/hip/kernels/gdn27.ll)对 5120 列、48 行的 Q8 权重一次计算四个输出行和四个位置，复用输入并保持 FP32 累加次序。[分层对照](../internal/compute/hip/dense_mv_test.go)检查非整块的 513 行输入，在激活函数之前逐元素比较两个系数矩阵。复现时先设置模型环境变量。
+
+```bash
+./scripts/build-quant
+PERCH_DENSE_HISTORY=256k ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestDense27(LastQuery|LayerChain)$'
+```
