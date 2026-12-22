@@ -166,3 +166,95 @@ func TestDense27Panels(t *testing.T) {
 		t.Fatal("missing formats", seen)
 	}
 }
+
+// Exercise a one-token tail and a full prompt. Warm each path once,
+// then alternate the launch order for three timed pairs per format.
+func TestDense27Wide(t *testing.T) {
+	path := os.Getenv("PERCH_QWEN38_GGUF")
+	if path == "" {
+		t.Skip("set PERCH_QWEN38_GGUF")
+	}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	w, err := qwen4.OpenDense27(path)
+	check(err)
+	defer w.Close()
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	check(err)
+	defer p.Close()
+	p.WMMA = true
+	seen := map[int]bool{}
+	for i := range 64 {
+		f, err := w.FFN(i)
+		check(err)
+		for _, m := range []compute.PackedMatrix{f.Gate, f.Up, f.Down} {
+			if seen[m.Kind] {
+				continue
+			}
+			seen[m.Kind] = true
+			check(p.PreparePacked(m.Data))
+			wide := p.denseWide[m.Kind]
+			if wide == 0 {
+				t.Fatal("rebuild wide kernels")
+			}
+			for _, n := range []int{513, 4096} {
+				x := make([]float32, n*m.Cols)
+				for j := range x {
+					x[j] = float32((j*17+j/31)%97-48) / 32
+				}
+				check(p.writeInput(p.x, x))
+				var times [2][]float64
+				var ref []float32
+				for r := range 4 {
+					for j := range 2 {
+						v := (r + j) % 2
+						p.denseWide[m.Kind] = []uintptr{0, wide}[v]
+						start := time.Now()
+						check(p.dense(m, p.x, p.y, n, m.Cols, m.Rows))
+						check(p.check("sync", p.mapped.sync(0)))
+						if r != 0 {
+							times[v] = append(times[v], float64(time.Since(start))/1e6)
+							continue
+						}
+						y := make([]float32, n*m.Rows)
+						check(p.readOutput(p.y, y))
+						if v == 0 {
+							ref = y
+							continue
+						}
+						if m.Kind != 11 {
+							if !slices.Equal(ref, y) {
+								t.Fatalf("kind=%d n=%d differs from panel", m.Kind, n)
+							}
+							continue
+						}
+						// Q3_K previously used the scalar FP32 path.
+						var d, sum float64
+						for l, z := range ref {
+							diff := float64(y[l] - z)
+							d += diff * diff
+							sum += float64(z) * float64(z)
+						}
+						rel := math.Sqrt(d / sum)
+						t.Logf("kind=%d n=%d rel=%g", m.Kind, n, rel)
+						if !(rel < 0.001) {
+							t.Fatal("Q3_K mismatch")
+						}
+					}
+				}
+				for j := range times {
+					slices.Sort(times[j])
+				}
+				t.Logf("kind=%d cols=%d n=%d old=%.2f new=%.2f", m.Kind, m.Cols, n, times[0][1], times[1][1])
+			}
+			p.denseWide[m.Kind] = wide
+		}
+	}
+	if len(seen) != 6 {
+		t.Fatalf("missing wide formats: %v", seen)
+	}
+}

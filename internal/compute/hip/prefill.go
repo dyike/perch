@@ -210,8 +210,13 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 			} else if n > 16 {
 				index = 1
 			}
-			if panel := p.densePanel[m.Kind][index]; panel != 0 {
-				tiles := 1 << index
+			panel, tiles := p.densePanel[m.Kind][index], 1<<index
+			// Eight waves share a 128-token input tile via LDS. Pack all
+			// eight subtiles, including zero padding for a partial final tile.
+			if wide := p.denseWide[m.Kind]; wide != 0 && n >= 512 && rows%512 == 0 && y%16 == 0 {
+				panel, tiles = wide, 8
+			}
+			if panel != 0 {
 				fn, gx, gy = panel, rows/16, (n+16*tiles-1)/(16*tiles)
 				tmp := p.halfWorkspace
 				pack := [5]unsafe.Pointer{unsafe.Pointer(&x), unsafe.Pointer(&tmp), unsafe.Pointer(&dims[0]), unsafe.Pointer(&dims[3]), unsafe.Pointer(&dims[4])}
@@ -219,7 +224,9 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 					return err
 				}
 				x = tmp
-				if gx%32 == 0 {
+				if tiles == 8 {
+					gx, gz, threads = 2, rows/512, 256
+				} else if gx%32 == 0 {
 					gx, gz = 32, gx/32
 				}
 			}

@@ -174,3 +174,21 @@ PERCH_DENSE_LENGTHS=1024,4096,8192,16384,lookup ./scripts/hip-go test -count=1 -
 ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestDense27Flash$'
 PERCH_DENSE_LENGTHS=4096,lookup,8192,16384 ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestDense27Long$' -timeout 10m
 ```
+
+### 27B 长提示的 128 词元矩阵分块
+
+[矩阵调度](../internal/compute/hip/prefill.go)在 WMMA 开启、批次至少 512 行且输出满足对齐条件时，把输入打包为每组八个 16 行子块，末组补零。[wide_mm](../internal/compute/hip/kernels/wmma.ll) 的八个波前通过 LDS 共享输入，每个波前计算 32 个输出通道和 128 个位置，直接从原始 GGUF 解量化，无需保留另一份权重。第一层的 Q3_K 上投影原先走逐行 FP32 路径，也能使用这条批量路径。
+
+沿用上一节的单次整模测试，保留 Flash Attention。新旧路径均使用 FP16 KV 和三候选 MTP。4421 词元检索题继续返回正确的三个编号，首词从 14.53 秒降到 9.84 秒。
+
+| 输入词元 | 原首词 | 128 词元分块首词 | 新输入 tok/s | 新生成 tok/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 4096 | 12.13 s | 8.20 s | 499.69 | 14.39 |
+| 8192 | 25.54 s | 17.49 s | 468.50 | 13.95 |
+| 16384 | 53.89 s | 37.18 s | 440.67 | 12.80 |
+
+[投影对照](../internal/compute/hip/dense_mv_test.go)选取每种格式的首个 FFN 矩阵，覆盖 513 行尾批和 4096 行整批。Q4_K、Q5_K、Q6_K、IQ4_NL、IQ4_XS 在两档均与原 64 词元路径逐元素相等。Q3_K 对照原 FP32 路径的相对 L2 误差低于 0.000203，4096 行单矩阵耗时从 746.62 ms 降到 67.80 ms。各路径预热一次，交替计时三轮取中位数。沿用上节的构建、权重和整模命令，投影测试运行以下命令。
+
+```bash
+./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestDense27Wide$'
+```

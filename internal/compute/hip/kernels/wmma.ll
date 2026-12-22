@@ -1074,21 +1074,53 @@ finish:
 }
 
 define amdgpu_kernel void @wmma_qkv(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #94 {
-  call void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 false, ptr addrspace(1) null, ptr addrspace(1) null)
+  call void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 false, ptr addrspace(1) null, ptr addrspace(1) null, i32 0)
   ret void
 }
 
 define amdgpu_kernel void @wmma_draft_wide(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #94 {
-  call void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 true, ptr addrspace(1) null, ptr addrspace(1) null)
+  call void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 true, ptr addrspace(1) null, ptr addrspace(1) null, i32 0)
   ret void
 }
 
 define amdgpu_kernel void @wmma_qkv_conv(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, ptr addrspace(1) %conv, ptr addrspace(1) %filtered) #94 {
-  call void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 false, ptr addrspace(1) %conv, ptr addrspace(1) %filtered)
+  call void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 false, ptr addrspace(1) %conv, ptr addrspace(1) %filtered, i32 0)
   ret void
 }
 
-define internal void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 %halfWeights, ptr addrspace(1) %conv, ptr addrspace(1) %filtered) alwaysinline {
+; Each wave computes 32 output rows for 128 tokens. Eight waves share
+; the activation tile in LDS. GGUF weights stay in their original layout.
+define amdgpu_kernel void @wide27_11(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #94 {
+  call void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 false, ptr addrspace(1) null, ptr addrspace(1) null, i32 11)
+  ret void
+}
+
+define amdgpu_kernel void @wide27_12(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #94 {
+  call void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 false, ptr addrspace(1) null, ptr addrspace(1) null, i32 12)
+  ret void
+}
+
+define amdgpu_kernel void @wide27_13(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #94 {
+  call void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 false, ptr addrspace(1) null, ptr addrspace(1) null, i32 13)
+  ret void
+}
+
+define amdgpu_kernel void @wide27_14(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #94 {
+  call void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 false, ptr addrspace(1) null, ptr addrspace(1) null, i32 14)
+  ret void
+}
+
+define amdgpu_kernel void @wide27_20(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #94 {
+  call void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 false, ptr addrspace(1) null, ptr addrspace(1) null, i32 20)
+  ret void
+}
+
+define amdgpu_kernel void @wide27_23(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #94 {
+  call void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 false, ptr addrspace(1) null, ptr addrspace(1) null, i32 23)
+  ret void
+}
+
+define internal void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 %halfWeights, ptr addrspace(1) %conv, ptr addrspace(1) %filtered, i32 %kind) alwaysinline {
 entry:
   %group = call i32 @llvm.amdgcn.workgroup.id.x()
   %b = call i32 @llvm.amdgcn.workgroup.id.y()
@@ -1176,7 +1208,9 @@ loop:
   %more = icmp ult i32 %next, %groups
   %future = select i1 %more, i32 %next, i32 0
   %k_next = shl i32 %future, 5
-  %off_next = mul i32 %future, 544
+  %dense27 = icmp ne i32 %kind, 0
+  %q8Index = select i1 %dense27, i32 0, i32 %future
+  %off_next = mul i32 %q8Index, 544
   %src_next = getelementptr <16 x half>, ptr addrspace(1) %xp, i32 %k_next
   %in_next = load <16 x half>, ptr addrspace(1) %src_next, align 16
   %blk0_next = getelementptr i8, ptr addrspace(1) %wp0, i32 %off_next
@@ -1209,8 +1243,10 @@ loop:
   %hw1 = getelementptr <16 x half>, ptr addrspace(1) %wp1_init, i32 %wi
   %aH0 = load <16 x half>, ptr addrspace(1) %hw0, align 16
   %aH1 = load <16 x half>, ptr addrspace(1) %hw1, align 16
-  %a00 = select i1 %halfWeights, <16 x half> %aH0, <16 x half> %aQ0
-  %a10 = select i1 %halfWeights, <16 x half> %aH1, <16 x half> %aQ1
+  %std0 = select i1 %halfWeights, <16 x half> %aH0, <16 x half> %aQ0
+  %std1 = select i1 %halfWeights, <16 x half> %aH1, <16 x half> %aQ1
+  %a00 = call <16 x half> @wide_weight(ptr addrspace(1) %wp0, i32 %stride, i32 %lane, i32 %i, i32 %chunk, i32 %kind, <16 x half> %std0)
+  %a10 = call <16 x half> @wide_weight(ptr addrspace(1) %wp1_init, i32 %stride, i32 %lane, i32 %i, i32 %chunk, i32 %kind, <16 x half> %std1)
   %local = getelementptr <8 x half>, ptr addrspace(3) %sidePtr, i32 %lane
   %m = call {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} @qkv_k32(ptr addrspace(3) %local, <16 x half> %a00, <16 x half> %a10, <8 x float> %sum00, <8 x float> %sum01, <8 x float> %sum02, <8 x float> %sum03, <8 x float> %sum04, <8 x float> %sum05, <8 x float> %sum06, <8 x float> %sum07, <8 x float> %sum10, <8 x float> %sum11, <8 x float> %sum12, <8 x float> %sum13, <8 x float> %sum14, <8 x float> %sum15, <8 x float> %sum16, <8 x float> %sum17)
   %acc00 = extractvalue {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>} %m, 0
@@ -1893,4 +1929,35 @@ define amdgpu_kernel void @dense_panel_23_2(ptr addrspace(1) %w, ptr addrspace(1
 define amdgpu_kernel void @dense_panel_23_4(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
   call void @wmma_packed(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 4, i32 1, i32 23)
   ret void
+}
+
+; Constant kind after inlining. The existing Q8 and FP16 callers pass zero.
+define internal <16 x half> @wide_weight(ptr addrspace(1) %base, i32 %stride, i32 %lane, i32 %i, i32 %chunk, i32 %kind, <16 x half> %standard) alwaysinline {
+entry:
+  %offset = mul i32 %lane, %stride
+  %row = getelementptr i8, ptr addrspace(1) %base, i32 %offset
+  switch i32 %kind, label %k [i32 0, label %plain i32 11, label %q3 i32 20, label %iq i32 23, label %iq]
+plain:
+  ret <16 x half> %standard
+iq:
+  %iv = call <16 x half> @dense_iq16(ptr addrspace(1) %row, i32 %i, i32 %chunk, i32 %kind)
+  ret <16 x half> %iv
+k:
+  %kv = call <16 x half> @dense_k16(ptr addrspace(1) %row, i32 %i, i32 %chunk, i32 %kind)
+  ret <16 x half> %kv
+q3:
+  %start = shl i32 %chunk, 4
+  br label %decode
+decode:
+  %j = phi i32 [0,%q3],[%next,%decode]
+  %v = phi <16 x half> [poison,%q3],[%out,%decode]
+  %col = add i32 %start, %j
+  %f = call float @dense_unpack(ptr addrspace(1) %row, i32 %col, i32 11, i32 %i)
+  %h = fptrunc float %f to half
+  %out = insertelement <16 x half> %v, half %h, i32 %j
+  %next = add i32 %j, 1
+  %more = icmp ult i32 %next, 16
+  br i1 %more, label %decode, label %done, !llvm.loop !0
+done:
+  ret <16 x half> %out
 }
