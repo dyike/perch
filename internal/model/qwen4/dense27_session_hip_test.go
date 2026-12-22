@@ -32,6 +32,26 @@ func TestDense27Session(t *testing.T) {
 	p.WMMA = os.Getenv("PERCH_DENSE_FP32") == ""
 	s, err := w.NewSession(p, 512)
 	check(err)
+	if os.Getenv("PERCH_DENSE_PREFILL_AB") != "" {
+		if !p.WMMA {
+			t.Fatal("enable WMMA for prefill A/B")
+		}
+		ids, err := w.UserPrompt("1号测试。请用中文给新手解释为什么大模型推理的预填充和逐词生成速度不同，分三点，至少300字。")
+		check(err)
+		for _, n := range []int{8, len(ids), 128} {
+			x := slices.Repeat(ids, (n+len(ids)-1)/len(ids))[:n]
+			for r := range 4 {
+				for j := range 2 {
+					p.DisableDensePanel = (r+j)%2 == 0
+					start := time.Now()
+					id, err := s.Next(true, x)
+					check(err)
+					t.Logf("panel=%t n=%d run=%d ms=%.3f token=%d", !p.DisableDensePanel, n, r, float64(time.Since(start))/1e6, id)
+				}
+			}
+		}
+		p.DisableDensePanel = false
+	}
 	generate := func(text string, limit int) []int {
 		t.Helper()
 		ids, err := w.UserPrompt(text)

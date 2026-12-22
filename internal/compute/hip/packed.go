@@ -180,6 +180,8 @@ type Packed struct {
 	tiles                                 matrixTiles
 	denseMVK                              [3]uintptr
 	denseMVXS, denseMVNL                  uintptr
+	densePanel                            [24][3]uintptr
+	DisableDensePanel                     bool
 	denseWMMA                             [3]uintptr
 	wmmaQ8, causalHeads                   uintptr
 	mmQ8Pair, mmQ6Pair                    uintptr
@@ -524,6 +526,14 @@ func OpenPacked(path string) (*Packed, error) {
 	} {
 		if getFunction(fn, p.mod, name) != 0 {
 			*fn = 0
+		}
+	}
+	for _, kind := range []int{12, 13, 14, 20, 23} {
+		for i := range 3 {
+			fn := &p.densePanel[kind][i]
+			if getFunction(fn, p.mod, fmt.Sprintf("dense_panel_%d_%d", kind, 1<<i)) != 0 {
+				*fn = 0
+			}
 		}
 	}
 	for _, kind := range []int{11, 20, 23} {

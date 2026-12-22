@@ -4,6 +4,7 @@ package hip
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"slices"
 	"testing"
@@ -103,5 +104,65 @@ func TestDense27DecodeMV(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// Compare all tile counts and partial last tiles against FP32 projections.
+func TestDense27Panels(t *testing.T) {
+	path := os.Getenv("PERCH_QWEN38_GGUF")
+	if path == "" {
+		t.Skip("set PERCH_QWEN38_GGUF")
+	}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	w, err := qwen4.OpenDense27(path)
+	check(err)
+	defer w.Close()
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	check(err)
+	defer p.Close()
+	seen := map[int]bool{}
+	for i := range 64 {
+		f, err := w.FFN(i)
+		check(err)
+		for _, m := range []compute.PackedMatrix{f.Gate, f.Up, f.Down} {
+			if m.Kind == 11 || seen[m.Kind] {
+				continue
+			}
+			seen[m.Kind] = true
+			if slices.Contains(p.densePanel[m.Kind][:], uintptr(0)) {
+				t.Fatal("rebuild dense panel kernels")
+			}
+			check(p.PreparePacked(m.Data))
+			for _, n := range []int{3, 16, 19, 32, 44, 64, 65, 129} {
+				x := make([]float32, n*m.Cols)
+				for j := range x {
+					x[j] = float32((j*17+j/31)%97-48) / 32
+				}
+				ref, got := make([]float32, n*m.Rows), make([]float32, n*m.Rows)
+				p.WMMA = false
+				check(p.Dense(m, x, ref))
+				p.WMMA = true
+				check(p.Dense(m, x, got))
+				var d, sum float64
+				for j, v := range ref {
+					diff := float64(got[j] - v)
+					d += diff * diff
+					sum += float64(v) * float64(v)
+				}
+				rel := math.Sqrt(d / sum)
+				t.Logf("kind=%d n=%d rel=%.6g", m.Kind, n, rel)
+				if !(rel < 0.002) {
+					t.Fatalf("wrong panel output")
+				}
+			}
+		}
+	}
+	if len(seen) != 5 {
+		t.Fatal("missing formats", seen)
 	}
 }

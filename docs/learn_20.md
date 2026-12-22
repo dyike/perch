@@ -96,3 +96,22 @@ export PERCH_QWEN38_GGUF="$HOME/gufo/models/qwen27-q4/Qwen3.8-27B-UD-Q4_K_XL.ggu
 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestQwen38Dense$'
 PERCH_DENSE_BENCH=1 PERCH_DENSE_TASKS=1 ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestDense27(Attention|Session)$'
 ```
+
+### 一次解包覆盖最多 64 个输入位置
+
+27B 的 [WMMA 分派](../internal/compute/hip/prefill.go)原来只给 K 量化矩阵使用 16 行矩阵指令，IQ4_XS 和 IQ4_NL 仍然每四个位置重读权重。现在对三个及以上位置，先将输入按 16 行转成 FP16，末块补零。[wmma_packed](../internal/compute/hip/kernels/wmma.ll) 每次解包 32 列权重，复用于一、二或四组 16 行输入。K 量化保留原来的解包顺序，IQ4 使用[合并查表](learn_63.md#单词解码时合并-iq4-查表)还原权重并舍入到 FP16。累加器仍为 FP32。直接读原始 GGUF 权重，无须常驻额外的半精度权重。单词解码不经过此路径。
+
+[实测](../internal/model/qwen4/dense27_session_hip_test.go)在同一进程切换 `DisableDensePanel`，两侧都开启 WMMA。每次清空前缀，两条路径各预热一次，随后交替运行三轮取中位数。44 个词元来自单轮中文提示，其他长度取重复该序列后的前缀。计时从收到词元 ID 到返回首个 ID，不含加载、分词和 HTTP。
+
+| 输入词元 | 原路径 | 批量复用权重 | 加速比 |
+| ---: | ---: | ---: | ---: |
+| 8 | 361.94 ms | 128.02 ms | 2.83× |
+| 44 | 1026.47 ms | 197.88 ms | 5.19× |
+| 128 | 2970.93 ms | 323.06 ms | 9.20× |
+
+[矩阵测试](../internal/compute/hip/dense_mv_test.go)覆盖五种量化格式和 3、16、19、32、44、64、65、129 行，输出对照关闭 WMMA 的原路径，最大相对 L2 误差为 3.51 × 10⁻⁴ 以内。混合精度可能改变接近并列的候选排名。复现时沿用上面的权重路径和构建命令。
+
+```bash
+./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestDense27Panels$'
+PERCH_DENSE_PREFILL_AB=1 PERCH_DENSE_TASKS=1 ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestDense27Session$'
+```

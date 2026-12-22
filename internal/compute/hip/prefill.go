@@ -203,6 +203,27 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 		if p.WMMA && n >= 16 && m.Kind >= 12 && m.Kind <= 14 && dense27Shape(m.Kind, m.Cols, rows) && p.denseWMMA[m.Kind-12] != 0 {
 			fn, gx, gy = p.denseWMMA[m.Kind-12], rows/16, (n+15)/16
 		}
+		if p.WMMA && !p.DisableDensePanel && n >= 3 && dense27Shape(m.Kind, m.Cols, rows) && p.packHalf != 0 && p.stream == 0 {
+			index := 0
+			if n > 32 {
+				index = 2
+			} else if n > 16 {
+				index = 1
+			}
+			if panel := p.densePanel[m.Kind][index]; panel != 0 {
+				tiles := 1 << index
+				fn, gx, gy = panel, rows/16, (n+16*tiles-1)/(16*tiles)
+				tmp := p.halfWorkspace
+				pack := [5]unsafe.Pointer{unsafe.Pointer(&x), unsafe.Pointer(&tmp), unsafe.Pointer(&dims[0]), unsafe.Pointer(&dims[3]), unsafe.Pointer(&dims[4])}
+				if err := p.check("pack dense input", p.launch(p.packHalf, uint32(m.Cols/32), uint32(gy*tiles), 1, 32, 1, 1, 0, p.stream, &pack[0], 0)); err != nil {
+					return err
+				}
+				x = tmp
+				if gx%32 == 0 {
+					gx, gz = 32, gx/32
+				}
+			}
+		}
 		if !p.DisableShortMM && m.Kind == 14 && m.Cols == 2048 && rows == maxFloats {
 			switch {
 			case n == 4 && p.headQ64 != 0:
