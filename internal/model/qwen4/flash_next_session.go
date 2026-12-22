@@ -175,32 +175,42 @@ func (s *FlashNextSession) Next(reset bool, ids []int) (int, error) {
 		return 0, q.err
 	}
 	var res vector
-	for _, id := range ids {
-		res = s.step(id)
+	for len(ids) > 0 {
+		n := 1
+		if s.spans[0] != nil && !q.SerialPrefill {
+			n = min(len(ids), compute.FlashNextBatch)
+		}
+		res = s.step(ids[:n])
+		ids = ids[n:]
 		if q.err != nil {
 			return 0, q.err
 		}
-		q.pos++
+		q.pos += n
 	}
-	x, _ := s.mix("output_hc", res)
+	x, _ := s.mix("output_hc", res[len(res)-streams*flashWidth:])
 	if q.err != nil {
 		return 0, q.err
 	}
 	return s.gpu.Greedy(q.matrix("output"), x)
 }
 
-func (s *FlashNextSession) step(id int) vector {
+func (s *FlashNextSession) step(ids []int) vector {
 	q := s.seq
-	res := make(vector, streams*flashWidth)
-	emb := q.tensors["token_embd.weight"].row(id)
-	for i := range streams {
-		copy(res[i*flashWidth:], emb)
+	const wide = streams * flashWidth
+	res := make(vector, len(ids)*wide)
+	table := q.tensors["token_embd.weight"]
+	for t, id := range ids {
+		row := res[t*wide : (t+1)*wide]
+		unpack(table.kind, table.data[id*table.stride:(id+1)*table.stride], row[:flashWidth])
+		for i := 1; i < streams; i++ {
+			copy(row[i*flashWidth:], row[:flashWidth])
+		}
 	}
 	if s.spans[0] != nil {
 		if q.err = s.spans[0](q.pos, res); q.err != nil {
 			return nil
 		}
-		q.pleWidth([]int{id}, res, nil, flashWidth)
+		q.pleWidth(ids, res, nil, flashWidth)
 		if q.err == nil {
 			q.err = s.spans[1](q.pos, res)
 		}
@@ -208,7 +218,7 @@ func (s *FlashNextSession) step(id int) vector {
 	}
 	for i := range s.gdn {
 		if i == 1 {
-			q.pleWidth([]int{id}, res, nil, flashWidth)
+			q.pleWidth(ids, res, nil, flashWidth)
 		}
 		if err := s.hostBlock(i, res); err != nil {
 			q.err = err

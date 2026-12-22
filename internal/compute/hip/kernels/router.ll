@@ -382,8 +382,15 @@ save:
 ; One wave selects ten of 512 logits. Lane r keeps the r-th winner.
 ; Contiguous groups and first-set-bit tie breaking favor smaller IDs.
 declare float @llvm.vector.reduce.fmax.v16f32(<16 x float>)
-define amdgpu_kernel void @flash_next_route(ptr addrspace(1) %scores, ptr addrspace(1) %banks, ptr addrspace(1) %table, ptr addrspace(1) %coeff) #0 {
+define amdgpu_kernel void @flash_next_route(ptr addrspace(1) %scoresFN, ptr addrspace(1) %banks, ptr addrspace(1) %tableFN, ptr addrspace(1) %coeffFN) #0 {
 entry:
+  %tokenFN = call i32 @llvm.amdgcn.workgroup.id.x()
+  %scoresOffFN = mul i32 %tokenFN, 512
+  %scores = getelementptr float, ptr addrspace(1) %scoresFN, i32 %scoresOffFN
+  %tableOffFN = mul i32 %tokenFN, 33
+  %table = getelementptr i64, ptr addrspace(1) %tableFN, i32 %tableOffFN
+  %coeffOffFN = mul i32 %tokenFN, 32
+  %coeff = getelementptr float, ptr addrspace(1) %coeffFN, i32 %coeffOffFN
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
   %src = getelementptr <16 x float>, ptr addrspace(1) %scores, i32 %lane
   %raw = load <16 x float>, ptr addrspace(1) %src, align 16

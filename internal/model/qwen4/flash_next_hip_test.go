@@ -4,10 +4,12 @@ package qwen4
 
 import (
 	"cmp"
+	"fmt"
 	"math"
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -208,7 +210,11 @@ func TestFlashNextSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Log("load", time.Since(start))
+	gpu.WMMA = true
 	checkFlashNextSpans(t, w, gpu)
+	if os.Getenv("PERCH_FLASH_NEXT_PREFILL") == "1" {
+		benchmarkFlashNextPrefill(t, w, gpu, s)
+	}
 	if os.Getenv("PERCH_FLASH_NEXT_AB") == "1" {
 		benchmarkFlashNextPaths(t, w, gpu, s)
 	}
@@ -361,6 +367,10 @@ func checkFlashNextSpans(t *testing.T, w *FlashNextWeights, gpu *hip.Packed) {
 
 // Replay identical inputs to isolate throughput from different greedy choices.
 func benchmarkFlashNextPaths(t *testing.T, w *FlashNextWeights, gpu *hip.Packed, device *FlashNextSession) {
+	// Isolate GPU span scheduling from the separate prefill benchmark.
+	old := device.seq.SerialPrefill
+	device.seq.SerialPrefill = true
+	defer func() { device.seq.SerialPrefill = old }()
 	host, err := w.NewSession(flashHostBackend{gpu})
 	if err != nil {
 		t.Fatal(err)
@@ -398,5 +408,129 @@ func benchmarkFlashNextPaths(t *testing.T, w *FlashNextWeights, gpu *hip.Packed,
 		}
 		elapsed := time.Since(start)
 		t.Logf("device=%t prompt=%d first=%v prefill_syncs=%d decode=%.2f tok/s syncs/step=%.1f mismatched predictions=%d", i == 1, len(ids), first, before-syncs, steps/elapsed.Seconds(), float64(gpu.MappedSyncs-before)/steps, mismatch)
+	}
+}
+
+// Compare independent serial and batched histories, including partial tiles,
+// both down formats and the attention split transition at position 64.
+func TestFlashNextBatch(t *testing.T) {
+	w := openTestFlashNext(t)
+	gpu, err := hip.OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gpu.Close()
+	if err := gpu.SetMapped(true); err != nil {
+		t.Fatal(err)
+	}
+	angles := ropeTable(compute.QwenDenseContext)[:64*compute.QwenDenseContext]
+	for _, i := range []int{0, 2, 3, 4} {
+		block := flashBlockWeights(w.file, i)
+		var data [][]byte
+		for name, m := range w.file.tensors {
+			if strings.HasPrefix(name, "blk."+strconv.Itoa(i)+".") {
+				data = append(data, m.data)
+			}
+		}
+		if err := gpu.PreparePackedBatch(data); err != nil {
+			t.Fatal(err)
+		}
+		serial, err := gpu.NewFlashNextSpan([]compute.FlashNextBlock{block}, angles)
+		if err != nil {
+			t.Fatal(err)
+		}
+		batch, err := gpu.NewFlashNextSpan([]compute.FlashNextBlock{block}, angles)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const wide = 4 * flashWidth
+		pos := 0
+		for _, n := range []int{3, 7, 54, 5, 128, 1} {
+			ref := make(vector, wide*n)
+			for j := range ref {
+				ref[j] = float32((j*71+j/23+pos*31)%503-251) / 128
+			}
+			got := slices.Clone(ref)
+			for j := range n {
+				if err := serial(pos+j, ref[j*wide:(j+1)*wide]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := batch(pos, got); err != nil {
+				t.Fatal(err)
+			}
+			var worst float64
+			for j := range n {
+				var d, norm float64
+				for k, v := range got[j*wide : (j+1)*wide] {
+					r := float64(ref[j*wide+k])
+					diff := float64(v) - r
+					d += diff * diff
+					norm += r * r
+				}
+				worst = max(worst, math.Sqrt(d/norm))
+			}
+			t.Logf("layer=%d pos=%d n=%d max relative L2 %.6g", i, pos, n, worst)
+			if !(worst < 2e-5) {
+				t.Errorf("batch mismatch at layer %d pos %d", i, pos)
+			}
+			pos += n
+		}
+	}
+}
+
+func benchmarkFlashNextPrefill(t *testing.T, w *FlashNextWeights, gpu *hip.Packed, s *FlashNextSession) {
+	old := gpu.WMMA
+	defer func() { s.seq.SerialPrefill = false; gpu.WMMA = old }()
+	for _, n := range []int{36, 512, 1024, 1920} {
+		prompt := "请简述矩阵乘法的分块为何能提高缓存命中率，附上分块的伪代码，详细解释各个变量的含义。"
+		if n > 36 {
+			var list strings.Builder
+			for i := 1; i <= n/10; i++ {
+				fmt.Fprintf(&list, "第%d号记录，编号%04d。\n", i, (i*7717+341)%10000)
+			}
+			prompt = list.String() + "请只输出第17号记录的四位编号。"
+		}
+		ids, err := w.UserPrompt(prompt)
+		if err != nil || len(ids) < n {
+			t.Fatalf("prompt: len=%d err=%v", len(ids), err)
+		}
+		if n > 36 {
+			ids = append(ids[:n-32:n-32], ids[len(ids)-32:]...)
+		}
+		var ref []int
+		for _, mode := range []string{"serial", "batch", "wmma"} {
+			if mode == "serial" && n > 512 {
+				continue
+			}
+			gpu.WMMA = mode == "wmma"
+			s.seq.SerialPrefill = mode == "serial"
+			before := gpu.MappedSyncs
+			start := time.Now()
+			next, err := s.Next(true, ids)
+			if err != nil {
+				t.Fatal(err)
+			}
+			first := time.Since(start)
+			syncs := gpu.MappedSyncs - before
+			out := []int{next}
+			for len(out) < 16 && next != 248044 && next != 248046 {
+				next, err = s.Next(false, []int{next})
+				if err != nil {
+					t.Fatal(err)
+				}
+				out = append(out, next)
+			}
+			if ref == nil {
+				ref = out
+			}
+			if mode == "batch" && !slices.Equal(ref, out) {
+				t.Errorf("FP32 batch differs from serial for %d tokens", n)
+			}
+			if n > 36 && (len(out) < 4 || w.Decode(out[:4]) != "1530") {
+				t.Errorf("lookup failed: %q", w.Decode(out))
+			}
+			t.Logf("mode=%s n=%d first=%v rate=%.2f syncs=%d same=%t text=%q", mode, n, first, float64(n)/first.Seconds(), syncs, slices.Equal(ref, out), w.Decode(out))
+		}
 	}
 }

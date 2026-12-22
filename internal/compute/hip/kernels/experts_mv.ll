@@ -678,7 +678,10 @@ define amdgpu_kernel void @flash_next_gate_up(ptr addrspace(1) %table, ptr addrs
 
 define amdgpu_kernel void @flash_next_down(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y) #0 {
   %slot = call i32 @llvm.amdgcn.workgroup.id.y()
-  %ptr = getelementptr ptr addrspace(1), ptr addrspace(1) %table, i32 %slot
+  %t = udiv i32 %slot, 11
+  %extra = mul i32 %t, 22
+  %index = add i32 %slot, %extra
+  %ptr = getelementptr ptr addrspace(1), ptr addrspace(1) %table, i32 %index
   %w = load ptr addrspace(1), ptr addrspace(1) %ptr
   %src = mul i32 %slot, 640
   %dst = mul i32 %slot, 2560
@@ -688,9 +691,75 @@ define amdgpu_kernel void @flash_next_down(ptr addrspace(1) %table, ptr addrspac
   ret void
 }
 
+; Sort slots by gate address, breaking ties by original position. One
+; wave computes one rank. Only execution order changes, not accumulation.
+define internal i64 @flash_slot_key(ptr addrspace(1) %table, i32 %slot) alwaysinline {
+  %t = udiv i32 %slot, 11
+  %extra = mul i32 %t, 22
+  %index = add i32 %slot, %extra
+  %p = getelementptr i64, ptr addrspace(1) %table, i32 %index
+  %key = load i64, ptr addrspace(1) %p
+  ret i64 %key
+}
+
+define amdgpu_kernel void @flash_next_order(ptr addrspace(1) %table, ptr addrspace(1) %order, i32 %count) #0 {
+entry:
+  %slot = call i32 @llvm.amdgcn.workgroup.id.x()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %key = call i64 @flash_slot_key(ptr addrspace(1) %table, i32 %slot)
+  br label %loop
+loop:
+  %base = phi i32 [0,%entry],[%next,%loop]
+  %sum = phi i32 [0,%entry],[%rank,%loop]
+  %i = add i32 %base, %lane
+  %valid = icmp ult i32 %i, %count
+  %at = select i1 %valid, i32 %i, i32 %slot
+  %other = call i64 @flash_slot_key(ptr addrspace(1) %table, i32 %at)
+  %less = icmp ult i64 %other, %key
+  %equal = icmp eq i64 %other, %key
+  %earlier = icmp ult i32 %at, %slot
+  %tie = and i1 %equal, %earlier
+  %before = or i1 %less, %tie
+  %bits = call i32 @llvm.amdgcn.ballot.i32(i1 %before)
+  %hits = call i32 @llvm.ctpop.i32(i32 %bits)
+  %rank = add i32 %sum, %hits
+  %next = add i32 %base, 32
+  %more = icmp ult i32 %next, %count
+  br i1 %more, label %loop, label %finish
+finish:
+  %first = icmp eq i32 %lane, 0
+  br i1 %first, label %store, label %done
+store:
+  %dst = getelementptr i32, ptr addrspace(1) %order, i32 %rank
+  store i32 %slot, ptr addrspace(1) %dst
+  br label %done
+done:
+  ret void
+}
+
+; Neighbouring waves reuse the same 64-row tile of an expert.
+define internal i32 @flash_row(ptr addrspace(1) %order, i32 %rows) alwaysinline {
+  %x = call i32 @llvm.amdgcn.workgroup.id.x()
+  %y = call i32 @llvm.amdgcn.workgroup.id.y()
+  %index = lshr i32 %x, 6
+  %p = getelementptr i32, ptr addrspace(1) %order, i32 %index
+  %slot = load i32, ptr addrspace(1) %p
+  %base = mul i32 %slot, %rows
+  %block = shl i32 %y, 6
+  %low = and i32 %x, 63
+  %row = or i32 %block, %low
+  %flat = add i32 %base, %row
+  ret i32 %flat
+}
+
 ; Flash-Next has ten routed slots and a final Q8_0 shared slot.
-define internal void @flash_next_gate(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, i32 %kind, i32 %stride) alwaysinline {
-  %raw = call i32 @llvm.amdgcn.workgroup.id.x()
+define internal void @flash_next_gate(ptr addrspace(1) %tableFN, ptr addrspace(1) %xFN, ptr addrspace(1) %outFN, i32 %kind, i32 %stride, i32 %tokenFN, i32 %raw) alwaysinline {
+  %tableOffFN = mul i32 %tokenFN, 33
+  %table = getelementptr i64, ptr addrspace(1) %tableFN, i32 %tableOffFN
+  %xOffFN = mul i32 %tokenFN, 2560
+  %x = getelementptr float, ptr addrspace(1) %xFN, i32 %xOffFN
+  %outOffFN = mul i32 %tokenFN, 7040
+  %out = getelementptr float, ptr addrspace(1) %outFN, i32 %outOffFN
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
   %slot = udiv i32 %raw, 640
   %row = urem i32 %raw, 640
@@ -723,17 +792,26 @@ done:
 }
 
 define amdgpu_kernel void @flash_next_gate_12(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out) #0 {
-  call void @flash_next_gate(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, i32 12, i32 1440)
+  %token = call i32 @llvm.amdgcn.workgroup.id.y()
+  %row = call i32 @llvm.amdgcn.workgroup.id.x()
+  call void @flash_next_gate(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, i32 12, i32 1440, i32 %token, i32 %row)
   ret void
 }
 
 define amdgpu_kernel void @flash_next_gate_13(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out) #0 {
-  call void @flash_next_gate(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, i32 13, i32 1760)
+  %token = call i32 @llvm.amdgcn.workgroup.id.y()
+  %row = call i32 @llvm.amdgcn.workgroup.id.x()
+  call void @flash_next_gate(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, i32 13, i32 1760, i32 %token, i32 %row)
   ret void
 }
 
-define amdgpu_kernel void @flash_next_down_51(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out) #0 {
-  %raw = call i32 @llvm.amdgcn.workgroup.id.x()
+define internal void @flash_next_down_51_body(ptr addrspace(1) %tableFN, ptr addrspace(1) %xFN, ptr addrspace(1) %outFN, i32 %tokenFN, i32 %raw) alwaysinline {
+  %tableOffFN = mul i32 %tokenFN, 33
+  %table = getelementptr i64, ptr addrspace(1) %tableFN, i32 %tableOffFN
+  %xOffFN = mul i32 %tokenFN, 7040
+  %x = getelementptr float, ptr addrspace(1) %xFN, i32 %xOffFN
+  %outOffFN = mul i32 %tokenFN, 28160
+  %out = getelementptr float, ptr addrspace(1) %outFN, i32 %outOffFN
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
   %slot = udiv i32 %raw, 2560
   %row = urem i32 %raw, 2560
@@ -761,5 +839,28 @@ put:
   store float %value, ptr addrspace(1) %dst
   br label %done
 done:
+  ret void
+}
+
+define amdgpu_kernel void @flash_ordered_gate(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %order) #0 {
+  %flat = call i32 @flash_row(ptr addrspace(1) %order, i32 640)
+  %token = udiv i32 %flat, 7040
+  %row = urem i32 %flat, 7040
+  call void @flash_next_gate(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, i32 12, i32 1440, i32 %token, i32 %row)
+  ret void
+}
+
+define amdgpu_kernel void @flash_next_down_51(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out) #0 {
+  %token = call i32 @llvm.amdgcn.workgroup.id.y()
+  %row = call i32 @llvm.amdgcn.workgroup.id.x()
+  call void @flash_next_down_51_body(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, i32 %token, i32 %row)
+  ret void
+}
+
+define amdgpu_kernel void @flash_ordered_down_51(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %order) #0 {
+  %flat = call i32 @flash_row(ptr addrspace(1) %order, i32 2560)
+  %token = udiv i32 %flat, 28160
+  %row = urem i32 %flat, 28160
+  call void @flash_next_down_51_body(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, i32 %token, i32 %row)
   ret void
 }

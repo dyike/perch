@@ -53,6 +53,16 @@ done:
 ; The query scale 1/sqrt(128) is folded into head_norm's RMS epsilon.
 ; Unlike Qwen4-35B the output gate is SiLU, not sigmoid.
 define amdgpu_kernel void @head27(ptr addrspace(1) %x, ptr addrspace(1) %gate, ptr addrspace(1) %weight) #0 {
+  call void @gdn48_head(ptr addrspace(1) %x, ptr addrspace(1) %gate, ptr addrspace(1) %weight, i1 true)
+  ret void
+}
+
+define amdgpu_kernel void @flash_next_head(ptr addrspace(1) %x, ptr addrspace(1) %gate, ptr addrspace(1) %weight) #0 {
+  call void @gdn48_head(ptr addrspace(1) %x, ptr addrspace(1) %gate, ptr addrspace(1) %weight, i1 false)
+  ret void
+}
+
+define internal void @gdn48_head(ptr addrspace(1) %x, ptr addrspace(1) %gate, ptr addrspace(1) %weight, i1 %useSilu) alwaysinline {
   %i = call i32 @feature()
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
   %xp = getelementptr <4 x float>, ptr addrspace(1) %x, i32 %i
@@ -65,9 +75,10 @@ define amdgpu_kernel void @head27(ptr addrspace(1) %x, ptr addrspace(1) %gate, p
   %neg = fmul <4 x float> %g, splat (float 0xBFF7154760000000)
   %e = call <4 x float> @llvm.exp2.v4f32(<4 x float> %neg)
   %den = fadd <4 x float> %e, splat (float 1.0)
-  %silu = fdiv <4 x float> %g, %den
+  %num = select i1 %useSilu, <4 x float> %g, <4 x float> splat (float 1.0)
+  %activation = fdiv <4 x float> %num, %den
   %weighted = fmul <4 x float> %norm, %w
-  %out = fmul <4 x float> %weighted, %silu
+  %out = fmul <4 x float> %weighted, %activation
   store <4 x float> %out, ptr addrspace(1) %xp
   ret void
 }

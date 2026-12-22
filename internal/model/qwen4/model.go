@@ -258,7 +258,7 @@ func (s *session) pleWidth(ids []int, res vector, state *compute.ResidualBatch, 
 			}
 		}
 	}
-	if (len(ids) > 8 || state != nil) && s.err == nil {
+	if width == 2048 && (len(ids) > 8 || state != nil) && s.err == nil {
 		if s.pleHistory == nil {
 			s.pleHistory = make(vector, 9*wide)
 		}

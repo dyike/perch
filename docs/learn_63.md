@@ -184,7 +184,7 @@ PERCH_FLASH_NEXT_ALL=1 ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 
 
 ## Flash-Next 单轮文本生成
 
-[FlashNextSession](../internal/model/qwen4/flash_next_session.go) 串起 48 层主干和词表投影。第 1 号块先查 16 行 IQ4_NL 逐层嵌入。36 个 GDN 块复用 [27B 的 48 头卷积和递推](../internal/compute/hip/dense_gdn.go)，输入宽度改为 2560，输出门使用 sigmoid。另 12 个块使用 24 个查询头和 2 个 KV 头，主机保留 FP32 KV。当前按位置串行处理提示，最多支持 2048 个词元，覆盖所有历史位置可见的区间。尚未接入稀疏选块和 MTP 验证。
+[FlashNextSession](../internal/model/qwen4/flash_next_session.go) 串起 48 层主干和词表投影。第 1 号块先查 16 行 IQ4_NL 逐层嵌入。36 个 GDN 块复用 [27B 的 48 头卷积和递推](../internal/compute/hip/dense_gdn.go)，输入宽度改为 2560，输出门使用 sigmoid。另 12 个块使用 24 个查询头和 2 个 KV 头，主机保留 FP32 KV。首版按位置串行处理提示，最多支持 2048 个词元，覆盖所有历史位置可见的区间。尚未接入稀疏选块和 MTP 验证。
 
 [HIP 上传与残差混合](../internal/compute/hip/flash_next.go) 使用 32 MiB 固定缓冲区分批上传主干，逐层嵌入表留在文件映射中。每个块分别在注意力和专家计算前混合四条残差流，词表投影前再混合一次。将 320 维瓶颈激活和 10240 维门控留在 GPU 后，每次只读回 2560 维混合结果和可选的四个写回系数。用首层真实权重对照 CPU，连续四个位置的 GDN 输出相对 L2 误差为 3.31 × 10⁻⁷，残差混合为 1.31 × 10⁻⁷。
 
@@ -227,3 +227,27 @@ for mtp in false true; do
     -prompt '请简述矩阵乘法的分块为何能提高缓存命中率，附上分块的伪代码，详细解释各个变量的含义。'
 done
 ```
+
+### Flash-Next 分批预填充
+
+[会话](../internal/model/qwen4/flash_next_session.go)每批最多处理 128 个词元，只对提示末行做词表投影。[GPU 主干](../internal/compute/hip/flash_next_trunk.go)跨批保留 GDN 递推状态和因果注意力的 KV。至少 16 行时，[Q4_K 路由专家内核](../internal/compute/hip/kernels/experts_mv.ll)按权重地址排列计算任务，便于不同词元复用同一专家的权重，最终仍按原路由顺序求和。命令行默认对超过 8 行且符合条件的 Q8 投影启用 FP16 WMMA，可能改变预测。加 `-mixed-precision=false` 可保留分批执行并关闭该路径。
+
+Radeon 8060S，UD-Q4_K_XL，关闭 MTP。同一进程每项测一次，每次重置上下文，首词时间不含加载。吞吐按输入词元数除以首词时间计算。
+
+| 输入词元 | 逐词首词 | 分批首词 | 分批加 WMMA 首词 | 分批加 WMMA 吞吐 |
+|---:|---:|---:|---:|---:|
+| 36 | 1.784 s | 0.521 s | 0.364 s | 98.79 tok/s |
+| 512 | 21.850 s | 6.897 s | 4.587 s | 111.63 tok/s |
+| 1024 | 未测 | 14.034 s | 9.242 s | 110.80 tok/s |
+| 1920 | 未测 | 26.476 s | 17.545 s | 109.43 tok/s |
+
+512 词元首词加速 4.76 倍，映射内存同步从 2050 次降到 18 次。36 词元矩阵分块题的前 16 个预测一致。其余三档使用按词元截取的不同编号记录，保留末尾问题，各路径均正确返回第 17 号记录的编号 1530。输入和输出合计仍限 2048 个词元。
+
+```bash
+./scripts/build-quant
+PERCH_FLASH_NEXT_DIR="$HOME/gufo/models/flash-next/UD-Q4_K_XL" \
+  PERCH_FLASH_NEXT_SESSION=1 PERCH_FLASH_NEXT_PREFILL=1 \
+  ./scripts/hip-go test -v -count=1 ./internal/model/qwen4 -run '^TestFlashNext(Batch|Session)$'
+```
+
+独立命令行复测上一节的矩阵分块题，使用 `./scripts/hip-go run ./cmd/perch run flash-next -tokens 256 -prompt "$prompt"`。逐词、分批关闭 WMMA、分批开启 WMMA 的首词分别为 1.759、0.737、0.718 秒（排除加载），解码分别为 21.40、21.29、21.09 tok/s。关闭 WMMA 的分批结果与逐词基线逐字节一致，默认混合精度在第 5 行开始出现差异。

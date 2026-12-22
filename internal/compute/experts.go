@@ -174,3 +174,6 @@ type FlashNextBlock struct {
 	Experts    ExpertWeights
 	Router     PackedMatrix
 }
+
+// FlashNextBatch bounds the working set of one causal prefill tile.
+const FlashNextBatch = 128

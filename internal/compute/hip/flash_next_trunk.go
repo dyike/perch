@@ -17,7 +17,11 @@ type flashBlock struct {
 // NewFlashNextSpan keeps the residual, GDN states and FP32 KV on the GPU.
 // Only the embedding and PLE boundaries need host-visible residuals.
 func (p *Packed) NewFlashNextSpan(weights []compute.FlashNextBlock, angles []float32) (func(int, []float32) error, error) {
-	if p.mod == 0 || p.flashHeads == 0 || p.flashSplit == 0 || p.flashRes == 0 || p.attn27.rotate == 0 || p.mergeAttention == 0 || p.flashNextHC == 0 || p.flashNextAct == 0 || p.flashNextMix == 0 || p.flashNextRoute == 0 {
+	if p.mod == 0 || p.flashHeads == 0 || p.flashSplit == 0 || p.flashRes == 0 ||
+		p.flashRotate == 0 || p.flashHead == 0 || p.flashBatchMix == 0 ||
+		p.flashNextGate[0] == 0 || p.flashNextGate[1] == 0 || p.flashNextDown == 0 ||
+		p.flashNextDown51 == 0 || p.mergeAttention == 0 || p.flashNextHC == 0 ||
+		p.flashNextAct == 0 || p.flashNextMix == 0 || p.flashNextRoute == 0 {
 		return nil, errors.New("missing Flash-Next kernels, run scripts/build-quant")
 	}
 	const capacity = compute.QwenDenseContext
@@ -41,7 +45,9 @@ func (p *Packed) NewFlashNextSpan(weights []compute.FlashNextBlock, angles []flo
 				return nil, err
 			}
 		}
-		if w.Router.Kind != 0 || w.Router.Rows != 512 || w.Router.Cols != 2560 || w.Experts.Next != nil || (w.GDN == nil) == (w.Attention == nil) {
+		if w.Experts.Routed.Gate.Kind == 8 || w.Experts.Next != nil ||
+			w.Router.Kind != 0 || w.Router.Rows != 512 || w.Router.Cols != 2560 ||
+			(w.GDN == nil) == (w.Attention == nil) {
 			return nil, errors.New("invalid Flash-Next block")
 		}
 		banks, err := p.flashBanks(w.Experts)
@@ -84,7 +90,8 @@ func (p *Packed) NewFlashNextSpan(weights []compute.FlashNextBlock, angles []flo
 	}
 	next := 0
 	return func(pos int, res []float32) error {
-		if p.mod == 0 || pos < 0 || pos >= capacity || pos != 0 && pos != next || len(res) != 10240 {
+		n := len(res) / 10240
+		if p.mod == 0 || pos < 0 || pos > capacity-n || pos != 0 && pos != next || n < 1 || n > compute.FlashNextBatch || len(res) != n*10240 {
 			return errors.New("invalid Flash-Next span input or history")
 		}
 		next = -1
@@ -93,8 +100,8 @@ func (p *Packed) NewFlashNextSpan(weights []compute.FlashNextBlock, angles []flo
 		}
 		// Leave x and y available for sublayer projections. Mixer logits
 		// must survive until the next residual scatter.
-		raw := p.x + 10240*4
-		coeff := raw + 10240*4
+		raw := p.x + uintptr(n*10240*4)
+		coeff := raw + uintptr(n*10240*4)
 		if err := p.writeInput(raw, res); err != nil {
 			return err
 		}
@@ -102,14 +109,14 @@ func (p *Packed) NewFlashNextSpan(weights []compute.FlashNextBlock, angles []flo
 		if err != nil {
 			return err
 		}
-		normalized := coeff + 16
+		normalized := coeff + uintptr(n*16)
 		var delta uintptr
 		mix := func(m compute.FlashNextMixer) error {
-			if err := p.decodeKernel(p.flashRes, 4, raw, delta, coeff, p.cache[&m.Norm[0]], normalized); err != nil {
+			if err := p.kernelGrid(p.flashRes, 4, uint32(n), 32, raw, delta, coeff, p.cache[&m.Norm[0]], normalized); err != nil {
 				return err
 			}
 			// The delta in x is still read by all four normalization waves.
-			return p.runFlashMixer(m.Down, m.Up, m.Inject, normalized, p.x, coeff)
+			return p.runFlashMixer(m.Down, m.Up, m.Inject, normalized, p.x, coeff, n)
 		}
 		for i := range layers {
 			b := &layers[i]
@@ -117,58 +124,114 @@ func (p *Packed) NewFlashNextSpan(weights []compute.FlashNextBlock, angles []flo
 				return err
 			}
 			if b.g != nil {
-				if err := b.g.run(pos == 0, 1); err != nil {
+				if err := b.g.run(pos == 0, n); err != nil {
 					return err
 				}
-			} else if err := p.flashAttention(b, pos, rope); err != nil {
+			} else if err := p.flashAttention(b, pos, n, rope); err != nil {
 				return err
 			}
 			delta = p.x
 			if err := mix(b.w.FFN); err != nil {
 				return err
 			}
-			if err := p.runFlashExperts(b.w.Experts, &b.w.Router, nil, nil, [9]uintptr{}, table+uintptr(i*9*8)); err != nil {
-				return err
+			desc := table + uintptr(i*9*8)
+			if n == 1 {
+				if err := p.runFlashExperts(b.w.Experts, &b.w.Router, nil, nil, [9]uintptr{}, desc); err != nil {
+					return err
+				}
+				delta = p.y + 10*2560*4
+			} else {
+				if err := p.flashBatchExperts(b, desc, n); err != nil {
+					return err
+				}
+				delta = p.x
 			}
-			delta = p.y + 10*2560*4
 		}
-		if err := p.decodeKernel(p.flashRes, 4, raw, delta, coeff, 0, 0); err != nil {
+		if err := p.kernelGrid(p.flashRes, 4, uint32(n), 32, raw, delta, coeff, 0, 0); err != nil {
 			return err
 		}
 		if err := p.readOutput(raw, res); err != nil {
 			return err
 		}
-		next = pos + 1
+		next = pos + n
 		return nil
 	}, nil
 }
 
-func (p *Packed) flashAttention(b *flashBlock, pos int, rope uintptr) error {
+func (p *Packed) flashAttention(b *flashBlock, pos, n int, rope uintptr) error {
 	a := b.w.Attention
 	offset := uintptr(pos * 512 * 4)
 	q, k, v := p.y, b.keys+offset, b.values+offset
-	out := q + 12288*4
+	out := q + uintptr(n*12288*4)
 	for _, proj := range [...]struct {
 		m   compute.PackedMatrix
 		dst uintptr
 	}{{a.Q, q}, {a.K, k}, {a.V, v}} {
-		if err := p.project(proj.m, nil, p.x, proj.dst, 2560, proj.m.Rows); err != nil {
+		if err := p.dense(proj.m, p.x, proj.dst, n, 2560, proj.m.Rows); err != nil {
 			return err
 		}
 	}
-	// With one row the 27B rotary kernel needs only the first two K heads.
-	if err := p.decodeKernel(p.attn27.rotate, 26, q, k, b.norm, rope+uintptr(pos*64*4)); err != nil {
+
+	if err := p.kernelGrid(p.flashRotate, 26, uint32(n), 32, q, k, b.norm, rope+uintptr(pos*64*4)); err != nil {
 		return err
 	}
-	if pos >= 64 {
-		if err := p.decodeKernel(p.flashSplit, 24*16, q, b.keys, b.values, p.scratch, uintptr(pos)); err != nil {
+	heads := uint32(24 * n)
+	if pos >= 64 && n <= 16 {
+		if err := p.decodeKernel(p.flashSplit, heads*16, q, b.keys, b.values, p.scratch, uintptr(pos)); err != nil {
 			return err
 		}
-		if err := p.decodeKernel(p.mergeAttention, 24, q, p.scratch, out); err != nil {
+		if err := p.decodeKernel(p.mergeAttention, heads, q, p.scratch, out); err != nil {
 			return err
 		}
-	} else if err := p.decodeKernel(p.flashHeads, 24, q, b.keys, b.values, out, uintptr(pos)); err != nil {
+	} else if err := p.decodeKernel(p.flashHeads, heads, q, b.keys, b.values, out, uintptr(pos)); err != nil {
 		return err
 	}
-	return p.project(a.Out, nil, out, p.x, 6144, 2560)
+	return p.dense(a.Out, out, p.x, n, 6144, 2560)
+}
+
+// Each position has a separate set of ten expert IDs and one shared slot.
+// Reuse the score buffer for the gated activations after selecting routes.
+func (p *Packed) flashBatchExperts(b *flashBlock, desc uintptr, n int) error {
+	const width, hidden, slots = 2560, 640, 11
+	e := b.w.Experts
+	gate := p.scratch
+	table := gate + uintptr(n*slots*hidden*4)
+	weights := table + uintptr(n*3*slots*8)
+	scalar := weights + uintptr(n*32*4)
+	if err := p.dense(b.w.Router, p.x, gate, n, width, 512); err != nil {
+		return err
+	}
+	if err := p.decodeKernel(p.flashNextRoute, uint32(n), gate, desc, table, weights); err != nil {
+		return err
+	}
+	if err := p.dense(e.SharedGate, p.x, scalar, n, width, 1); err != nil {
+		return err
+	}
+	// Adjacent wavefronts on the same expert reuse weight cache lines.
+	// Keep each slot's original destination and final accumulation order.
+	order := scalar + uintptr(n*4)
+	ordered := n >= 16 && e.Routed.Gate.Kind == 12 && p.flashOrder != 0 && p.flashOrderedGate != 0 && p.flashOrderedDown != 0
+	if ordered {
+		if err := p.decodeKernel(p.flashOrder, uint32(n*slots), table, order, uintptr(n*slots)); err != nil {
+			return err
+		}
+		if err := p.kernelGrid(p.flashOrderedGate, uint32(n*slots*64), hidden/64, 32, table, p.x, gate, order); err != nil {
+			return err
+		}
+	} else if err := p.kernelGrid(p.flashNextGate[e.Routed.Gate.Kind-12], slots*hidden, uint32(n), 32, table, p.x, gate); err != nil {
+		return err
+	}
+	down := table + 2*slots*8
+	if e.Routed.Down.Kind == 8 {
+		if err := p.kernelGrid(p.flashNextDown, width/4, uint32(n*slots), 32, down, gate, p.y); err != nil {
+			return err
+		}
+	} else if ordered {
+		if err := p.kernelGrid(p.flashOrderedDown, uint32(n*slots*64), width/64, 32, down, gate, p.y, order); err != nil {
+			return err
+		}
+	} else if err := p.kernelGrid(p.flashNextDown51, slots*width, uint32(n), 32, down, gate, p.y); err != nil {
+		return err
+	}
+	return p.launchPairMix(p.flashBatchMix, width/32, n, p.y, weights, p.x, scalar)
 }

@@ -480,8 +480,13 @@ define amdgpu_kernel void @add_delta(ptr addrspace(1) %res, ptr addrspace(1) %de
 
 ; One wave per Flash-Next residual stream. First mixer has no prior
 ; delta. At a span boundary scatter only, leaving the raw streams for PLE.
-define amdgpu_kernel void @flash_next_residual(ptr addrspace(1) %res, ptr addrspace(1) %delta, ptr addrspace(1) %coeff, ptr addrspace(1) %weight, ptr addrspace(1) %out) #0 {
+define amdgpu_kernel void @flash_next_residual(ptr addrspace(1) %resFN, ptr addrspace(1) %delta, ptr addrspace(1) %coeffFN, ptr addrspace(1) %weight, ptr addrspace(1) %out) #0 {
 entry:
+  %tokenFN = call i32 @llvm.amdgcn.workgroup.id.y()
+  %resOffFN = mul i32 %tokenFN, 10240
+  %res = getelementptr float, ptr addrspace(1) %resFN, i32 %resOffFN
+  %coeffOffFN = mul i32 %tokenFN, 4
+  %coeff = getelementptr float, ptr addrspace(1) %coeffFN, i32 %coeffOffFN
   %h = call i32 @llvm.amdgcn.workgroup.id.x()
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
   %row = mul i32 %h, 640
@@ -507,7 +512,9 @@ read:
   %v = load <4 x float>, ptr addrspace(1) %src
   br i1 %has, label %add, label %accumulate
 add:
-  %dp = getelementptr <4 x float>, ptr addrspace(1) %delta, i32 %i
+  %dv = mul i32 %tokenFN, 640
+  %di = add i32 %dv, %i
+  %dp = getelementptr <4 x float>, ptr addrspace(1) %delta, i32 %di
   %d = load <4 x float>, ptr addrspace(1) %dp
   %term = fmul <4 x float> %d, %factor
   %updated = fadd <4 x float> %v, %term
@@ -536,7 +543,9 @@ write:
   %index = add i32 %row, %j
   %rp = getelementptr <4 x float>, ptr addrspace(1) %res, i32 %index
   %wp = getelementptr <4 x float>, ptr addrspace(1) %weight, i32 %index
-  %dst = getelementptr <4 x float>, ptr addrspace(1) %out, i32 %index
+  %ov = mul i32 %tokenFN, 2560
+  %oi = add i32 %ov, %index
+  %dst = getelementptr <4 x float>, ptr addrspace(1) %out, i32 %oi
   %u = load <4 x float>, ptr addrspace(1) %rp
   %w = load <4 x float>, ptr addrspace(1) %wp
   %norm = fmul <4 x float> %u, %scale

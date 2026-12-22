@@ -254,29 +254,29 @@ func (p *Packed) FlashNextMix(down, up, inject compute.PackedMatrix, x, y []floa
 	if err := p.writeInput(p.x, x); err != nil {
 		return err
 	}
-	if err := p.runFlashMixer(down, up, inject, p.x, p.y, p.y+width*4); err != nil {
+	if err := p.runFlashMixer(down, up, inject, p.x, p.y, p.y+width*4, 1); err != nil {
 		return err
 	}
 	return p.readOutput(p.y, y)
 }
 
-func (p *Packed) runFlashMixer(down, up, inject compute.PackedMatrix, src, dst, coeff uintptr) error {
+func (p *Packed) runFlashMixer(down, up, inject compute.PackedMatrix, src, dst, coeff uintptr, n int) error {
 	const width, wide, rank = 2560, 10240, 320
 	low := p.scratch
-	gate := low + rank*4
-	if err := p.project(down, nil, src, low, wide, rank); err != nil {
+	gate := low + uintptr(n*rank*4)
+	if err := p.dense(down, src, low, n, wide, rank); err != nil {
 		return err
 	}
-	if err := p.decodeKernel(p.flashNextAct, rank/32, low); err != nil {
+	if err := p.decodeKernel(p.flashNextAct, uint32(n*rank/32), low); err != nil {
 		return err
 	}
-	if err := p.project(up, nil, low, gate, rank, wide); err != nil {
+	if err := p.dense(up, low, gate, n, rank, wide); err != nil {
 		return err
 	}
 	if inject.Rows != 0 {
-		if err := p.project(inject, nil, src, coeff, wide, 4); err != nil {
+		if err := p.dense(inject, src, coeff, n, wide, 4); err != nil {
 			return err
 		}
 	}
-	return p.decodeKernel(p.flashNextHC, width/32, src, gate, dst)
+	return p.kernelGrid(p.flashNextHC, width/32, uint32(n), 32, src, gate, dst)
 }

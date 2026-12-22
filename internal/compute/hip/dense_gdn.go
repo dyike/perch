@@ -68,7 +68,7 @@ func (p *Packed) NewFlashNextGDN(w compute.DenseGDNWeights) (func(bool, []float3
 
 func (p *Packed) newGDN(w compute.DenseGDNWeights, width int) (*DenseGDN, error) {
 	k := &p.gdn27
-	if p.mod == 0 || k.conv == 0 || k.delta == 0 || k.gates == 0 || p.normalize == 0 || k.head == 0 || k.rms == 0 || k.add == 0 {
+	if p.mod == 0 || k.conv == 0 || k.delta == 0 || k.gates == 0 || width != denseWidth && p.flashHead == 0 || k.head == 0 || k.rms == 0 || k.add == 0 {
 		return nil, errors.New("missing GDN kernels, run scripts/build-quant")
 	}
 	if w.QKV.Cols != width || w.QKV.Rows != gdnChannels || w.Gate.Cols != width || w.Gate.Rows != gdnValues ||
@@ -204,7 +204,7 @@ func (g *DenseGDN) run(reset bool, n int) error {
 		dst uintptr
 	}{{w.QKV, qkv}, {w.Gate, gate}, {w.Alpha, alpha}, {w.Beta, beta}} {
 		if w.QKV.Cols != denseWidth {
-			if err := p.project(proj.m, nil, p.x, proj.dst, proj.m.Cols, proj.m.Rows); err != nil {
+			if err := p.dense(proj.m, p.x, proj.dst, n, proj.m.Cols, proj.m.Rows); err != nil {
 				return err
 			}
 		} else if err := p.denseWith(proj.m, p.x, proj.dst, n, denseWidth, proj.m.Rows, &packing); err != nil {
@@ -236,10 +236,10 @@ func (g *DenseGDN) run(reset bool, n int) error {
 		}
 	}
 	if w.QKV.Cols != denseWidth {
-		if err := p.decodeKernel(p.normalize, gdnHeads, out, gate, g.norm); err != nil {
+		if err := p.decodeKernel(p.flashHead, uint32(n*gdnHeads), out, gate, g.norm); err != nil {
 			return err
 		}
-		return p.project(w.Out, nil, out, p.x, gdnValues, w.Out.Rows)
+		return p.dense(w.Out, out, p.x, n, gdnValues, w.Out.Rows)
 	}
 	if err := p.decodeKernel(k.head, uint32(n*gdnHeads), out, gate, g.norm); err != nil {
 		return err

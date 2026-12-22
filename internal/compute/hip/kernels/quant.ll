@@ -670,16 +670,16 @@ define internal float @swiglu_value(ptr addrspace(1) %gate, ptr addrspace(1) %up
 
 ; Sum routed experts in router order, then add the gated shared expert.
 define amdgpu_kernel void @mix_experts(ptr addrspace(1) %parts, ptr addrspace(1) %weights, ptr addrspace(1) %shared, ptr addrspace(1) %gate) #0 {
-  call void @mix_routed(ptr addrspace(1) %parts, ptr addrspace(1) %weights, ptr addrspace(1) %shared, ptr addrspace(1) %gate, i32 2048, i32 8)
+  call void @mix_routed(ptr addrspace(1) %parts, ptr addrspace(1) %weights, ptr addrspace(1) %shared, ptr addrspace(1) %gate, i32 2048, i32 8, ptr addrspace(1) %shared)
   ret void
 }
 
 define amdgpu_kernel void @mix_flash_next(ptr addrspace(1) %parts, ptr addrspace(1) %weights, ptr addrspace(1) %shared, ptr addrspace(1) %gate) #0 {
-  call void @mix_routed(ptr addrspace(1) %parts, ptr addrspace(1) %weights, ptr addrspace(1) %shared, ptr addrspace(1) %gate, i32 2560, i32 10)
+  call void @mix_routed(ptr addrspace(1) %parts, ptr addrspace(1) %weights, ptr addrspace(1) %shared, ptr addrspace(1) %gate, i32 2560, i32 10, ptr addrspace(1) %shared)
   ret void
 }
 
-define internal void @mix_routed(ptr addrspace(1) %parts, ptr addrspace(1) %weights, ptr addrspace(1) %shared, ptr addrspace(1) %gate, i32 %width, i32 %routes) alwaysinline {
+define internal void @mix_routed(ptr addrspace(1) %parts, ptr addrspace(1) %weights, ptr addrspace(1) %shared, ptr addrspace(1) %gate, i32 %width, i32 %routes, ptr addrspace(1) %output) alwaysinline {
 entry:
   %t = call i32 @llvm.amdgcn.workgroup.id.y()
   %i = call i32 @feature()
@@ -710,7 +710,8 @@ write:
   %sig = call float @sigmoid(float %g)
   %scaled = fmul float %sig, %s
   %result = fadd float %sum, %scaled
-  store float %result, ptr addrspace(1) %sp
+  %op = getelementptr float, ptr addrspace(1) %output, i32 %dst
+  store float %result, ptr addrspace(1) %op
   ret void
 }
 
@@ -2179,5 +2180,20 @@ define amdgpu_kernel void @verify_index_2(ptr addrspace(1) %w, ptr addrspace(1) 
 
 define amdgpu_kernel void @verify_index_3(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
   call void @short_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 2048, i32 4096, i32 %rows, i32 30, i32 3)
+  ret void
+}
+
+; Each position has eleven contiguous expert results and 32 route lanes.
+; Adjust the bases for the extra shared slot and 22 unused lanes.
+define amdgpu_kernel void @flash_next_batch_mix(ptr addrspace(1) %parts, ptr addrspace(1) %weights, ptr addrspace(1) %out, ptr addrspace(1) %gate) #0 {
+  %t = call i32 @llvm.amdgcn.workgroup.id.y()
+  %skip = mul i32 %t, 2560
+  %extra = mul i32 %t, 22
+  %next = add i32 %t, 1
+  %end = mul i32 %next, 25600
+  %p = getelementptr float, ptr addrspace(1) %parts, i32 %skip
+  %w = getelementptr float, ptr addrspace(1) %weights, i32 %extra
+  %shared = getelementptr float, ptr addrspace(1) %parts, i32 %end
+  call void @mix_routed(ptr addrspace(1) %p, ptr addrspace(1) %w, ptr addrspace(1) %shared, ptr addrspace(1) %gate, i32 2560, i32 10, ptr addrspace(1) %out)
   ret void
 }
