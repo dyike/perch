@@ -102,6 +102,10 @@ func (p *Packed) widePanel27(m compute.PackedMatrix, n int, y uintptr) uintptr {
 func extraDenseKind(kind int) bool { return kind == 11 || kind == 20 || kind == 23 }
 
 func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows int, packing *densePacking) error {
+	return p.denseProjection(m, x, y, n, pitch, rows, packing, false)
+}
+
+func (p *Packed) denseProjection(m compute.PackedMatrix, x, y uintptr, n, pitch, rows int, packing *densePacking, lastPanel bool) error {
 	if n < 1 || n > maxTokens || m.Rows != rows || rows <= 0 || rows > workspace/n || m.Cols <= 0 || m.Cols%32 != 0 || !validProjectionWidth(m, pitch, false) {
 		return errors.New("invalid dense projection")
 	}
@@ -253,6 +257,16 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 							return err
 						}
 						addr, dims[1], fn = dst, dims[0]*2, p.wideDraft
+					}
+					// MTP consumes only the last Q. Retain the complete packed
+					// input for K/V, and skip all but the final 128-row tile
+					// of the projection. Keep the original weight expansion.
+					if lastPanel && gy > 1 {
+						skip := (gy - 1) * 128
+						x += uintptr(skip * m.Cols * 2)
+						y += uintptr(skip * rows * 4)
+						dims[4] = uint32(n - skip)
+						gy = 1
 					}
 				} else if gx%32 == 0 {
 					gx, gz = 32, gx/32

@@ -10,11 +10,12 @@ import (
 )
 
 type denseAttentionKernels struct {
-	rotate, heads, split uintptr
-	flash, packV         uintptr
-	flashPair, packVPair uintptr
-	angles               uintptr
-	rows                 int
+	rotate, heads, split  uintptr
+	rotateKeys, splitTrio uintptr
+	flash, packV          uintptr
+	flashPair, packVPair  uintptr
+	angles                uintptr
+	rows                  int
 }
 
 // DenseAttention owns an append-only FP16 KV cache for one layer and sequence.
@@ -120,17 +121,32 @@ func (a *DenseAttention) runQueries(reset bool, n int, lastOnly bool) error {
 	v := k + uintptr(n*1024*4)
 	out := v + uintptr(n*1024*4)
 	var packing densePacking
+	tail := lastOnly && n >= 256 && p.attn27.rotateKeys != 0 && p.widePanel27(w.Q, n, q) != 0
+	if err := p.denseProjection(w.Q, p.x, q, n, denseWidth, w.Q.Rows, &packing, tail); err != nil {
+		return err
+	}
 	for _, proj := range [...]struct {
 		m   compute.PackedMatrix
 		dst uintptr
-	}{{w.Q, q}, {w.K, k}, {w.V, v}} {
+	}{{w.K, k}, {w.V, v}} {
 		if err := p.denseWith(proj.m, p.x, proj.dst, n, denseWidth, proj.m.Rows, &packing); err != nil {
 			return err
 		}
 	}
 	norm, angles := p.cache[&w.Norm[0]], p.attn27.angles+uintptr(past*64*4)
-	args := [4]unsafe.Pointer{unsafe.Pointer(&q), unsafe.Pointer(&k), unsafe.Pointer(&norm), unsafe.Pointer(&angles)}
-	if err := p.check("dense RoPE", p.launch(p.attn27.rotate, 28, uint32(n), 1, 32, 1, 1, 0, p.stream, &args[0], 0)); err != nil {
+	rotateQ, rotateK, count := q, k, n
+	if tail {
+		keys := [3]unsafe.Pointer{unsafe.Pointer(&k), unsafe.Pointer(&norm), unsafe.Pointer(&angles)}
+		if err := p.check("dense key RoPE", p.launch(p.attn27.rotateKeys, 4, uint32(n-1), 1, 32, 1, 1, 0, p.stream, &keys[0], 0)); err != nil {
+			return err
+		}
+		rotateQ += uintptr((n - 1) * 12288 * 4)
+		rotateK += uintptr((n - 1) * 1024 * 4)
+		angles += uintptr((n - 1) * 64 * 4)
+		count = 1
+	}
+	args := [4]unsafe.Pointer{unsafe.Pointer(&rotateQ), unsafe.Pointer(&rotateK), unsafe.Pointer(&norm), unsafe.Pointer(&angles)}
+	if err := p.check("dense RoPE", p.launch(p.attn27.rotate, 28, uint32(count), 1, 32, 1, 1, 0, p.stream, &args[0], 0)); err != nil {
 		return err
 	}
 	offset := uintptr(past * 1024 * 2)
@@ -146,7 +162,14 @@ func (a *DenseAttention) runQueries(reset bool, n int, lastOnly bool) error {
 	// Split each short decode query across 16 non-empty segments. Each
 	// partial holds 256 values and softmax statistics padded to 264 floats.
 	if past >= 64 && n <= 8 {
-		if err := p.decodeKernel(p.attn27.split, heads*16, q, a.keys, a.values, p.scratch, uintptr(past)); err != nil {
+		if p.attn27.splitTrio != 0 && (n >= 3 && past >= 8192 || n == 2 && past >= 32768) {
+			// Two trios per KV head per query. Keep the same partial layout
+			// and the same 16 causal segments as the single-head kernel.
+			args := [5]unsafe.Pointer{unsafe.Pointer(&q), unsafe.Pointer(&a.keys), unsafe.Pointer(&a.values), unsafe.Pointer(&p.scratch), unsafe.Pointer(&past)}
+			if err := p.check("dense shared KV", p.launch(p.attn27.splitTrio, uint32(2*n), 4*16, 1, 32, 1, 1, 0, p.stream, &args[0], 0)); err != nil {
+				return err
+			}
+		} else if err := p.decodeKernel(p.attn27.split, heads*16, q, a.keys, a.values, p.scratch, uintptr(past)); err != nil {
 			return err
 		}
 		if err := p.decodeKernel(p.mergeAttention, heads, q, p.scratch, out); err != nil {

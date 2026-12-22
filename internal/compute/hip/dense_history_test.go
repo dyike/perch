@@ -111,6 +111,23 @@ func TestDense27LastQuery(t *testing.T) {
 		check(p.writeInput(p.x, x[:size]))
 		check(a.runQueries(past == 0, n, true))
 		check(p.readOutput(p.x, last))
+		// Reference retains the entire Q projection and rotates every Q.
+		// The final projection panel must match it exactly.
+		if n >= 256 && (past == 0 || n < 4096) {
+			keysOnly := p.attn27.rotateKeys
+			if keysOnly == 0 {
+				t.Fatal("missing dense key RoPE")
+			}
+			p.attn27.rotateKeys = 0
+			check(p.writeInput(p.x, x[:size]))
+			check(a.runQueries(past == 0, n, true))
+			ref := make([]float32, denseWidth)
+			check(p.readOutput(p.x, ref))
+			p.attn27.rotateKeys = keysOnly
+			if !slices.Equal(ref, last) {
+				t.Fatalf("last Q panel differs past=%d rows=%d", past, n)
+			}
+		}
 		var diff, norm float64
 		for i, v := range y[size-denseWidth : size] {
 			d := float64(v - last[i])
@@ -123,6 +140,26 @@ func TestDense27LastQuery(t *testing.T) {
 			t.Fatal("final query mismatch")
 		}
 		past += n
+		// Replay new rows with the original split kernel and the shared
+		// KV kernel. Each run rewrites the same keys and values.
+		if past == 32768 || past == 131072 {
+			trio := p.attn27.splitTrio
+			if trio == 0 {
+				t.Fatal("missing three-head split")
+			}
+			for _, batch := range []int{2, 3, 4, 8} {
+				replay := func(fn uintptr) []float32 {
+					p.attn27.splitTrio = fn
+					a.pos = past
+					dst := make([]float32, batch*denseWidth)
+					check(a.Forward(false, x[size-len(dst):size], dst))
+					return dst
+				}
+				if !slices.Equal(replay(0), replay(trio)) {
+					t.Fatalf("split KV differs at %d rows=%d", past, batch)
+				}
+			}
+		}
 		a.pos = past
 	}
 }

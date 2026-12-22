@@ -280,3 +280,23 @@ PERCH_DENSE_HISTORY=1 ./scripts/hip-go test -count=3 -v ./internal/compute/hip -
 ./scripts/build-quant
 PERCH_DENSE_HISTORY=256k ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestDense27(LastQuery|LayerChain)$'
 ```
+
+### 27B 长上下文的 MTP 验证
+
+[查询投影](../internal/compute/hip/prefill.go)仍为全部 K/V 保留打包输入。预测层使用宽矩阵内核且批次至少 256 行时，只投影含末词的 128 行分块，前面的词元只对 K 做 RoPE。目标主干继续投影所有行。
+
+[解码注意力](../internal/compute/hip/kernels/attention.ll)的 `split27_trio` 把共用一个 KV 头的六个查询头分为两组。每个波前只读一次 K/V，三个头独立维护 FP32 在线 softmax，保留原来的 16 段划分和归并顺序。[调度](../internal/compute/hip/dense_attention.go)在历史达到 8192 行时用于 3 至 8 词元，达到 32768 行时也用于 2 词元，单词元继续走原路径。[回归](../internal/compute/hip/dense_history_test.go)以 32K 和 128K 为前缀，对 2、3、4、8 个位置逐元素比较新旧输出。
+
+同机对比 `dc0372d` 和上述两项改动，131072 词元固定提示，MTP 深度 3，各运行一次。两次都用了 24 步，64 个输出词元解码后的文本相同，首词后的 63 个词元吞吐提升 75.6%。首词耗时基本持平，长输入的等待仍主要在主干预填充。
+
+| 版本 | 首词（秒） | 首词到下一批（毫秒） | 生成 tok/s |
+| --- | ---: | ---: | ---: |
+| dc0372d | 423.22 | 507.32 | 5.618 |
+| 三头共享与末块投影 | 423.57 | 295.79 | 9.868 |
+
+在两个版本分别重建内核后测量，不能复用旧版 hsaco。沿用上述权重环境变量。
+
+```bash
+./scripts/build-quant
+PERCH_DENSE_LENGTHS=131072 ./scripts/hip-go test -count=1 -timeout 20m -v ./internal/model/qwen4 -run '^TestDense27Long$'
+```

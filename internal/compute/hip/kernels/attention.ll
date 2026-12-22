@@ -1,4 +1,4 @@
-; Online causal attention. Each wave handles one or two heads at one position.
+; Online causal attention. Each wave handles one to three heads at one position.
 ; Keep eight value channels per lane. No attention matrix is materialized.
 declare float @llvm.maxnum.f32(float, float)
 declare float @llvm.vector.reduce.fadd.v8f32(float, <8 x float>)
@@ -448,5 +448,109 @@ define amdgpu_kernel void @split27(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr
 
 define amdgpu_kernel void @rotate27(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %w, ptr addrspace(1) %angles) #0 {
   call void @rotate_heads_impl(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %w, ptr addrspace(1) %angles, i32 24, i32 12288, i32 1024)
+  ret void
+}
+
+; MTP needs every key but no query from the preceding prompt positions.
+define amdgpu_kernel void @rotate27_keys(ptr addrspace(1) %k, ptr addrspace(1) %w, ptr addrspace(1) %angles) #0 {
+  call void @rotate_heads_impl(ptr addrspace(1) null, ptr addrspace(1) %k, ptr addrspace(1) %w, ptr addrspace(1) %angles, i32 0, i32 0, i32 1024)
+  ret void
+}
+
+; The grid groups all queries for one (KV head, history segment) together.
+; Each wave serves three consecutive query heads. They share their FP16
+; K/V loads, while keeping independent FP32 online softmax state.
+; The existing merge kernel consumes 16 partials of 33 float8s per head.
+define amdgpu_kernel void @split27_trio(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past) #0 {
+entry:
+  %x = call i32 @llvm.amdgcn.workgroup.id.x()
+  %y = call i32 @llvm.amdgcn.workgroup.id.y()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %tok = udiv i32 %x, 2
+  %part = urem i32 %x, 2
+  %sub = mul i32 %part, 3
+  %kv = lshr i32 %y, 4
+  %seg = and i32 %y, 15
+  %key = shl i32 %kv, 5
+  %idx = add i32 %key, %lane
+  %first = mul i32 %kv, 6
+  %row = mul i32 %tok, 24
+  %r = add i32 %row, %first
+  %head = add i32 %r, %sub
+  %last = add i32 %past, %tok
+  %length = add i32 %last, 1
+  %product = mul i32 %length, %seg
+  %begin = lshr i32 %product, 4
+  %bound = add i32 %product, %length
+  %stop = lshr i32 %bound, 4
+  %qb = shl i32 %head, 6
+  %qi = add i32 %qb, %lane
+  %qp = getelementptr <8 x float>, ptr addrspace(1) %queries, i32 %qi
+  %src0 = getelementptr <8 x float>, ptr addrspace(1) %qp, i32 0
+  %q0 = load <8 x float>, ptr addrspace(1) %src0, align 16
+  %src1 = getelementptr <8 x float>, ptr addrspace(1) %qp, i32 64
+  %q1 = load <8 x float>, ptr addrspace(1) %src1, align 16
+  %src2 = getelementptr <8 x float>, ptr addrspace(1) %qp, i32 128
+  %q2 = load <8 x float>, ptr addrspace(1) %src2, align 16
+  br label %step
+step:
+  %j = phi i32 [%begin,%entry],[%next,%step]
+  %max0 = phi float [0xFFF0000000000000,%entry],[%high0,%step]
+  %z0 = phi float [0.0,%entry],[%den0,%step]
+  %acc0 = phi <8 x float> [zeroinitializer,%entry],[%sum0,%step]
+  %max1 = phi float [0xFFF0000000000000,%entry],[%high1,%step]
+  %z1 = phi float [0.0,%entry],[%den1,%step]
+  %acc1 = phi <8 x float> [zeroinitializer,%entry],[%sum1,%step]
+  %max2 = phi float [0xFFF0000000000000,%entry],[%high2,%step]
+  %z2 = phi float [0.0,%entry],[%den2,%step]
+  %acc2 = phi <8 x float> [zeroinitializer,%entry],[%sum2,%step]
+  %offset = shl i32 %j, 7
+  %ki = add i32 %offset, %idx
+  %k = call <8 x float> @load_kv(ptr addrspace(1) %keys, i32 %ki, i1 true)
+  %v = call <8 x float> @load_kv(ptr addrspace(1) %values, i32 %ki, i1 true)
+  %res0 = call {float, float, <8 x float>} @attention_step(<8 x float> %q0, <8 x float> %k, <8 x float> %v, i32 %lane, float %max0, float %z0, <8 x float> %acc0)
+  %high0 = extractvalue {float, float, <8 x float>} %res0, 0
+  %den0 = extractvalue {float, float, <8 x float>} %res0, 1
+  %sum0 = extractvalue {float, float, <8 x float>} %res0, 2
+  %res1 = call {float, float, <8 x float>} @attention_step(<8 x float> %q1, <8 x float> %k, <8 x float> %v, i32 %lane, float %max1, float %z1, <8 x float> %acc1)
+  %high1 = extractvalue {float, float, <8 x float>} %res1, 0
+  %den1 = extractvalue {float, float, <8 x float>} %res1, 1
+  %sum1 = extractvalue {float, float, <8 x float>} %res1, 2
+  %res2 = call {float, float, <8 x float>} @attention_step(<8 x float> %q2, <8 x float> %k, <8 x float> %v, i32 %lane, float %max2, float %z2, <8 x float> %acc2)
+  %high2 = extractvalue {float, float, <8 x float>} %res2, 0
+  %den2 = extractvalue {float, float, <8 x float>} %res2, 1
+  %sum2 = extractvalue {float, float, <8 x float>} %res2, 2
+  %next = add i32 %j, 1
+  %more = icmp ult i32 %next, %stop
+  br i1 %more, label %step, label %write
+write:
+  %hs = shl i32 %head, 4
+  %id = add i32 %hs, %seg
+  %base = mul i32 %id, 33
+  %loc = add i32 %base, %lane
+  %dst = getelementptr <8 x float>, ptr addrspace(1) %out, i32 %loc
+  %vec0 = getelementptr <8 x float>, ptr addrspace(1) %dst, i32 0
+  store <8 x float> %sum0, ptr addrspace(1) %vec0, align 16
+  %vec1 = getelementptr <8 x float>, ptr addrspace(1) %dst, i32 528
+  store <8 x float> %sum1, ptr addrspace(1) %vec1, align 16
+  %vec2 = getelementptr <8 x float>, ptr addrspace(1) %dst, i32 1056
+  store <8 x float> %sum2, ptr addrspace(1) %vec2, align 16
+  %leader = icmp eq i32 %lane, 0
+  br i1 %leader, label %stats, label %done
+stats:
+  %mp0 = getelementptr float, ptr addrspace(1) %vec0, i32 256
+  %zp0 = getelementptr float, ptr addrspace(1) %mp0, i32 1
+  store float %high0, ptr addrspace(1) %mp0
+  store float %den0, ptr addrspace(1) %zp0
+  %mp1 = getelementptr float, ptr addrspace(1) %vec1, i32 256
+  %zp1 = getelementptr float, ptr addrspace(1) %mp1, i32 1
+  store float %high1, ptr addrspace(1) %mp1
+  store float %den1, ptr addrspace(1) %zp1
+  %mp2 = getelementptr float, ptr addrspace(1) %vec2, i32 256
+  %zp2 = getelementptr float, ptr addrspace(1) %mp2, i32 1
+  store float %high2, ptr addrspace(1) %mp2
+  store float %den2, ptr addrspace(1) %zp2
+  br label %done
+done:
   ret void
 }
