@@ -6,7 +6,9 @@ import (
 	"encoding/binary"
 	"math"
 	"os"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/dyike/perch/internal/compute"
 )
@@ -405,4 +407,63 @@ func TestPairKernelInputGate(t *testing.T) {
 			t.Fatalf("word %d: got %08x want %08x", i, math.Float32bits(v), math.Float32bits(want[i]))
 		}
 	}
+}
+
+// Flash-Next down projection reads pairs of interleaved FP16 values.
+// Compare their raw bits, including signed zero, against the two launches.
+func TestFlashNextSwiGLUPack(t *testing.T) {
+	if os.Getenv("PERCH_TEST_MTP") != "1" {
+		t.Skip("set PERCH_TEST_MTP=1")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if p.flashSwiGLUPack == 0 {
+		t.Fatal("missing fn_swiglu_pack")
+	}
+	const n = 2048 * 11 * 640
+	gate, up := make([]float32, n), make([]float32, n)
+	for i := range gate {
+		gate[i] = float32((i*17)%4093-2046) / 111
+		up[i] = float32((i*31)%4099-2049) / 333
+	}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(p.writeInput(p.y, up))
+	var times [2][]time.Duration
+	ref := make([]float32, n/2)
+	got := make([]float32, n/2)
+	for i := range 16 {
+		check(p.writeInput(p.x, gate))
+		start := time.Now()
+		if i%2 == 0 {
+			check(p.decodeKernel(p.swiglu, n/32, p.x, p.y))
+			check(p.decodeKernel(p.pairInput, n/128, p.x, p.scratch))
+		} else {
+			check(p.decodeKernel(p.flashSwiGLUPack, n/32, p.x, p.y, p.scratch))
+		}
+		check(p.readOutput(p.scratch, got[:1]))
+		if i >= 2 {
+			times[i%2] = append(times[i%2], time.Since(start))
+		}
+		if i == 0 {
+			check(p.readOutput(p.scratch, ref))
+		}
+	}
+	check(p.readOutput(p.scratch, got))
+	for i, x := range got {
+		if math.Float32bits(x) != math.Float32bits(ref[i]) {
+			t.Fatalf("packed word %d got %08x want %08x", i, math.Float32bits(x), math.Float32bits(ref[i]))
+		}
+	}
+	for _, v := range times {
+		slices.Sort(v)
+	}
+	t.Logf("2048 rows median separate=%v fused=%v", times[0][3], times[1][3])
 }

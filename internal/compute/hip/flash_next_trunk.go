@@ -344,11 +344,17 @@ func (p *Packed) flashGrouped(e compute.ExpertWeights, desc, table, gate uintptr
 	if err := mm(e.Routed.Up.Kind, 1, hidden, up); err != nil {
 		return err
 	}
-	if err := p.decodeKernel(p.swiglu, uint32(total*hidden/32), gate, up); err != nil {
-		return err
-	}
-	if err := p.decodeKernel(p.pairInput, uint32(total*hidden/128), gate, packed); err != nil {
-		return err
+	if p.flashSwiGLUPack != 0 {
+		if err := p.decodeKernel(p.flashSwiGLUPack, uint32(total*hidden/32), gate, up, packed); err != nil {
+			return err
+		}
+	} else {
+		if err := p.decodeKernel(p.swiglu, uint32(total*hidden/32), gate, up); err != nil {
+			return err
+		}
+		if err := p.decodeKernel(p.pairInput, uint32(total*hidden/128), gate, packed); err != nil {
+			return err
+		}
 	}
 	return mm(e.Routed.Down.Kind, 2, width, p.y)
 }

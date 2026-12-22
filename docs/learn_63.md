@@ -320,3 +320,9 @@ PERCH_TEST_CONTEXT=1 ./scripts/hip-go test -v -count=1 ./internal/compute/hip -r
 ./scripts/hip-go test -v -count=1 ./internal/model/qwen4 -run '^TestFlashNextPLE$'
 PERCH_FLASH_NEXT_SCALE=1 ./scripts/hip-go test -v -count=1 -timeout=45m ./internal/model/qwen4 -run '^TestFlashNextLongKV$'
 ```
+
+### 分组专家的 SwiGLU 和半精度打包
+
+[fn_swiglu_pack](../internal/compute/hip/kernels/flash_moe.ll) 直接把乘积按 Down 需要的 0、2、1、3 顺序写回 FP16，省去一遍 FP32 写入和读回。每层 2048 行、11 个槽、640 列，合计减少 110 MiB 中间缓冲区读写。编译器可将最后的乘法与转换合并为 `v_fma_mixlo_f16`，导致结果相差一个半精度末位。空内联汇编约束让乘法先产生 FP32 结果，再按原路径转 FP16。
+
+在 Radeon 8060S 上用 `PERCH_TEST_MTP=1 ./scripts/hip-go test -v -count=1 ./internal/compute/hip -run '^TestFlashNextSwiGLUPack$'` 交替运行，预热后各取 7 次中位数。2048 行的两次调用合计 1.205 ms，融合后 0.690 ms，全部 14417920 个半精度值逐位一致。此为单层激活和打包耗时，上表长测在融合前完成。

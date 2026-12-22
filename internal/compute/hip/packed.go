@@ -187,6 +187,7 @@ type Packed struct {
 	flashNextSparse16, flashNextTiled     uintptr
 	flashHeads16, flashSplit16            uintptr
 	flashClear, flashScatter, flashJobs   uintptr
+	flashSwiGLUPack                       uintptr
 	flashMM                               [14]uintptr
 	flashOrder, flashOrderedGate          uintptr
 	flashOrderedDown                      uintptr
@@ -541,7 +542,8 @@ func OpenPacked(path string) (*Packed, error) {
 		"flash_next_sparse_tiled": &p.flashNextTiled, "flash_next_sparse": &p.flashNextSparse, "flash_next_sparse_f16": &p.flashNextSparse16,
 		"flash_next_indexed_heads_f16": &p.flashHeads16, "flash_next_indexed_split_f16": &p.flashSplit16,
 		"fn_clear": &p.flashClear, "fn_scatter": &p.flashScatter, "fn_jobs": &p.flashJobs,
-		"fn_mm_7": &p.flashMM[7], "fn_mm_8": &p.flashMM[8], "fn_mm_12": &p.flashMM[12], "fn_mm_13": &p.flashMM[13],
+		"fn_swiglu_pack": &p.flashSwiGLUPack,
+		"fn_mm_7":        &p.flashMM[7], "fn_mm_8": &p.flashMM[8], "fn_mm_12": &p.flashMM[12], "fn_mm_13": &p.flashMM[13],
 		"flash_next_order": &p.flashOrder, "flash_ordered_gate": &p.flashOrderedGate, "flash_ordered_down_51": &p.flashOrderedDown,
 		"flash_next_rotate": &p.flashRotate, "flash_next_head": &p.flashHead, "flash_next_batch_mix": &p.flashBatchMix,
 		"flash_next_indexed_heads": &p.flashHeads, "flash_next_indexed_split": &p.flashSplit, "flash_next_residual": &p.flashRes,

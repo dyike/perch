@@ -231,3 +231,23 @@ define amdgpu_kernel void @fn_mm_13(ptr addrspace(1) %counts, ptr addrspace(1) %
   call void @fn_mm(ptr addrspace(1) %counts, ptr addrspace(1) %jobs, ptr addrspace(1) %slots, ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 13, i1 false)
   ret void
 }
+
+; Feed the grouped down projection directly in pair_input order. Keep
+; activation and multiplication in FP32 until the final conversion.
+define amdgpu_kernel void @fn_swiglu_pack(ptr addrspace(1) %gate, ptr addrspace(1) %up, ptr addrspace(1) %dst) #0 {
+  %i = call i32 @feature()
+  %v = call float @swiglu_value(ptr addrspace(1) %gate, ptr addrspace(1) %up, i32 %i)
+  ; Keep the two roundings of swiglu followed by pair_input. Otherwise
+  ; LLVM can contract the last FP32 multiply into v_fma_mixlo_f16.
+  %rounded = call float asm "", "=v,0"(float %v)
+  %h = fptrunc float %rounded to half
+  %lane = and i32 %i, 3
+  %swap = icmp eq i32 %lane, 1
+  %swap2 = icmp eq i32 %lane, 2
+  %flip = or i1 %swap, %swap2
+  %mask = select i1 %flip, i32 3, i32 0
+  %j = xor i32 %i, %mask
+  %out = getelementptr half, ptr addrspace(1) %dst, i32 %j
+  store half %h, ptr addrspace(1) %out, align 2
+  ret void
+}
