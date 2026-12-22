@@ -168,11 +168,13 @@ func (a *DenseAttention) prefillHeads(q, out uintptr, past, n int) error {
 	const kvRowBytes = 1024 * 2
 	flashReady := p.WMMA && !p.DisablePairedHeads && p.attn27.flash != 0 &&
 		p.attn27.packV != 0 && p.pack16 != 0 && p.packHalf != 0
-	if flashReady && past%16 == 0 && rows >= 64 && history >= 256 && 2*history*kvRowBytes <= scratchSize {
+	if flashReady && past%16 == 0 && rows >= 64 && history >= 256 && history*kvRowBytes <= scratchSize &&
+		rows*qBytes/2+history*kvRowBytes <= (workspace-n*denseWidth)*4 {
 		// Reuse the consumed projection input for packed Q, below the residual.
-		// K and V are tiled into scratch, leaving the decode KV layout untouched.
+		// Keep K in scratch and V after packed Q, below the residual.
+		// This fits 128K history without growing either buffer.
 		keys := p.scratch
-		values := keys + uintptr(history*kvRowBytes)
+		values := p.x + uintptr(rows*qBytes/2)
 		pack := func(fn, src, dst uintptr, width, count uint32) error {
 			args := [5]unsafe.Pointer{unsafe.Pointer(&src), unsafe.Pointer(&dst), unsafe.Pointer(&width), unsafe.Pointer(&width), unsafe.Pointer(&count)}
 			return p.check("pack dense attention", p.launch(fn, width/32, count/16, 1, 32, 1, 1, 0, p.stream, &args[0], 0))
@@ -187,8 +189,12 @@ func (a *DenseAttention) prefillHeads(q, out uintptr, past, n int) error {
 			return err
 		}
 		for i := 0; i < rows; {
-			size := min(512, rows-i)
-			if err := p.decodeKernel(p.attn27.flash, uint32(size/16*24), p.x+uintptr(i*qBytes/2), keys, values, out, uintptr(past), q); err != nil {
+			// Limit work per dispatch beyond 32K as the history grows.
+			size := min(512, max(128, (512*32768/history)&^15), rows-i)
+			// Schedule all six query heads sharing a KV head together.
+			packedQ := p.x + uintptr(i*qBytes/2)
+			args := [6]unsafe.Pointer{unsafe.Pointer(&packedQ), unsafe.Pointer(&keys), unsafe.Pointer(&values), unsafe.Pointer(&out), unsafe.Pointer(&past), unsafe.Pointer(&q)}
+			if err := p.check("dense flash", p.launch(p.attn27.flash, uint32(size/16*6), 4, 1, 32, 1, 1, 0, p.stream, &args[0], 0)); err != nil {
 				return err
 			}
 			i += size

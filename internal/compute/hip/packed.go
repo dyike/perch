@@ -523,7 +523,7 @@ func OpenPacked(path string) (*Packed, error) {
 		"dense_mv_xs":   &p.denseMVXS,
 		"dense_mv_nl":   &p.denseMVNL,
 		"wmma_dense_12": &p.denseWMMA[0], "wmma_dense_13": &p.denseWMMA[1], "wmma_dense_14": &p.denseWMMA[2],
-		"flash27": &p.attn27.flash, "pack_v27": &p.attn27.packV,
+		"flash27_kv": &p.attn27.flash, "pack_v27": &p.attn27.packV,
 		"rotate27": &p.attn27.rotate, "heads27": &p.attn27.heads, "split27": &p.attn27.split,
 		"rms27": &p.gdn27.rms, "add27": &p.gdn27.add,
 	} {

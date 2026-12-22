@@ -12,7 +12,7 @@ git rev-parse HEAD >"$out/revision.txt"
 run_test() {
     ./scripts/hip-go test -timeout 30m -count=1 -v "$1" -run "$2" | tee "$out/$3.log"
 }
-PERCH_DENSE_HISTORY=1 run_test ./internal/compute/hip '^TestDense27(LastQuery|LayerChain|Wide|PackedFFN)$' kernels
+PERCH_DENSE_HISTORY=${PERCH_DENSE_HISTORY:-1} run_test ./internal/compute/hip '^TestDense27(LastQuery|LayerChain|Wide|PackedFFN)$' kernels
 PERCH_DENSE_TASKS=1 PERCH_DENSE_BENCH=1 run_test ./internal/model/qwen4 '^TestDense27MTP$' generation
 {
     echo 'depth,prompt_tokens,generated,first_ms,decode_tps,steps'

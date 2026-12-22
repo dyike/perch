@@ -157,7 +157,7 @@ PERCH_DENSE_LENGTHS=1024,4096,8192,16384,lookup ./scripts/hip-go test -count=1 -
 
 ### 27B 分块 Flash Attention
 
-[HIP 调度](../internal/compute/hip/dense_attention.go)在 WMMA 开启、历史起点按 16 行对齐、完整行数至少 64 且连同历史达到 256 行时，重用 256 MiB 临时区打包 FP16 K/V，最多容纳 65536 行。解码 KV 保持原布局。[flash27](../internal/compute/hip/kernels/flash_prefill.ll) 每个波前计算同一查询头的 16 个连续位置，六个相邻查询头共用一个 KV 头，逐位置应用因果遮罩。单次调度最多 512 个查询位置，尾行、未对齐的前缀和超出临时区的历史走分段逐行路径。
+[HIP 调度](../internal/compute/hip/dense_attention.go)在 WMMA 开启、历史起点按 16 行对齐、完整行数至少 64 且连同历史达到 256 行时，将 FP16 K 打包到 256 MiB 临时区，V 放在已打包的 Q 与末端残差之间。两个缓冲区保持原大小，快速路径容量从 65536 行扩至 131072 行。解码 KV 保持原布局。[flash27_kv](../internal/compute/hip/kernels/flash_prefill.ll) 每个波前计算同一查询头的 16 个连续位置，六个相邻查询头共用一个 KV 头，逐位置应用因果遮罩。按 KV 头划分网格的 Y 维，X 维遍历同一 KV 头的六个查询头和各位置分块。单次调度最多 512 个查询位置，超过 32K 后按历史长度缩小批次，尾行、未对齐的前缀和超出临时区的历史走分段逐行路径。
 
 [单层对照](../internal/model/qwen4/attention27_hip_test.go)覆盖 256、1031 和 4096 行，1031 行拆成 512 和 519 两批。最大逐行相对 L2 误差为 0.000399 以内。4096 行包含投影和数据传输的单层耗时由约 184 ms 降到 66 ms。整模沿用上一节的提示和计时方法，各档单次实测。
 
@@ -167,12 +167,20 @@ PERCH_DENSE_LENGTHS=1024,4096,8192,16384,lookup ./scripts/hip-go test -count=1 -
 | 8192 | 37.57 s | 25.54 s | 320.76 | 13.71 |
 | 16384 | 128.87 s | 53.89 s | 304.05 | 12.57 |
 
-16K 首词后等待首批追加输出由 3.68 秒降至 0.96 秒，生成吞吐包含这段等待。4421 词元的检索用例仍然答对，首词 14.53 秒。分段调度尚未在 32K 整模上验证。沿用上面的权重环境变量复现。
+16K 首词后等待首批追加输出由 3.68 秒降至 0.96 秒，生成吞吐包含这段等待。4421 词元的检索用例仍然答对，首词 14.53 秒。后续 32K 整模数据见下文的 MTP 历史构建。沿用上面的权重环境变量复现。
 
 ```bash
 ./scripts/build-quant
 ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestDense27Flash$'
 PERCH_DENSE_LENGTHS=4096,lookup,8192,16384 ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestDense27Long$' -timeout 10m
+```
+
+扩大临时区可用范围并按 KV 头调度后，同一台 Radeon 8060S 上第 63 层已有 28672 行、追加 4096 行时，[单层历史测试](../internal/compute/hip/dense_history_test.go)的三次耗时中位数从 `cab3338` 的 254.17 ms 降至 241.86 ms。128K 模式逐批核对实际调度行数，32 批完整的 4096 行均走 Flash，随后 325 行走逐行路径。各批末行相对独立单查询的最大相对 L2 误差为 0.000477 以内。
+
+整模检索使用 4500 条记录共 66444 个词元，跨过原有上限。单次进程内首词 174.94 秒（379.82 tok/s），第 17、2249、4483 条的编号 1530、5874、5652 全部取回。128K 只验证了单层。
+
+```bash
+PERCH_DENSE_HISTORY=128k PERCH_DENSE_LENGTHS=lookup-4500 ./scripts/test-dense27
 ```
 
 ### 27B 长提示的 128 词元矩阵分块

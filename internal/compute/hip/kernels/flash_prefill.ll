@@ -142,7 +142,7 @@ define amdgpu_kernel void @flash_prefill_compact(ptr addrspace(1) %queries, ptr 
   ret void
 }
 
-define amdgpu_kernel void @flash27(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %raw) #0 {
+define amdgpu_kernel void @flash27_kv(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %raw) #0 {
   call void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) null, i32 10, i1 false, ptr addrspace(1) %raw, i1 false, i1 true)
   ret void
 }
@@ -162,9 +162,11 @@ entry:
   %token16 = lshr i32 %lane, 3
   ; 27B maps one wave to 16 positions of one query head. Six adjacent
   ; query heads share a KV head. Raw Q includes an interleaved gate.
-  %panel27 = udiv i32 %g, 24
-  %head27 = urem i32 %g, 24
-  %kv27 = udiv i32 %head27, 6
+  %panel27 = udiv i32 %g, 6
+  %sub27 = urem i32 %g, 6
+  %kv27 = call i32 @llvm.amdgcn.workgroup.id.y()
+  %first27 = mul i32 %kv27, 6
+  %head27 = add i32 %first27, %sub27
   %base27 = shl i32 %panel27, 4
   %kv = select i1 %dense27, i32 %kv27, i32 %kv16
   %pair = select i1 %dense27, i32 %base27, i32 %pair16
