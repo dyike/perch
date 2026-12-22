@@ -78,13 +78,18 @@ define amdgpu_kernel void @rms27(ptr addrspace(1) %x, ptr addrspace(1) %res, ptr
 entry:
   %t = call i32 @llvm.amdgcn.workgroup.id.x()
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
-  %base = mul i32 %t, 1280
+  ; Each lane retains 40 float4 residuals for normalization. Unroll both
+  ; loops so that the private array can be promoted to registers.
+  %cache = alloca [40 x <4 x float>], align 16, addrspace(5)
+  %row = mul i32 %t, 1280
+  %base = add i32 %row, %lane
   %accumulate = icmp ne i32 %add, 0
   br label %read
 read:
-  %i = phi i32 [%lane,%entry],[%next,%sum]
+  %i = phi i32 [0,%entry],[%next,%sum]
   %acc = phi <4 x float> [zeroinitializer,%entry],[%total,%sum]
-  %idx = add i32 %base, %i
+  %off = shl i32 %i, 5
+  %idx = add i32 %base, %off
   %xp = getelementptr <4 x float>, ptr addrspace(1) %x, i32 %idx
   %rp = getelementptr <4 x float>, ptr addrspace(1) %res, i32 %idx
   %v = load <4 x float>, ptr addrspace(1) %xp
@@ -96,10 +101,12 @@ plus:
 sum:
   %r = phi <4 x float> [%v,%read],[%added,%plus]
   store <4 x float> %r, ptr addrspace(1) %rp
+  %save = getelementptr <4 x float>, ptr addrspace(5) %cache, i32 %i
+  store <4 x float> %r, ptr addrspace(5) %save
   %total = call <4 x float> @llvm.fma.v4f32(<4 x float> %r, <4 x float> %r, <4 x float> %acc)
-  %next = add i32 %i, 32
-  %more = icmp ult i32 %next, 1280
-  br i1 %more, label %read, label %reduce, !llvm.loop !0
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, 40
+  br i1 %more, label %read, label %reduce, !llvm.loop !904
 reduce:
   %s = call float @dot128(<4 x float> %total, <4 x float> splat (float 1.0), i32 %lane)
   %mean = fdiv float %s, 5.120000e+03
@@ -110,22 +117,27 @@ reduce:
   %scale = shufflevector <4 x float> %inv0, <4 x float> poison, <4 x i32> zeroinitializer
   br label %write
 write:
-  %j = phi i32 [%lane,%reduce],[%inc,%write]
-  %index = add i32 %base, %j
-  %src = getelementptr <4 x float>, ptr addrspace(1) %res, i32 %index
+  %j = phi i32 [0,%reduce],[%inc,%write]
+  %col = shl i32 %j, 5
+  %wj = add i32 %col, %lane
+  %index = add i32 %base, %col
+  %src = getelementptr <4 x float>, ptr addrspace(5) %cache, i32 %j
   %dst = getelementptr <4 x float>, ptr addrspace(1) %x, i32 %index
-  %wp = getelementptr <4 x float>, ptr addrspace(1) %w, i32 %j
-  %u = load <4 x float>, ptr addrspace(1) %src
+  %wp = getelementptr <4 x float>, ptr addrspace(1) %w, i32 %wj
+  %u = load <4 x float>, ptr addrspace(5) %src
   %weight = load <4 x float>, ptr addrspace(1) %wp
   %norm = fmul <4 x float> %u, %scale
   %out = fmul <4 x float> %norm, %weight
   store <4 x float> %out, ptr addrspace(1) %dst
-  %inc = add i32 %j, 32
-  %again = icmp ult i32 %inc, 1280
-  br i1 %again, label %write, label %done, !llvm.loop !0
+  %inc = add i32 %j, 1
+  %again = icmp ult i32 %inc, 40
+  br i1 %again, label %write, label %done, !llvm.loop !904
 done:
   ret void
 }
+
+!904 = distinct !{!904, !905}
+!905 = !{!"llvm.loop.unroll.full"}
 
 define amdgpu_kernel void @add27(ptr addrspace(1) %x, ptr addrspace(1) %res) #0 {
   %i = call i32 @feature()

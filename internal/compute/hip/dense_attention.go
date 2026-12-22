@@ -189,8 +189,9 @@ func (a *DenseAttention) prefillHeads(q, out uintptr, past, n int) error {
 			return err
 		}
 		for i := 0; i < rows; {
-			// Limit work per dispatch beyond 32K as the history grows.
-			size := min(512, max(128, (512*32768/history)&^15), rows-i)
+			// Keep 15 query panels per dispatch for KV locality on gfx1151.
+			// Bound total query-key pairs as the history grows.
+			size := min(240, (1<<24/history)&^15, rows-i)
 			// Schedule all six query heads sharing a KV head together.
 			packedQ := p.x + uintptr(i*qBytes/2)
 			args := [6]unsafe.Pointer{unsafe.Pointer(&packedQ), unsafe.Pointer(&keys), unsafe.Pointer(&values), unsafe.Pointer(&out), unsafe.Pointer(&past), unsafe.Pointer(&q)}

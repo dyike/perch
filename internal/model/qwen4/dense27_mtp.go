@@ -69,20 +69,11 @@ func (s *Dense27Session) PrefillMTP(ids []int) (int, error) {
 
 func (s *Dense27Session) predict(pos int, ids []int, hidden []float32) (int, []float32, error) {
 	d := s.draft
-	if err := s.embed(ids); err != nil {
+	if err := s.prepareInput(ids, hidden); err != nil {
 		return 0, nil, err
 	}
-	mix := make([]float32, len(hidden)*2)
-	for i := range ids {
-		off := i * dense27Width
-		row := mix[2*off : 2*off+2*dense27Width]
-		copy(row, s.buf[off:off+dense27Width])
-		copy(row[dense27Width:], hidden[off:off+dense27Width])
-		norm(row[:dense27Width], d.en)
-		norm(row[dense27Width:], d.hn)
-	}
 	h := make([]float32, dense27Width)
-	id, err := d.gpu.Draft(pos, mix, h)
+	id, err := d.gpu.Draft(pos, s.buf, h)
 	return id, h, err
 }
 

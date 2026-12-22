@@ -3,7 +3,9 @@ package qwen4
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
+	"sync"
 
 	"github.com/dyike/perch/internal/compute"
 )
@@ -47,22 +49,55 @@ func (s *Dense27Session) Next(reset bool, ids []int) (int, error) {
 }
 
 func (s *Dense27Session) embed(ids []int) error {
+	return s.prepareInput(ids, nil)
+}
+
+// A draft row concatenates the normalized embedding and target state.
+// Write both directly into the session buffer, preserving per-row arithmetic.
+func (s *Dense27Session) prepareInput(ids []int, hidden []float32) error {
 	if len(ids) == 0 || len(ids) > compute.MaxPrefillBatch {
 		return errors.New("invalid token batch")
 	}
 	e := s.embedding
-	stride := rowBytes(e.Kind, e.Cols)
-	size := len(ids) * e.Cols
+	width := e.Cols
+	if hidden != nil {
+		if len(hidden) != len(ids)*width || s.draft == nil {
+			return errors.New("invalid draft input")
+		}
+		width *= 2
+	}
+	for _, id := range ids {
+		if id < 0 || id >= e.Rows {
+			return fmt.Errorf("invalid token %d", id)
+		}
+	}
+	size := len(ids) * width
 	if cap(s.buf) < size {
 		s.buf = make([]float32, size)
 	}
 	s.buf = s.buf[:size]
-	for i, id := range ids {
-		if id < 0 || id >= e.Rows {
-			return fmt.Errorf("invalid token %d", id)
+	stride := rowBytes(e.Kind, e.Cols)
+	fill := func(lo, hi int) {
+		for i := lo; i < hi; i++ {
+			row := s.buf[i*width : (i+1)*width]
+			unpack(e.Kind, e.Data[ids[i]*stride:], row[:e.Cols])
+			if hidden != nil {
+				copy(row[e.Cols:], hidden[i*e.Cols:(i+1)*e.Cols])
+				norm(row[:e.Cols], s.draft.en)
+				norm(row[e.Cols:], s.draft.hn)
+			}
 		}
-		unpack(e.Kind, e.Data[id*stride:], s.buf[i*e.Cols:(i+1)*e.Cols])
 	}
+	workers := min(12, runtime.GOMAXPROCS(0), len(ids)/64)
+	if workers < 2 {
+		fill(0, len(ids))
+		return nil
+	}
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Go(func() { fill(i*len(ids)/workers, (i+1)*len(ids)/workers) })
+	}
+	wg.Wait()
 	return nil
 }
 

@@ -157,7 +157,7 @@ PERCH_DENSE_LENGTHS=1024,4096,8192,16384,lookup ./scripts/hip-go test -count=1 -
 
 ### 27B 分块 Flash Attention
 
-[HIP 调度](../internal/compute/hip/dense_attention.go)在 WMMA 开启、历史起点按 16 行对齐、完整行数至少 64 且连同历史达到 256 行时，将 FP16 K 打包到 256 MiB 临时区，V 放在已打包的 Q 与末端残差之间。两个缓冲区保持原大小，快速路径容量从 65536 行扩至 131072 行。解码 KV 保持原布局。[flash27_kv](../internal/compute/hip/kernels/flash_prefill.ll) 每个波前计算同一查询头的 16 个连续位置，六个相邻查询头共用一个 KV 头，逐位置应用因果遮罩。按 KV 头划分网格的 Y 维，X 维遍历同一 KV 头的六个查询头和各位置分块。单次调度最多 512 个查询位置，超过 32K 后按历史长度缩小批次，尾行、未对齐的前缀和超出临时区的历史走分段逐行路径。
+[HIP 调度](../internal/compute/hip/dense_attention.go)在 WMMA 开启、历史起点按 16 行对齐、完整行数至少 64 且连同历史达到 256 行时，将 FP16 K 打包到 256 MiB 临时区，V 放在已打包的 Q 与末端残差之间。两个缓冲区保持原大小，快速路径容量从 65536 行扩至 131072 行。解码 KV 保持原布局。[flash27_kv](../internal/compute/hip/kernels/flash_prefill.ll) 每个波前计算同一查询头的 16 个连续位置，六个相邻查询头共用一个 KV 头，逐位置应用因果遮罩。按 KV 头划分网格的 Y 维，X 维遍历同一 KV 头的六个查询头和各位置分块。单次调度最多 240 个查询位置，按历史长度限制每头每次调度最多 2²⁴ 对查询与键，尾行、未对齐的前缀和超出临时区的历史走分段逐行路径。
 
 [单层对照](../internal/model/qwen4/attention27_hip_test.go)覆盖 256、1031 和 4096 行，1031 行拆成 512 和 519 两批。最大逐行相对 L2 误差为 0.000399 以内。4096 行包含投影和数据传输的单层耗时由约 184 ms 降到 66 ms。整模沿用上一节的提示和计时方法，各档单次实测。
 
@@ -257,3 +257,17 @@ PERCH_DENSE_LENGTHS=lookup,4096,lookup,4096,lookup ./scripts/hip-go test -count=
 ```bash
 PERCH_QWEN38_GGUF="$HOME/gufo/models/qwen27-q4/Qwen3.8-27B-UD-Q4_K_XL.gguf" ./scripts/test-dense27
 ```
+
+### 27B 输入准备和长历史调度
+
+[会话输入](../internal/model/qwen4/dense27_session.go)直接把解量化的嵌入和对应主干状态写入复用缓冲区，按行并行归一化。每个并行任务至少 64 行，最多 12 个并行任务，短提示保持串行。对比 `6852a20`，同机 4096 行的两次输入准备（主干及预测层，排除 GPU）三组各十次的组均值中位数从 82.63 ms 降至 10.64 ms。会话复用缓冲区的容量上限从 80 MiB 增至 160 MiB，省去每个完整预测批次重新分配的 160 MiB 拼接数组。
+
+[归一化内核](../internal/compute/hip/kernels/gdn27.ll)在每条通道保留 40 组四元残差，维持原来的 FP32 累加顺序。[Flash 调度](../internal/compute/hip/dense_attention.go)在 gfx1151 上每次处理最多 15 个查询分块。28672 行历史追加 4096 行，三次单层耗时中位数由每次调度 512 行时的 236 ms 降至 201 ms。复现时先设置上述模型环境变量。
+
+```bash
+go test -race ./internal/model/qwen4 -run '^TestDense27Input$'
+go test ./internal/model/qwen4 -run '^$' -bench '^BenchmarkDense27Input$' -benchtime=10x -count=3
+PERCH_DENSE_HISTORY=1 ./scripts/hip-go test -count=3 -v ./internal/compute/hip -run '^TestDense27LastQuery$'
+```
+
+合并三项改动后，单次 32768 词元固定问题的首词耗时 66.08 秒（495.88 tok/s），首词到下一批 253 ms。4096 词元的同一等待时间为 207 ms。15443 词元检索首词 28.44 秒，三个编号均正确。运行 `PERCH_DENSE_HISTORY=128k PERCH_DENSE_LENGTHS=4096,lookup-1100,32768 ./scripts/test-dense27` 可复现。
