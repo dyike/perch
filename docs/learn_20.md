@@ -329,3 +329,28 @@ done
 ./scripts/build-quant
 PERCH_DENSE_WIDE_AB=up ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestDense27(PrefillAB|PackedFFN)$'
 ```
+
+### 27B MTP 短批投影按 256 列展开
+
+[逐内核计时](../internal/compute/hip/dense27_profile_test.go)设置 `PERCH_DENSE_PROFILE=step` 时，先预填充 256 个词元并完成一次预测和验证，再测第二次 `StepMTP(3)`。在 Radeon 8060S 上，Q5_K 和 IQ4_XS 的单分块投影分别调用 199 和 91 次。两者合计从约 96 ms 降到 72 ms。事件开销计入剖析，整模另测。
+
+[单分块内核](../internal/compute/hip/kernels/wmma.ll)的 `dense_single_tile` 每个波前只保留一组 FP32 累加器，将八个连续的 32 列分组一起展开，保持 WMMA 累加顺序。多分块和 Q8 继续采用四次展开。[回归](../internal/compute/hip/dense_mv_test.go)覆盖五种权重格式，把四行验证输入补到 17 行以触发双分块路径，检查前四行输出逐元素相等。
+
+与 `f1b63bb` 对比，同一份 Qwen3.8-27B UD-Q4_K_XL，FP16 KV，MTP 深度 3。沿用长提示测试的预热和计时口径，生成 64 个词元，文本和步数均一致。4096 词元交替测三轮取中位数，其他长度各测一次。以下为生成吞吐，单位 tok/s。
+
+| 输入词元 | 原版 | 八次展开 |
+| ---: | ---: | ---: |
+| 4096 | 16.588 | 20.024 |
+| 32768 | 14.452 | 17.081 |
+| 65536 | 12.298 | 14.220 |
+| 131072 | 10.051 | 11.185 |
+
+在两个版本分别重建内核并运行 `TestDense27Long`。单步剖析使用新版测试程序。
+
+```bash
+./scripts/build-quant
+PERCH_DENSE_PROFILE=step ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestDense27(Profile|Panels)$'
+for n in 4096 32768 65536 131072; do
+    PERCH_DENSE_LENGTHS=$n ./scripts/hip-go test -count=1 -timeout 20m -v ./internal/model/qwen4 -run '^TestDense27Long$'
+done
+```

@@ -140,6 +140,35 @@ define internal <16 x half> @unpack_q8(<16 x i8> %codes) alwaysinline {
   %v = fsub <16 x half> %h, <half 1152.0, half 1152.0, half 1152.0, half 1152.0, half 1152.0, half 1152.0, half 1152.0, half 1152.0, half 1152.0, half 1152.0, half 1152.0, half 1152.0, half 1152.0, half 1152.0, half 1152.0, half 1152.0>
   ret <16 x half> %v
 }
+; A single dense tile has only one FP32 accumulator. Unroll all eight
+; K32 groups together to reuse quantization metadata and overlap loads.
+; Keep the smaller unroll for multi-tile accumulators and Q8 panels.
+define internal <8 x float> @dense_single_tile(ptr addrspace(1) %wp, ptr addrspace(1) %xp_0, i32 %groups, i32 %lane, i32 %parity, i32 %stride, i32 %kind) alwaysinline {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [0,%entry],[%next,%loop]
+  %sum_0 = phi <8 x float> [zeroinitializer,%entry],[%acc_0,%loop]
+  %pairW = call {<16 x half>, <16 x half>} @panel_weights(ptr addrspace(1) %wp, i32 %i, i32 %lane, i32 %parity, i32 %stride, i32 %kind)
+  %a0 = extractvalue {<16 x half>, <16 x half>} %pairW, 0
+  %a1 = extractvalue {<16 x half>, <16 x half>} %pairW, 1
+  %k = shl i32 %i, 5
+  %x0_0 = getelementptr <16 x half>, ptr addrspace(1) %xp_0, i32 %k
+  %x1_0 = getelementptr <16 x half>, ptr addrspace(1) %x0_0, i32 16
+  %b0_0 = load <16 x half>, ptr addrspace(1) %x0_0, align 16
+  %b1_0 = load <16 x half>, ptr addrspace(1) %x1_0, align 16
+  %partial_0 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a0, <16 x half> %b0_0, <8 x float> %sum_0)
+  %acc_0 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a1, <16 x half> %b1_0, <8 x float> %partial_0)
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, %groups
+  br i1 %more, label %loop, label %done, !llvm.loop !8752
+done:
+  ret <8 x float> %acc_0
+}
+
+!8752 = distinct !{!8752, !8753}
+!8753 = !{!"llvm.loop.unroll.count", i32 8}
+
 ; Each K32 block contains sixteen FP16 scales followed by sixteen
 ; rows of 32 biased bytes. Each wave reads one, two or four activation tiles.
 define internal void @wmma_packed(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 %tiles, i32 %waves, i32 %kind) alwaysinline {
@@ -175,7 +204,14 @@ entry:
   %xp_2 = getelementptr <16 x half>, ptr addrspace(1) %xp_1, i32 %skip
   %xp_3 = getelementptr <16 x half>, ptr addrspace(1) %xp_2, i32 %skip
   %groups = lshr i32 %cols, 5
-  br label %loop
+  %single = icmp eq i32 %tiles, 1
+  %dense = icmp ne i32 %kind, 8
+  %short = and i1 %single, %dense
+  br i1 %short, label %singleTile, label %loop
+singleTile:
+  %result = call <8 x float> @dense_single_tile(ptr addrspace(1) %wp, ptr addrspace(1) %xp_0, i32 %groups, i32 %lane, i32 %parity, i32 %stride, i32 %kind)
+  call void @save_tile(ptr addrspace(1) %y, i32 %mb, i32 %parity, i32 %rows, i32 %n, i32 %t_0, <8 x float> %result)
+  ret void
 loop:
   %i = phi i32 [0,%entry],[%next,%loop]
   %sum_0 = phi <8 x float> [zeroinitializer,%entry],[%acc_0,%loop]

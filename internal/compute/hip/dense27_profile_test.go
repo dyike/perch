@@ -18,7 +18,8 @@ import (
 // for reporting end-to-end latency. Use TestDense27Long for that.
 func TestDense27Profile(t *testing.T) {
 	path := os.Getenv("PERCH_QWEN38_GGUF")
-	if path == "" || os.Getenv("PERCH_DENSE_PROFILE") == "" {
+	mode := os.Getenv("PERCH_DENSE_PROFILE")
+	if path == "" || mode == "" {
 		t.Skip("set PERCH_QWEN38_GGUF and PERCH_DENSE_PROFILE")
 	}
 	check := func(err error) {
@@ -42,6 +43,11 @@ func TestDense27Profile(t *testing.T) {
 
 	_, err = s.PrefillMTP(ids[:256])
 	check(err)
+	// Finish the deferred draft prefill before timing a steady-state step.
+	if mode == "step" {
+		_, err = s.StepMTP(3)
+		check(err)
+	}
 	lib, err := purego.Dlopen("libamdhip64.so", purego.RTLD_NOW|purego.RTLD_LOCAL)
 	check(err)
 	defer purego.Dlclose(lib)
@@ -69,7 +75,11 @@ func TestDense27Profile(t *testing.T) {
 		check(p.check("stop", p.side.record(e.stop, stream)))
 		return rc
 	}
-	_, err = s.PrefillMTP(ids)
+	if mode == "step" {
+		_, err = s.StepMTP(3)
+	} else {
+		_, err = s.PrefillMTP(ids)
+	}
 	check(err)
 	totals := map[uintptr]float64{}
 	counts := map[uintptr]int{}

@@ -138,7 +138,7 @@ func TestDense27Panels(t *testing.T) {
 				t.Fatal("rebuild dense panel kernels")
 			}
 			check(p.PreparePacked(m.Data))
-			for _, n := range []int{3, 16, 19, 32, 44, 64, 65, 129} {
+			for _, n := range []int{3, 4, 16, 19, 32, 44, 64, 65, 129} {
 				x := make([]float32, n*m.Cols)
 				for j := range x {
 					x[j] = float32((j*17+j/31)%97-48) / 32
@@ -148,6 +148,17 @@ func TestDense27Panels(t *testing.T) {
 				check(p.Dense(m, x, ref))
 				p.WMMA = true
 				check(p.Dense(m, x, got))
+				if n == 4 {
+					// Compare MTP verification against the unchanged two-tile
+					// kernel, with the same first four input rows.
+					padded := make([]float32, 17*m.Cols)
+					copy(padded, x)
+					pair := make([]float32, 17*m.Rows)
+					check(p.Dense(m, padded, pair))
+					if !slices.Equal(got, pair[:len(got)]) {
+						t.Fatalf("kind=%d single tile differs from paired tiles", m.Kind)
+					}
+				}
 				var d, sum float64
 				for j, v := range ref {
 					diff := float64(got[j] - v)
