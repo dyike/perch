@@ -96,3 +96,28 @@ PERCH_QWEN38_GGUF="$HOME/gufo/models/qwen27-q4/Qwen3.8-27B-UD-Q4_K_XL.gguf" \
 ```
 
 `FFN27` 后为位置数、轮次、是否开启短批优化、64 块合计毫秒数。第 0 轮用于预热。
+
+### 单词解码时合并 IQ4 查表
+
+27B 主干中的 IQ4_XS 和 IQ4_NL 使用同一张 16 项非线性码表。旧路径在每个线程中逐个查表，且两个半波会分别读取同一个字节的低四位和高四位。[dense_iq4_mv](../internal/compute/hip/kernels/dense_quant.ll) 每次处理 256 列，前 16 个线程读偶数组，后 16 个线程读奇数组。每个线程把四个字节组合成一个 32 位整数，再和另一半波的对应线程交换一次。这样每个线程拿到八组数据后，只需保留自己要用的半字节。
+
+`iq4_lookup4` 用每个字节的低三位同时查出四个候选值，分别查询码表的前八项和后八项，再用第 4 位逐字节选择。还原奇偶组顺序后，IQ4_XS 使用一个 FP16 系数和八个 6 位分组系数，IQ4_NL 使用八个独立的 FP16 系数。两者都沿用原 FP32 乘加及归约顺序。[分派代码](../internal/compute/hip/prefill.go)仅在单位置、列数为 256 的倍数、对应内核可用时启用，不增加常驻权重副本。
+
+[微基准](../internal/compute/hip/dense_mv_test.go)遍历 64 个主干块，按格式汇总真实投影，输入为固定合成向量。对照仅切换 `DisableIQ4MV`，预热时逐元素核对输出，随后交替执行七轮。Radeon 8060S 上每种格式的合计耗时中位数如下。
+
+| 格式 | 逐项查表 | 合并查表 | 降幅 |
+| --- | ---: | ---: | ---: |
+| IQ4_XS | 32.583 ms | 21.812 ms | 33.1% |
+| IQ4_NL | 3.106 ms | 2.236 ms | 28.0% |
+
+[整模对照](../internal/model/qwen4/dense27_session_hip_test.go)使用同一进程、同一套常驻权重和 FP16 KV。三条中文提示各 44 个输入词元，每条重置状态并分别生成 128 个词元，交替新旧路径顺序。排除首词后，旧路径分别为 9.21、10.40、10.37 tok/s，新路径为 11.37、11.41、11.57 tok/s，中位数提升 10.0%。三组输出的 384 个词元 ID 全部匹配。这里仅优化单词解码，预填充仍按[原有矩阵指令路径](learn_20.md#预填充的矩阵指令)执行。
+
+```bash
+./scripts/build-quant
+export PERCH_QWEN38_GGUF="$HOME/gufo/models/qwen27-q4/Qwen3.8-27B-UD-Q4_K_XL.gguf"
+./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestDense27DecodeMV$'
+PERCH_DENSE_BENCH=1 PERCH_DENSE_AB=1 PERCH_DENSE_TASKS=1 \
+    ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestDense27Session$'
+```
+
+`MV27` 后依次为 GGUF 类型编号、轮次、是否合并查表、合计毫秒数、按单份权重字节数计算的等效 GB/s。第 0 轮用于预热。整模日志中 `iq4mv=true` 表示启用新路径，完整 128 词元测试的吞吐为 127 除以 `span` 秒数。

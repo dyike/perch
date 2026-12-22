@@ -94,6 +94,7 @@ type Packed struct {
 	indexNorm, indexScore, indexSelect, sparseHeads                  uintptr
 	copyGPU                                                          func(uintptr, uintptr, uintptr) int32
 	DisableGate128                                                   bool   // 对照测试时由每个工作组计算 32 对门控和升维输出。
+	DisableIQ4MV                                                     bool   // Compare the scalar and packed IQ4 decode paths.
 	DisableReuse, DisableShortMM                                     bool   // 验证阶段对照开关。
 	disableInputReuse                                                bool   // 测试时分别打包 Gate、Up 输入，单独计算共享门。
 	DisableDevicePairs                                               bool   // 对照测试时由 Go 收集预填充的专家槽号。
@@ -176,6 +177,7 @@ type Packed struct {
 	tileMM                                [3]uintptr
 	wmmaHCMix                             uintptr
 	tiles                                 matrixTiles
+	denseMVXS, denseMVNL                  uintptr
 	denseWMMA                             [3]uintptr
 	wmmaQ8, causalHeads                   uintptr
 	mmQ8Pair, mmQ6Pair                    uintptr
@@ -511,6 +513,8 @@ func OpenPacked(path string) (*Packed, error) {
 	}
 	for name, fn := range map[string]*uintptr{
 		"conv_norm27": &p.gdn27.conv, "gates27": &p.gdn27.gates, "delta27": &p.gdn27.delta, "head27": &p.gdn27.head,
+		"dense_mv_xs":   &p.denseMVXS,
+		"dense_mv_nl":   &p.denseMVNL,
 		"wmma_dense_12": &p.denseWMMA[0], "wmma_dense_13": &p.denseWMMA[1], "wmma_dense_14": &p.denseWMMA[2],
 		"rotate27": &p.attn27.rotate, "heads27": &p.attn27.heads, "split27": &p.attn27.split,
 		"rms27": &p.gdn27.rms, "add27": &p.gdn27.add,

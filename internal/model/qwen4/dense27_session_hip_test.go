@@ -5,6 +5,7 @@ package qwen4
 import (
 	"fmt"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -31,7 +32,7 @@ func TestDense27Session(t *testing.T) {
 	p.WMMA = os.Getenv("PERCH_DENSE_FP32") == ""
 	s, err := w.NewSession(p, 512)
 	check(err)
-	gen := func(text string, limit int) string {
+	generate := func(text string, limit int) []int {
 		t.Helper()
 		ids, err := w.UserPrompt(text)
 		check(err)
@@ -53,9 +54,10 @@ func TestDense27Session(t *testing.T) {
 			t.Fatalf("incomplete benchmark: %d tokens", len(out))
 		}
 		answer := w.Decode(out)
-		t.Logf("prompt=%d first=%v generated=%d span=%v text=%q", len(ids), first.Sub(start), len(out), elapsed, answer)
-		return answer
+		t.Logf("iq4mv=%t prompt=%d first=%v generated=%d span=%v text=%q", !p.DisableIQ4MV, len(ids), first.Sub(start), len(out), elapsed, answer)
+		return out
 	}
+	gen := func(text string, limit int) string { return w.Decode(generate(text, limit)) }
 	if got := gen("只回答数字，17+25等于几？", 12); got != "42" {
 		t.Fatal("unexpected answer", got)
 	}
@@ -72,7 +74,19 @@ func TestDense27Session(t *testing.T) {
 	}
 	if os.Getenv("PERCH_DENSE_BENCH") != "" {
 		for i := range 3 {
-			gen(fmt.Sprintf("%d号测试。请用中文给新手解释为什么大模型推理的预填充和逐词生成速度不同，分三点，至少300字。", i), 128)
+			prompt := fmt.Sprintf("%d号测试。请用中文给新手解释为什么大模型推理的预填充和逐词生成速度不同，分三点，至少300字。", i)
+			if os.Getenv("PERCH_DENSE_AB") == "" {
+				generate(prompt, 128)
+				continue
+			}
+			p.DisableIQ4MV = i%2 == 0
+			a := generate(prompt, 128)
+			p.DisableIQ4MV = !p.DisableIQ4MV
+			b := generate(prompt, 128)
+			p.DisableIQ4MV = false
+			if !slices.Equal(a, b) {
+				t.Fatalf("IQ4 decode changed token IDs for prompt %d", i)
+			}
 		}
 	}
 	if os.Getenv("PERCH_DENSE_TASKS") != "" {

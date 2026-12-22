@@ -161,3 +161,133 @@ define amdgpu_kernel void @dense_quant_23_3(ptr addrspace(1) %w, ptr addrspace(1
   call void @short_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 23, i32 3)
   ret void
 }
+
+; Four independent byte selectors share both halves of the IQ4 codebook.
+; 0x07070707 selects within each half. Expand bit 3 to a byte mask.
+define internal i32 @iq4_lookup4(i32 %bits) alwaysinline {
+  %sel = and i32 %bits, 117901063
+  %low = call i32 @llvm.amdgcn.perm(i32 -152379953, i32 -1079142271, i32 %sel)
+  %high = call i32 @llvm.amdgcn.perm(i32 1901675829, i32 639175937, i32 %sel)
+  %hi = lshr i32 %bits, 3
+  %one = and i32 %hi, 16843009
+  %mask = mul i32 %one, 255
+  %diff = xor i32 %low, %high
+  %masked = and i32 %mask, %diff
+  %result = xor i32 %low, %masked
+  ret i32 %result
+}
+
+define amdgpu_kernel void @dense_mv_xs(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @dense_iq4_mv(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i1 true)
+  ret void
+}
+
+define amdgpu_kernel void @dense_mv_nl(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @dense_iq4_mv(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i1 false)
+  ret void
+}
+
+; Eight groups per iteration, preserving the original FP32 FMA order.
+define internal void @dense_iq4_mv(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i1 %xs) alwaysinline {
+entry:
+  %r = call i32 @llvm.amdgcn.workgroup.id.x()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %offset = mul i32 %r, %stride
+  %base = getelementptr i8, ptr addrspace(1) %w, i32 %offset
+  %blocks = lshr i32 %cols, 8
+  %size = select i1 %xs, i32 136, i32 144
+  %start = select i1 %xs, i32 8, i32 2
+  %step = select i1 %xs, i32 32, i32 36
+  %oddOffset = select i1 %xs, i32 0, i32 2
+  %first = icmp ult i32 %lane, 16
+  %pad = select i1 %first, i32 0, i32 %oddOffset
+  %lo = add i32 %lane, %pad
+  %idx = add i32 %lo, %start
+  %step2 = shl i32 %step, 1
+  %step3 = mul i32 %step, 3
+  br label %loop
+loop:
+  %i = phi i32 [0,%entry],[%next,%compute]
+  %acc = phi float [0.0,%entry],[%sum,%compute]
+  %wo = mul nuw nsw i32 %i, %size
+  %src = getelementptr i8, ptr addrspace(1) %base, i32 %wo
+  %xo = shl nuw nsw i32 %i, 8
+  %xp = getelementptr float, ptr addrspace(1) %x, i32 %xo
+  ; Lanes 0..15 own even groups, lanes 16..31 own odd groups.
+  %q = getelementptr i8, ptr addrspace(1) %src, i32 %idx
+  %p0 = call i32 @byte(ptr addrspace(1) %q, i32 0)
+  %u1 = call i32 @byte(ptr addrspace(1) %q, i32 %step)
+  %b1 = shl i32 %u1, 8
+  %p1 = or i32 %b1, %p0
+  %u2 = call i32 @byte(ptr addrspace(1) %q, i32 %step2)
+  %b2 = shl i32 %u2, 16
+  %p2 = or i32 %b2, %p1
+  %u3 = call i32 @byte(ptr addrspace(1) %q, i32 %step3)
+  %b3 = shl i32 %u3, 24
+  %p3 = or i32 %b3, %p2
+  %peer = call i32 @llvm.amdgcn.permlanex16(i32 %p3, i32 %p3, i32 1985229328, i32 -19088744, i1 false, i1 false)
+  %even = select i1 %first, i32 %p3, i32 %peer
+  %odd = select i1 %first, i32 %peer, i32 %p3
+  %shift = select i1 %first, i32 0, i32 4
+  %bitseven = lshr i32 %even, %shift
+  %codeeven = call i32 @iq4_lookup4(i32 %bitseven)
+  %bitsodd = lshr i32 %odd, %shift
+  %codeodd = call i32 @iq4_lookup4(i32 %bitsodd)
+  %ev = bitcast i32 %codeeven to <4 x i8>
+  %od = bitcast i32 %codeodd to <4 x i8>
+  %codes = shufflevector <4 x i8> %ev, <4 x i8> %od, <8 x i32> <i32 0,i32 4,i32 1,i32 5,i32 2,i32 6,i32 3,i32 7>
+  %values = sitofp <8 x i8> %codes to <8 x float>
+  br i1 %xs, label %shared, label %separate
+shared:
+  ; IQ4_XS packs eight signed six-bit scales behind one FP16 multiplier.
+  %d = call float @scale(ptr addrspace(1) %src, i32 0)
+  %hp = getelementptr i8, ptr addrspace(1) %src, i32 2
+  %high = load i16, ptr addrspace(1) %hp, align 2
+  %h = zext i16 %high to i32
+  %lp = getelementptr i8, ptr addrspace(1) %src, i32 4
+  %l = load i32, ptr addrspace(1) %lp, align 4
+  %hv = insertelement <8 x i32> poison, i32 %h, i32 0
+  %lv = insertelement <8 x i32> poison, i32 %l, i32 0
+  %hi = shufflevector <8 x i32> %hv, <8 x i32> poison, <8 x i32> zeroinitializer
+  %low = shufflevector <8 x i32> %lv, <8 x i32> poison, <8 x i32> zeroinitializer
+  %hshift = lshr <8 x i32> %hi, <i32 0,i32 2,i32 4,i32 6,i32 8,i32 10,i32 12,i32 14>
+  %lshift = lshr <8 x i32> %low, <i32 0,i32 4,i32 8,i32 12,i32 16,i32 20,i32 24,i32 28>
+  %h2 = and <8 x i32> %hshift, splat (i32 3)
+  %l4 = and <8 x i32> %lshift, splat (i32 15)
+  %top = shl <8 x i32> %h2, splat (i32 4)
+  %unsigned = or <8 x i32> %top, %l4
+  %signed = sub <8 x i32> %unsigned, splat (i32 32)
+  %scales = sitofp <8 x i32> %signed to <8 x float>
+  %mult = call <8 x float> @broadcast8(float %d)
+  %ds = fmul <8 x float> %mult, %scales
+  br label %compute
+separate:
+  ; IQ4_NL uses one FP16 multiplier per 32 values.
+  %d0 = call float @scale(ptr addrspace(1) %src, i32 0)
+  %s0 = insertelement <8 x float> poison, float %d0, i32 0
+  %d1 = call float @scale(ptr addrspace(1) %src, i32 18)
+  %s1 = insertelement <8 x float> %s0, float %d1, i32 1
+  %d2 = call float @scale(ptr addrspace(1) %src, i32 36)
+  %s2 = insertelement <8 x float> %s1, float %d2, i32 2
+  %d3 = call float @scale(ptr addrspace(1) %src, i32 54)
+  %s3 = insertelement <8 x float> %s2, float %d3, i32 3
+  %d4 = call float @scale(ptr addrspace(1) %src, i32 72)
+  %s4 = insertelement <8 x float> %s3, float %d4, i32 4
+  %d5 = call float @scale(ptr addrspace(1) %src, i32 90)
+  %s5 = insertelement <8 x float> %s4, float %d5, i32 5
+  %d6 = call float @scale(ptr addrspace(1) %src, i32 108)
+  %s6 = insertelement <8 x float> %s5, float %d6, i32 6
+  %d7 = call float @scale(ptr addrspace(1) %src, i32 126)
+  %s7 = insertelement <8 x float> %s6, float %d7, i32 7
+  br label %compute
+compute:
+  %scale = phi <8 x float> [%ds,%shared],[%s7,%separate]
+  %w8 = fmul <8 x float> %scale, %values
+  %sum = call float @mac8(ptr addrspace(1) %xp, i32 0, i32 %lane, <8 x float> %w8, float %acc)
+  %next = add nuw nsw i32 %i, 1
+  %more = icmp ult i32 %next, %blocks
+  br i1 %more, label %loop, label %save, !llvm.loop !725
+save:
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 0, i32 1, i32 %lane, float %sum)
+  ret void
+}

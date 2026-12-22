@@ -126,6 +126,16 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 		if n == 1 || (n < 4 && !p.DisableShortMM) {
 			fn = p.denseQuant[m.Kind][n]
 		}
+		// Both kernels consume eight groups per iteration. IQ4_NL can also
+		// have a shorter final group of blocks, which stays on the scalar path.
+		if n == 1 && !p.DisableIQ4MV && m.Cols%256 == 0 {
+			switch {
+			case m.Kind == 23 && p.denseMVXS != 0:
+				fn = p.denseMVXS
+			case m.Kind == 20 && p.denseMVNL != 0:
+				fn = p.denseMVNL
+			}
+		}
 		if fn == 0 {
 			return errors.New("missing dense quantization kernel, run scripts/build-quant")
 		}
