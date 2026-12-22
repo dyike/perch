@@ -120,7 +120,7 @@ func TestGDNFMA(t *testing.T) {
 	if compareLDS && (lds == 0 || p.deltaFMA2 == 0) {
 		t.Fatal("rebuild GDN kernels")
 	}
-	for _, n := range []uint32{511, 512, 513, 516, 4092, 4096} {
+	for _, n := range []uint32{511, 512, 513, 514, 515, 516, 4092, 4095, 4096} {
 		run := func(fused bool) []float32 {
 			p.gdnFMA = fused
 			check(p.runDelta(0, true, p.x, p.y, params, n))

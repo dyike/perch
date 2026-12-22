@@ -1,0 +1,4 @@
+window,input,perch_prefill_ms,perch_first_ms,perch_input_tps,perch_decode_tps,perch_reused,perch_follow_first_ms,perch_follow_decode_tps,gufo_prefill_ms,gufo_first_ms,gufo_input_tps,gufo_decode_tps,same_text,perch_prefill_delta_pct
+131072,131008,41829.951,41829.953,3131.92,108.96,131024,28.45,113.77,45551.387,45562.019,2876.05,109.3,True,-8.17
+262144,262080,90640.931,90640.933,2891.41,93.37,262096,33.71,88.99,95989.769,96157.974,2730.29,95.65,True,-5.57
+1048576,1048512,442363.247,442363.25,2370.25,47.03,1048528,39.15,59.03,538254.798,538578.403,1947.98,84.15,True,-17.82

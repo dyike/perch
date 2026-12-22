@@ -862,7 +862,8 @@ func (p *Packed) causalRows(q, keys, values, heads uintptr, n, history int, sele
 			return p.kernelThreads(fn, uint32((n+3)/4*2), 256, q, keys, values, heads, uintptr(history-n), uintptr(n), selection)
 		}
 		extended := history <= extendedFlashContext && p.compactExtended != 0 && p.compactFlash != 0
-		if !p.DisableLongAttention && history > 4096 && (history <= flashMaskContext || extended) && selection != 0 && p.flashLong != 0 {
+		longTiles := !p.DisableLongAttention && history > 4096 && (history <= flashMaskContext || extended) && selection != 0 && p.flashLong != 0
+		if history <= 4096 || longTiles {
 			// 续写可能从奇数位置开始。至多一个开头和 15 个结尾走 FP32，
 			// 中间段使用原始 K/V，查询、输出、索引列表同步移动。
 			lead := (history - n) & 1
@@ -873,14 +874,21 @@ func (p *Packed) causalRows(q, keys, values, heads uintptr, n, history int, sele
 					return err
 				}
 			}
-			if err := p.tiledAttention(q+uintptr(lead*8192*4), keys, values, heads+uintptr(lead*4096*4), middle, history-tail, selection+uintptr(lead*513*4)); err != nil {
+			// 短上下文没有稀疏列表，偏移后也必须保留空指针。
+			if selection != 0 {
+				selection += uintptr(lead * 513 * 4)
+			}
+			if err := p.tiledAttention(q+uintptr(lead*8192*4), keys, values, heads+uintptr(lead*4096*4), middle, history-tail, selection); err != nil {
 				return err
 			}
 			if tail == 0 {
 				return nil
 			}
 			offset := n - tail
-			return p.attentionRowsFP32(q+uintptr(offset*8192*4), keys, values, heads+uintptr(offset*4096*4), tail, history, selection+uintptr(offset*513*4))
+			if selection != 0 {
+				selection += uintptr(middle * 513 * 4)
+			}
+			return p.attentionRowsFP32(q+uintptr(offset*8192*4), keys, values, heads+uintptr(offset*4096*4), tail, history, selection)
 		}
 	}
 	return p.attentionRowsFP32(q, keys, values, heads, n, history, selection)

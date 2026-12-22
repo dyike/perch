@@ -93,6 +93,20 @@ func TestReferenceCases(t *testing.T) {
 		}
 		add(fmt.Sprintf("batch-%d", i), q, true, 0, 24, 3)
 	}
+	if os.Getenv("PERCH_REFERENCE_SINGLE") == "1" {
+		cases = slices.DeleteFunc(cases, func(c referenceCase) bool {
+			switch c.Name {
+			case "explain", "copy", "math", "zh", "code":
+				return false
+			}
+			return true
+		})
+		for _, n := range []int{128, 1023, 1024, 1025, 2047, 4095, 4096} {
+			add(fmt.Sprintf("decode-%d", n), m.Decode(ids[:n]), false, n, 16, 3)
+		}
+		write()
+		return
+	}
 	// 独立首词防止 Gufo 复用前面长文本测试留下的 RAM 检查点。
 	first, err := m.Encode("Once")
 	if err != nil || len(first) != 1 || first[0] == ids[0] {

@@ -13,11 +13,12 @@ import (
 // 每层独立保存 K、V、索引原始键、每四行池化的索引键。
 // 主干使用 1..10，草稿使用 0。四行未写满前不能发布池化键。
 type attentionBank struct {
-	ptr       uintptr
-	rows      int
-	rawBase   int
-	tiledRows int // 两个平面按 KV 头分开，每四行连续存放 K 和转置后的 V。
-	half      bool
+	ptr        uintptr
+	rows       int
+	rawBase    int
+	tiledRows  int // 两个平面按 KV 头分开，每四行连续存放 K 和转置后的 V。
+	half       bool
+	decodeKeys uintptr // 池化键的 FP16 副本，仅长上下文短批打分使用。
 }
 
 const bankStride = 512 + 512 + 128 + 32
@@ -48,8 +49,25 @@ func (b *attentionBank) planeBytes() uintptr {
 func (b *attentionBank) bytes() uintptr {
 	return 2*b.planeBytes() + uintptr((b.rows*32+min(b.rows, rawWindow)*128)*4)
 }
+func (b *attentionBank) decodeBytes() uintptr {
+	if !b.half || b.rows < 131072 {
+		return 0
+	}
+	return uintptr(b.rows) * 64
+}
+
 func (b *attentionBank) raw() uintptr    { return b.ptr + 2*b.planeBytes() }
 func (b *attentionBank) pooled() uintptr { return b.raw() + uintptr(min(b.rows, rawWindow)*128*4) }
+
+// index_norm 写入池化键前已按 FP16 舍入。保留原布局供长批初筛和 SSD 快照使用。
+// 每次只更新新完成的四词块，回滚后的同一块也会重新打包。
+func (p *Packed) packDecodeKeys(b *attentionBank, first, end int) error {
+	if b.decodeKeys == 0 || end <= first {
+		return nil
+	}
+	return p.decodeKernel(p.indexPackDecode, uint32(end-first),
+		b.pooled()+uintptr(first)*512, b.decodeKeys+uintptr(first)*256)
+}
 
 func (p *Packed) shiftRaw(b *attentionBank, past, n int) error {
 	if past == 0 {
@@ -152,7 +170,10 @@ func (p *Packed) growBank(bank *attentionBank, past, history int) error {
 	}
 	next := attentionBank{rows: rows, rawBase: bank.rawBase, half: p.halfKV}
 	var dst uintptr
-	if err := p.check("grow attention cache", p.malloc(&dst, next.bytes())); err != nil {
+	// 单次分配，尾部每四个位置占 256 字节。空间不足时仍可走原打分路径。
+	if extra := next.decodeBytes(); extra != 0 && p.indexDecode != 0 && p.malloc(&dst, next.bytes()+extra) == 0 {
+		next.decodeKeys = dst + next.bytes()
+	} else if err := p.check("grow attention cache", p.malloc(&dst, next.bytes())); err != nil {
 		return err
 	}
 	// 只复制已经提交的前缀。部分块在后续追加时会由原始键重新计算。
@@ -174,6 +195,10 @@ func (p *Packed) growBank(bank *attentionBank, past, history int) error {
 					return err
 				}
 			}
+		}
+		if err := p.packDecodeKeys(&next, 0, past/4); err != nil {
+			p.free(dst)
+			return err
 		}
 		if err := p.check("release previous cache", p.free(bank.ptr)); err != nil {
 			p.free(dst)
@@ -217,6 +242,9 @@ func (p *Packed) indexBlocks(bank *attentionBank, b compute.AttentionBatch, n in
 		if err := p.decodeKernel(p.indexNorm, uint32(blocks), raw+uintptr(past/4*4-bank.rawBase)*128*4, pooled+first*128*4, kn, p.indexAngles+first*4*64*4, 1); err != nil {
 			return 0, err
 		}
+		if err := p.packDecodeKeys(bank, past/4, end/4); err != nil {
+			return 0, err
+		}
 	}
 	if kvOnly || end/4 <= 512 {
 		return 0, nil
@@ -229,10 +257,10 @@ func (p *Packed) indexBlocks(bank *attentionBank, b compute.AttentionBatch, n in
 	if err := p.decodeKernel(p.indexNorm, uint32(n*4), q, q, qn, angles, 0); err != nil {
 		return 0, err
 	}
-	return p.selectIndexBlocks(q, pooled, past, n)
+	return p.selectIndexBlocks(q, pooled, bank.decodeKeys, past, n)
 }
 
-func (p *Packed) selectIndexBlocks(q, pooled uintptr, past, n int) (uintptr, error) {
+func (p *Packed) selectIndexBlocks(q, pooled, decodeKeys uintptr, past, n int) (uintptr, error) {
 	list := p.scratch + indexListOffset
 	scores := list - indexScoreBytes
 	stride := ((past+n)/4 + 31) &^ 31
@@ -279,7 +307,12 @@ func (p *Packed) selectIndexBlocks(q, pooled uintptr, past, n int) (uintptr, err
 		}
 		start := uintptr(past + offset)
 		query := q + uintptr(offset*512*4)
-		if tiled && count >= 8 && count%2 == 0 {
+		if decodeKeys != 0 && !p.DisableDecodeIndex && !p.DisableLongIndex && !p.DisableIndexTiles &&
+			count < 8 && stride >= 16384 {
+			if err := p.decodeIndexScores(query, decodeKeys, scores, stride, int(start), count); err != nil {
+				return 0, err
+			}
+		} else if tiled && count >= 8 && count%2 == 0 {
 			if err := p.tiledIndexScores(query, pooled, scores, stride, int(start), count); err != nil {
 				return 0, err
 			}
@@ -300,6 +333,14 @@ func (p *Packed) selectIndexBlocks(q, pooled uintptr, past, n int) (uintptr, err
 		offset += count
 	}
 	return list, nil
+}
+
+// 256 个键占 64 KiB。相邻查询在同一段键上打分，奇数行也能复用。
+func (p *Packed) decodeIndexScores(q, keys, scores uintptr, stride, past, count int) error {
+	args := [5]unsafe.Pointer{unsafe.Pointer(&q), unsafe.Pointer(&keys), unsafe.Pointer(&scores), unsafe.Pointer(&stride), unsafe.Pointer(&past)}
+	status := p.launch(p.indexDecode, uint32(count*64), uint32((stride+255)/256), 1, 32, 1, 1, 0, p.stream, &args[0], 0)
+	runtime.KeepAlive(args)
+	return p.check("decode index scores", status)
 }
 
 // 一个网格行只触及 1024 个池化键，所有查询对共用这段历史。
@@ -364,7 +405,7 @@ func (p *Packed) screenedScores(q, pooled, scores uintptr, stride, past, offset,
 		unsafe.Pointer(&floors), unsafe.Pointer(&stride), unsafe.Pointer(&past),
 		unsafe.Pointer(&masks), unsafe.Pointer(&codes),
 	}
-	status = p.launch(p.screenRepair, (words+7)/8, uint32(count), 1, 32, 1, 1, 0, p.stream, &repairArgs[0], 0)
+	status = p.launch(p.screenRepair, uint32(count), (words+7)/8, 1, 32, 1, 1, 0, p.stream, &repairArgs[0], 0)
 	runtime.KeepAlive(repairArgs)
 	return p.check("repair index scores", status)
 }

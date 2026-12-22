@@ -196,7 +196,7 @@ func checkScreenEdges(t *testing.T, p *Packed, past, n int) {
 				}
 				check(p.writeInput(p.halfWorkspace, stale))
 			}
-			list, e := p.selectIndexBlocks(p.x, p.y, past, n)
+			list, e := p.selectIndexBlocks(p.x, p.y, 0, past, n)
 			check(e)
 			out := make([]float32, n*513)
 			check(p.readOutput(list, out))

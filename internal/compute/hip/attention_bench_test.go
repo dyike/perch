@@ -40,7 +40,7 @@ func TestAttentionProfile(t *testing.T) {
 	v := k + 16384*512*4
 	list := v + 16384*512*4
 	long := os.Getenv("PERCH_ATTN_LONG") == "1"
-	pastSizes := []int{0, 1920, 3072, 3584}
+	pastSizes := []int{0, 193, 1920, 3072, 3073, 3584}
 	if long {
 		if p.compactFlash == 0 {
 			t.Fatal("missing compact Flash Attention")
@@ -49,6 +49,12 @@ func TestAttentionProfile(t *testing.T) {
 	}
 	for _, past := range pastSizes {
 		sizes := []int{64, 128, 256, 512, maxTokens}
+		switch past {
+		case 0:
+			sizes = append(sizes, 1023, 1025, 4095)
+		case 193, 3073:
+			sizes = []int{64, 78, 79}
+		}
 		if long {
 			sizes = []int{512, maxTokens}
 			switch past {

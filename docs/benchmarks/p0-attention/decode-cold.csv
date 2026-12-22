@@ -1,0 +1,4 @@
+window,input,cached,prefill_ms,first_ms,prefill_tps,decode_tps,accepted,follow_cached,follow_first_ms,follow_decode_tps,follow_accepted,same_ids_vs_baseline
+131072,131008,0,41077.541,41077.543,3189.29,136.11,14,131024,28.23,116.50,12,True
+262144,262080,0,86618.220,86618.222,3025.69,129.63,14,262096,29.08,89.97,12,True
+1048576,1048512,0,413192.045,413192.047,2537.59,106.27,14,1048528,33.85,86.19,12,True

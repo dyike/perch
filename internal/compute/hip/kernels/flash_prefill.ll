@@ -1545,8 +1545,16 @@ entry:
   %wave = lshr i32 %tid, 5
   %sub = and i32 %lane, 15
   %halfId = lshr i32 %lane, 4
-  %kv = and i32 %wg, 1
-  %qgrp = lshr i32 %wg, 1
+  %kvRaw = and i32 %wg, 1
+  %qgrpRaw = lshr i32 %wg, 1
+  %qgroups0 = add i32 %n, 3
+  %qgroups = lshr i32 %qgroups0, 2
+  %isKv1 = icmp uge i32 %wg, %qgroups
+  %kvTiled = zext i1 %isKv1 to i32
+  %qgrpTiled1 = sub i32 %wg, %qgroups
+  %qgrpTiled = select i1 %isKv1, i32 %qgrpTiled1, i32 %wg
+  %kv = select i1 %tiled, i32 %kvTiled, i32 %kvRaw
+  %qgrp = select i1 %tiled, i32 %qgrpTiled, i32 %qgrpRaw
   %queryStart = shl i32 %qgrp, 2
   %firstHead = shl i32 %kv, 3
   %kvOff = shl i32 %kv, 8
@@ -1874,6 +1882,7 @@ define amdgpu_kernel void @flash_sparse_tiled(ptr addrspace(1) %q, ptr addrspace
   call void @flash_sparse_impl(ptr addrspace(1) %q, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, i32 %n, ptr addrspace(1) %selection, i1 true, i1 true)
   ret void
 }
+
 
 !9501 = distinct !{!9501, !9503}
 !9502 = distinct !{!9502, !9504}

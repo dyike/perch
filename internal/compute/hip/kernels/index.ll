@@ -122,6 +122,11 @@ define internal float @index_dot(ptr addrspace(1) %qb, ptr addrspace(1) %pooled,
   %key2 = load float, ptr addrspace(1) %kp2
   %kp3 = getelementptr float, ptr addrspace(1) %kb, i32 96
   %key3 = load float, ptr addrspace(1) %kp3
+  %dot = call float @index_accumulate(ptr addrspace(1) %qb, i32 %lane, float %key0, float %key1, float %key2, float %key3)
+  ret float %dot
+}
+
+define internal float @index_accumulate(ptr addrspace(1) %qb, i32 %lane, float %key0, float %key1, float %key2, float %key3) alwaysinline {
   %qp0 = getelementptr float, ptr addrspace(1) %qb, i32 0
   %query0 = load float, ptr addrspace(1) %qp0
   %mul0 = fmul contract float %query0, %key0
@@ -555,6 +560,90 @@ write:
   %out1 = add i32 %off1, %b
   %dst1 = getelementptr float, ptr addrspace(1) %scores, i32 %out1
   store <4 x float> %v1_3, ptr addrspace(1) %dst1, align 16
+  br label %end
+end:
+  ret void
+}
+
+; index_norm already rounds pooled keys to half. Group the four terms
+; owned by each lane together so the original FP32 dot order is unchanged.
+define amdgpu_kernel void @index_pack_decode(ptr addrspace(1) %src, ptr addrspace(1) %dst) #0 {
+  %group = call i32 @llvm.amdgcn.workgroup.id.x()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %start = shl i32 %group, 7
+  %off = add i32 %start, %lane
+  %ptr = getelementptr float, ptr addrspace(1) %src, i32 %off
+  %p1 = getelementptr float, ptr addrspace(1) %ptr, i32 32
+  %p2 = getelementptr float, ptr addrspace(1) %ptr, i32 64
+  %p3 = getelementptr float, ptr addrspace(1) %ptr, i32 96
+  %x0 = load float, ptr addrspace(1) %ptr
+  %x1 = load float, ptr addrspace(1) %p1
+  %x2 = load float, ptr addrspace(1) %p2
+  %x3 = load float, ptr addrspace(1) %p3
+  %v0 = insertelement <4 x float> poison, float %x0, i32 0
+  %v1 = insertelement <4 x float> %v0, float %x1, i32 1
+  %v2 = insertelement <4 x float> %v1, float %x2, i32 2
+  %v3 = insertelement <4 x float> %v2, float %x3, i32 3
+  %packed = fptrunc <4 x float> %v3 to <4 x half>
+  %base = shl i32 %group, 5
+  %idx = add i32 %base, %lane
+  %out = getelementptr <4 x half>, ptr addrspace(1) %dst, i32 %idx
+  store <4 x half> %packed, ptr addrspace(1) %out, align 8
+  ret void
+}
+
+; Reuse 256 pooled keys across the whole verification batch before
+; advancing. Each wave scores four keys with one query.
+define amdgpu_kernel void @index_decode(ptr addrspace(1) %q, ptr addrspace(1) %keys, ptr addrspace(1) %scores, i64 %pitch, i64 %past) #0 {
+entry:
+  %group = call i32 @llvm.amdgcn.workgroup.id.x()
+  %tile = call i32 @llvm.amdgcn.workgroup.id.y()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %row = lshr i32 %group, 6
+  %x = and i32 %group, 63
+  %y = shl i32 %tile, 6
+  %wave = or i32 %x, %y
+  %b = shl i32 %wave, 2
+  %start = trunc i64 %past to i32
+  %pos = add i32 %start, %row
+  %n = add i32 %pos, 1
+  %complete = lshr i32 %n, 2
+  %valid = icmp ult i32 %b, %complete
+  br i1 %valid, label %score, label %end
+score:
+  %q0 = shl i32 %row, 9
+  %qi = add i32 %q0, %lane
+  %qb = getelementptr float, ptr addrspace(1) %q, i32 %qi
+  %max = sub i32 %complete, 1
+  br label %loop
+loop:
+  %j = phi i32 [0,%score],[%next,%loop]
+  %v = phi <4 x float> [poison,%score],[%values,%loop]
+  %idx = add i32 %b, %j
+  %key = call i32 @llvm.umin.i32(i32 %idx, i32 %max)
+  %base = shl i32 %key, 5
+  %ki = add i32 %base, %lane
+  %kp = getelementptr <4 x half>, ptr addrspace(1) %keys, i32 %ki
+  %packed = load <4 x half>, ptr addrspace(1) %kp, align 8
+  %vec = fpext <4 x half> %packed to <4 x float>
+  %k0 = extractelement <4 x float> %vec, i32 0
+  %k1 = extractelement <4 x float> %vec, i32 1
+  %k2 = extractelement <4 x float> %vec, i32 2
+  %k3 = extractelement <4 x float> %vec, i32 3
+  %dot = call float @index_accumulate(ptr addrspace(1) %qb, i32 %lane, float %k0, float %k1, float %k2, float %k3)
+  %values = insertelement <4 x float> %v, float %dot, i32 %j
+  %next = add i32 %j, 1
+  %more = icmp ult i32 %next, 4
+  br i1 %more, label %loop, label %done, !llvm.loop !706
+done:
+  %leader = icmp eq i32 %lane, 0
+  br i1 %leader, label %write, label %end
+write:
+  %stride = trunc i64 %pitch to i32
+  %offset = mul i32 %row, %stride
+  %r = add i32 %offset, %b
+  %dst = getelementptr float, ptr addrspace(1) %scores, i32 %r
+  store <4 x float> %values, ptr addrspace(1) %dst, align 16
   br label %end
 end:
   ret void

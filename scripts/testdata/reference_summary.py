@@ -12,7 +12,8 @@ from pathlib import Path
 root = Path(sys.argv[1])
 archive = root / "results"
 archive.mkdir(exist_ok=True)
-modes = ("off", "mtp", "batch", "dflash2")
+single = sys.argv[2:] == ["--single"]
+modes = ("mtp",) if single else ("off", "mtp", "batch", "dflash2")
 cases = json.loads((root / "cases.json").read_text())
 measurements = collections.defaultdict(list)
 groups = collections.defaultdict(list)
@@ -163,7 +164,7 @@ for mode in modes:
         summary.append(row)
 
 batch = []
-for size in (1, 2, 4, 8):
+for size in (() if single else (1, 2, 4, 8)):
     row = {"concurrency": size}
     for engine in ("gufo", "perch"):
         times, rates = [], []
@@ -178,7 +179,8 @@ for size in (1, 2, 4, 8):
     batch.append(row)
 
 save("comparison.csv", summary)
-save("batch.csv", batch)
+if batch:
+    save("batch.csv", batch)
 for name, data in [
     ("cases", json.dumps(cases, ensure_ascii=False)),
     ("requests", "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in raw)),
@@ -192,6 +194,8 @@ for name in (
     "manifest.txt",
     "perch-kernel.txt",
 ):
+    if single and name.endswith("-kernels.csv"):
+        continue
     (archive / name).write_bytes((root / name).read_bytes())
 with (archive / "manifest.txt").open("a") as f:
     for mode in modes:

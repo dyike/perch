@@ -61,6 +61,7 @@ type Packed struct {
 	screenCollect, screenSelect                                      uintptr
 	screenPack, screenBound, screenScore, screenFloor, screenRepair  uintptr
 	indexPair, indexCached, indexRadix, indexNarrow, indexTiled      uintptr
+	indexPackDecode, indexDecode                                     uintptr
 	verifyAttention, mergeAttention, indexFour                       uintptr
 	flash4096                                                        uintptr
 	flashSparse, flashSparse16                                       uintptr
@@ -75,6 +76,7 @@ type Packed struct {
 	group4, wideQKV, wideDraft                                       uintptr
 	DisableAsyncAttention                                            bool // 对照测试时每层读回注意力写入系数。
 	DisableIndexScreen                                               bool // 对照原始 FP32 打分和选块。
+	DisableDecodeIndex                                               bool // 对照长上下文短批的原始索引打分。
 	DisableIndexTiles                                                bool // 对照按查询顺序扫描全部历史键。
 	DisableLongIndex                                                 bool // 测试长上下文选块的旧路径。
 	DisableLongAttention                                             bool // 用于对照 4K 后的 FP32 路径。
@@ -271,6 +273,10 @@ func OpenPacked(path string) (*Packed, error) {
 		getFunction(&p.screenSelect, p.mod, "index_shortlist") != 0 {
 		p.screenScore = 0
 	}
+	if getFunction(&p.indexPackDecode, p.mod, "index_pack_decode") != 0 ||
+		getFunction(&p.indexDecode, p.mod, "index_decode") != 0 {
+		p.indexDecode = 0
+	}
 	if getFunction(&p.indexTiled, p.mod, "index_pair_tiled") != 0 {
 		p.indexTiled = 0
 	}
@@ -340,6 +346,8 @@ func OpenPacked(path string) (*Packed, error) {
 	}
 	if getFunction(&p.transposeKV, p.mod, "transpose_sparse_kv") != 0 || getFunction(&p.flashTiled, p.mod, "flash_sparse_tiled") != 0 {
 		p.transposeKV, p.flashTiled = 0, 0
+	} else {
+		p.TiledKV = true
 	}
 	if getFunction(&p.packGate, p.mod, "pack_gate_panel") != 0 || getFunction(&p.panelGate[0], p.mod, "panel_gate_12") != 0 || getFunction(&p.panelGate[1], p.mod, "panel_gate_13") != 0 {
 		p.packGate = 0
@@ -854,9 +862,15 @@ func (p *Packed) EnableGDNFMA() error {
 func (p *Packed) runDelta(layer int, reset bool, x, y, params uintptr, tokens uint32) error {
 	// 预填充时每八个线程处理一行，单步解码沿用 32 线程版本。
 	if p.gdnFMA && tokens >= 512 {
-		// 每组四个波前合作加载四个词元。非整窗批次沿用逐词元循环。
-		if p.deltaLDS != 0 && tokens%4 == 0 {
-			return p.launchDelta(p.deltaLDS, 128, 128, layer, reset, x, y, params, tokens)
+		// 每组四个波前合作加载四个词元，剩余 1..3 行在同一流接着更新状态。
+		if p.deltaLDS != 0 && (tokens%4 == 0 || p.deltaFMA2 != 0) {
+			full := tokens &^ 3
+			if err := p.launchDelta(p.deltaLDS, 128, 128, layer, reset, x, y, params, full); err != nil || full == tokens {
+				return err
+			}
+			offset := uintptr(full) * 4
+			return p.launchDelta(p.deltaFMA2, 512, 32, layer, false,
+				x+offset*12288, y+offset*4096, params+offset*64, tokens-full)
 		}
 		if p.deltaFMA2 != 0 {
 			return p.launchDelta(p.deltaFMA2, 512, 32, layer, reset, x, y, params, tokens)

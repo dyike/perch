@@ -13,7 +13,7 @@ import (
 
 func (p *Packed) PrefixFormat() string {
 	// Increment this version when layout or inference semantics change.
-	format := fmt.Sprintf("hip-v1/half=%t/narrow=%t/fma=%t/gufo=%t/int8=%t/mixed=%t/halfdown=%t", p.halfKV, p.narrowProjections, p.gdnFMA, p.GufoPrefill, p.WideInt8, p.mixed, p.HalfDown)
+	format := fmt.Sprintf("hip-v2/half=%t/narrow=%t/fma=%t/gufo=%t/int8=%t/mixed=%t/halfdown=%t", p.halfKV, p.narrowProjections, p.gdnFMA, p.GufoPrefill, p.WideInt8, p.mixed, p.HalfDown)
 	if !p.GufoPrefill && p.HalfOutput {
 		format += "/half-output"
 	}
@@ -131,6 +131,11 @@ func (p *Packed) PrefixState(from, n, total int, mtp bool, src io.Reader, dst io
 		}
 		if err := transfer(b.pooled()+uintptr(start/4)*512, (rows/4-start/4)*512); err != nil {
 			return err
+		}
+		if src != nil {
+			if err := p.packDecodeKeys(b, start/4, rows/4); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

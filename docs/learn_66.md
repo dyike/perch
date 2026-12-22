@@ -29,7 +29,7 @@
 
 本地 Qwen4-35B-A3B UD-Q4_K_XL 分片的 `qwen4exp.context_length` 为 1,048,576。[Gufo 0.43.0 的 CLI](https://github.com/gufo-org/gufo/blob/v0.43.0/docs/cli.md)按原生窗口设置默认上下文。[Perch](../cmd/perch/qwen4_hip.go) 普通融合 HIP 路径沿用该值，`-c` 限制整个会话窗口，`-n` 限制单次输出。默认取消 256 词元的输出上限。历史仍占用窗口，达到上限不会静默删除旧消息。
 
-[旋转位置表](../internal/model/qwen4/model.go)和 KV 缓存随实际位置增长。按 11 层实际分配公式计算，128K 的 FP32 和 FP16 缓存分别为 5852 和 3036 MiB，1M 分别为 46508 和 23980 MiB，另有模型权重、临时区和扩容期间的新旧缓存。[稀疏索引](../internal/compute/hip/context.go)分批复用 64 MiB 分数区，避免 4096 行查询在 1M 历史下生成 4 GiB 的分数矩阵。[稀疏 Flash Attention](../internal/compute/hip/kernels/flash_prefill.ll)在片上共享内存合并相邻四个查询的有序选块列表，用 28 位保存四词元块号、4 位标记所属查询，直接从 KV 缓存流式读取并融合输出门控，覆盖至 1M 原生窗口。
+[旋转位置表](../internal/model/qwen4/model.go)和 KV 缓存随实际位置增长。按 11 层基础布局计算，128K 的 FP32 和 FP16 缓存分别为 5852 和 3036 MiB，1M 分别为 46508 和 23980 MiB。FP16 短批索引副本在这两档分别增加 88 和 704 MiB。另有模型权重、临时区和扩容期间的新旧缓存。[稀疏索引](../internal/compute/hip/context.go)分批复用 64 MiB 分数区，避免 4096 行查询在 1M 历史下生成 4 GiB 的分数矩阵。[稀疏 Flash Attention](../internal/compute/hip/kernels/flash_prefill.ll)在片上共享内存合并相邻四个查询的有序选块列表，用 28 位保存四词元块号、4 位标记所属查询，直接从 KV 缓存流式读取并融合输出门控，覆盖至 1M 原生窗口。
 
 [独立 GPU 测试](../internal/compute/hip/context_test.go)覆盖 32K、64K、128K 的注意力输出，相对 FP32 参考的 L2 误差均低于 0.00031。32K 一次处理 4096 行。另在 1M 边界用 65 行查询验证分数区跨批复用、尾块和高位块号。单层 FP16 KV 实际分配 1M 容量，填充最后 2176 行，检查 1、8、65 行稀疏注意力。
 
@@ -38,6 +38,45 @@
 ```bash
 PERCH_CONTEXT_WINDOW=131072 PERCH_VERIFY_GRAPH=1 ./scripts/test-context --extended
 PERCH_KV_F16=1 PERCH_VERIFY_GRAPH=1 ./scripts/test-context --extended
+```
+
+### 单请求长上下文对照
+
+[同机三档记录](benchmarks/p0-attention/single-cold.csv)使用 Radeon 8060S、Qwen4-35B-A3B UD-Q4_K_XL 和 MTP。Perch 开启 FP16 KV、TiledKV、4096 分块。两端各用 4096 词元热身，再把 `scripts/prefill-prompts` 中的 256 词元按 ID 重复到窗口长度减 64，清空前缀，一次提交并生成 16 个词元。复测时在 [TestContextScale](../internal/model/qwen4/context_hip_test.go) 跳过 65536 进度点，在 [TestReferenceCases](../internal/model/qwen4/reference_hip_test.go) 使用相同长度并按 `scripts/test-context --gufo-scale` 启动 Gufo 0.43.0。各档仅一次，生成文本均相同。
+
+优化短批打分和首批验证前，1M 预填充耗时分别为 442.36 和 538.25 秒，但首词之后 Perch 只有 47.03 词元/秒，Gufo 为 84.15。128K 时两端都在 109 左右。Perch 以进程内计时，Gufo 用流式响应首末片段间隔。重复文本容易命中历史复制，短输出对首末批次敏感，需分开测长历史打分、选块和主干验证。
+
+### 长历史短批打分与首批验证
+
+[短批打分](../internal/compute/hip/kernels/index.ll)复用 `index_norm` 已按 FP16 舍入的池化键，每个线程把第 0、32、64、96 列相对偏移上的四项连续存放，载入后按原顺序做 FP32 累加。每组 256 个键占 64 KiB，供多行查询复用。[调度](../internal/compute/hip/context.go)在 FP16 KV 容量至少 128K、分数行跨度至少 16384、批内 1 至 7 行时使用。8 行以上保留原路径。每四个词元发布一个键，回滚后重新覆盖，扩容和 [SSD 恢复](../internal/compute/hip/prefix.go)时从原布局重建，快照格式不变。分配副本失败时该层退回原布局。
+
+[固定 1M 前缀回放](benchmarks/p0-attention/decode-million.csv)从快照恢复一次完整 KV，后续保留 GPU 上的历史，逐轮恢复会话起点。两组分别关闭、开启[首批历史复制](../internal/model/qwen4/gufo.go)，组内交替切换短批打分，各预热一次再取 5 轮中位数。每轮首轮与追问各生成 16 词元，组内核对 32 个输出 ID。耗时不含恢复和首词。
+
+| 首批复制 | 短批打分 | 首轮验证 ms | 首轮 tok/s | 追问 tok/s |
+| --- | --- | ---: | ---: | ---: |
+| 关 | 原布局 | 266.502 | 47.93 | 64.42 |
+| 关 | 紧凑布局 | 184.656 | 65.80 | 79.42 |
+| 开 | 原布局 | 126.268 | 106.49 | 69.16 |
+| 开 | 紧凑布局 | 126.465 | 106.47 | 85.86 |
+
+重复输入首轮命中两批 8 行验证，14 个候选全部接受，没有使用短批打分。两项收益不能相加。追问在回答末尾另加一个输入词元，仍有短批验证。用 `./scripts/test-context --index` 对比每行可见分数和选块，`PERCH_TEST_DECODE_INDEX=0` 可在 `--scale` 中单独关闭短批打分。
+
+[概括问题对照](benchmarks/p0-attention/decode-question.csv)在同一 1,048,512 词元前缀后追加 `\nQuestion: What is the main idea of the text above?\nAnswer:`，每轮恢复到追加前的位置。只切换短批打分，预热后交替测 5 轮。32 个输出 ID 一致，历史复制仅提议 3 个词元。首词后吞吐中位数从 48.28 提高到 64.61 词元/秒。该例未测 Gufo，背景仍为重复文本。
+
+[优化后单请求复测](benchmarks/p0-attention/decode-cold.csv)每档独立热身、清空前缀后测试一次。三档首轮和追问共 96 个输出 ID 与优化前一致。1M 另外验证了窗口最后一个位置。Gufo 沿用上面的同机对照，未同步重跑。预填充的跨轮差值不能归因于 Decode 优化。
+
+| 窗口 | Perch 预填充 s | Gufo 预填充 s | Perch 首轮 tok/s | Gufo 首轮 tok/s | Perch 追问 tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 128K | 41.08 | 45.55 | 136.11 | 109.30 | 116.50 |
+| 256K | 86.62 | 95.99 | 129.63 | 95.65 | 89.97 |
+| 1M | 413.19 | 538.25 | 106.27 | 84.15 | 86.19 |
+
+```bash
+for window in 131072 262144 1048576; do
+    PERCH_CONTEXT_SINGLE=1 PERCH_CONTEXT_COLD=1 PERCH_CONTEXT_WINDOW=$window \
+    PERCH_KV_F16=1 PERCH_TEST_TILED_KV=1 PERCH_VERIFY_GRAPH=0 PERCH_COMPARE_TOKEN_IDS=1 \
+    ./scripts/test-context --scale
+done
 ```
 
 ### 1M 整模实测

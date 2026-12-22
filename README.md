@@ -48,6 +48,8 @@ Perch 是用 Go 学习文本推理引擎构建的项目，目前在 AMD Strix Ha
 
 128 槽模式在大批预填充时默认启用 [FP16 专家路由和 BF16 索引、PLE 投影](docs/learn_82.md#可选的-fp16-路由与-bf16-投影)和 GDN 融合乘加。舍入可能改变生成内容。可用 `-narrow-projections=false -gdn-fma=false` 恢复原有精度设置。运行 `./scripts/test-prefill --narrow` 对比开关前后的耗时与生成结果。
 
+用 `./scripts/bench-reference --single` 同机串行测 Gufo 0.43.0 和 Perch 的单请求 MTP。Perch 使用 FP16 KV、4096 分块和混合精度，关闭验证图。输入包含 1023、1024、1025、2047、4095、4096，另测中文、代码和复读等任务。每题预热一次，正式测三次。查看输出目录的 `results/comparison.csv`，结合 `same_text` 和 `same_cache` 判断差距。该命令不修改 `perch.toml`。
+
 [Gufo 0.43.0 性能对照](docs/benchmarks/gufo-0.43.0/comparison.csv)覆盖预填充、解码、MTP、DFlash2、上下文复用和并发。用 `./scripts/bench-reference --mtp-alignment` 单独复测[单请求 MTP](docs/learn_83.md#单请求-mtp-与-gufo-0430-对照)，核对输出、命中率和验证吞吐量。用 `./scripts/bench-reference --reuse-gufo` 读取已保存的 Gufo 结果，只重测 Perch。用 `./scripts/bench-reference` 重新采集两端。
 
 用 `-profile mixed` 切回 1024 分块和原有精度，启用 GPU 解码、前缀复用和 Gufo 风格的 MTP 推测解码，每轮最多提出 7 个候选。预填充按矩阵形状选择 FP16 或 INT8，整数投影在 96 个位置起对适配的矩阵使用 AMD 整数矩阵指令，每块覆盖 32 个位置和 16 行权重。短输入继续使用原有点积路径。草稿使用 Q4_K 常用词表并补查汉字，主干验证仍使用完整词表。混合精度可能改变输出。用 `-profile legacy` 恢复上一版精度和自动策略。运行 `./scripts/test-mixed` 可验证 mixed 路径，追加 `--gufo` 验证默认路径，使用 `--compare` 可复现[第 58 步](docs/learn_58.md)的新旧分块对照。使用 `--wide` 可复现[第 59 步](docs/learn_59.md)的长输入对照。完整预载专家后，默认混合精度路径支持在 GPU 上完成预填充的专家分组。用 `./scripts/test-mixed --moe` 对照耗时和主机同步次数。
