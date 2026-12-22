@@ -4,6 +4,7 @@ package hip
 
 import (
 	"errors"
+	"unsafe"
 
 	"github.com/dyike/perch/internal/compute"
 )
@@ -32,11 +33,22 @@ func (p *Packed) runDenseFFN(f compute.ExpertFFN, n int) error {
 	// The input and up projection fit in x (5120+17408 < 32768 floats per token).
 	// The gate buffer in y can be reused once the down projection completes.
 	up := p.x + uintptr(n*width*4)
-	if err := p.dense(f.Gate, p.x, p.y, n, width, hidden); err != nil {
+	var packing densePacking
+	if err := p.denseWith(f.Gate, p.x, p.y, n, width, hidden, &packing); err != nil {
 		return err
 	}
-	if err := p.dense(f.Up, p.x, up, n, width, hidden); err != nil {
+	if err := p.denseWith(f.Up, p.x, up, n, width, hidden, &packing); err != nil {
 		return err
+	}
+	// Feed SwiGLU directly into the same padded layout as packHalf.
+	if !p.disableInputReuse && p.swigluHalf != 0 && p.widePanel27(f.Down, n, p.x) != 0 {
+		cols, count := uint32(hidden), uint32(n)
+		args := [5]unsafe.Pointer{unsafe.Pointer(&p.y), unsafe.Pointer(&up), unsafe.Pointer(&p.halfWorkspace), unsafe.Pointer(&cols), unsafe.Pointer(&count)}
+		if err := p.check("pack dense SwiGLU", p.launch(p.swigluHalf, cols/32, (count+127)/128*8, 1, 32, 1, 1, 0, p.stream, &args[0], 0)); err != nil {
+			return err
+		}
+		packing = packedDenseWide
+		return p.denseWith(f.Down, p.y, p.x, n, hidden, width, &packing)
 	}
 	if err := p.decodeKernel(p.swiglu, uint32(n*hidden/32), p.y, up); err != nil {
 		return err

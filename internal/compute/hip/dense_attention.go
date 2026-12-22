@@ -112,11 +112,12 @@ func (a *DenseAttention) run(reset bool, n int) error {
 	k := q + uintptr(n*12288*4)
 	v := k + uintptr(n*1024*4)
 	out := v + uintptr(n*1024*4)
+	var packing densePacking
 	for _, proj := range [...]struct {
 		m   compute.PackedMatrix
 		dst uintptr
 	}{{w.Q, q}, {w.K, k}, {w.V, v}} {
-		if err := p.dense(proj.m, p.x, proj.dst, n, denseWidth, proj.m.Rows); err != nil {
+		if err := p.denseWith(proj.m, p.x, proj.dst, n, denseWidth, proj.m.Rows, &packing); err != nil {
 			return err
 		}
 	}

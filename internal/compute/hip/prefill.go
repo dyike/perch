@@ -70,6 +70,7 @@ type densePacking uint8
 
 const (
 	unpackedInput densePacking = iota
+	packedDenseWide
 	packedFP16
 	packedW8A8
 	packedBF16
@@ -86,6 +87,16 @@ func dense27Shape(kind, cols, rows int) bool {
 	}
 	return cols == denseWidth && (rows == 17408 || rows == gdnChannels || rows == gdnValues || rows == 12288 || rows == 1024) ||
 		rows == denseWidth && (cols == 17408 || cols == gdnValues)
+}
+
+// The fused SwiGLU producer must use exactly the same layout as its
+// consumer. Fall back to the ordinary FP32 activation if a kernel is missing.
+func (p *Packed) widePanel27(m compute.PackedMatrix, n int, y uintptr) uintptr {
+	if n < 512 || !p.WMMA || p.DisableDensePanel || p.packHalf == 0 || p.stream != 0 ||
+		m.Rows%512 != 0 || y%16 != 0 || !dense27Shape(m.Kind, m.Cols, m.Rows) {
+		return 0
+	}
+	return p.denseWide[m.Kind]
 }
 
 func extraDenseKind(kind int) bool { return kind == 11 || kind == 20 || kind == 23 }
@@ -213,19 +224,36 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 			panel, tiles := p.densePanel[m.Kind][index], 1<<index
 			// Eight waves share a 128-token input tile via LDS. Pack all
 			// eight subtiles, including zero padding for a partial final tile.
-			if wide := p.denseWide[m.Kind]; wide != 0 && n >= 512 && rows%512 == 0 && y%16 == 0 {
+			if wide := p.widePanel27(m, n, y); wide != 0 {
 				panel, tiles = wide, 8
 			}
 			if panel != 0 {
 				fn, gx, gy = panel, rows/16, (n+16*tiles-1)/(16*tiles)
 				tmp := p.halfWorkspace
-				pack := [5]unsafe.Pointer{unsafe.Pointer(&x), unsafe.Pointer(&tmp), unsafe.Pointer(&dims[0]), unsafe.Pointer(&dims[3]), unsafe.Pointer(&dims[4])}
-				if err := p.check("pack dense input", p.launch(p.packHalf, uint32(m.Cols/32), uint32(gy*tiles), 1, 32, 1, 1, 0, p.stream, &pack[0], 0)); err != nil {
-					return err
+				if tiles != 8 || previous != packedDenseWide {
+					pack := [5]unsafe.Pointer{unsafe.Pointer(&x), unsafe.Pointer(&tmp), unsafe.Pointer(&dims[0]), unsafe.Pointer(&dims[3]), unsafe.Pointer(&dims[4])}
+					if err := p.check("pack dense input", p.launch(p.packHalf, uint32(m.Cols/32), uint32(gy*tiles), 1, 32, 1, 1, 0, p.stream, &pack[0], 0)); err != nil {
+						return err
+					}
 				}
 				x = tmp
 				if tiles == 8 {
 					gx, gz, threads = 2, rows/512, 256
+					if packing != nil && !p.disableInputReuse {
+						*packing = packedDenseWide
+					}
+					// Each wide workgroup otherwise decodes the same weights
+					// again for every 128 tokens. Expand once in device scratch.
+					expand := p.denseExpand[m.Kind]
+					if expand != 0 && p.wideDraft != 0 && (n >= 3072 || m.Kind == 11) &&
+						2*rows*m.Cols <= scratchSize && (y < p.scratch || y >= p.scratch+scratchSize) {
+						dst := p.scratch
+						pa := [4]unsafe.Pointer{unsafe.Pointer(&addr), unsafe.Pointer(&dst), unsafe.Pointer(&dims[0]), unsafe.Pointer(&dims[1])}
+						if err := p.check("expand dense weights", p.launch(expand, dims[0]/32, dims[2]/16, 1, 32, 1, 1, 0, p.stream, &pa[0], 0)); err != nil {
+							return err
+						}
+						addr, dims[1], fn = dst, dims[0]*2, p.wideDraft
+					}
 				} else if gx%32 == 0 {
 					gx, gz = 32, gx/32
 				}

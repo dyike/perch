@@ -1961,3 +1961,54 @@ decode:
 done:
   ret <16 x half> %out
 }
+
+define amdgpu_kernel void @pre27_11(ptr addrspace(1) %w, ptr addrspace(1) %out, i32 %cols, i32 %stride) #0 {
+  call void @pre27(ptr addrspace(1) %w, ptr addrspace(1) %out, i32 %cols, i32 %stride, i32 11)
+  ret void
+}
+
+define amdgpu_kernel void @pre27_12(ptr addrspace(1) %w, ptr addrspace(1) %out, i32 %cols, i32 %stride) #0 {
+  call void @pre27(ptr addrspace(1) %w, ptr addrspace(1) %out, i32 %cols, i32 %stride, i32 12)
+  ret void
+}
+
+define amdgpu_kernel void @pre27_13(ptr addrspace(1) %w, ptr addrspace(1) %out, i32 %cols, i32 %stride) #0 {
+  call void @pre27(ptr addrspace(1) %w, ptr addrspace(1) %out, i32 %cols, i32 %stride, i32 13)
+  ret void
+}
+
+define amdgpu_kernel void @pre27_14(ptr addrspace(1) %w, ptr addrspace(1) %out, i32 %cols, i32 %stride) #0 {
+  call void @pre27(ptr addrspace(1) %w, ptr addrspace(1) %out, i32 %cols, i32 %stride, i32 14)
+  ret void
+}
+
+define amdgpu_kernel void @pre27_20(ptr addrspace(1) %w, ptr addrspace(1) %out, i32 %cols, i32 %stride) #0 {
+  call void @pre27(ptr addrspace(1) %w, ptr addrspace(1) %out, i32 %cols, i32 %stride, i32 20)
+  ret void
+}
+
+define amdgpu_kernel void @pre27_23(ptr addrspace(1) %w, ptr addrspace(1) %out, i32 %cols, i32 %stride) #0 {
+  call void @pre27(ptr addrspace(1) %w, ptr addrspace(1) %out, i32 %cols, i32 %stride, i32 23)
+  ret void
+}
+
+; Transpose one 16-row by 32-column tile while expanding quantized weights.
+; The two half-waves write consecutive K16 chunks in WMMA order.
+define internal void @pre27(ptr addrspace(1) %w, ptr addrspace(1) %out, i32 %cols, i32 %stride, i32 %kind) alwaysinline {
+  %i = call i32 @llvm.amdgcn.workgroup.id.x()
+  %panel = call i32 @llvm.amdgcn.workgroup.id.y()
+  %l = call i32 @llvm.amdgcn.workitem.id.x()
+  %lane = and i32 %l, 15
+  %chunk = lshr i32 %l, 4
+  %row = shl i32 %panel, 4
+  %off = mul i32 %row, %stride
+  %base = getelementptr i8, ptr addrspace(1) %w, i32 %off
+  %a = call <16 x half> @wide_weight(ptr addrspace(1) %base, i32 %stride, i32 %lane, i32 %i, i32 %chunk, i32 %kind, <16 x half> zeroinitializer)
+  %start = mul i32 %panel, %cols
+  %col = shl i32 %i, 5
+  %offset = add i32 %start, %col
+  %idx = add i32 %offset, %l
+  %dst = getelementptr <16 x half>, ptr addrspace(1) %out, i32 %idx
+  store <16 x half> %a, ptr addrspace(1) %dst, align 16
+  ret void
+}

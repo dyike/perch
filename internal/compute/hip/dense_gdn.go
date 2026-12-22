@@ -147,11 +147,12 @@ func (g *DenseGDN) run(reset bool, n int) error {
 	beta := alpha + uintptr(n*gdnHeads*4)
 	coeff := beta + uintptr(n*gdnHeads*4)
 	out := coeff + uintptr(n*2*gdnHeads*4)
+	var packing densePacking
 	for _, proj := range [...]struct {
 		m   compute.PackedMatrix
 		dst uintptr
 	}{{w.QKV, qkv}, {w.Gate, gate}, {w.Alpha, alpha}, {w.Beta, beta}} {
-		if err := p.dense(proj.m, p.x, proj.dst, n, denseWidth, proj.m.Rows); err != nil {
+		if err := p.denseWith(proj.m, p.x, proj.dst, n, denseWidth, proj.m.Rows, &packing); err != nil {
 			return err
 		}
 	}

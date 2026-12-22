@@ -192,3 +192,24 @@ PERCH_DENSE_LENGTHS=4096,lookup,8192,16384 ./scripts/hip-go test -count=1 -v ./i
 ```bash
 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestDense27Wide$'
 ```
+
+### 27B 长批次复用权重和输入
+
+原 128 词元分块在 4096 行输入上会重复解量化同一块权重 32 次。[pre27](../internal/compute/hip/kernels/wmma.ll) 将当前矩阵展开为 WMMA 使用的 FP16 排列，复用现有临时区，逐个矩阵覆盖。最大 FFN 矩阵临时占用 170 MiB，无需把整模的半精度权重常驻显存。[调度](../internal/compute/hip/prefill.go)对 Q3_K 从 512 行开始展开，其他五种格式从 3072 行开始展开。相邻同输入投影复用打包结果，[FFN](../internal/compute/hip/dense_ffn.go) 将 SwiGLU 结果直接写成下投影的输入布局。
+
+[同进程对照](../internal/compute/hip/dense_mv_test.go)使用重复中文提示的 4096 词元前缀，256 词元预热后，交替顺序执行三轮。两侧都使用 128 词元分块、FP16 KV 和 Flash Attention。计时从输入 ID 到主干返回首个 ID，包含临时展开和输入打包。首词中位数从 8.148 秒降至 7.286 秒，吞吐提高 11.8% 至 562.19 tok/s，六次返回相同的首个 ID。单测投影耗时包含当前启用的权重展开，上一节的历史数据对应提交 `003de29`。
+
+沿用长提示测试，另做每档一次的整模复测。4421 词元检索返回正确的三个编号，首词 8.91 秒。
+
+| 输入词元 | 优化前首词 | 优化后首词 | 输入 tok/s | 生成 tok/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 4096 | 8.20 s | 7.31 s | 560.12 | 14.32 |
+| 8192 | 17.49 s | 15.70 s | 521.90 | 13.95 |
+| 16384 | 37.18 s | 33.72 s | 485.94 | 12.80 |
+
+第 0 层 FFN 在 513、3073、4096 行测试中，单独展开权重和复用输入与原输出逐元素相等。开启融合 SwiGLU 后最大相对 L2 误差为 1.47 × 10⁻⁶ 以内。沿用上文的权重环境变量和整模命令，重新构建 GPU 模块后运行以下对照。
+
+```bash
+./scripts/build-quant
+PERCH_DENSE_WIDE_AB=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestDense27(PackedFFN|PrefillAB)$'
+```

@@ -258,3 +258,116 @@ func TestDense27Wide(t *testing.T) {
 		t.Fatalf("missing wide formats: %v", seen)
 	}
 }
+
+// Compare wide GEMM with and without temporary expansion and packing reuse.
+func TestDense27PrefillAB(t *testing.T) {
+	path := os.Getenv("PERCH_QWEN38_GGUF")
+	if path == "" || os.Getenv("PERCH_DENSE_WIDE_AB") == "" {
+		t.Skip("set PERCH_QWEN38_GGUF and PERCH_DENSE_WIDE_AB")
+	}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	w, err := qwen4.OpenDense27(path)
+	check(err)
+	defer w.Close()
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	check(err)
+	defer p.Close()
+	p.WMMA = true
+	s, err := w.NewSession(p, 4096)
+	check(err)
+	ids, err := w.UserPrompt("请用中文给新手解释为什么大模型推理的预填充和逐词生成速度不同，分三点，至少300字。")
+	check(err)
+	ids = slices.Repeat(ids, 4096/len(ids)+1)[:4096]
+	expand := p.denseExpand
+	_, err = s.PrefillMTP(ids[:256])
+	check(err)
+	for r := range 3 {
+		var first int
+		for j := range 2 {
+			old := (r+j)%2 == 0
+			p.disableInputReuse = old
+			p.denseExpand = expand
+			if old {
+				clear(p.denseExpand[:])
+			}
+			start := time.Now()
+			id, err := s.PrefillMTP(ids)
+			check(err)
+			t.Logf("old=%t run=%d first=%v token=%d", old, r, time.Since(start), id)
+			if j == 0 {
+				first = id
+			} else if id != first {
+				t.Fatal("different first token")
+			}
+		}
+	}
+}
+
+// Compare the complete FFN, including the fused SwiGLU and the final
+// partially populated tile, with the previous wide kernels.
+func TestDense27PackedFFN(t *testing.T) {
+	path := os.Getenv("PERCH_QWEN38_GGUF")
+	if path == "" {
+		t.Skip("set PERCH_QWEN38_GGUF")
+	}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	w, err := qwen4.OpenDense27(path)
+	check(err)
+	defer w.Close()
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	check(err)
+	defer p.Close()
+	p.WMMA = true
+	f, err := w.FFN(0)
+	check(err)
+	for _, m := range []compute.PackedMatrix{f.Gate, f.Up, f.Down} {
+		if p.denseExpand[m.Kind] == 0 || p.denseWide[m.Kind] == 0 || p.swigluHalf == 0 || p.wideDraft == 0 {
+			t.Fatal("rebuild kernels")
+		}
+		check(p.PreparePacked(m.Data))
+	}
+	expand := p.denseExpand
+	for _, n := range []int{513, 3073, 4096} {
+		x := make([]float32, n*denseWidth)
+		for j := range x {
+			x[j] = float32((j*17+j/31)%97-48) / 32
+		}
+		ref, got := make([]float32, len(x)), make([]float32, len(x))
+		clear(p.denseExpand[:])
+		p.disableInputReuse = true
+		check(p.DenseFFN(f, x, ref))
+		p.denseExpand = expand
+		p.disableInputReuse = false
+		// Expansion and input sharing alone preserve all results.
+		fused := p.swigluHalf
+		p.swigluHalf = 0
+		check(p.DenseFFN(f, x, got))
+		if !slices.Equal(ref, got) {
+			t.Fatalf("expanded FFN mismatch n=%d", n)
+		}
+		// The vectorized sigmoid in swiglu_half can round differently.
+		p.swigluHalf = fused
+		check(p.DenseFFN(f, x, got))
+		var diff, norm float64
+		for i, v := range ref {
+			d := float64(v) - float64(got[i])
+			diff += d * d
+			norm += float64(v) * float64(v)
+		}
+		rel := math.Sqrt(diff / norm)
+		t.Logf("n=%d relative L2=%g", n, rel)
+		if !(rel < 1e-5) {
+			t.Fatalf("fused FFN mismatch n=%d", n)
+		}
+	}
+}
