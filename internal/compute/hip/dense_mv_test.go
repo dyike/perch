@@ -201,7 +201,7 @@ func TestDense27Wide(t *testing.T) {
 			if wide == 0 {
 				t.Fatal("rebuild wide kernels")
 			}
-			for _, n := range []int{513, 4096} {
+			for _, n := range []int{325, 513, 4096} {
 				x := make([]float32, n*m.Cols)
 				for j := range x {
 					x[j] = float32((j*17+j/31)%97-48) / 32
@@ -337,7 +337,7 @@ func TestDense27PackedFFN(t *testing.T) {
 		check(p.PreparePacked(m.Data))
 	}
 	expand := p.denseExpand
-	for _, n := range []int{513, 3073, 4096} {
+	for _, n := range []int{325, 513, 3073, 4096} {
 		x := make([]float32, n*denseWidth)
 		for j := range x {
 			x[j] = float32((j*17+j/31)%97-48) / 32
@@ -368,6 +368,82 @@ func TestDense27PackedFFN(t *testing.T) {
 		t.Logf("n=%d relative L2=%g", n, rel)
 		if !(rel < 1e-5) {
 			t.Fatalf("fused FFN mismatch n=%d", n)
+		}
+	}
+}
+
+// Compare chained residuals and Q8 repacking against independent blocks.
+// An odd batch also checks the final padded Q8 activation panel.
+func TestDense27LayerChain(t *testing.T) {
+	path := os.Getenv("PERCH_QWEN38_GGUF")
+	if path == "" {
+		t.Skip("set PERCH_QWEN38_GGUF")
+	}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	w, err := qwen4.OpenDense27(path)
+	check(err)
+	defer w.Close()
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	check(err)
+	defer p.Close()
+	p.WMMA = true
+	const n = 513
+	x := make([]float32, n*denseWidth)
+	for i := range x {
+		x[i] = float32((i*17+i/31)%97-48) / 32
+	}
+	wide := p.wideQKV
+	if wide == 0 || p.packQ8 == 0 {
+		t.Fatal("missing wide Q8")
+	}
+	for _, i := range []int{0, 11, 63} {
+		var l denseLayer
+		if i%4 == 3 {
+			a, err := w.Attention(i, n)
+			check(err)
+			if a.K.Kind != 8 && a.V.Kind != 8 {
+				t.Fatal("missing Q8 KV")
+			}
+			attention, err := p.NewDenseAttention(a)
+			check(err)
+			l.run = attention.run
+			l.before = p.cache[&a.Before[0]]
+			l.after = p.cache[&a.After[0]]
+		} else {
+			g, err := w.GDN(i)
+			check(err)
+			if g.Out.Kind != 8 {
+				t.Fatal("missing Q8 output")
+			}
+			gdn, err := p.NewDenseGDN(g)
+			check(err)
+			l.run = gdn.run
+			l.before = gdn.before
+			l.after = gdn.after
+		}
+		l.f, err = w.FFN(i)
+		check(err)
+		for _, m := range []compute.PackedMatrix{l.f.Gate, l.f.Up, l.f.Down} {
+			check(p.PreparePacked(m.Data))
+		}
+		run := func(carry bool) []float32 {
+			check(p.writeInput(p.x, x))
+			check(p.runDenseLayer(true, n, &l.f, l.before, l.after, l.run, false, carry))
+			check(p.runDenseLayer(true, n, &l.f, l.before, l.after, l.run, carry, false))
+			y := make([]float32, len(x))
+			check(p.readOutput(p.x, y))
+			return y
+		}
+		p.wideQKV = 0
+		ref := run(false)
+		p.wideQKV = wide
+		if !slices.Equal(ref, run(true)) {
+			t.Fatalf("layer %d differs", i)
 		}
 	}
 }

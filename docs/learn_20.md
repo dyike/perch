@@ -213,3 +213,18 @@ PERCH_DENSE_LENGTHS=4096,lookup,8192,16384 ./scripts/hip-go test -count=1 -v ./i
 ./scripts/build-quant
 PERCH_DENSE_WIDE_AB=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestDense27(PackedFFN|PrefillAB)$'
 ```
+
+### 27B FP16 权重预取和 Q8 投影复用
+
+[逐内核计时](../internal/compute/hip/dense27_profile_test.go)在 HIP 流上记录每次启动的起止事件。提交 `2a4adf5` 的 4096 词元输入中，379 次 FP16 矩阵乘法合计约 5.05 秒，48 次 GDN 递推合计约 0.28 秒。事件统计用于定位耗时，整模速度另测。
+
+[宽矩阵内核](../internal/compute/hip/kernels/wmma.ll)把下一组 FP16 权重与输入一起预取。[投影调度](../internal/compute/hip/prefill.go)让 Q8 的 K/V 复用已打包的查询输入，两个 Q8 输出投影也使用宽矩阵内核。256 行起使用宽分块，第一层 Q3_K 从 128 行起使用，短尾批的 Q3_K 因此也会发生 FP16 舍入。[主干](../internal/compute/hip/dense_trunk.go)将中间层残差加法推迟到下一层的输入归一化，首层和末层保持原接口。513 行对照覆盖第 0、11、63 层，逐层比较两次串接的输出，Q8 分块和残差合并与原路径逐元素相等。
+
+同一台 Radeon 8060S、相同的长提示用例和计时口径，4096 行三次首词中位数为 6.95 秒（589.19 tok/s），8192 和 16384 行单次分别为 14.93 秒（548.62 tok/s）和 32.23 秒（508.35 tok/s）。4421 行检索的最后一批有 325 行，三次首词中位数为 8.33 秒，均取回正确编号。复现沿用上文的权重环境变量。
+
+```bash
+./scripts/build-quant
+PERCH_DENSE_PROFILE=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestDense27(Profile|LayerChain)$'
+PERCH_DENSE_LENGTHS=4096,8192,16384 ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestDense27Long$'
+PERCH_DENSE_LENGTHS=lookup,4096,lookup,4096,lookup ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestDense27Long$'
+```

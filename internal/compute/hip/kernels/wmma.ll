@@ -1160,6 +1160,13 @@ entry:
   %hwBase = shl i32 %hwId, 5
   %wWrite0 = add i32 %hwBase, %lane
 
+  ; Pipeline the two FP16 weight fragments alongside the activation tile.
+  %wc = add i32 %lane, %chunkOff
+  %wc0 = select i1 %halfWeights, i32 %wc, i32 0
+  %init0 = getelementptr <16 x half>, ptr addrspace(1) %wp0, i32 %wc0
+  %init1 = getelementptr <16 x half>, ptr addrspace(1) %wp1_init, i32 %wc0
+  %ah0init = load <16 x half>, ptr addrspace(1) %init0, align 16
+  %ah1init = load <16 x half>, ptr addrspace(1) %init1, align 16
   %in_init = load <16 x half>, ptr addrspace(1) %xp, align 16
   %s0_init = getelementptr i8, ptr addrspace(1) %wp0, i32 %sd
   %d0_init = load half, ptr addrspace(1) %s0_init, align 2
@@ -1189,6 +1196,8 @@ loop:
   %sum15 = phi <8 x float> [zeroinitializer,%entry],[%acc15,%loop]
   %sum16 = phi <8 x float> [zeroinitializer,%entry],[%acc16,%loop]
   %sum17 = phi <8 x float> [zeroinitializer,%entry],[%acc17,%loop]
+  %aH0 = phi <16 x half> [%ah0init,%entry],[%aH0next,%loop]
+  %aH1 = phi <16 x half> [%ah1init,%entry],[%aH1next,%loop]
   %in = phi <16 x half> [%in_init,%entry],[%in_next,%loop]
   %d0 = phi half [%d0_init,%entry],[%d0_next,%loop]
   %c0 = phi <16 x i8> [%c0_init,%entry],[%c0_next,%loop]
@@ -1208,6 +1217,13 @@ loop:
   %more = icmp ult i32 %next, %groups
   %future = select i1 %more, i32 %next, i32 0
   %k_next = shl i32 %future, 5
+  %halfIndex = add i32 %k_next, %wc
+  ; The Q8 panel is smaller. Keep even dead FP16 reads inside the panel.
+  %wi = select i1 %halfWeights, i32 %halfIndex, i32 0
+  %hw0 = getelementptr <16 x half>, ptr addrspace(1) %wp0, i32 %wi
+  %hw1 = getelementptr <16 x half>, ptr addrspace(1) %wp1_init, i32 %wi
+  %aH0next = load <16 x half>, ptr addrspace(1) %hw0, align 16
+  %aH1next = load <16 x half>, ptr addrspace(1) %hw1, align 16
   %dense27 = icmp ne i32 %kind, 0
   %q8Index = select i1 %dense27, i32 0, i32 %future
   %off_next = mul i32 %q8Index, 544
@@ -1233,16 +1249,6 @@ loop:
   %b1 = shufflevector <16 x half> %u1, <16 x half> poison, <16 x i32> zeroinitializer
   %h1 = call <16 x half> @unpack_q8(<16 x i8> %c1)
   %aQ1 = fmul <16 x half> %h1, %b1
-  ; FP16 panels have the same row/chunk order as the unpacked Q8 tiles.
-  %k16 = shl i32 %i, 5
-  %wc = add i32 %lane, %chunkOff
-  %halfIndex = add i32 %k16, %wc
-  ; The Q8 panel is smaller. Keep even dead FP16 reads inside the panel.
-  %wi = select i1 %halfWeights, i32 %halfIndex, i32 0
-  %hw0 = getelementptr <16 x half>, ptr addrspace(1) %wp0, i32 %wi
-  %hw1 = getelementptr <16 x half>, ptr addrspace(1) %wp1_init, i32 %wi
-  %aH0 = load <16 x half>, ptr addrspace(1) %hw0, align 16
-  %aH1 = load <16 x half>, ptr addrspace(1) %hw1, align 16
   %std0 = select i1 %halfWeights, <16 x half> %aH0, <16 x half> %aQ0
   %std1 = select i1 %halfWeights, <16 x half> %aH1, <16 x half> %aQ1
   %a00 = call <16 x half> @wide_weight(ptr addrspace(1) %wp0, i32 %stride, i32 %lane, i32 %i, i32 %chunk, i32 %kind, <16 x half> %std0)

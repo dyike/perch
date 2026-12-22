@@ -113,10 +113,19 @@ func (p *Packed) denseBlock(reset bool, f *compute.ExpertFFN, x, y []float32, be
 }
 
 func (p *Packed) runDenseBlock(reset bool, n int, f *compute.ExpertFFN, before, after uintptr, run func(bool, int) error) error {
-	// Keep the residual at the end of x, beyond the FFN up projection.
+	return p.runDenseLayer(reset, n, f, before, after, run, false, false)
+}
+
+// Keep the residual at the end of x, beyond the FFN up projection.
+// The next trunk layer can add it as part of its input normalization.
+func (p *Packed) runDenseLayer(reset bool, n int, f *compute.ExpertFFN, before, after uintptr, run func(bool, int) error, carryIn, carryOut bool) error {
 	res := p.x + uintptr(workspace-n*denseWidth)*4
 	if f != nil {
-		if err := p.decodeKernel(p.gdn27.rms, uint32(n), p.x, res, before, 0); err != nil {
+		var add uintptr
+		if carryIn {
+			add = 1
+		}
+		if err := p.decodeKernel(p.gdn27.rms, uint32(n), p.x, res, before, add); err != nil {
 			return err
 		}
 	}
@@ -129,6 +138,9 @@ func (p *Packed) runDenseBlock(reset bool, n int, f *compute.ExpertFFN, before, 
 		}
 		if err := p.runDenseFFN(*f, n); err != nil {
 			return err
+		}
+		if carryOut {
+			return nil
 		}
 		if err := p.decodeKernel(p.gdn27.add, uint32(n*denseWidth/128), p.x, res); err != nil {
 			return err

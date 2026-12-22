@@ -92,7 +92,7 @@ func dense27Shape(kind, cols, rows int) bool {
 // The fused SwiGLU producer must use exactly the same layout as its
 // consumer. Fall back to the ordinary FP32 activation if a kernel is missing.
 func (p *Packed) widePanel27(m compute.PackedMatrix, n int, y uintptr) uintptr {
-	if n < 512 || !p.WMMA || p.DisableDensePanel || p.packHalf == 0 || p.stream != 0 ||
+	if n < 128 || (n < 256 && m.Kind != 11) || !p.WMMA || p.DisableDensePanel || p.packHalf == 0 || p.stream != 0 ||
 		m.Rows%512 != 0 || y%16 != 0 || !dense27Shape(m.Kind, m.Cols, m.Rows) {
 		return 0
 	}
@@ -347,6 +347,33 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 		if p.bf16Block8 != 0 && rows%8 == 0 {
 			fn, gx, gy = p.bf16Block8, rows/8, (n+7)/8
 		}
+	}
+	// K/V can reuse Q's packed input. The two Q8 output projections
+	// need a fresh activation panel.
+	kv27 := previous == packedDenseWide && m.Cols == denseWidth && rows == 1024
+	out27 := m.Cols == gdnValues && rows == denseWidth && n >= 256
+	if m.Kind == 8 && pitch == m.Cols && (kv27 || out27) && p.WMMA && p.stream == 0 &&
+		p.packQ8 != 0 && p.wideQKV != 0 && p.packHalf != 0 && !p.DisableDensePanel &&
+		y%16 == 0 && (y < p.scratch || y >= p.scratch+scratchSize) {
+		if out27 {
+			tmp := p.halfWorkspace
+			pack := [5]unsafe.Pointer{unsafe.Pointer(&x), unsafe.Pointer(&tmp), unsafe.Pointer(&dims[0]), unsafe.Pointer(&dims[3]), unsafe.Pointer(&dims[4])}
+			if err := p.check("pack dense Q8 activations", p.launch(p.packHalf, dims[0]/32, uint32((n+127)/128*8), 1, 32, 1, 1, 0, p.stream, &pack[0], 0)); err != nil {
+				return err
+			}
+		}
+		dst := p.scratch
+		pa := [4]unsafe.Pointer{unsafe.Pointer(&addr), unsafe.Pointer(&dst), unsafe.Pointer(&dims[1]), unsafe.Pointer(&dims[2])}
+		if err := p.check("pack dense Q8 weights", p.launch(p.packQ8, dims[0]/32, dims[2]/16, 1, 32, 1, 1, 0, p.stream, &pa[0], 0)); err != nil {
+			return err
+		}
+		addr, x = dst, p.halfWorkspace
+		if kv27 {
+			*packing = packedDenseWide
+		}
+		status := p.launch(p.wideQKV, 2, uint32((n+127)/128), uint32(rows/512), 256, 1, 1, 0, p.stream, &args[0], 0)
+		runtime.KeepAlive(args)
+		return p.check("wide dense Q8", status)
 	}
 	if p.verifyRows == 0 && p.WMMA && m.Kind == 8 && n > 8 && rows >= 256 && pitch%4 == 0 && x%16 == 0 {
 		fn = p.wmmaQ8

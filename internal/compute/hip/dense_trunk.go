@@ -102,6 +102,7 @@ func (d *DenseTrunk) forward(reset bool, x []float32, verify bool) (int, error) 
 	if err := p.writeInput(p.x, x); err != nil {
 		return -1, err
 	}
+	carry := n >= 128 && !p.disableInputReuse
 	for i := range d.layers {
 		l := &d.layers[i]
 		if verify && l.gdn != nil {
@@ -110,7 +111,7 @@ func (d *DenseTrunk) forward(reset bool, x []float32, verify bool) (int, error) 
 		if l.attention != nil {
 			l.attention.pos = pos
 		}
-		err := p.runDenseBlock(reset, n, &l.f, l.before, l.after, l.run)
+		err := p.runDenseLayer(reset, n, &l.f, l.before, l.after, l.run, carry && i > 0, carry && i+1 < len(d.layers))
 		if verify && l.gdn != nil {
 			l.gdn.snap = 0
 		}
