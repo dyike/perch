@@ -185,6 +185,7 @@ type Packed struct {
 	stream                                uintptr
 	mapped                                mappedBuffers
 	special                               [15]uintptr
+	shortFFN                              [3][2]uintptr // Q4_K..Q6_K × 2..3 个位置
 	routed                                [15]uintptr
 	argmax, draftMass, draftProbability   uintptr
 	Generic                               bool // 仅用于对照通用投影内核。
@@ -503,6 +504,19 @@ func OpenPacked(path string) (*Packed, error) {
 			return nil, err
 		}
 	}
+	// 旧版模块仍可走原投影，Q6_K 双行沿用已有的 mm_q6k_pair。
+	for k := range p.shortFFN {
+		for i := range p.shortFFN[k] {
+			if k == 2 && i == 0 {
+				p.shortFFN[k][i] = p.mmQ6Pair
+				continue
+			}
+			name := fmt.Sprintf("dense_q%d_%d", k+4, i+2)
+			if getFunction(&p.shortFFN[k][i], p.mod, name) != 0 {
+				p.shortFFN[k][i] = 0
+			}
+		}
+	}
 	if err := p.check("hipMalloc", p.malloc(&p.scratch, scratchSize+10*workspace+tableBytes+30*(stateBytes+historyBytes))); err != nil {
 		p.Close()
 		return nil, err
@@ -647,7 +661,7 @@ func (p *Packed) project(m compute.PackedMatrix, experts []int, x, y uintptr, nx
 func (p *Packed) projectInput(m compute.PackedMatrix, experts []int, x, y uintptr, nx, ny int, reuse *bool) error {
 	w, kind, cols, rows := m.Data, m.Kind, m.Cols, m.Rows
 	batch := max(1, len(experts))
-	if p.mod == 0 || batch > 8*maxTokens || rows <= 0 || cols <= 0 || cols > 10240 || rows > workspace || cols%32 != 0 || ny > workspace || ny != rows*batch || nx > workspace || (nx != cols && nx != cols*batch && !(batch%8 == 0 && nx == cols*(batch/8))) {
+	if p.mod == 0 || batch > 8*maxTokens || rows <= 0 || cols <= 0 || !validProjectionWidth(m, cols, len(experts) > 0) || rows > workspace || cols%32 != 0 || ny > workspace || ny != rows*batch || nx > workspace || (nx != cols && nx != cols*batch && !(batch%8 == 0 && nx == cols*(batch/8))) {
 		return errors.New("invalid packed matrix dimensions")
 	}
 	var stride int

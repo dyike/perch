@@ -75,8 +75,17 @@ const (
 	packedBF16
 )
 
+// Qwen3.8-27B 的稠密 FFN 下投影有 17408 列。专家投影和带填充输入仍沿用原上限。
+func validProjectionWidth(m compute.PackedMatrix, pitch int, routed bool) bool {
+	return pitch >= m.Cols && (pitch <= 10240 || !routed && pitch == m.Cols && denseKFFN(m.Kind, m.Cols, m.Rows))
+}
+
+func denseKFFN(kind, cols, rows int) bool {
+	return kind >= 12 && kind <= 14 && (cols == 5120 && rows == 17408 || cols == 17408 && rows == 5120)
+}
+
 func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows int, packing *densePacking) error {
-	if n < 1 || n > maxTokens || m.Rows != rows || rows <= 0 || rows > workspace/n || m.Cols <= 0 || m.Cols > 10240 || m.Cols%32 != 0 || pitch < m.Cols || pitch > 10240 {
+	if n < 1 || n > maxTokens || m.Rows != rows || rows <= 0 || rows > workspace/n || m.Cols <= 0 || m.Cols%32 != 0 || !validProjectionWidth(m, pitch, false) {
 		return errors.New("invalid dense projection")
 	}
 	previous := unpackedInput
@@ -85,6 +94,13 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 	}
 	if n == 1 {
 		return p.project(m, nil, x, y, m.Cols, rows)
+	}
+	// 四行分组的尾批单独提交，避免重复计算最后一个位置。
+	if n >= 5 && n <= 7 && !p.DisableShortMM && pitch == m.Cols && denseKFFN(m.Kind, m.Cols, rows) {
+		if err := p.dense(m, x, y, 4, pitch, rows); err != nil {
+			return err
+		}
+		return p.dense(m, x+uintptr(4*pitch*4), y+uintptr(4*rows*4), n-4, pitch, rows)
 	}
 	var fn uintptr
 	var stride int
@@ -143,6 +159,7 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 	gz := 1
 	threads := uint32(32)
 	gx, gy := rows, (n+3)/4
+
 	if pitch == m.Cols {
 		fn = p.shortProjection(fn, m.Kind, m.Cols, rows, n)
 		if !p.DisableShortMM && m.Kind == 14 && m.Cols == 2048 && rows == maxFloats {
@@ -817,6 +834,9 @@ func (p *Packed) deferDelta() error {
 func (p *Packed) shortProjection(fallback uintptr, kind, cols, rows, n int) uintptr {
 	if p.DisableShortMM || n < 1 || n > 3 {
 		return fallback
+	}
+	if n >= 2 && denseKFFN(kind, cols, rows) && p.shortFFN[kind-12][n-2] != 0 {
+		return p.shortFFN[kind-12][n-2]
 	}
 	if kind == 14 && cols == 2048 && rows == maxFloats {
 		return p.headQ6[n-1]
