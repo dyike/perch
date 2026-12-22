@@ -1282,7 +1282,7 @@ loop:
   %d = phi float [0.0,%gpre],[%d1,%loop]
   %start = shl i32 %i, 5
   %col = add i32 %start, %lane
-  %v = call float @unpack(ptr addrspace(1) %base, i32 %lane, i32 %kind, i32 %i)
+  %v = call float @dense_unpack(ptr addrspace(1) %base, i32 %lane, i32 %kind, i32 %i)
   %a1 = call float @mac(ptr addrspace(1) %x, i32 %o0, i32 %col, float %v, float %a)
   %b1 = call float @mac(ptr addrspace(1) %x, i32 %o1, i32 %col, float %v, float %b)
   %c1 = call float @mac(ptr addrspace(1) %x, i32 %o2, i32 %col, float %v, float %c)

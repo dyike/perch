@@ -77,12 +77,14 @@ const (
 
 // Qwen3.8-27B 的稠密 FFN 下投影有 17408 列。专家投影和带填充输入仍沿用原上限。
 func validProjectionWidth(m compute.PackedMatrix, pitch int, routed bool) bool {
-	return pitch >= m.Cols && (pitch <= 10240 || !routed && pitch == m.Cols && denseKFFN(m.Kind, m.Cols, m.Rows))
+	return pitch >= m.Cols && (pitch <= 10240 || !routed && pitch == m.Cols && denseFFNShape(m.Kind, m.Cols, m.Rows))
 }
 
-func denseKFFN(kind, cols, rows int) bool {
-	return kind >= 12 && kind <= 14 && (cols == 5120 && rows == 17408 || cols == 17408 && rows == 5120)
+func denseFFNShape(kind, cols, rows int) bool {
+	return (kind >= 12 && kind <= 14 || extraDenseKind(kind)) && (cols == 5120 && rows == 17408 || cols == 17408 && rows == 5120)
 }
+
+func extraDenseKind(kind int) bool { return kind == 11 || kind == 20 || kind == 23 }
 
 func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows int, packing *densePacking) error {
 	if n < 1 || n > maxTokens || m.Rows != rows || rows <= 0 || rows > workspace/n || m.Cols <= 0 || m.Cols%32 != 0 || !validProjectionWidth(m, pitch, false) {
@@ -92,11 +94,11 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 	if packing != nil {
 		previous, *packing = *packing, unpackedInput
 	}
-	if n == 1 {
+	if n == 1 && !extraDenseKind(m.Kind) {
 		return p.project(m, nil, x, y, m.Cols, rows)
 	}
 	// 四行分组的尾批单独提交，避免重复计算最后一个位置。
-	if n >= 5 && n <= 7 && !p.DisableShortMM && pitch == m.Cols && denseKFFN(m.Kind, m.Cols, rows) {
+	if n >= 5 && n <= 7 && !p.DisableShortMM && pitch == m.Cols && denseFFNShape(m.Kind, m.Cols, rows) {
 		if err := p.dense(m, x, y, 4, pitch, rows); err != nil {
 			return err
 		}
@@ -111,6 +113,28 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 		fn, stride = p.mmQ8, m.Cols/32*34
 		if n == 2 {
 			fn = p.mmQ8Pair
+		}
+	case 11, 20, 23:
+		if m.Cols != pitch || (m.Kind != 20 && m.Cols%256 != 0) {
+			return errors.New("invalid dense quantized layout")
+		}
+		fn = p.denseQuant[m.Kind][0]
+		if n == 1 || (n < 4 && !p.DisableShortMM) {
+			fn = p.denseQuant[m.Kind][n]
+		}
+		if fn == 0 {
+			return errors.New("missing dense quantization kernel, run scripts/build-quant")
+		}
+		switch m.Kind {
+		case 11:
+			stride = m.Cols / 256 * 110
+		case 20:
+			stride = m.Cols / 32 * 18
+		case 23:
+			stride = m.Cols / 256 * 136
+		}
+		if rows*stride > 1<<31-1 {
+			return errors.New("dense quantized matrix exceeds 32-bit kernel offsets")
 		}
 	case 12, 13, 14:
 		// 草稿层的 eh_proj 复用一次解量化的权重计算四条流。
@@ -835,7 +859,7 @@ func (p *Packed) shortProjection(fallback uintptr, kind, cols, rows, n int) uint
 	if p.DisableShortMM || n < 1 || n > 3 {
 		return fallback
 	}
-	if n >= 2 && denseKFFN(kind, cols, rows) && p.shortFFN[kind-12][n-2] != 0 {
+	if n >= 2 && kind >= 12 && kind <= 14 && denseFFNShape(kind, cols, rows) && p.shortFFN[kind-12][n-2] != 0 {
 		return p.shortFFN[kind-12][n-2]
 	}
 	if kind == 14 && cols == 2048 && rows == maxFloats {

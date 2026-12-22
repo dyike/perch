@@ -185,7 +185,8 @@ type Packed struct {
 	stream                                uintptr
 	mapped                                mappedBuffers
 	special                               [15]uintptr
-	shortFFN                              [3][2]uintptr // Q4_K..Q6_K × 2..3 个位置
+	denseQuant                            [24][4]uintptr // 分组内核以及 1、2、3 个位置的独立内核。
+	shortFFN                              [3][2]uintptr  // Q4_K..Q6_K × 2..3 个位置
 	routed                                [15]uintptr
 	argmax, draftMass, draftProbability   uintptr
 	Generic                               bool // 仅用于对照通用投影内核。
@@ -504,6 +505,17 @@ func OpenPacked(path string) (*Packed, error) {
 			return nil, err
 		}
 	}
+	for _, kind := range []int{11, 20, 23} {
+		for n := range p.denseQuant[kind] {
+			name := fmt.Sprintf("dense_quant_%d", kind)
+			if n > 0 {
+				name += fmt.Sprintf("_%d", n)
+			}
+			if getFunction(&p.denseQuant[kind][n], p.mod, name) != 0 {
+				p.denseQuant[kind][n] = 0
+			}
+		}
+	}
 	// 旧版模块仍可走原投影，Q6_K 双行沿用已有的 mm_q6k_pair。
 	for k := range p.shortFFN {
 		for i := range p.shortFFN[k] {
@@ -666,6 +678,11 @@ func (p *Packed) projectInput(m compute.PackedMatrix, experts []int, x, y uintpt
 	}
 	var stride int
 	switch kind {
+	case 11, 20, 23:
+		if len(experts) != 0 {
+			return errors.New("dense quantization does not support expert routing")
+		}
+		return p.dense(m, x, y, 1, cols, rows)
 	case 0:
 		stride = cols * 4
 	case 30:

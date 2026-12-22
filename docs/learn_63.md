@@ -49,7 +49,7 @@
 
 ## Qwen3.8-27B 稠密前馈层的短批投影
 
-Qwen3.8-27B UD-Q4_K_XL 的前馈层在 5120 和 17408 维之间投影。文件名里的 Q4 不能代替每张矩阵的类型。读取本机 GGUF 头，含辅助层在内共有 195 张 Gate、Up 和 Down 矩阵，其中 91 张 Q5_K、10 张 Q4_K、13 张 Q6_K。其余 81 张采用其他格式，本次未覆盖。
+Qwen3.8-27B UD-Q4_K_XL 的前馈层在 5120 和 17408 维之间投影。文件名里的 Q4 不能代替每张矩阵的类型。读取本机 GGUF 头，含辅助层在内共有 195 张 Gate、Up 和 Down 矩阵，其中 91 张 Q5_K、10 张 Q4_K、13 张 Q6_K。另有 72 张 IQ4_XS、8 张 IQ4_NL 和 1 张 Q3_K。下面先单测 K 量化的六张矩阵，再测全部前馈块。
 
 [投影调度](../internal/compute/hip/prefill.go)只对上述三种 K 量化的稠密前馈矩阵放宽下投影宽度限制。对于 2、3 个位置，[内核](../internal/compute/hip/kernels/quant.ll)将有效行数固定为编译期常量，移除四行计算中用不到的累加器。Q6_K 已有双行内核。5 至 7 个位置先算完整四行，再按实际尾行数发起第二次投影。1、4、8 个位置保留原路径。
 
@@ -73,3 +73,26 @@ PERCH_QWEN38_GGUF="$HOME/gufo/models/qwen27-q4/Qwen3.8-27B-UD-Q4_K_XL.gguf" \
 ```
 
 输出 `DENSE38` 后依次为矩阵名和位置数、优化开关、轮次、每次投影微秒数、按单份矩阵字节数计算的等效 GB/s。
+
+### 从单张矩阵到完整前馈块
+
+[OpenDense27](../internal/model/qwen4/dense27.go)检查单文件大小和 GGUF 头摘要，复用张量目录读取 64 个主干块和一个预测块的 Gate、Up、Down。头摘要不验证权重数据区。[稠密量化内核](../internal/compute/hip/kernels/dense_quant.ll)直接读取 Q3_K 的符号掩码、低两位和分组缩放，IQ4_NL 和 IQ4_XS 共用非线性码表。IQ4_XS 还需合并每组缩放的高两位和低四位。[DenseFFN](../internal/compute/hip/dense_ffn.go)在设备上依次计算 Gate、Up、SwiGLU 和 Down，只传入输入、读回最终结果。
+
+[实测](../internal/model/qwen4/dense27_hip_test.go)对 195 张投影矩阵分别抽取四行与 CPU 点积比较。第 0、1、3、59 块另用 [CPU 解包](../internal/model/qwen4/quant.go)和双精度点积核对完整前馈输出，最大相对 L2 误差为 4.96 × 10⁻⁷。四个块的 2 至 9 位置批量结果与逐位置 HIP 计算逐元素一致。
+
+Radeon 8060S 上权重常驻，依次对 64 个主干前馈块送入同一组合成输入，累计每层主机传输和计算耗时。两条路径各预热一次，交替先后顺序取五轮中位数，逐元素核对全部输出。对照使用 `DisableShortMM=true`，Q6_K 原有双行内核始终启用。
+
+| 位置数 | 关闭短批优化 | 开启短批优化 | 耗时降幅 |
+| ---: | ---: | ---: | ---: |
+| 2 | 122.651 ms | 85.474 ms | 30.3% |
+| 5 | 247.254 ms | 187.530 ms | 24.2% |
+
+单位置和八位置走相同路径。这里各层独立运行，未计算残差、注意力、循环层和词表投影，不能换算为整模吞吐。
+
+```bash
+./scripts/build-quant
+PERCH_QWEN38_GGUF="$HOME/gufo/models/qwen27-q4/Qwen3.8-27B-UD-Q4_K_XL.gguf" \
+    ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestDense27FFN$'
+```
+
+`FFN27` 后为位置数、轮次、是否开启短批优化、64 块合计毫秒数。第 0 轮用于预热。

@@ -6,14 +6,16 @@ import (
 )
 
 const (
-	f32  = 0
-	f16  = 1
-	q8   = 8
-	q4k  = 12
-	q5k  = 13
-	q6k  = 14
-	iq4  = 20
-	bf16 = 30
+	f32   = 0
+	f16   = 1
+	q8    = 8
+	q3k   = 11
+	q4k   = 12
+	q5k   = 13
+	q6k   = 14
+	iq4   = 20
+	iq4xs = 23
+	bf16  = 30
 )
 
 func rowBytes(kind, n int) int {
@@ -26,6 +28,10 @@ func rowBytes(kind, n int) int {
 		return n / 32 * 34
 	case iq4:
 		return n / 32 * 18
+	case q3k:
+		return n / 256 * 110
+	case iq4xs:
+		return n / 256 * 136
 	case q4k:
 		return n / 256 * 144
 	case q5k:
@@ -73,6 +79,39 @@ func unpack(kind int, b []byte, y []float32) {
 	case bf16:
 		for i := range y {
 			y[i] = math.Float32frombits(uint32(binary.LittleEndian.Uint16(b[i*2:])) << 16)
+		}
+	case q3k:
+		for len(y) > 0 {
+			d := half(b[108:])
+			for g := range 16 {
+				lo := b[96+g%8] >> uint(4*(g/8)) & 15
+				hi := b[104+g%4] >> uint(2*(g/4)) & 3
+				scale := d * float32(int(lo|hi<<4)-32)
+				for j := range 16 {
+					i := 16*g + j
+					q := int(b[32+i/128*32+i%32] >> uint(i/32%4*2) & 3)
+					if b[i%32]&(1<<uint(i/32)) == 0 {
+						q -= 4
+					}
+					y[i] = scale * float32(q)
+				}
+			}
+			y, b = y[256:], b[110:]
+		}
+	case iq4xs:
+		for len(y) > 0 {
+			d := half(b)
+			h := binary.LittleEndian.Uint16(b[2:])
+			for g := range 8 {
+				lo := b[4+g/2] >> uint(4*(g%2)) & 15
+				hi := byte(h>>uint(g*2)) & 3
+				scale := d * float32(int(lo|hi<<4)-32)
+				for j, v := range b[8+16*g : 24+16*g] {
+					y[32*g+j] = scale * codebook[v&15]
+					y[32*g+j+16] = scale * codebook[v>>4]
+				}
+			}
+			y, b = y[256:], b[136:]
 		}
 	case iq4:
 		for len(y) > 0 {
