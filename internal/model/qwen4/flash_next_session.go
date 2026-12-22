@@ -27,6 +27,8 @@ type FlashNextSession struct {
 	seq      *session
 	capacity int
 	attn     [12]state
+	verify   [2]compute.FlashNextVerify
+	draft    *flashPredictor
 	spans    [2]func(int, []float32) error
 	gdn      [48]func(bool, []float32, []float32) error
 }
@@ -71,9 +73,7 @@ func (w *FlashNextWeights) NewSessionWithContext(gpu FlashNextBackend, capacity 
 	if err := gpu.PreparePackedBatch(buffers); err != nil {
 		return nil, err
 	}
-	if device, ok := gpu.(interface {
-		NewFlashNextSpan([]compute.FlashNextBlock, []float32) (func(int, []float32) error, error)
-	}); ok {
+	if device, ok := gpu.(flashNextDevice); ok {
 		angles := ropeTable(capacity)[:capacity*64]
 		blocks := make([]compute.FlashNextBlock, 48)
 		for i := range blocks {
@@ -83,7 +83,7 @@ func (w *FlashNextWeights) NewSessionWithContext(gpu FlashNextBackend, capacity 
 			}
 		}
 		for i, layers := range [][]compute.FlashNextBlock{blocks[:1], blocks[1:]} {
-			span, err := device.NewFlashNextSpan(layers, angles)
+			span, err := device.FlashNextSpan(layers, angles, &s.verify[i])
 			if err != nil {
 				return nil, err
 			}
@@ -116,7 +116,7 @@ func flashBlockWeights(m *Model, i int) compute.FlashNextBlock {
 		return compute.FlashNextMixer{Norm: m.tensors[base+"_norm.weight"].data, Down: m.matrix(base + "_down"), Up: m.matrix(base + "_up"), Inject: m.matrix(base + "_inject")}
 	}
 	b := compute.FlashNextBlock{Input: mix("attn"), FFN: mix("ffn"), Router: m.matrix(p + "ffn_gate_inp"), Experts: m.expertWeights(p)}
-	if i%4 == 3 {
+	if i%4 == 3 || i == 48 {
 		norms := make([]byte, 0, 512*4)
 		for _, name := range []string{"attn_q_norm", "attn_k_norm"} {
 			norms = append(norms, m.matrix(p+name).Data...)
@@ -151,7 +151,7 @@ func (s *FlashNextSession) mix(name string, res vector) (vector, vector) {
 	q := s.seq
 	x := groupedWidth(res, q.values(name+"_norm"), flashWidth)
 	var inject compute.PackedMatrix
-	if name != "output_hc" {
+	if name != "output_hc" && name != "blk.48.nextn.hc_head" {
 		inject = q.matrix(name + "_inject")
 	}
 	out := make(vector, flashWidth+inject.Rows)
@@ -164,7 +164,7 @@ func (s *FlashNextSession) mix(name string, res vector) (vector, vector) {
 // Next consumes a nonempty prompt or continuation.
 func (s *FlashNextSession) Next(reset bool, ids []int) (int, error) {
 	q := s.seq
-	if s.w.file == nil || len(ids) == 0 {
+	if s.w.file == nil || (s.draft != nil && s.draft.w.file == nil) || len(ids) == 0 {
 		return 0, errors.New("closed Flash-Next weights or empty input")
 	}
 	pos := q.pos
@@ -191,6 +191,12 @@ func (s *FlashNextSession) Next(reset bool, ids []int) (int, error) {
 	if q.err != nil {
 		return 0, q.err
 	}
+	if s.draft != nil {
+		s.draft.ids = nil
+		if reset {
+			s.draft.pos = 0
+		}
+	}
 	var res vector
 	for len(ids) > 0 {
 		n := 1
@@ -198,17 +204,36 @@ func (s *FlashNextSession) Next(reset bool, ids []int) (int, error) {
 			n = min(len(ids), compute.FlashNextBatch)
 		}
 		res = s.step(ids[:n])
-		ids = ids[n:]
 		if q.err != nil {
 			return 0, q.err
 		}
 		q.pos += n
+		if d := s.draft; reset && d != nil {
+			// Consume shifted embeddings while this tile is resident. Only
+			// its last row needs the first token from the following tile.
+			d.hidden = res
+			if n < len(ids) {
+				d.ids = ids[1 : n+1]
+				_, q.err = s.forecast(true)
+				d.ids = nil
+				if q.err != nil {
+					return 0, q.err
+				}
+			} else {
+				d.ids = append([]int(nil), ids[1:]...)
+			}
+		}
+		ids = ids[n:]
 	}
 	x, _ := s.mix("output_hc", res[len(res)-streams*flashWidth:])
 	if q.err != nil {
 		return 0, q.err
 	}
-	return s.gpu.Greedy(q.matrix("output"), x)
+	first, err := s.gpu.Greedy(q.matrix("output"), x)
+	if err == nil && reset && s.draft != nil {
+		s.draft.ids = append(s.draft.ids, first)
+	}
+	return first, err
 }
 
 func (s *FlashNextSession) step(ids []int) vector {

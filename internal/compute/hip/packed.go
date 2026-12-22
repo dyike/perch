@@ -2083,14 +2083,18 @@ func (p *Packed) argmaxBatch(rows, batch uint32, result uintptr) error {
 
 // GreedyBatch 对所有验证行共用一次词表读取，最后只取回每行胜出的 ID。
 func (p *Packed) GreedyBatch(w compute.PackedMatrix, x []float32) ([]int, error) {
-	n := len(x) / 2048
-	if p.mod == 0 || n < 2 || n > 8 && uint32(n) != p.verifyRows || len(x) != n*2048 || w.Cols != 2048 || w.Rows != maxFloats || p.step.recording {
+	width := w.Cols
+	if width != 2048 && !(width == 2560 && w.Kind == 8 && len(x) == 2*width) {
+		return nil, errors.New("invalid verification head width")
+	}
+	n := len(x) / width
+	if p.mod == 0 || n < 2 || n > 8 && uint32(n) != p.verifyRows || len(x) != n*width || w.Rows != maxFloats || p.step.recording {
 		return nil, errors.New("invalid verification head")
 	}
 	if err := p.writeInput(p.x, x); err != nil {
 		return nil, err
 	}
-	if err := p.dense(w, p.x, p.scratch, n, 2048, maxFloats); err != nil {
+	if err := p.dense(w, p.x, p.scratch, n, width, maxFloats); err != nil {
 		return nil, err
 	}
 	result := p.y + uintptr(n*512*4)

@@ -326,3 +326,25 @@ PERCH_FLASH_NEXT_SCALE=1 ./scripts/hip-go test -v -count=1 -timeout=45m ./intern
 [fn_swiglu_pack](../internal/compute/hip/kernels/flash_moe.ll) 直接把乘积按 Down 需要的 0、2、1、3 顺序写回 FP16，省去一遍 FP32 写入和读回。每层 2048 行、11 个槽、640 列，合计减少 110 MiB 中间缓冲区读写。编译器可将最后的乘法与转换合并为 `v_fma_mixlo_f16`，导致结果相差一个半精度末位。空内联汇编约束让乘法先产生 FP32 结果，再按原路径转 FP16。
 
 在 Radeon 8060S 上用 `PERCH_TEST_MTP=1 ./scripts/hip-go test -v -count=1 ./internal/compute/hip -run '^TestFlashNextSwiGLUPack$'` 交替运行，预热后各取 7 次中位数。2048 行的两次调用合计 1.205 ms，融合后 0.690 ms，全部 14417920 个半精度值逐位一致。此为单层激活和打包耗时，上表长测在融合前完成。
+
+### Flash-Next 共享输出头的单步预测
+
+[预测会话](../internal/model/qwen4/flash_next_mtp.go)加载独立第 48 号块，复用主干的嵌入和 Q8_0 词表。每个主干隐藏状态配下一个输入词元，长提示按批补齐预测层的历史。主干一次验证两行，第一行不认可草稿时恢复 36 层 GDN、PLE 的卷积窗口和前两个词元，下一步覆写多出的 KV 行。CLI 用 `-mtp` 显式开启，可用 `-mtp-model` 指定文件。
+
+Radeon 8060S，矩阵分块题输入 36 个词元，生成 256 个词元。Perch 使用默认混合精度和 FP32 KV，解码计时从首词返回开始，包含首次预测所需的历史计算。普通解码 22.53 tok/s，单步预测 33.21 tok/s，提升 47.4%。146 次验证接受 110 次，两种路径的前 256 个词元逐个相同。最后一批可能多得到一个词元，吞吐只计请求范围内的输出。强制接受、拒绝后回滚、会话重置和仅剩一个位置也通过测试。
+
+[Gufo 0.43.0 同题存档](benchmarks/flash-next/gufo-0.43.0-matrix.jsonl)使用相同主干和共享预测层、32768 窗口、零缓存命中，服务端报告关闭预测 32.23 tok/s，开启预测 62.24 tok/s，后者共提出 275 个候选，接受 189 个。两边计时边界和每轮候选数有差异。该题不能代表其他输入的接受率。
+
+跨批测试在题目前重复 320 行背景文字，输入 3556 个词元，启用 FP16 KV 和稀疏注意力。普通解码 21.82 tok/s，预测解码 33.29 tok/s，140 次接受 115 次，前 256 个词元一致。测试只覆盖上述两组输入，128K 和 256K 的实测都关闭预测。
+
+```bash
+export PERCH_FLASH_NEXT_DIR="$HOME/gufo/models/flash-next/UD-Q4_K_XL"
+export PERCH_FLASH_NEXT_MTP="$HOME/gufo/models/flash-next/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf"
+export PERCH_FLASH_NEXT_PREDICT=1
+for long in 0 1; do
+    PERCH_FLASH_NEXT_PREDICT_LONG="$long" ./scripts/hip-go test -v -count=1 -timeout=15m ./internal/model/qwen4 -run '^TestFlashNextPrediction$'
+done
+./scripts/hip-go run ./cmd/perch run flash-next -mtp -tokens 256 -prompt '请简述矩阵乘法的分块为何能提高缓存命中率，附上分块的伪代码，详细解释各个变量的含义。'
+```
+
+用上面的 CLI 命令和去掉 `-mtp` 的命令分别启动新进程，各运行一次。普通解码首词 518.54 ms、解码 21.79 tok/s，开启预测后首词 786.83 ms、解码 30.71 tok/s，256 词元输出逐字节一致。首词时间排除模型加载。单次冷启动的首词有额外开销，短回答未必受益，默认关闭预测。

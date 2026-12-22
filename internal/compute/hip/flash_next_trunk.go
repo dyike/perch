@@ -9,15 +9,22 @@ import (
 )
 
 type flashBlock struct {
-	w    compute.FlashNextBlock
-	g    *DenseGDN
-	bank attentionBank
-	norm uintptr
+	w          compute.FlashNextBlock
+	g          *DenseGDN
+	bank       attentionBank
+	checkpoint uintptr
+	norm       uintptr
 }
 
 // NewFlashNextSpan keeps the residual, GDN states and KV on the GPU.
 // Only the embedding and PLE boundaries need host-visible residuals.
 func (p *Packed) NewFlashNextSpan(weights []compute.FlashNextBlock, angles []float32) (func(int, []float32) error, error) {
+	return p.FlashNextSpan(weights, angles, nil)
+}
+
+// FlashNextSpan optionally enables rollback for the target transformer.
+// A standalone Q8 prediction layer needs just the last output row.
+func (p *Packed) FlashNextSpan(weights []compute.FlashNextBlock, angles []float32, verify *compute.FlashNextVerify) (func(int, []float32) error, error) {
 	if p.mod == 0 || p.flashHeads == 0 || p.flashSplit == 0 || p.flashRes == 0 ||
 		p.flashRotate == 0 || p.flashHead == 0 || p.flashBatchMix == 0 ||
 		p.flashNextGate[0] == 0 || p.flashNextGate[1] == 0 || p.flashNextDown == 0 ||
@@ -32,6 +39,10 @@ func (p *Packed) NewFlashNextSpan(weights []compute.FlashNextBlock, angles []flo
 	if len(weights) < 1 || len(weights) > 48 || capacity < compute.QwenDenseContext || capacity > compute.FlashNextContext || capacity%4 != 0 || len(angles) != 64*capacity {
 		return nil, errors.New("invalid Flash-Next span")
 	}
+	draft := len(weights) == 1 && weights[0].Experts.Routed.Gate.Kind == 8 && weights[0].Attention != nil
+	if draft && (verify != nil || p.flashNextGateUp == 0) {
+		return nil, errors.New("invalid Flash-Next predictor")
+	}
 	layers := make([]flashBlock, len(weights))
 	descriptors := make([]uintptr, 9*len(layers))
 	var rope uintptr
@@ -42,14 +53,14 @@ func (p *Packed) NewFlashNextSpan(weights []compute.FlashNextBlock, angles []flo
 			if len(m.Norm) != 10240*4 ||
 				m.Down.Kind != 8 || m.Down.Cols != 10240 || m.Down.Rows != 320 ||
 				m.Up.Kind != 8 || m.Up.Cols != 320 || m.Up.Rows != 10240 ||
-				m.Inject.Kind != 0 || m.Inject.Cols != 10240 || m.Inject.Rows != 4 {
+				(m.Inject.Kind != 0 && !(draft && m.Inject.Kind == 8)) || m.Inject.Cols != 10240 || m.Inject.Rows != 4 {
 				return nil, errors.New("invalid Flash-Next mixer")
 			}
 			if err := p.PreparePacked(m.Norm); err != nil {
 				return nil, err
 			}
 		}
-		if w.Experts.Routed.Gate.Kind == 8 || w.Experts.Next != nil ||
+		if !draft && w.Experts.Routed.Gate.Kind == 8 || w.Experts.Next != nil ||
 			w.Router.Kind != 0 || w.Router.Rows != 512 || w.Router.Cols != 2560 ||
 			(w.GDN == nil) == (w.Attention == nil) {
 			return nil, errors.New("invalid Flash-Next block")
@@ -107,11 +118,37 @@ func (p *Packed) NewFlashNextSpan(weights []compute.FlashNextBlock, angles []flo
 		p.denseStates = append(p.denseStates, b.bank.ptr)
 	}
 	next := 0
+	canRewind := false
+	if verify != nil {
+		verify.Rewind = func() error {
+			if !canRewind || p.mod == 0 {
+				return errors.New("no Flash-Next verification to rewind")
+			}
+			canRewind = false
+			for i := range layers {
+				b := &layers[i]
+				if b.g != nil {
+					if err := p.check("rewind Flash-Next GDN", p.copyGPU(b.g.state, b.checkpoint, denseStateBytes)); err != nil {
+						return err
+					}
+				}
+			}
+			// KV is append-only. The next input overwrites the rejected row.
+			next--
+			return nil
+		}
+	}
 	return func(pos int, res []float32) error {
 		n := len(res) / 10240
 		if p.mod == 0 || pos < 0 || pos > capacity-n || pos != 0 && pos != next || n < 1 || n > compute.FlashNextBatch || len(res) != n*10240 {
 			return errors.New("invalid Flash-Next span input or history")
 		}
+		pair := verify != nil && verify.Pair
+		if pair && (n != 2 || p.gdn27.verifyConv == 0 || p.gdn27.verifyDelta == 0) {
+			return errors.New("invalid Flash-Next verification batch")
+		}
+		canRewind = false
+		end := pos + n
 		next = -1
 		if err := p.beginInput(); err != nil {
 			return err
@@ -142,13 +179,33 @@ func (p *Packed) NewFlashNextSpan(weights []compute.FlashNextBlock, angles []flo
 				return err
 			}
 			if b.g != nil {
-				if err := b.g.run(pos == 0, n); err != nil {
+				if pair {
+					if b.checkpoint == 0 {
+						if err := p.check("allocate Flash-Next checkpoints", p.malloc(&b.checkpoint, 3*denseStateBytes)); err != nil {
+							return err
+						}
+						p.denseStates = append(p.denseStates, b.checkpoint)
+					}
+					b.g.snap = b.checkpoint
+				}
+				err := b.g.run(pos == 0, n)
+				b.g.snap = 0
+				if err != nil {
 					return err
 				}
 			} else if err := p.flashAttention(b, pos, n, rope); err != nil {
 				return err
 			}
 			delta = p.x
+			if draft && n > 1 {
+				// Earlier inputs only populate the predictor's causal KV.
+				last := n - 1
+				raw += uintptr(last * 10240 * 4)
+				delta += uintptr(last * 2560 * 4)
+				coeff += uintptr(last * 4 * 4)
+				res = res[last*10240:]
+				n = 1
+			}
 			if err := mix(b.w.FFN); err != nil {
 				return err
 			}
@@ -171,7 +228,8 @@ func (p *Packed) NewFlashNextSpan(weights []compute.FlashNextBlock, angles []flo
 		if err := p.readOutput(raw, res); err != nil {
 			return err
 		}
-		next = pos + n
+		next = end
+		canRewind = pair
 		return nil
 	}, nil
 }

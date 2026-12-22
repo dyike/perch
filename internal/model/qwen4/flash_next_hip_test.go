@@ -762,3 +762,111 @@ func TestFlashNextPLE(t *testing.T) {
 		}
 	}
 }
+
+// Compare against autoregressive decoding on exactly the same prompt.
+// Force both decisions before measuring real draft acceptance.
+func TestFlashNextPrediction(t *testing.T) {
+	if os.Getenv("PERCH_FLASH_NEXT_PREDICT") != "1" {
+		t.Skip("set PERCH_FLASH_NEXT_PREDICT=1 for resident trunk and MTP")
+	}
+	w := openTestFlashNext(t)
+	mtp, err := OpenFlashNextMTP(os.Getenv("PERCH_FLASH_NEXT_MTP"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mtp.Close()
+	gpu, err := hip.OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gpu.Close()
+	gpu.WMMA = true
+	if err := gpu.SetMapped(true); err != nil {
+		t.Fatal(err)
+	}
+	message := "请简述矩阵乘法的分块为何能提高缓存命中率，附上分块的伪代码，详细解释各个变量的含义。"
+	if os.Getenv("PERCH_FLASH_NEXT_PREDICT_LONG") == "1" {
+		message = strings.Repeat("矩阵乘法的分块有助于提高缓存命中率。\n", 320) + message
+		gpu.TiledKV = true
+		if err := gpu.EnableHalfKV(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prompt, err := w.UserPrompt(message)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("prompt=%d", len(prompt))
+	const n = 256
+	s, err := w.NewSessionWithContext(gpu, len(prompt)+n+1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ref [n]int
+	ref[0], err = s.Next(true, prompt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	for i := 1; i < n; i++ {
+		ref[i], err = s.Next(false, []int{ref[i-1]})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Logf("AR %.2f tok/s", float64(n-1)/time.Since(start).Seconds())
+	if err := s.EnableMTP(mtp); err != nil {
+		t.Fatal(err)
+	}
+	first, err := s.Next(true, prompt)
+	if err != nil || first != ref[0] {
+		t.Fatalf("prefill=%d want %d err=%v", first, ref[0], err)
+	}
+	for i := 1; i < 16; {
+		guess := ref[i]
+		count := 2
+		if i%3 == 1 {
+			guess = (guess + 1) % len(w.file.tokens)
+			count = 1
+		}
+		ids, err := s.verifyPrediction(ref[i-1], guess)
+		if err != nil || !slices.Equal(ids, ref[i:i+count]) {
+			t.Fatalf("forced verification at %d got %v want %v err=%v", i, ids, ref[i:i+count], err)
+		}
+		i += count
+	}
+	t.Log("forced acceptance and rollback passed")
+	first, err = s.Next(true, prompt)
+	if err != nil || first != ref[0] {
+		t.Fatalf("reset=%d want %d err=%v", first, ref[0], err)
+	}
+	start = time.Now()
+	calls, accepted := 0, 0
+	for i := 1; i < n; {
+		ids, err := s.StepMTP()
+		if err != nil || len(ids) < 1 || len(ids) > 2 {
+			t.Fatalf("step %d: %v %v", i, ids, err)
+		}
+		calls++
+		accepted += len(ids) - 1
+		end := min(n, i+len(ids))
+		if !slices.Equal(ids[:end-i], ref[i:end]) {
+			t.Fatalf("target mismatch at %d: got %v want %v", i, ids, ref[i:end])
+		}
+		i = end
+	}
+	t.Logf("MTP %.2f tok/s accepted=%d/%d", float64(n-1)/time.Since(start).Seconds(), accepted, calls)
+	// A single free position must not launch a pair past the context.
+	s.capacity = len(prompt) + 1
+	if _, err := s.Next(true, prompt); err != nil {
+		t.Fatal(err)
+	}
+	ids, err := s.StepMTP()
+	if err != nil || !slices.Equal(ids, ref[1:2]) {
+		t.Fatalf("last position got %v want %v err=%v", ids, ref[1:2], err)
+	}
+	if _, err := s.StepMTP(); err == nil {
+		t.Fatal("prediction past context")
+	}
+
+}

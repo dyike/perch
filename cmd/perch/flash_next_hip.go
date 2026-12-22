@@ -27,12 +27,14 @@ func runFlashNext(args []string) (err error) {
 	file := flags.String("prompt-file", "", "read a single user message from a text file")
 	mixed := flags.Bool("mixed-precision", true, "use FP16 WMMA for prefill projections and grouped experts (may change predictions)")
 	halfKV := flags.Bool("kv-f16", false, "store attention keys and values in FP16 (may change generated tokens)")
+	mtp := flags.Bool("mtp", false, "experimental shared Q8 prediction")
+	mtpPath := flags.String("mtp-model", os.Getenv("PERCH_FLASH_NEXT_MTP"), "path to shared Flash-Next MTP GGUF")
 	limit := flags.Int("tokens", 128, "maximum generated tokens")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if flags.NArg() != 0 || (*prompt == "") == (*file == "") || *limit < 1 {
-		return errors.New("usage: perch run flash-next (-prompt TEXT | -prompt-file PATH) [-tokens N] [-dir DIR] [-mixed-precision=false] [-kv-f16]")
+		return errors.New("usage: perch run flash-next (-prompt TEXT | -prompt-file PATH) [-tokens N] [-dir DIR] [-mixed-precision=false] [-kv-f16] [-mtp [-mtp-model PATH]]")
 	}
 	if *file != "" {
 		data, err := os.ReadFile(*file)
@@ -57,6 +59,17 @@ func runFlashNext(args []string) (err error) {
 	if *limit > compute.FlashNextContext-len(ids) {
 		return fmt.Errorf("prompt (%d tokens) and generation must fit %d tokens", len(ids), compute.FlashNextContext)
 	}
+	var predictor *qwen4.FlashNextMTP
+	if *mtp {
+		if *mtpPath == "" {
+			*mtpPath = filepath.Join(filepath.Dir(filepath.Clean(*dir)), "MTP", "mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf")
+		}
+		predictor, err = qwen4.OpenFlashNextMTP(*mtpPath)
+		if err != nil {
+			return err
+		}
+		defer func() { err = errors.Join(err, predictor.Close()) }()
+	}
 	gpu, err := hip.OpenPacked("build/quant.hsaco")
 	if err != nil {
 		return err
@@ -76,6 +89,11 @@ func runFlashNext(args []string) (err error) {
 	if err != nil {
 		return err
 	}
+	if predictor != nil {
+		if err := s.EnableMTP(predictor); err != nil {
+			return err
+		}
+	}
 	start := time.Now()
 	next, err := s.Next(true, ids)
 	if err != nil {
@@ -83,15 +101,25 @@ func runFlashNext(args []string) (err error) {
 	}
 	first := time.Now()
 	out := make([]int, 0, *limit)
-	for next != 248044 && next != 248046 {
-		out = append(out, next)
-		if len(out) == *limit {
+	pending := []int{next}
+	for len(out) < *limit {
+		if len(pending) == 0 {
+			if *mtp {
+				pending, err = s.StepMTP()
+			} else {
+				next, err = s.Next(false, out[len(out)-1:])
+				pending = []int{next}
+			}
+			if err != nil {
+				return err
+			}
+		}
+		id := pending[0]
+		pending = pending[1:]
+		if id == 248044 || id == 248046 {
 			break
 		}
-		next, err = s.Next(false, []int{next})
-		if err != nil {
-			return err
-		}
+		out = append(out, id)
 	}
 	elapsed := time.Since(first)
 	fmt.Println(w.Decode(out))
