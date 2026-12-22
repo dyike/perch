@@ -122,8 +122,11 @@ func (a *DenseAttention) runQueries(reset bool, n int, lastOnly bool) error {
 	v := k + uintptr(n*1024*4)
 	out := v + uintptr(n*1024*4)
 	var packing densePacking
-	tail := lastOnly && n >= 256 && p.attn27.rotateKeys != 0 && p.widePanel27(w.Q, n, q) != 0
-	if err := p.denseProjection(w.Q, p.x, q, n, denseWidth, w.Q.Rows, &packing, tail); err != nil {
+	mode := denseAll
+	if lastOnly && n >= 256 && p.attn27.rotateKeys != 0 && p.widePanel27(w.Q, n, q) != 0 {
+		mode = denseLastPanel
+	}
+	if err := p.denseProjection(w.Q, p.x, q, n, denseWidth, w.Q.Rows, &packing, mode); err != nil {
 		return err
 	}
 	for _, proj := range [...]struct {
@@ -136,7 +139,7 @@ func (a *DenseAttention) runQueries(reset bool, n int, lastOnly bool) error {
 	}
 	norm, angles := p.cache[&w.Norm[0]], p.attn27.angles+uintptr(past*64*4)
 	rotateQ, rotateK, count := q, k, n
-	if tail {
+	if mode == denseLastPanel {
 		keys := [3]unsafe.Pointer{unsafe.Pointer(&k), unsafe.Pointer(&norm), unsafe.Pointer(&angles)}
 		if err := p.check("dense key RoPE", p.launch(p.attn27.rotateKeys, 4, uint32(n-1), 1, 32, 1, 1, 0, p.stream, &keys[0], 0)); err != nil {
 			return err

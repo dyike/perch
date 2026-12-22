@@ -76,7 +76,7 @@ type Packed struct {
 	maskLong, flashLong                                              uintptr
 	bf16Block                                                        uintptr
 	convQKV, convBoundary                                            uintptr
-	group4, wideQKV, wideDraft                                       uintptr
+	group4, wideQKV, wideDraft, wideSwiGLU                           uintptr
 	DisableAsyncAttention                                            bool // 对照测试时每层读回注意力写入系数。
 	DisableIndexScreen                                               bool // 对照原始 FP32 打分和选块。
 	DisableDecodeIndex                                               bool // 对照长上下文短批的原始索引打分。
@@ -321,7 +321,7 @@ func OpenPacked(path string) (*Packed, error) {
 		"mv_bf16": &p.mvBF16, "verify_bf16_8": &p.verifyBF168, "verify_f32_8": &p.verifyF328,
 		"head4": &p.headQ64, "head8": &p.headQ68,
 		"pair_gate_up_12": &p.pairGate[0], "pair_gate_up_13": &p.pairGate[1],
-		"swiglu_half": &p.swigluHalf,
+		"swiglu_half": &p.swigluHalf, "up_fused": &p.wideSwiGLU,
 	} {
 		if getFunction(fn, p.mod, name) != 0 {
 			*fn = 0

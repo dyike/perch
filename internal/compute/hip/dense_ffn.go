@@ -37,11 +37,20 @@ func (p *Packed) runDenseFFN(f compute.ExpertFFN, n int) error {
 	if err := p.denseWith(f.Gate, p.x, p.y, n, width, hidden, &packing); err != nil {
 		return err
 	}
-	if err := p.denseWith(f.Up, p.x, up, n, width, hidden, &packing); err != nil {
+	packedDown := !p.disableInputReuse && p.swigluHalf != 0 && p.widePanel27(f.Down, n, p.x) != 0
+	mode := denseAll
+	// The fused store writes a padded FP16 product into the up buffer.
+	if packedDown && packing == packedDenseWide {
+		mode = denseSwiGLU
+	}
+	if err := p.denseProjection(f.Up, p.x, up, n, width, hidden, &packing, mode); err != nil {
 		return err
 	}
 	// Feed SwiGLU directly into the same padded layout as packHalf.
-	if !p.disableInputReuse && p.swigluHalf != 0 && p.widePanel27(f.Down, n, p.x) != 0 {
+	if packing == packedDenseProduct {
+		return p.denseWith(f.Down, up, p.x, n, hidden, width, &packing)
+	}
+	if packedDown {
 		cols, count := uint32(hidden), uint32(n)
 		args := [5]unsafe.Pointer{unsafe.Pointer(&p.y), unsafe.Pointer(&up), unsafe.Pointer(&p.halfWorkspace), unsafe.Pointer(&cols), unsafe.Pointer(&count)}
 		if err := p.check("pack dense SwiGLU", p.launch(p.swigluHalf, cols/32, (count+127)/128*8, 1, 32, 1, 1, 0, p.stream, &args[0], 0)); err != nil {

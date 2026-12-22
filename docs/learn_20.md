@@ -306,3 +306,14 @@ PERCH_DENSE_LENGTHS=131072 ./scripts/hip-go test -count=1 -timeout 20m -v ./inte
 [HIP 调度](../internal/compute/hip/dense_attention.go)对 1024 行及以上的查询每次只打包一个 KV 头，用 1024 行的六个查询头填充网格。[flash27_single](../internal/compute/hip/kernels/flash_prefill.ll)每个工作组有两个波前，各计算 16 个位置，相邻查询头读取同一组连续的 FP16 K/V。投影、因果掩码和 FP32 累加顺序沿用原实现。每次 4096 行的[第 63 层对照](../internal/compute/hip/dense_history_test.go)覆盖至 262144 行，短历史另与双头分组逐元素比较完整输出。
 
 在同一台 Radeon 8060S 上对比 `ab6b95b`，131072 词元的固定提示，整模各运行一次，首词由 423.57 秒降至 371.89 秒，输入由 309.45 提至 352.45 tok/s。生成 64 个词元的文本相同，均使用 24 步，生成速度分别为 9.87 和 9.88 tok/s。复现时在两个版本分别运行上节的构建和长提示命令。
+
+### 27B 预填充融合 Up 投影和 SwiGLU
+
+[FFN 调度](../internal/compute/hip/dense_ffn.go)在 Up 投影使用展开权重且 Down 能直接读取 FP16 分块输入时，调用 [up_fused](../internal/compute/hip/kernels/wmma.ll)。内核在写回前读取 FP32 Gate，计算 SwiGLU，将结果直接按 Down 的布局写入 Up 缓冲区，末块空行补零。这样省去了整张 FP32 Up 矩阵的写回与重读。其他路径沿用原实现。
+
+[实模对照](../internal/compute/hip/dense_mv_test.go)在第 0 层分别输入 325、513、3073 和 4096 行，开关融合后的 FFN 输出逐元素相等。在 Radeon 8060S 上使用同一份 Qwen3.8-27B UD-Q4_K_XL 权重，固定 4096 词元，只切换 Up 融合并交替运行三轮，整模首词中位数由 6.825 秒降至 6.617 秒（减少 3.0%），六次首词 ID 均为 97577。此处重复短问题以填满输入，与上节长提示的文本不同。
+
+```bash
+./scripts/build-quant
+PERCH_DENSE_WIDE_AB=up ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestDense27(PrefillAB|PackedFFN)$'
+```

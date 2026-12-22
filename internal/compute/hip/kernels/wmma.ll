@@ -1017,7 +1017,18 @@ define internal {<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 x float>,<8 
 
 ; Transpose 16 tokens x 32 rows through LDS (stride 36) so adjacent lane
 ; pairs store each token's 32 consecutive floats as one full 128-byte line.
-define internal void @save_qkv_pair(ptr addrspace(3) %scratch, ptr addrspace(1) %y, i32 %row0, i32 %rows, i32 %n, i32 %tBase, i32 %lane, i32 %parity, i32 %tokL, i32 %rowL, <8 x float> %acc0, <8 x float> %acc1) alwaysinline {
+define internal <16 x half> @activate_half(<16 x float> %gf, <16 x float> %uf) alwaysinline {
+  %neg = fmul <16 x float> %gf, splat (float 0xBFF7154760000000)
+  %e = call <16 x float> @llvm.exp2.v16f32(<16 x float> %neg)
+  %den = fadd <16 x float> %e, splat (float 1.0)
+  %sig = fdiv <16 x float> splat (float 1.0), %den
+  %act = fmul <16 x float> %gf, %sig
+  %prod = fmul <16 x float> %act, %uf
+  %hv = fptrunc <16 x float> %prod to <16 x half>
+  ret <16 x half> %hv
+}
+
+define internal void @save_qkv_pair(ptr addrspace(3) %scratch, ptr addrspace(1) %y, i32 %row0, i32 %rows, i32 %n, i32 %tBase, i32 %lane, i32 %parity, i32 %tokL, i32 %rowL, <8 x float> %acc0, <8 x float> %acc1, ptr addrspace(1) %gate) alwaysinline {
 entry:
   %tRow = mul i32 %lane, 36
   %base0 = add i32 %tRow, %parity
@@ -1041,7 +1052,11 @@ flush:
   call void asm sideeffect "s_waitcnt lgkmcnt(0)", "~{memory}"()
   %tok = add i32 %tBase, %tokL
   %valid = icmp ult i32 %tok, %n
-  br i1 %valid, label %emit, label %finish
+  %col = add i32 %row0, %rowL
+  %fused = icmp ne ptr addrspace(1) %gate, null
+  br i1 %valid, label %emit, label %padding
+padding:
+  br i1 %fused, label %pack, label %finish
 emit:
   %sRow = mul i32 %tokL, 36
   %sIdx = add i32 %sRow, %rowL
@@ -1056,9 +1071,29 @@ emit:
   %tok64 = zext i32 %tok to i64
   %rows64 = zext i32 %rows to i64
   %yRow = mul i64 %tok64, %rows64
-  %col = add i32 %row0, %rowL
   %col64 = zext i32 %col to i64
   %yIdx = add i64 %yRow, %col64
+  br i1 %fused, label %activate, label %plain
+activate:
+  ; Avoid reading the gate beyond the last live row.
+  %gp = getelementptr float, ptr addrspace(1) %gate, i64 %yIdx
+  %gf = load <16 x float>, ptr addrspace(1) %gp, align 16
+  %l0 = shufflevector <4 x float> %sv0, <4 x float> %sv1, <8 x i32> <i32 0,i32 1,i32 2,i32 3,i32 4,i32 5,i32 6,i32 7>
+  %l1 = shufflevector <4 x float> %sv2, <4 x float> %sv3, <8 x i32> <i32 0,i32 1,i32 2,i32 3,i32 4,i32 5,i32 6,i32 7>
+  %uf = shufflevector <8 x float> %l0, <8 x float> %l1, <16 x i32> <i32 0,i32 1,i32 2,i32 3,i32 4,i32 5,i32 6,i32 7,i32 8,i32 9,i32 10,i32 11,i32 12,i32 13,i32 14,i32 15>
+  %hv = call <16 x half> @activate_half(<16 x float> %gf, <16 x float> %uf)
+  br label %pack
+pack:
+  ; Match the zero-padded FP16 layout of swiglu_half.
+  %product = phi <16 x half> [%hv,%activate],[zeroinitializer,%padding]
+  %b = lshr i32 %tBase, 4
+  %panel = mul i32 %b, %rows
+  %j = add i32 %panel, %col
+  %index = add i32 %j, %tokL
+  %dst = getelementptr <16 x half>, ptr addrspace(1) %y, i32 %index
+  store <16 x half> %product, ptr addrspace(1) %dst, align 16
+  br label %finish
+plain:
   %dp = getelementptr float, ptr addrspace(1) %y, i64 %yIdx
   store <4 x float> %sv0, ptr addrspace(1) %dp, align 16
   %dp1 = getelementptr float, ptr addrspace(1) %dp, i64 4
@@ -1074,53 +1109,58 @@ finish:
 }
 
 define amdgpu_kernel void @wmma_qkv(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #94 {
-  call void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 false, ptr addrspace(1) null, ptr addrspace(1) null, i32 0)
+  call void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 false, ptr addrspace(1) null, ptr addrspace(1) null, i32 0, ptr addrspace(1) null)
+  ret void
+}
+
+define amdgpu_kernel void @up_fused(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, ptr addrspace(1) nonnull %gate) #94 {
+  call void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 true, ptr addrspace(1) null, ptr addrspace(1) null, i32 0, ptr addrspace(1) %gate)
   ret void
 }
 
 define amdgpu_kernel void @wmma_draft_wide(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #94 {
-  call void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 true, ptr addrspace(1) null, ptr addrspace(1) null, i32 0)
+  call void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 true, ptr addrspace(1) null, ptr addrspace(1) null, i32 0, ptr addrspace(1) null)
   ret void
 }
 
 define amdgpu_kernel void @wmma_qkv_conv(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, ptr addrspace(1) %conv, ptr addrspace(1) %filtered) #94 {
-  call void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 false, ptr addrspace(1) %conv, ptr addrspace(1) %filtered, i32 0)
+  call void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 false, ptr addrspace(1) %conv, ptr addrspace(1) %filtered, i32 0, ptr addrspace(1) null)
   ret void
 }
 
 ; Each wave computes 32 output rows for 128 tokens. Eight waves share
 ; the activation tile in LDS. GGUF weights stay in their original layout.
 define amdgpu_kernel void @wide27_11(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #94 {
-  call void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 false, ptr addrspace(1) null, ptr addrspace(1) null, i32 11)
+  call void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 false, ptr addrspace(1) null, ptr addrspace(1) null, i32 11, ptr addrspace(1) null)
   ret void
 }
 
 define amdgpu_kernel void @wide27_12(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #94 {
-  call void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 false, ptr addrspace(1) null, ptr addrspace(1) null, i32 12)
+  call void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 false, ptr addrspace(1) null, ptr addrspace(1) null, i32 12, ptr addrspace(1) null)
   ret void
 }
 
 define amdgpu_kernel void @wide27_13(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #94 {
-  call void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 false, ptr addrspace(1) null, ptr addrspace(1) null, i32 13)
+  call void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 false, ptr addrspace(1) null, ptr addrspace(1) null, i32 13, ptr addrspace(1) null)
   ret void
 }
 
 define amdgpu_kernel void @wide27_14(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #94 {
-  call void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 false, ptr addrspace(1) null, ptr addrspace(1) null, i32 14)
+  call void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 false, ptr addrspace(1) null, ptr addrspace(1) null, i32 14, ptr addrspace(1) null)
   ret void
 }
 
 define amdgpu_kernel void @wide27_20(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #94 {
-  call void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 false, ptr addrspace(1) null, ptr addrspace(1) null, i32 20)
+  call void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 false, ptr addrspace(1) null, ptr addrspace(1) null, i32 20, ptr addrspace(1) null)
   ret void
 }
 
 define amdgpu_kernel void @wide27_23(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #94 {
-  call void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 false, ptr addrspace(1) null, ptr addrspace(1) null, i32 23)
+  call void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 false, ptr addrspace(1) null, ptr addrspace(1) null, i32 23, ptr addrspace(1) null)
   ret void
 }
 
-define internal void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 %halfWeights, ptr addrspace(1) %conv, ptr addrspace(1) %filtered, i32 %kind) alwaysinline {
+define internal void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 %halfWeights, ptr addrspace(1) %conv, ptr addrspace(1) %filtered, i32 %kind, ptr addrspace(1) %gate) alwaysinline {
 entry:
   %group = call i32 @llvm.amdgcn.workgroup.id.x()
   %b = call i32 @llvm.amdgcn.workgroup.id.y()
@@ -1308,14 +1348,14 @@ plain_entry:
   %tb5 = add i32 %tb, 80
   %tb6 = add i32 %tb, 96
   %tb7 = add i32 %tb, 112
-  call void @save_qkv_pair(ptr addrspace(3) %scratch, ptr addrspace(1) %y, i32 %row0, i32 %rows, i32 %n, i32 %tb, i32 %lane, i32 %parity, i32 %tokL, i32 %rowL, <8 x float> %acc00, <8 x float> %acc10)
-  call void @save_qkv_pair(ptr addrspace(3) %scratch, ptr addrspace(1) %y, i32 %row0, i32 %rows, i32 %n, i32 %tb1, i32 %lane, i32 %parity, i32 %tokL, i32 %rowL, <8 x float> %acc01, <8 x float> %acc11)
-  call void @save_qkv_pair(ptr addrspace(3) %scratch, ptr addrspace(1) %y, i32 %row0, i32 %rows, i32 %n, i32 %tb2, i32 %lane, i32 %parity, i32 %tokL, i32 %rowL, <8 x float> %acc02, <8 x float> %acc12)
-  call void @save_qkv_pair(ptr addrspace(3) %scratch, ptr addrspace(1) %y, i32 %row0, i32 %rows, i32 %n, i32 %tb3, i32 %lane, i32 %parity, i32 %tokL, i32 %rowL, <8 x float> %acc03, <8 x float> %acc13)
-  call void @save_qkv_pair(ptr addrspace(3) %scratch, ptr addrspace(1) %y, i32 %row0, i32 %rows, i32 %n, i32 %tb4, i32 %lane, i32 %parity, i32 %tokL, i32 %rowL, <8 x float> %acc04, <8 x float> %acc14)
-  call void @save_qkv_pair(ptr addrspace(3) %scratch, ptr addrspace(1) %y, i32 %row0, i32 %rows, i32 %n, i32 %tb5, i32 %lane, i32 %parity, i32 %tokL, i32 %rowL, <8 x float> %acc05, <8 x float> %acc15)
-  call void @save_qkv_pair(ptr addrspace(3) %scratch, ptr addrspace(1) %y, i32 %row0, i32 %rows, i32 %n, i32 %tb6, i32 %lane, i32 %parity, i32 %tokL, i32 %rowL, <8 x float> %acc06, <8 x float> %acc16)
-  call void @save_qkv_pair(ptr addrspace(3) %scratch, ptr addrspace(1) %y, i32 %row0, i32 %rows, i32 %n, i32 %tb7, i32 %lane, i32 %parity, i32 %tokL, i32 %rowL, <8 x float> %acc07, <8 x float> %acc17)
+  call void @save_qkv_pair(ptr addrspace(3) %scratch, ptr addrspace(1) %y, i32 %row0, i32 %rows, i32 %n, i32 %tb, i32 %lane, i32 %parity, i32 %tokL, i32 %rowL, <8 x float> %acc00, <8 x float> %acc10, ptr addrspace(1) %gate)
+  call void @save_qkv_pair(ptr addrspace(3) %scratch, ptr addrspace(1) %y, i32 %row0, i32 %rows, i32 %n, i32 %tb1, i32 %lane, i32 %parity, i32 %tokL, i32 %rowL, <8 x float> %acc01, <8 x float> %acc11, ptr addrspace(1) %gate)
+  call void @save_qkv_pair(ptr addrspace(3) %scratch, ptr addrspace(1) %y, i32 %row0, i32 %rows, i32 %n, i32 %tb2, i32 %lane, i32 %parity, i32 %tokL, i32 %rowL, <8 x float> %acc02, <8 x float> %acc12, ptr addrspace(1) %gate)
+  call void @save_qkv_pair(ptr addrspace(3) %scratch, ptr addrspace(1) %y, i32 %row0, i32 %rows, i32 %n, i32 %tb3, i32 %lane, i32 %parity, i32 %tokL, i32 %rowL, <8 x float> %acc03, <8 x float> %acc13, ptr addrspace(1) %gate)
+  call void @save_qkv_pair(ptr addrspace(3) %scratch, ptr addrspace(1) %y, i32 %row0, i32 %rows, i32 %n, i32 %tb4, i32 %lane, i32 %parity, i32 %tokL, i32 %rowL, <8 x float> %acc04, <8 x float> %acc14, ptr addrspace(1) %gate)
+  call void @save_qkv_pair(ptr addrspace(3) %scratch, ptr addrspace(1) %y, i32 %row0, i32 %rows, i32 %n, i32 %tb5, i32 %lane, i32 %parity, i32 %tokL, i32 %rowL, <8 x float> %acc05, <8 x float> %acc15, ptr addrspace(1) %gate)
+  call void @save_qkv_pair(ptr addrspace(3) %scratch, ptr addrspace(1) %y, i32 %row0, i32 %rows, i32 %n, i32 %tb6, i32 %lane, i32 %parity, i32 %tokL, i32 %rowL, <8 x float> %acc06, <8 x float> %acc16, ptr addrspace(1) %gate)
+  call void @save_qkv_pair(ptr addrspace(3) %scratch, ptr addrspace(1) %y, i32 %row0, i32 %rows, i32 %n, i32 %tb7, i32 %lane, i32 %parity, i32 %tokL, i32 %rowL, <8 x float> %acc07, <8 x float> %acc17, ptr addrspace(1) %gate)
   ret void
 }
 
@@ -1340,13 +1380,7 @@ load:
   %up_ptr = getelementptr float, ptr addrspace(1) %up, i32 %idx
   %gf = load <16 x float>, ptr addrspace(1) %gp, align 16
   %uf = load <16 x float>, ptr addrspace(1) %up_ptr, align 16
-  %neg = fmul <16 x float> %gf, splat (float 0xBFF7154760000000)
-  %e = call <16 x float> @llvm.exp2.v16f32(<16 x float> %neg)
-  %den = fadd <16 x float> %e, splat (float 1.0)
-  %sig = fdiv <16 x float> splat (float 1.0), %den
-  %act = fmul <16 x float> %gf, %sig
-  %prod = fmul <16 x float> %act, %uf
-  %hv = fptrunc <16 x float> %prod to <16 x half>
+  %hv = call <16 x half> @activate_half(<16 x float> %gf, <16 x float> %uf)
   br label %write
 write:
   %a = phi <16 x half> [%hv,%load],[zeroinitializer,%entry]

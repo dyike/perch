@@ -259,7 +259,7 @@ func TestDense27Wide(t *testing.T) {
 	}
 }
 
-// Compare wide GEMM with and without temporary expansion and packing reuse.
+// Compare wide GEMM expansion and input reuse, or isolate the fused up store.
 func TestDense27PrefillAB(t *testing.T) {
 	path := os.Getenv("PERCH_QWEN38_GGUF")
 	if path == "" || os.Getenv("PERCH_DENSE_WIDE_AB") == "" {
@@ -283,6 +283,11 @@ func TestDense27PrefillAB(t *testing.T) {
 	ids, err := w.UserPrompt("请用中文给新手解释为什么大模型推理的预填充和逐词生成速度不同，分三点，至少300字。")
 	check(err)
 	ids = slices.Repeat(ids, 4096/len(ids)+1)[:4096]
+	upOnly := os.Getenv("PERCH_DENSE_WIDE_AB") == "up"
+	fused := p.wideSwiGLU
+	if upOnly && fused == 0 {
+		t.Fatal("rebuild kernels for fused up projection")
+	}
 	expand := p.denseExpand
 	_, err = s.PrefillMTP(ids[:256])
 	check(err)
@@ -290,9 +295,12 @@ func TestDense27PrefillAB(t *testing.T) {
 		var first int
 		for j := range 2 {
 			old := (r+j)%2 == 0
-			p.disableInputReuse = old
+			p.wideSwiGLU = fused
+			p.disableInputReuse = old && !upOnly
 			p.denseExpand = expand
-			if old {
+			if old && upOnly {
+				p.wideSwiGLU = 0
+			} else if old {
 				clear(p.denseExpand[:])
 			}
 			start := time.Now()
@@ -336,6 +344,10 @@ func TestDense27PackedFFN(t *testing.T) {
 		}
 		check(p.PreparePacked(m.Data))
 	}
+	upFused := p.wideSwiGLU
+	if upFused == 0 {
+		t.Fatal("missing fused up projection")
+	}
 	expand := p.denseExpand
 	for _, n := range []int{325, 513, 3073, 4096} {
 		x := make([]float32, n*denseWidth)
@@ -357,7 +369,14 @@ func TestDense27PackedFFN(t *testing.T) {
 		}
 		// The vectorized sigmoid in swiglu_half can round differently.
 		p.swigluHalf = fused
+		p.wideSwiGLU = 0
 		check(p.DenseFFN(f, x, got))
+		p.wideSwiGLU = upFused
+		product := make([]float32, len(x))
+		check(p.DenseFFN(f, x, product))
+		if !slices.Equal(got, product) {
+			t.Fatalf("fused up projection differs n=%d", n)
+		}
 		var diff, norm float64
 		for i, v := range ref {
 			d := float64(v) - float64(got[i])

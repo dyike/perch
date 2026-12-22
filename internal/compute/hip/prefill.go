@@ -71,6 +71,7 @@ type densePacking uint8
 const (
 	unpackedInput densePacking = iota
 	packedDenseWide
+	packedDenseProduct // FP16 SwiGLU panels at x instead of halfWorkspace
 	packedFP16
 	packedW8A8
 	packedBF16
@@ -101,11 +102,19 @@ func (p *Packed) widePanel27(m compute.PackedMatrix, n int, y uintptr) uintptr {
 
 func extraDenseKind(kind int) bool { return kind == 11 || kind == 20 || kind == 23 }
 
+type denseOutput uint8
+
+const (
+	denseAll denseOutput = iota
+	denseLastPanel
+	denseSwiGLU
+)
+
 func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows int, packing *densePacking) error {
-	return p.denseProjection(m, x, y, n, pitch, rows, packing, false)
+	return p.denseProjection(m, x, y, n, pitch, rows, packing, denseAll)
 }
 
-func (p *Packed) denseProjection(m compute.PackedMatrix, x, y uintptr, n, pitch, rows int, packing *densePacking, lastPanel bool) error {
+func (p *Packed) denseProjection(m compute.PackedMatrix, x, y uintptr, n, pitch, rows int, packing *densePacking, output denseOutput) error {
 	if n < 1 || n > maxTokens || m.Rows != rows || rows <= 0 || rows > workspace/n || m.Cols <= 0 || m.Cols%32 != 0 || !validProjectionWidth(m, pitch, false) {
 		return errors.New("invalid dense projection")
 	}
@@ -234,7 +243,9 @@ func (p *Packed) denseProjection(m compute.PackedMatrix, x, y uintptr, n, pitch,
 			if panel != 0 {
 				fn, gx, gy = panel, rows/16, (n+16*tiles-1)/(16*tiles)
 				tmp := p.halfWorkspace
-				if tiles != 8 || previous != packedDenseWide {
+				if previous == packedDenseProduct {
+					tmp = x
+				} else if tiles != 8 || previous != packedDenseWide {
 					pack := [5]unsafe.Pointer{unsafe.Pointer(&x), unsafe.Pointer(&tmp), unsafe.Pointer(&dims[0]), unsafe.Pointer(&dims[3]), unsafe.Pointer(&dims[4])}
 					if err := p.check("pack dense input", p.launch(p.packHalf, uint32(m.Cols/32), uint32(gy*tiles), 1, 32, 1, 1, 0, p.stream, &pack[0], 0)); err != nil {
 						return err
@@ -257,11 +268,19 @@ func (p *Packed) denseProjection(m compute.PackedMatrix, x, y uintptr, n, pitch,
 							return err
 						}
 						addr, dims[1], fn = dst, dims[0]*2, p.wideDraft
+						if output == denseSwiGLU && p.wideSwiGLU != 0 {
+							// The gate lives in p.y until this launch finishes.
+							fused := [9]unsafe.Pointer{}
+							copy(fused[:], args[:])
+							fused[8] = unsafe.Pointer(&p.y)
+							*packing = packedDenseProduct
+							return p.check("dense up + SwiGLU", p.launch(p.wideSwiGLU, uint32(gx), uint32(gy), uint32(gz), threads, 1, 1, 0, p.stream, &fused[0], 0))
+						}
 					}
 					// MTP consumes only the last Q. Retain the complete packed
 					// input for K/V, and skip all but the final 128-row tile
 					// of the projection. Keep the original weight expansion.
-					if lastPanel && gy > 1 {
+					if output == denseLastPanel && gy > 1 {
 						skip := (gy - 1) * 128
 						x += uintptr(skip * m.Cols * 2)
 						y += uintptr(skip * rows * 4)
