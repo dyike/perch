@@ -126,3 +126,36 @@ type DraftScripts struct {
 	IDs            [12][]float32
 	Special        []float32
 }
+
+// DenseGDNWeights describes a Qwen3.8-27B recurrent block. Unlike the
+// routed model it stores QKV, the output gate, alpha and beta separately.
+type DenseGDNWeights struct {
+	QKV, Gate, Alpha, Beta, Out PackedMatrix
+	Conv, Norm, A, DT           []byte // FP32
+	Before, After               []byte // FP32 RMSNorm weights before GDN and FFN
+}
+
+// DenseAttentionWeights uses interleaved query/gate heads and separate K and V.
+type DenseAttentionWeights struct {
+	Q, K, V, Out        PackedMatrix
+	Norm, Before, After []byte    // FP32, query and key scales concatenated in Norm
+	Angles              []float32 // 32 sine and 32 cosine values per text position
+}
+
+type Dense27Source interface {
+	FFN(int) (ExpertFFN, error)
+	GDN(int) (DenseGDNWeights, error)
+	Attention(int, int) (DenseAttentionWeights, error)
+}
+
+type Dense27Trunk interface {
+	Greedy(reset bool, x []float32) (int, error)
+}
+
+// Dense27MTP is the optional prediction and verification path for dense sessions.
+type Dense27MTP interface {
+	PrepareMTP(DenseAttentionWeights, ExpertFFN, PackedMatrix, []byte) error
+	GreedyHidden(reset bool, x, hidden []float32) (int, error)
+	Draft(pos int, input, hidden []float32) (int, error)
+	Verify(x, hidden []float32, drafts []int) ([]int, error)
+}

@@ -41,6 +41,9 @@ const kvBytes = 2048 * 512 * 4
 
 // Packed 直接使用量化权重。单线程同步调用，模型的稠密矩阵常驻，专家按需上传。
 type Packed struct {
+	gdn27                                                            denseGDNKernels
+	attn27                                                           denseAttentionKernels
+	denseStates                                                      []uintptr
 	prefillIQ4                                                       uintptr
 	DisablePackedEmbedding                                           bool
 	DisableVerifyProjections                                         bool
@@ -55,7 +58,7 @@ type Packed struct {
 	verifyQ8                                                         [7]uintptr
 	verifyQ81, verifyQ8Tiles, verifyQ8Small8                         uintptr
 	mvBF16, verifyBF168, verifyF328                                  uintptr
-	headQ64, headQ68                                                 uintptr
+	headQ64, headQ68, denseHead4                                     uintptr
 	maskExtended, compactExtended, compactLocal                      uintptr
 	compactMasks, compactFlash, valueFour                            uintptr
 	screenCollect, screenSelect                                      uintptr
@@ -73,7 +76,7 @@ type Packed struct {
 	maskLong, flashLong                                              uintptr
 	bf16Block                                                        uintptr
 	convQKV, convBoundary                                            uintptr
-	group4, wideQKV, wideDraft                                       uintptr
+	group4, wideQKV, wideDraft, wideSwiGLU                           uintptr
 	DisableAsyncAttention                                            bool // 对照测试时每层读回注意力写入系数。
 	DisableIndexScreen                                               bool // 对照原始 FP32 打分和选块。
 	DisableDecodeIndex                                               bool // 对照长上下文短批的原始索引打分。
@@ -91,6 +94,8 @@ type Packed struct {
 	indexNorm, indexScore, indexSelect, sparseHeads                  uintptr
 	copyGPU                                                          func(uintptr, uintptr, uintptr) int32
 	DisableGate128                                                   bool   // 对照测试时由每个工作组计算 32 对门控和升维输出。
+	DisableDenseK                                                    bool   // Compare direct and generic single-token K-quant projections.
+	DisableIQ4MV                                                     bool   // Compare the scalar and packed IQ4 decode paths.
 	DisableReuse, DisableShortMM                                     bool   // 验证阶段对照开关。
 	disableInputReuse                                                bool   // 测试时分别打包 Gate、Up 输入，单独计算共享门。
 	DisableDevicePairs                                               bool   // 对照测试时由 Go 收集预填充的专家槽号。
@@ -173,6 +178,12 @@ type Packed struct {
 	tileMM                                [3]uintptr
 	wmmaHCMix                             uintptr
 	tiles                                 matrixTiles
+	denseMVK                              [3]uintptr
+	denseMVXS, denseMVNL                  uintptr
+	densePanel                            [24][3]uintptr
+	denseWide, denseExpand                [24]uintptr
+	DisableDensePanel                     bool
+	denseWMMA                             [3]uintptr
 	wmmaQ8, causalHeads                   uintptr
 	mmQ8Pair, mmQ6Pair                    uintptr
 	mmK                                   [3]uintptr
@@ -185,6 +196,8 @@ type Packed struct {
 	stream                                uintptr
 	mapped                                mappedBuffers
 	special                               [15]uintptr
+	denseQuant                            [24][4]uintptr // 分组内核以及 1、2、3 个位置的独立内核。
+	shortDenseK                           [3][2]uintptr  // Q4_K..Q6_K × 2..3 个位置
 	routed                                [15]uintptr
 	argmax, draftMass, draftProbability   uintptr
 	Generic                               bool // 仅用于对照通用投影内核。
@@ -306,9 +319,9 @@ func OpenPacked(path string) (*Packed, error) {
 	for name, fn := range map[string]*uintptr{
 		"verify_q8_1": &p.verifyQ81, "verify_q8_tiles": &p.verifyQ8Tiles, "verify_q8_small8": &p.verifyQ8Small8,
 		"mv_bf16": &p.mvBF16, "verify_bf16_8": &p.verifyBF168, "verify_f32_8": &p.verifyF328,
-		"head4": &p.headQ64, "head8": &p.headQ68,
+		"head4": &p.headQ64, "head8": &p.headQ68, "head27_q6_4": &p.denseHead4,
 		"pair_gate_up_12": &p.pairGate[0], "pair_gate_up_13": &p.pairGate[1],
-		"swiglu_half": &p.swigluHalf,
+		"swiglu_half": &p.swigluHalf, "up_fused": &p.wideSwiGLU,
 	} {
 		if getFunction(fn, p.mod, name) != 0 {
 			*fn = 0
@@ -503,6 +516,64 @@ func OpenPacked(path string) (*Packed, error) {
 			return nil, err
 		}
 	}
+	for name, fn := range map[string]*uintptr{
+		"gdn_q8_4_4":    &p.gdn27.q8,
+		"verify_conv27": &p.gdn27.verifyConv, "verify_delta27": &p.gdn27.verifyDelta,
+		"conv_norm27": &p.gdn27.conv, "gates27": &p.gdn27.gates, "delta27": &p.gdn27.delta, "head27": &p.gdn27.head,
+		"dense_mv_12": &p.denseMVK[0], "dense_mv_13": &p.denseMVK[1], "dense_mv_14": &p.denseMVK[2],
+		"dense_mv_xs":   &p.denseMVXS,
+		"dense_mv_nl":   &p.denseMVNL,
+		"wmma_dense_12": &p.denseWMMA[0], "wmma_dense_13": &p.denseWMMA[1], "wmma_dense_14": &p.denseWMMA[2],
+		"flash27_single": &p.attn27.flashSingle, "pack_v27_single": &p.attn27.packVSingle,
+		"flash27_kv": &p.attn27.flash, "pack_v27": &p.attn27.packV,
+		"flash27_pair": &p.attn27.flashPair, "pack_v27_pair": &p.attn27.packVPair,
+		"split27_trio":  &p.attn27.splitTrio,
+		"rotate27_keys": &p.attn27.rotateKeys,
+		"rotate27":      &p.attn27.rotate, "heads27": &p.attn27.heads, "split27": &p.attn27.split,
+		"rms27": &p.gdn27.rms, "add27": &p.gdn27.add,
+	} {
+		if getFunction(fn, p.mod, name) != 0 {
+			*fn = 0
+		}
+	}
+	for _, kind := range []int{11, 12, 13, 14, 20, 23} {
+		if getFunction(&p.denseExpand[kind], p.mod, fmt.Sprintf("pre27_%d", kind)) != 0 {
+			p.denseExpand[kind] = 0
+		}
+		if getFunction(&p.denseWide[kind], p.mod, fmt.Sprintf("wide27_%d", kind)) != 0 {
+			p.denseWide[kind] = 0
+		}
+		for i := range 3 {
+			fn := &p.densePanel[kind][i]
+			if getFunction(fn, p.mod, fmt.Sprintf("dense_panel_%d_%d", kind, 1<<i)) != 0 {
+				*fn = 0
+			}
+		}
+	}
+	for _, kind := range []int{11, 20, 23} {
+		for n := range p.denseQuant[kind] {
+			name := fmt.Sprintf("dense_quant_%d", kind)
+			if n > 0 {
+				name += fmt.Sprintf("_%d", n)
+			}
+			if getFunction(&p.denseQuant[kind][n], p.mod, name) != 0 {
+				p.denseQuant[kind][n] = 0
+			}
+		}
+	}
+	// 旧版模块仍可走原投影，Q6_K 双行沿用已有的 mm_q6k_pair。
+	for k := range p.shortDenseK {
+		for i := range p.shortDenseK[k] {
+			if k == 2 && i == 0 {
+				p.shortDenseK[k][i] = p.mmQ6Pair
+				continue
+			}
+			name := fmt.Sprintf("dense_q%d_%d", k+4, i+2)
+			if getFunction(&p.shortDenseK[k][i], p.mod, name) != 0 {
+				p.shortDenseK[k][i] = 0
+			}
+		}
+	}
 	if err := p.check("hipMalloc", p.malloc(&p.scratch, scratchSize+10*workspace+tableBytes+30*(stateBytes+historyBytes))); err != nil {
 		p.Close()
 		return nil, err
@@ -533,6 +604,14 @@ func (p *Packed) Close() error {
 		err = errors.Join(err, p.check("free mapped experts", p.mapped.release(p.mapped.expertHost)))
 		p.mapped.expertHost = nil
 	}
+	if p.attn27.angles != 0 {
+		err = errors.Join(err, p.check("free dense angles", p.free(p.attn27.angles)))
+		p.attn27.angles = 0
+	}
+	for _, addr := range p.denseStates {
+		err = errors.Join(err, p.check("release dense state", p.free(addr)))
+	}
+	p.denseStates = nil
 	for _, addr := range p.cache {
 		err = errors.Join(err, p.check("hipFree", p.free(addr)))
 	}
@@ -647,11 +726,16 @@ func (p *Packed) project(m compute.PackedMatrix, experts []int, x, y uintptr, nx
 func (p *Packed) projectInput(m compute.PackedMatrix, experts []int, x, y uintptr, nx, ny int, reuse *bool) error {
 	w, kind, cols, rows := m.Data, m.Kind, m.Cols, m.Rows
 	batch := max(1, len(experts))
-	if p.mod == 0 || batch > 8*maxTokens || rows <= 0 || cols <= 0 || cols > 10240 || rows > workspace || cols%32 != 0 || ny > workspace || ny != rows*batch || nx > workspace || (nx != cols && nx != cols*batch && !(batch%8 == 0 && nx == cols*(batch/8))) {
+	if p.mod == 0 || batch > 8*maxTokens || rows <= 0 || cols <= 0 || !validProjectionWidth(m, cols, len(experts) > 0) || rows > workspace || cols%32 != 0 || ny > workspace || ny != rows*batch || nx > workspace || (nx != cols && nx != cols*batch && !(batch%8 == 0 && nx == cols*(batch/8))) {
 		return errors.New("invalid packed matrix dimensions")
 	}
 	var stride int
 	switch kind {
+	case 11, 20, 23:
+		if len(experts) != 0 {
+			return errors.New("dense quantization does not support expert routing")
+		}
+		return p.dense(m, x, y, 1, cols, rows)
 	case 0:
 		stride = cols * 4
 	case 30:
@@ -805,6 +889,10 @@ func (p *Packed) launchProjection(addr, x, y uintptr, m compute.PackedMatrix, st
 			fn = p.special[kind]
 			if !indirect && ny == rows {
 				fn = p.shortProjection(fn, kind, cols, rows, 1)
+				if !p.DisableDenseK && kind >= 12 && kind <= 14 && p.denseMVK[kind-12] != 0 &&
+					(dense27Shape(kind, cols, rows) || cols == denseWidth && rows == maxFloats) {
+					fn = p.denseMVK[kind-12]
+				}
 			}
 		} else if kind == 30 && p.mvBF16 != 0 {
 			fn = p.mvBF16

@@ -794,11 +794,22 @@ write:
 
 ; Four channels per lane. Normalize Q/K in-wave and snapshot raw history before advancing.
 define amdgpu_kernel void @conv_norm_slots7(ptr addrspace(1) %inputs, ptr addrspace(1) %w, ptr addrspace(1) %history, i32 %reset, i32 %tokens, ptr addrspace(1) %backup, ptr addrspace(1) %second, ptr addrspace(1) %third, ptr addrspace(1) %fourth, ptr addrspace(1) %fifth, ptr addrspace(1) %sixth, ptr addrspace(1) %seventh) #0 {
+  call void @conv_norm_impl(ptr addrspace(1) %inputs, ptr addrspace(1) %w, ptr addrspace(1) %history, i32 %reset, i32 %tokens, ptr addrspace(1) %backup, ptr addrspace(1) %second, ptr addrspace(1) %third, ptr addrspace(1) %fourth, ptr addrspace(1) %fifth, ptr addrspace(1) %sixth, ptr addrspace(1) %seventh, i32 2048, i32 3072)
+  ret void
+}
+
+define amdgpu_kernel void @conv_norm27(ptr addrspace(1) %inputs, ptr addrspace(1) %w, ptr addrspace(1) %history, i32 %reset, i32 %tokens) #0 {
+  call void @conv_norm_impl(ptr addrspace(1) %inputs, ptr addrspace(1) %w, ptr addrspace(1) %history, i32 %reset, i32 %tokens, ptr addrspace(1) null, ptr addrspace(1) null, ptr addrspace(1) null, ptr addrspace(1) null, ptr addrspace(1) null, ptr addrspace(1) null, ptr addrspace(1) null, i32 2560, i32 2560)
+  ret void
+}
+
+; Strides are in float4 units. Only the 35B layout appends gate values.
+define internal void @conv_norm_impl(ptr addrspace(1) %inputs, ptr addrspace(1) %w, ptr addrspace(1) %history, i32 %reset, i32 %tokens, ptr addrspace(1) %backup, ptr addrspace(1) %second, ptr addrspace(1) %third, ptr addrspace(1) %fourth, ptr addrspace(1) %fifth, ptr addrspace(1) %sixth, ptr addrspace(1) %seventh, i32 %channels, i32 %pitch) alwaysinline {
 entry:
   %i = call i32 @feature()
   %h0 = getelementptr <4 x float>, ptr addrspace(1) %history, i32 %i
-  %h1 = getelementptr <4 x float>, ptr addrspace(1) %h0, i32 2048
-  %h2 = getelementptr <4 x float>, ptr addrspace(1) %h1, i32 2048
+  %h1 = getelementptr <4 x float>, ptr addrspace(1) %h0, i32 %channels
+  %h2 = getelementptr <4 x float>, ptr addrspace(1) %h1, i32 %channels
   %a = load <4 x float>, ptr addrspace(1) %h0
   %b = load <4 x float>, ptr addrspace(1) %h1
   %c = load <4 x float>, ptr addrspace(1) %h2
@@ -820,7 +831,7 @@ step:
   %u0 = phi <4 x float> [%init0,%entry],[%u1,%resume]
   %u1 = phi <4 x float> [%init1,%entry],[%u2,%resume]
   %u2 = phi <4 x float> [%init2,%entry],[%v,%resume]
-  %base = mul i32 %t, 3072
+  %base = mul i32 %t, %pitch
   %index = add i32 %base, %i
   %xp = getelementptr <4 x float>, ptr addrspace(1) %inputs, i32 %index
   %v = load <4 x float>, ptr addrspace(1) %xp
@@ -862,8 +873,8 @@ snapshot:
   %later = select i1 %secondSlot, ptr addrspace(1) %second, ptr addrspace(1) %last5
   %slot = select i1 %firstSlot, ptr addrspace(1) %backup, ptr addrspace(1) %later
   %s0p = getelementptr <4 x float>, ptr addrspace(1) %slot, i32 %i
-  %s1p = getelementptr <4 x float>, ptr addrspace(1) %s0p, i32 2048
-  %s2p = getelementptr <4 x float>, ptr addrspace(1) %s1p, i32 2048
+  %s1p = getelementptr <4 x float>, ptr addrspace(1) %s0p, i32 %channels
+  %s2p = getelementptr <4 x float>, ptr addrspace(1) %s1p, i32 %channels
   store <4 x float> %u1, ptr addrspace(1) %s0p
   store <4 x float> %u2, ptr addrspace(1) %s1p
   store <4 x float> %v, ptr addrspace(1) %s2p
@@ -1282,7 +1293,7 @@ loop:
   %d = phi float [0.0,%gpre],[%d1,%loop]
   %start = shl i32 %i, 5
   %col = add i32 %start, %lane
-  %v = call float @unpack(ptr addrspace(1) %base, i32 %lane, i32 %kind, i32 %i)
+  %v = call float @dense_unpack(ptr addrspace(1) %base, i32 %lane, i32 %kind, i32 %i)
   %a1 = call float @mac(ptr addrspace(1) %x, i32 %o0, i32 %col, float %v, float %a)
   %b1 = call float @mac(ptr addrspace(1) %x, i32 %o1, i32 %col, float %v, float %b)
   %c1 = call float @mac(ptr addrspace(1) %x, i32 %o2, i32 %col, float %v, float %c)
@@ -1429,6 +1440,32 @@ define internal void @short_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr add
   %has3 = icmp ugt i32 %n, 3
   %s3 = select i1 %has3, i32 %o3, i32 0
   call void @dot4rows(ptr addrspace(1) %base, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %cols, i32 %kind, i32 %lane, i32 %n, i32 0, i32 1, i32 2, i32 3, i32 0, i32 %cols, i32 %o2, i32 %s3)
+  ret void
+}
+
+; Specialize the active row count so unused accumulators disappear.
+define amdgpu_kernel void @dense_q4_2(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @short_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 12, i32 2)
+  ret void
+}
+
+define amdgpu_kernel void @dense_q4_3(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @short_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 12, i32 3)
+  ret void
+}
+
+define amdgpu_kernel void @dense_q5_2(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @short_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 13, i32 2)
+  ret void
+}
+
+define amdgpu_kernel void @dense_q5_3(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @short_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 13, i32 3)
+  ret void
+}
+
+define amdgpu_kernel void @dense_q6_3(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @short_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 14, i32 3)
   ret void
 }
 

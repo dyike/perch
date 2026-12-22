@@ -1,0 +1,213 @@
+//go:build hip && linux && amd64
+
+package hip
+
+import (
+	"errors"
+
+	"github.com/dyike/perch/internal/compute"
+)
+
+const (
+	denseWidth  = 5120
+	gdnChannels = 10240
+	gdnHeads    = 48
+	gdnValues   = gdnHeads * 128
+	gdnMatrix   = gdnValues * 128
+	gdnHistory  = 3 * gdnChannels
+)
+
+type denseGDNKernels struct {
+	verifyConv, verifyDelta, q8        uintptr
+	conv, gates, delta, head, rms, add uintptr
+}
+
+// DenseGDN owns the recurrent state of one layer and one sequence. The
+// Packed backend releases it on Close. Calls sharing a backend must be serialized.
+type DenseGDN struct {
+	snap                     uintptr
+	p                        *Packed
+	w                        compute.DenseGDNWeights
+	state, conv, norm, a, dt uintptr
+	before, after            uintptr
+	ready                    bool
+}
+
+// NewDenseGDN shares resident matrices across sequences but allocates a
+// separate FP32 state and convolution history for each instance.
+func (p *Packed) NewDenseGDN(w compute.DenseGDNWeights) (*DenseGDN, error) {
+	k := &p.gdn27
+	if p.mod == 0 || k.conv == 0 || k.delta == 0 || k.head == 0 || k.gates == 0 || k.rms == 0 || k.add == 0 {
+		return nil, errors.New("missing dense GDN kernels, run scripts/build-quant")
+	}
+	if w.QKV.Cols != denseWidth || w.QKV.Rows != gdnChannels || w.Gate.Cols != denseWidth || w.Gate.Rows != gdnValues ||
+		w.Alpha.Cols != denseWidth || w.Alpha.Rows != gdnHeads || w.Beta.Cols != denseWidth || w.Beta.Rows != gdnHeads ||
+		w.Out.Cols != gdnValues || w.Out.Rows != denseWidth ||
+		len(w.Conv) != 4*4*gdnChannels || len(w.Norm) != 4*128 || len(w.A) != 4*gdnHeads || len(w.DT) != 4*gdnHeads ||
+		len(w.Before) != 4*denseWidth || len(w.After) != 4*denseWidth {
+		return nil, errors.New("invalid dense GDN weights")
+	}
+	for _, b := range [][]byte{w.QKV.Data, w.Gate.Data, w.Alpha.Data, w.Beta.Data, w.Out.Data, w.Conv, w.Norm, w.A, w.DT, w.Before, w.After} {
+		if err := p.PreparePacked(b); err != nil {
+			return nil, err
+		}
+	}
+	g := &DenseGDN{p: p, w: w, conv: p.cache[&w.Conv[0]], norm: p.cache[&w.Norm[0]], a: p.cache[&w.A[0]], dt: p.cache[&w.DT[0]],
+		before: p.cache[&w.Before[0]], after: p.cache[&w.After[0]]}
+	if err := p.check("allocate dense GDN state", p.malloc(&g.state, 4*(gdnMatrix+gdnHistory))); err != nil {
+		return nil, err
+	}
+	p.denseStates = append(p.denseStates, g.state)
+	return g, nil
+}
+
+// Forward consumes normalized rows and returns the projected update before
+// the residual addition. Reset starts a new sequence, including convolution.
+func (g *DenseGDN) Forward(reset bool, x, y []float32) error {
+	return g.forward(reset, nil, x, y)
+}
+
+// Block applies both residual updates and both RMS normalizations on device.
+// The FFN weights are uploaded once and shared with DenseFFN.
+func (g *DenseGDN) Block(reset bool, f compute.ExpertFFN, x, y []float32) error {
+	if !validDenseFFN(f) {
+		return errors.New("invalid recurrent block FFN")
+	}
+	return g.forward(reset, &f, x, y)
+}
+
+func (g *DenseGDN) forward(reset bool, f *compute.ExpertFFN, x, y []float32) error {
+	p := g.p
+	n := len(x) / denseWidth
+	if p == nil || p.mod == 0 || n < 1 || n > maxTokens || len(x) != denseWidth*n || len(y) != len(x) {
+		return errors.New("invalid dense GDN input")
+	}
+	if !reset && !g.ready {
+		return errors.New("reset dense GDN before continuing")
+	}
+	g.ready = false
+	if err := p.denseBlock(reset, f, x, y, g.before, g.after, g.run); err != nil {
+		return err
+	}
+	g.ready = true
+	return nil
+}
+
+// denseBlock shares the pre-norm and residual path between recurrent and attention layers.
+func (p *Packed) denseBlock(reset bool, f *compute.ExpertFFN, x, y []float32, before, after uintptr, run func(bool, int) error) error {
+	n := len(x) / denseWidth
+	if f != nil {
+		for _, m := range [...]compute.PackedMatrix{f.Gate, f.Up, f.Down} {
+			if err := p.PreparePacked(m.Data); err != nil {
+				return err
+			}
+		}
+	}
+	if err := p.writeInput(p.x, x); err != nil {
+		return err
+	}
+	if err := p.runDenseBlock(reset, n, f, before, after, run); err != nil {
+		return err
+	}
+	return p.readOutput(p.x, y)
+}
+
+func (p *Packed) runDenseBlock(reset bool, n int, f *compute.ExpertFFN, before, after uintptr, run func(bool, int) error) error {
+	return p.runDenseLayer(reset, n, f, before, after, run, false, false)
+}
+
+// Keep the residual at the end of x, beyond the FFN up projection.
+// The next trunk layer can add it as part of its input normalization.
+func (p *Packed) runDenseLayer(reset bool, n int, f *compute.ExpertFFN, before, after uintptr, run func(bool, int) error, carryIn, carryOut bool) error {
+	res := p.x + uintptr(workspace-n*denseWidth)*4
+	if f != nil {
+		var add uintptr
+		if carryIn {
+			add = 1
+		}
+		if err := p.decodeKernel(p.gdn27.rms, uint32(n), p.x, res, before, add); err != nil {
+			return err
+		}
+	}
+	if err := run(reset, n); err != nil {
+		return err
+	}
+	if f != nil {
+		return p.finishDenseFFN(f, n, res, after, carryOut)
+	}
+	return nil
+}
+
+func (p *Packed) finishDenseFFN(f *compute.ExpertFFN, n int, res, after uintptr, carryOut bool) error {
+	if err := p.decodeKernel(p.gdn27.rms, uint32(n), p.x, res, after, 1); err != nil {
+		return err
+	}
+	if err := p.runDenseFFN(*f, n); err != nil {
+		return err
+	}
+	if carryOut {
+		return nil
+	}
+	return p.decodeKernel(p.gdn27.add, uint32(n*denseWidth/128), p.x, res)
+}
+
+func (g *DenseGDN) run(reset bool, n int) error {
+	p, w := g.p, &g.w
+	// 22720 FP32 values per position fit in y. Reuse x only after all four
+	// input projections have consumed it.
+	qkv := p.y
+	gate := qkv + uintptr(n*gdnChannels*4)
+	alpha := gate + uintptr(n*gdnValues*4)
+	beta := alpha + uintptr(n*gdnHeads*4)
+	coeff := beta + uintptr(n*gdnHeads*4)
+	out := coeff + uintptr(n*2*gdnHeads*4)
+	var packing densePacking
+	for _, proj := range [...]struct {
+		m   compute.PackedMatrix
+		dst uintptr
+	}{{w.QKV, qkv}, {w.Gate, gate}, {w.Alpha, alpha}, {w.Beta, beta}} {
+		if err := p.denseWith(proj.m, p.x, proj.dst, n, denseWidth, proj.m.Rows, &packing); err != nil {
+			return err
+		}
+	}
+	var clear uintptr
+	if reset {
+		clear = 1
+	}
+	k := &p.gdn27
+	if err := p.decodeKernel(k.gates, uint32((n*gdnHeads+31)/32), alpha, beta, g.a, g.dt, coeff, uintptr(n)); err != nil {
+		return err
+	}
+	if g.snap != 0 {
+		hist := g.snap + 4*gdnMatrix
+		if err := p.decodeKernel(k.verifyConv, gdnChannels/128, qkv, g.conv, g.state+4*gdnMatrix, clear, uintptr(n), hist, hist+denseStateBytes, hist+2*denseStateBytes); err != nil {
+			return err
+		}
+		if err := p.decodeKernel(k.verifyDelta, gdnValues/4, g.state, qkv, out, clear, coeff, uintptr(n), g.snap); err != nil {
+			return err
+		}
+	} else {
+		if err := p.decodeKernel(k.conv, gdnChannels/128, qkv, g.conv, g.state+4*gdnMatrix, clear, uintptr(n)); err != nil {
+			return err
+		}
+		if err := p.decodeKernel(k.delta, gdnValues/4, g.state, qkv, out, clear, coeff, uintptr(n)); err != nil {
+			return err
+		}
+	}
+	if err := p.decodeKernel(k.head, uint32(n*gdnHeads), out, gate, g.norm); err != nil {
+		return err
+	}
+	return p.dense(w.Out, out, p.x, n, gdnValues, denseWidth)
+}
+
+// ReadState copies the persistent state and the three preceding raw QKV rows.
+func (g *DenseGDN) ReadState(matrix, history []float32) error {
+	if !g.ready || g.p.mod == 0 || len(matrix) != gdnMatrix || len(history) != gdnHistory {
+		return errors.New("invalid dense GDN state")
+	}
+	p := g.p
+	if err := p.check("read dense GDN matrix", p.download(&matrix[0], g.state, 4*gdnMatrix, deviceToHost)); err != nil {
+		return err
+	}
+	return p.check("read dense GDN convolution", p.download(&history[0], g.state+4*gdnMatrix, 4*gdnHistory, deviceToHost))
+}

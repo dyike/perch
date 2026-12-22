@@ -70,21 +70,67 @@ type densePacking uint8
 
 const (
 	unpackedInput densePacking = iota
+	packedDenseWide
+	packedDenseProduct // FP16 SwiGLU panels at x instead of halfWorkspace
 	packedFP16
 	packedW8A8
 	packedBF16
 )
 
+// Qwen3.8-27B 的稠密 FFN 下投影有 17408 列。专家投影和带填充输入仍沿用原上限。
+func validProjectionWidth(m compute.PackedMatrix, pitch int, routed bool) bool {
+	return pitch >= m.Cols && (pitch <= 10240 || !routed && pitch == m.Cols && dense27Shape(m.Kind, m.Cols, m.Rows))
+}
+
+func dense27Shape(kind, cols, rows int) bool {
+	if !(kind >= 12 && kind <= 14 || extraDenseKind(kind)) {
+		return false
+	}
+	return cols == denseWidth && (rows == 17408 || rows == gdnChannels || rows == gdnValues || rows == 12288 || rows == 1024) ||
+		rows == denseWidth && (cols == 17408 || cols == gdnValues || cols == 2*denseWidth)
+}
+
+// The fused SwiGLU producer must use exactly the same layout as its
+// consumer. Fall back to the ordinary FP32 activation if a kernel is missing.
+func (p *Packed) widePanel27(m compute.PackedMatrix, n int, y uintptr) uintptr {
+	if n < 128 || (n < 256 && m.Kind != 11) || !p.WMMA || p.DisableDensePanel || p.packHalf == 0 || p.stream != 0 ||
+		m.Rows%512 != 0 || y%16 != 0 || !dense27Shape(m.Kind, m.Cols, m.Rows) {
+		return 0
+	}
+	return p.denseWide[m.Kind]
+}
+
+func extraDenseKind(kind int) bool { return kind == 11 || kind == 20 || kind == 23 }
+
+type denseOutput uint8
+
+const (
+	denseAll denseOutput = iota
+	denseLastPanel
+	denseSwiGLU
+)
+
 func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows int, packing *densePacking) error {
-	if n < 1 || n > maxTokens || m.Rows != rows || rows <= 0 || rows > workspace/n || m.Cols <= 0 || m.Cols > 10240 || m.Cols%32 != 0 || pitch < m.Cols || pitch > 10240 {
+	return p.denseProjection(m, x, y, n, pitch, rows, packing, denseAll)
+}
+
+func (p *Packed) denseProjection(m compute.PackedMatrix, x, y uintptr, n, pitch, rows int, packing *densePacking, output denseOutput) error {
+	if n < 1 || n > maxTokens || m.Rows != rows || rows <= 0 || rows > workspace/n || m.Cols <= 0 || m.Cols%32 != 0 || !validProjectionWidth(m, pitch, false) {
 		return errors.New("invalid dense projection")
 	}
 	previous := unpackedInput
 	if packing != nil {
 		previous, *packing = *packing, unpackedInput
 	}
-	if n == 1 {
+	if n == 1 && !extraDenseKind(m.Kind) {
 		return p.project(m, nil, x, y, m.Cols, rows)
+	}
+	// 四行分组的尾批单独提交，避免重复计算最后一个位置。
+	if n >= 5 && n <= 7 && !p.DisableShortMM && pitch == m.Cols && dense27Shape(m.Kind, m.Cols, rows) {
+		if err := p.dense(m, x, y, 4, pitch, rows); err != nil {
+			return err
+		}
+		return p.dense(m, x+uintptr(4*pitch*4), y+uintptr(4*rows*4), n-4, pitch, rows)
 	}
 	var fn uintptr
 	var stride int
@@ -95,6 +141,38 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 		fn, stride = p.mmQ8, m.Cols/32*34
 		if n == 2 {
 			fn = p.mmQ8Pair
+		}
+	case 11, 20, 23:
+		if m.Cols != pitch || (m.Kind != 20 && m.Cols%256 != 0) {
+			return errors.New("invalid dense quantized layout")
+		}
+		fn = p.denseQuant[m.Kind][0]
+		if n == 1 || (n < 4 && !p.DisableShortMM) {
+			fn = p.denseQuant[m.Kind][n]
+		}
+		// Both kernels consume eight groups per iteration. IQ4_NL can also
+		// have a shorter final group of blocks, which stays on the scalar path.
+		if n == 1 && !p.DisableIQ4MV && m.Cols%256 == 0 {
+			switch {
+			case m.Kind == 23 && p.denseMVXS != 0:
+				fn = p.denseMVXS
+			case m.Kind == 20 && p.denseMVNL != 0:
+				fn = p.denseMVNL
+			}
+		}
+		if fn == 0 {
+			return errors.New("missing dense quantization kernel, run scripts/build-quant")
+		}
+		switch m.Kind {
+		case 11:
+			stride = m.Cols / 256 * 110
+		case 20:
+			stride = m.Cols / 32 * 18
+		case 23:
+			stride = m.Cols / 256 * 136
+		}
+		if rows*stride > 1<<31-1 {
+			return errors.New("dense quantized matrix exceeds 32-bit kernel offsets")
 		}
 	case 12, 13, 14:
 		// 草稿层的 eh_proj 复用一次解量化的权重计算四条流。
@@ -143,8 +221,80 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 	gz := 1
 	threads := uint32(32)
 	gx, gy := rows, (n+3)/4
+
 	if pitch == m.Cols {
 		fn = p.shortProjection(fn, m.Kind, m.Cols, rows, n)
+		if p.WMMA && n >= 16 && m.Kind >= 12 && m.Kind <= 14 && dense27Shape(m.Kind, m.Cols, rows) && p.denseWMMA[m.Kind-12] != 0 {
+			fn, gx, gy = p.denseWMMA[m.Kind-12], rows/16, (n+15)/16
+		}
+		if p.WMMA && !p.DisableDensePanel && n >= 3 && dense27Shape(m.Kind, m.Cols, rows) && p.packHalf != 0 && p.stream == 0 {
+			index := 0
+			if n > 32 {
+				index = 2
+			} else if n > 16 {
+				index = 1
+			}
+			panel, tiles := p.densePanel[m.Kind][index], 1<<index
+			// Eight waves share a 128-token input tile via LDS. Pack all
+			// eight subtiles, including zero padding for a partial final tile.
+			if wide := p.widePanel27(m, n, y); wide != 0 {
+				panel, tiles = wide, 8
+			}
+			if panel != 0 {
+				fn, gx, gy = panel, rows/16, (n+16*tiles-1)/(16*tiles)
+				tmp := p.halfWorkspace
+				if previous == packedDenseProduct {
+					tmp = x
+				} else if tiles != 8 || previous != packedDenseWide {
+					pack := [5]unsafe.Pointer{unsafe.Pointer(&x), unsafe.Pointer(&tmp), unsafe.Pointer(&dims[0]), unsafe.Pointer(&dims[3]), unsafe.Pointer(&dims[4])}
+					if err := p.check("pack dense input", p.launch(p.packHalf, uint32(m.Cols/32), uint32(gy*tiles), 1, 32, 1, 1, 0, p.stream, &pack[0], 0)); err != nil {
+						return err
+					}
+				}
+				x = tmp
+				if tiles == 8 {
+					gx, gz, threads = 2, rows/512, 256
+					if packing != nil && !p.disableInputReuse {
+						*packing = packedDenseWide
+					}
+					// Each wide workgroup otherwise decodes the same weights
+					// again for every 128 tokens. Expand once in device scratch.
+					expand := p.denseExpand[m.Kind]
+					if expand != 0 && p.wideDraft != 0 && (n >= 3072 || m.Kind == 11) &&
+						2*rows*m.Cols <= scratchSize && (y < p.scratch || y >= p.scratch+scratchSize) {
+						dst := p.scratch
+						pa := [4]unsafe.Pointer{unsafe.Pointer(&addr), unsafe.Pointer(&dst), unsafe.Pointer(&dims[0]), unsafe.Pointer(&dims[1])}
+						if err := p.check("expand dense weights", p.launch(expand, dims[0]/32, dims[2]/16, 1, 32, 1, 1, 0, p.stream, &pa[0], 0)); err != nil {
+							return err
+						}
+						addr, dims[1], fn = dst, dims[0]*2, p.wideDraft
+						if output == denseSwiGLU && p.wideSwiGLU != 0 {
+							// The gate lives in p.y until this launch finishes.
+							fused := [9]unsafe.Pointer{}
+							copy(fused[:], args[:])
+							fused[8] = unsafe.Pointer(&p.y)
+							*packing = packedDenseProduct
+							return p.check("dense up + SwiGLU", p.launch(p.wideSwiGLU, uint32(gx), uint32(gy), uint32(gz), threads, 1, 1, 0, p.stream, &fused[0], 0))
+						}
+					}
+					// MTP consumes only the last Q. Retain the complete packed
+					// input for K/V, and skip all but the final 128-row tile
+					// of the projection. Keep the original weight expansion.
+					if output == denseLastPanel && gy > 1 {
+						skip := (gy - 1) * 128
+						x += uintptr(skip * m.Cols * 2)
+						y += uintptr(skip * rows * 4)
+						dims[4] = uint32(n - skip)
+						gy = 1
+					}
+				} else if gx%32 == 0 {
+					gx, gz = 32, gx/32
+				}
+			}
+		}
+		if !p.DisableShortMM && m.Kind == 14 && m.Cols == denseWidth && rows == maxFloats && n == 4 && p.denseHead4 != 0 {
+			fn, gx = p.denseHead4, rows/4
+		}
 		if !p.DisableShortMM && m.Kind == 14 && m.Cols == 2048 && rows == maxFloats {
 			switch {
 			case n == 4 && p.headQ64 != 0:
@@ -182,7 +332,10 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 	// 大矩阵每个波前处理四个输出行：2..8 行单趟扫完权重，更宽的复制验证按 8 行分块。
 	// 窄行数矩阵保持每波前一行以铺满 40 个 SIMD，仅在超过 4 个位置时扩为单趟 8 列。
 	if m.Kind == 8 && n >= 2 && !p.DisableShortMM {
-		if rows >= 2048 && rows%4 == 0 && pitch%4 == 0 && x%16 == 0 {
+		if rows == gdnHeads && m.Cols == denseWidth && pitch == denseWidth && n >= 128 && p.gdn27.q8 != 0 {
+			// Share each input load across four alpha or beta coefficients.
+			fn, gx = p.gdn27.q8, rows/4
+		} else if rows >= 2048 && rows%4 == 0 && pitch%4 == 0 && x%16 == 0 {
 			if (p.verifyRows == uint32(n) || p.verifyRows == 0) && n <= 8 {
 				if fast := p.verifyQ8[n-2]; fast != 0 {
 					fn, gx, gy = fast, rows/4, 1
@@ -233,6 +386,33 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 		if p.bf16Block8 != 0 && rows%8 == 0 {
 			fn, gx, gy = p.bf16Block8, rows/8, (n+7)/8
 		}
+	}
+	// K/V can reuse Q's packed input. The two Q8 output projections
+	// need a fresh activation panel.
+	kv27 := previous == packedDenseWide && m.Cols == denseWidth && rows == 1024
+	out27 := m.Cols == gdnValues && rows == denseWidth && n >= 256
+	if m.Kind == 8 && pitch == m.Cols && (kv27 || out27) && p.WMMA && p.stream == 0 &&
+		p.packQ8 != 0 && p.wideQKV != 0 && p.packHalf != 0 && !p.DisableDensePanel &&
+		y%16 == 0 && (y < p.scratch || y >= p.scratch+scratchSize) {
+		if out27 {
+			tmp := p.halfWorkspace
+			pack := [5]unsafe.Pointer{unsafe.Pointer(&x), unsafe.Pointer(&tmp), unsafe.Pointer(&dims[0]), unsafe.Pointer(&dims[3]), unsafe.Pointer(&dims[4])}
+			if err := p.check("pack dense Q8 activations", p.launch(p.packHalf, dims[0]/32, uint32((n+127)/128*8), 1, 32, 1, 1, 0, p.stream, &pack[0], 0)); err != nil {
+				return err
+			}
+		}
+		dst := p.scratch
+		pa := [4]unsafe.Pointer{unsafe.Pointer(&addr), unsafe.Pointer(&dst), unsafe.Pointer(&dims[1]), unsafe.Pointer(&dims[2])}
+		if err := p.check("pack dense Q8 weights", p.launch(p.packQ8, dims[0]/32, dims[2]/16, 1, 32, 1, 1, 0, p.stream, &pa[0], 0)); err != nil {
+			return err
+		}
+		addr, x = dst, p.halfWorkspace
+		if kv27 {
+			*packing = packedDenseWide
+		}
+		status := p.launch(p.wideQKV, 2, uint32((n+127)/128), uint32(rows/512), 256, 1, 1, 0, p.stream, &args[0], 0)
+		runtime.KeepAlive(args)
+		return p.check("wide dense Q8", status)
 	}
 	if p.verifyRows == 0 && p.WMMA && m.Kind == 8 && n > 8 && rows >= 256 && pitch%4 == 0 && x%16 == 0 {
 		fn = p.wmmaQ8
@@ -817,6 +997,9 @@ func (p *Packed) deferDelta() error {
 func (p *Packed) shortProjection(fallback uintptr, kind, cols, rows, n int) uintptr {
 	if p.DisableShortMM || n < 1 || n > 3 {
 		return fallback
+	}
+	if n >= 2 && kind >= 12 && kind <= 14 && dense27Shape(kind, cols, rows) && p.shortDenseK[kind-12][n-2] != 0 {
+		return p.shortDenseK[kind-12][n-2]
 	}
 	if kind == 14 && cols == 2048 && rows == maxFloats {
 		return p.headQ6[n-1]
