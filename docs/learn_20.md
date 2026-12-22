@@ -285,7 +285,7 @@ PERCH_DENSE_HISTORY=256k ./scripts/hip-go test -count=1 -v ./internal/compute/hi
 
 [查询投影](../internal/compute/hip/prefill.go)仍为全部 K/V 保留打包输入。预测层使用宽矩阵内核且批次至少 256 行时，只投影含末词的 128 行分块，前面的词元只对 K 做 RoPE。目标主干继续投影所有行。
 
-[解码注意力](../internal/compute/hip/kernels/attention.ll)的 `split27_trio` 把共用一个 KV 头的六个查询头分为两组。每个波前只读一次 K/V，三个头独立维护 FP32 在线 softmax，保留原来的 16 段划分和归并顺序。[调度](../internal/compute/hip/dense_attention.go)在历史达到 8192 行时用于 3 至 8 词元，达到 32768 行时也用于 2 词元，单词元继续走原路径。[回归](../internal/compute/hip/dense_history_test.go)以 32K 和 128K 为前缀，对 2、3、4、8 个位置逐元素比较新旧输出。
+[解码注意力](../internal/compute/hip/kernels/attention.ll)的 `split27_trio` 把共用一个 KV 头的六个查询头分为两组。每个波前只读一次 K/V，三个头独立维护 FP32 在线 softmax，保留原来的 16 段划分和归并顺序。初版[调度](../internal/compute/hip/dense_attention.go)在历史达到 8192 行时用于 3 至 8 词元，达到 32768 行时也用于 2 词元，单词元继续走原路径。[回归](../internal/compute/hip/dense_history_test.go)以 4K、32K 和 128K 为起点，依次追加 1、2、3、4、8 个位置，检查实际调度并逐元素比较共享与单头内核的输出。
 
 同机对比 `dc0372d` 和上述两项改动，131072 词元固定提示，MTP 深度 3，各运行一次。两次都用了 24 步，64 个输出词元解码后的文本相同，首词后的 63 个词元吞吐提升 75.6%。首词耗时基本持平，长输入的等待仍主要在主干预填充。
 
@@ -299,6 +299,18 @@ PERCH_DENSE_HISTORY=256k ./scripts/hip-go test -count=1 -v ./internal/compute/hi
 ```bash
 ./scripts/build-quant
 PERCH_DENSE_LENGTHS=131072 ./scripts/hip-go test -count=1 -timeout 20m -v ./internal/model/qwen4 -run '^TestDense27Long$'
+```
+
+后续在 `split27_trio` 中将历史循环展开四次，让多个 K/V 读取重叠，并将同一历史分段的四个 KV 头相邻调度。历史达到 4096 行时，1 至 8 个位置都使用此路径。16 段的边界、段内 FP32 累加和归并顺序保持不变。
+
+对比 `96a15b3`，在第 63 层用 4096 行一批构建历史，交替测量新旧 `Forward` 各 12 次，去掉首轮后取中位数。131072 行追加 1 行从 4.080 ms 降到 2.891 ms，131078 行追加 4 行从 6.188 ms 降到 5.238 ms。整模固定长提示各一次，生成 64 个词元的文本和步数一致，64K 生成从 11.805 提至 12.298 tok/s，128K 从 9.901 提至 10.051 tok/s。复现整模对比时在两个版本分别执行下列命令。
+
+```bash
+./scripts/build-quant
+PERCH_DENSE_HISTORY=128k ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestDense27LastQuery$'
+for n in 4096 32768 65536 131072; do
+    PERCH_DENSE_LENGTHS=$n ./scripts/hip-go test -count=1 -timeout 20m -v ./internal/model/qwen4 -run '^TestDense27Long$'
+done
 ```
 
 ### 27B 长提示按单个 KV 头预填充

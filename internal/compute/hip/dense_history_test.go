@@ -65,8 +65,11 @@ func TestDense27LastQuery(t *testing.T) {
 	// A numerically correct fallback must not silently pass the fast-path test.
 	launch := p.launch
 	flashRows := 0
-	usedSingle := false
+	usedSingle, usedTrio := false, false
 	p.launch = func(fn uintptr, gx, gy, gz, bx, by, bz, shared uint32, stream uintptr, args *unsafe.Pointer, extra uintptr) int32 {
+		if fn == p.attn27.splitTrio {
+			usedTrio = true
+		}
 		if fn == p.attn27.flash || fn == p.attn27.flashPair || fn == p.attn27.flashSingle {
 			heads := uint32(4)
 			if fn == p.attn27.flashPair {
@@ -155,22 +158,29 @@ func TestDense27LastQuery(t *testing.T) {
 		past += n
 		// Replay new rows with the original split kernel and the shared
 		// KV kernel. Each run rewrites the same keys and values.
-		if past == 32768 || past == 131072 {
+		if past == 4096 || past == 32768 || past == 131072 {
 			trio := p.attn27.splitTrio
 			if trio == 0 {
 				t.Fatal("missing three-head split")
 			}
-			for _, batch := range []int{2, 3, 4, 8} {
+			// Advance by the replayed rows to cover uneven segment lengths.
+			prefix := past
+			for _, batch := range []int{1, 2, 3, 4, 8} {
 				replay := func(fn uintptr) []float32 {
 					p.attn27.splitTrio = fn
-					a.pos = past
+					usedTrio = false
+					a.pos = prefix
 					dst := make([]float32, batch*denseWidth)
 					check(a.Forward(false, x[size-len(dst):size], dst))
+					if usedTrio != (fn != 0) {
+						t.Fatalf("unexpected split dispatch past=%d rows=%d trio=%t", prefix, batch, usedTrio)
+					}
 					return dst
 				}
 				if !slices.Equal(replay(0), replay(trio)) {
-					t.Fatalf("split KV differs at %d rows=%d", past, batch)
+					t.Fatalf("split KV differs at %d rows=%d", prefix, batch)
 				}
+				prefix += batch
 			}
 		}
 		a.pos = past

@@ -166,7 +166,7 @@ func (a *DenseAttention) runQueries(reset bool, n int, lastOnly bool) error {
 	// Split each short decode query across 16 non-empty segments. Each
 	// partial holds 256 values and softmax statistics padded to 264 floats.
 	if past >= 64 && n <= 8 {
-		if p.attn27.splitTrio != 0 && (n >= 3 && past >= 8192 || n == 2 && past >= 32768) {
+		if p.attn27.splitTrio != 0 && past >= 4096 {
 			// Two trios per KV head per query. Keep the same partial layout
 			// and the same 16 causal segments as the single-head kernel.
 			args := [5]unsafe.Pointer{unsafe.Pointer(&q), unsafe.Pointer(&a.keys), unsafe.Pointer(&a.values), unsafe.Pointer(&p.scratch), unsafe.Pointer(&past)}

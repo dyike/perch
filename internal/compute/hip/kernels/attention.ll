@@ -469,8 +469,9 @@ entry:
   %tok = udiv i32 %x, 2
   %part = urem i32 %x, 2
   %sub = mul i32 %part, 3
-  %kv = lshr i32 %y, 4
-  %seg = and i32 %y, 15
+  ; Adjacent groups read the four KV heads of the same history segment.
+  %kv = and i32 %y, 3
+  %seg = lshr i32 %y, 2
   %key = shl i32 %kv, 5
   %idx = add i32 %key, %lane
   %first = mul i32 %kv, 6
@@ -522,7 +523,8 @@ step:
   %sum2 = extractvalue {float, float, <8 x float>} %res2, 2
   %next = add i32 %j, 1
   %more = icmp ult i32 %next, %stop
-  br i1 %more, label %step, label %write
+  ; Overlap independent KV loads while retaining the online reduction order.
+  br i1 %more, label %step, label %write, !llvm.loop !8750
 write:
   %hs = shl i32 %head, 4
   %id = add i32 %hs, %seg
@@ -554,3 +556,6 @@ stats:
 done:
   ret void
 }
+
+!8750 = distinct !{!8750, !8751}
+!8751 = !{!"llvm.loop.unroll.count", i32 4}
