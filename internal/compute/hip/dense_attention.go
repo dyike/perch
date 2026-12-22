@@ -10,12 +10,13 @@ import (
 )
 
 type denseAttentionKernels struct {
-	rotate, heads, split  uintptr
-	rotateKeys, splitTrio uintptr
-	flash, packV          uintptr
-	flashPair, packVPair  uintptr
-	angles                uintptr
-	rows                  int
+	rotate, heads, split     uintptr
+	rotateKeys, splitTrio    uintptr
+	flash, packV             uintptr
+	flashPair, packVPair     uintptr
+	flashSingle, packVSingle uintptr
+	angles                   uintptr
+	rows                     int
 }
 
 // DenseAttention owns an append-only FP16 KV cache for one layer and sequence.
@@ -189,10 +190,13 @@ func (a *DenseAttention) prefillHeads(q, out uintptr, past, n int) error {
 	const outBytes = 6144 * 4
 	rows := n &^ 15
 	history := past + rows
-	// Pack only two KV heads at a time when all four would exceed scratch.
-	// Every query still sees its entire causal history.
+	// Batching is over KV heads. Every query sees its full causal history.
 	heads, flash, packV := 4, p.attn27.flash, p.attn27.packV
-	if history*1024*2 > scratchSize || flash == 0 || packV == 0 {
+	// Full query panels can fill the GPU with one KV head alone.
+	// Stream its K/V contiguously across 1024 queries before switching.
+	if rows >= 1024 && p.attn27.flashSingle != 0 && p.attn27.packVSingle != 0 {
+		heads, flash, packV = 1, p.attn27.flashSingle, p.attn27.packVSingle
+	} else if history*1024*2 > scratchSize || flash == 0 || packV == 0 {
 		heads, flash, packV = 2, p.attn27.flashPair, p.attn27.packVPair
 	}
 	kvCols := heads * 256
@@ -209,10 +213,11 @@ func (a *DenseAttention) prefillHeads(q, out uintptr, past, n int) error {
 		if err := pack(p.packHalf, q, p.x, 12288, 12288, uint32(rows)); err != nil {
 			return err
 		}
-		// Keep the grid at 360 waves for short histories and 288 for
-		// long ones on gfx1151. Halving the head count doubles the rows.
-		limit := 240
-		if history > 32768 {
+		// Two waves share a workgroup in the single-head kernel.
+		limit, waves := 240, 1
+		if heads == 1 {
+			limit, waves = 1024, 2
+		} else if history > 32768 {
 			limit = 192 * 4 / heads
 		}
 		for first := 0; first < 4; first += heads {
@@ -232,7 +237,7 @@ func (a *DenseAttention) prefillHeads(q, out uintptr, past, n int) error {
 				dst := out + uintptr(i*outBytes+first*6*256*4)
 				pos := past + i
 				args := [6]unsafe.Pointer{unsafe.Pointer(&packedQ), unsafe.Pointer(&keys), unsafe.Pointer(&values), unsafe.Pointer(&dst), unsafe.Pointer(&pos), unsafe.Pointer(&raw)}
-				if err := p.check("dense flash", p.launch(flash, uint32(size/16*6), uint32(heads), 1, 32, 1, 1, 0, p.stream, &args[0], 0)); err != nil {
+				if err := p.check("dense flash", p.launch(flash, uint32(size/16*6/waves), uint32(heads), 1, uint32(waves*32), 1, 1, 0, p.stream, &args[0], 0)); err != nil {
 					return err
 				}
 			}

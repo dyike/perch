@@ -157,7 +157,7 @@ PERCH_DENSE_LENGTHS=1024,4096,8192,16384,lookup ./scripts/hip-go test -count=1 -
 
 ### 27B 分块 Flash Attention
 
-[HIP 调度](../internal/compute/hip/dense_attention.go)在 WMMA 开启、历史起点按 16 行对齐、完整行数至少 64 且连同历史达到 256 行时，将 FP16 K 打包到 256 MiB 临时区，V 放在已打包的 Q 与末端残差之间。两个缓冲区保持原大小，四个 KV 头同批时，快速路径容量从 65536 行扩至 131072 行。更长的历史按两个 KV 头一组打包两次，每组仍覆盖所有可见位置。解码 KV 保持原布局。[flash27_kv](../internal/compute/hip/kernels/flash_prefill.ll) 每个波前计算同一查询头的 16 个连续位置，六个相邻查询头共用一个 KV 头，逐位置应用因果遮罩。按 KV 头划分网格的 Y 维，X 维遍历同一 KV 头的六个查询头和各位置分块。历史至 32K 时每次调度最多 240 个查询位置，32K 至 128K 为 192 个，更长历史的双头分组为 384 个，尾行、未对齐的前缀和超出临时区的历史走分段逐行路径。
+[HIP 调度](../internal/compute/hip/dense_attention.go)在 WMMA 开启、历史起点按 16 行对齐、完整行数至少 64 且连同历史达到 256 行时，将 FP16 K 打包到 256 MiB 临时区，V 放在已打包的 Q 与末端残差之间。两个缓冲区保持原大小，查询少于 1024 行时，四个 KV 头同批最多容纳 131072 行历史。更长的历史按两个 KV 头一组打包两次。查询达到 1024 行时固定按单个 KV 头打包，所有分组都保留完整可见历史。解码 KV 保持原布局。[flash27_kv](../internal/compute/hip/kernels/flash_prefill.ll) 每个波前计算同一查询头的 16 个连续位置，六个相邻查询头共用一个 KV 头，逐位置应用因果遮罩。按 KV 头划分网格的 Y 维，X 维遍历同一 KV 头的六个查询头和各位置分块。单头分组每次调度最多 1024 个查询位置。其余路径历史至 32K 时每次调度最多 240 个查询位置，32K 至 128K 为 192 个，更长历史的双头分组为 384 个，尾行、未对齐的前缀和超出临时区的历史走分段逐行路径。
 
 [单层对照](../internal/model/qwen4/attention27_hip_test.go)覆盖 256、1031 和 4096 行，1031 行拆成 512 和 519 两批。最大逐行相对 L2 误差为 0.000399 以内。4096 行包含投影和数据传输的单层耗时由约 184 ms 降到 66 ms。整模沿用上一节的提示和计时方法，各档单次实测。
 
@@ -300,3 +300,9 @@ PERCH_DENSE_HISTORY=256k ./scripts/hip-go test -count=1 -v ./internal/compute/hi
 ./scripts/build-quant
 PERCH_DENSE_LENGTHS=131072 ./scripts/hip-go test -count=1 -timeout 20m -v ./internal/model/qwen4 -run '^TestDense27Long$'
 ```
+
+### 27B 长提示按单个 KV 头预填充
+
+[HIP 调度](../internal/compute/hip/dense_attention.go)对 1024 行及以上的查询每次只打包一个 KV 头，用 1024 行的六个查询头填充网格。[flash27_single](../internal/compute/hip/kernels/flash_prefill.ll)每个工作组有两个波前，各计算 16 个位置，相邻查询头读取同一组连续的 FP16 K/V。投影、因果掩码和 FP32 累加顺序沿用原实现。每次 4096 行的[第 63 层对照](../internal/compute/hip/dense_history_test.go)覆盖至 262144 行，短历史另与双头分组逐元素比较完整输出。
+
+在同一台 Radeon 8060S 上对比 `ab6b95b`，131072 词元的固定提示，整模各运行一次，首词由 423.57 秒降至 371.89 秒，输入由 309.45 提至 352.45 tok/s。生成 64 个词元的文本相同，均使用 24 步，生成速度分别为 9.87 和 9.88 tok/s。复现时在两个版本分别运行上节的构建和长提示命令。

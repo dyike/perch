@@ -524,6 +524,7 @@ func OpenPacked(path string) (*Packed, error) {
 		"dense_mv_xs":   &p.denseMVXS,
 		"dense_mv_nl":   &p.denseMVNL,
 		"wmma_dense_12": &p.denseWMMA[0], "wmma_dense_13": &p.denseWMMA[1], "wmma_dense_14": &p.denseWMMA[2],
+		"flash27_single": &p.attn27.flashSingle, "pack_v27_single": &p.attn27.packVSingle,
 		"flash27_kv": &p.attn27.flash, "pack_v27": &p.attn27.packV,
 		"flash27_pair": &p.attn27.flashPair, "pack_v27_pair": &p.attn27.packVPair,
 		"split27_trio":  &p.attn27.splitTrio,

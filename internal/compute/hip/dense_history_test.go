@@ -33,7 +33,10 @@ func TestDense27LastQuery(t *testing.T) {
 	check(err)
 	defer p.Close()
 	p.WMMA = true
-	chunks := []int{128, 513}
+	if p.attn27.flashSingle == 0 || p.attn27.packVSingle == 0 {
+		t.Fatal("missing single KV head kernels")
+	}
+	chunks := []int{128, 1040, 513}
 	if history := os.Getenv("PERCH_DENSE_HISTORY"); history != "" {
 		batches := 8
 		if history == "128k" {
@@ -62,16 +65,22 @@ func TestDense27LastQuery(t *testing.T) {
 	// A numerically correct fallback must not silently pass the fast-path test.
 	launch := p.launch
 	flashRows := 0
+	usedSingle := false
 	p.launch = func(fn uintptr, gx, gy, gz, bx, by, bz, shared uint32, stream uintptr, args *unsafe.Pointer, extra uintptr) int32 {
-		if fn == p.attn27.flash || fn == p.attn27.flashPair {
+		if fn == p.attn27.flash || fn == p.attn27.flashPair || fn == p.attn27.flashSingle {
 			heads := uint32(4)
 			if fn == p.attn27.flashPair {
 				heads = 2
 			}
-			if gy != heads || gx%6 != 0 {
+			waves := uint32(1)
+			if fn == p.attn27.flashSingle {
+				usedSingle = true
+				heads, waves = 1, 2
+			}
+			if gy != heads || bx != waves*32 || gx*waves%6 != 0 {
 				t.Fatalf("unexpected KV grid %d x %d", gx, gy)
 			}
-			flashRows += int(gx / 6 * 16 * gy / 4)
+			flashRows += int(gx * waves / 6 * 16 * gy / 4)
 		}
 		return launch(fn, gx, gy, gz, bx, by, bz, shared, stream, args, extra)
 	}
@@ -82,13 +91,16 @@ func TestDense27LastQuery(t *testing.T) {
 		for i := range x[:size] {
 			x[i] = float32(((i+past)*71+i/23)%503-251) / 128
 		}
-		flashRows = 0
+		flashRows, usedSingle = 0, false
 		start := time.Now()
 		check(a.Forward(past == 0, x[:size], y[:size]))
 		elapsed := time.Since(start)
 		want := n &^ 15
 		if past+want < 256 {
 			want = 0
+		}
+		if usedSingle != (want >= 1024) {
+			t.Fatalf("past=%d n=%d single KV=%t", past, n, usedSingle)
 		}
 		if flashRows != want {
 			t.Fatalf("past=%d n=%d flash rows=%d want %d", past, n, flashRows, want)
@@ -97,12 +109,13 @@ func TestDense27LastQuery(t *testing.T) {
 		// projected row (including both halves of the gate) bit for bit.
 		if past+want >= 256 && past <= 4096 {
 			ref := slices.Clone(y[:size])
-			full := p.attn27.flash
+			full, single := p.attn27.flash, p.attn27.flashSingle
+			p.attn27.flashSingle = 0
 			a.pos = past
 			p.attn27.flash = 0
 			flashRows = 0
 			check(a.Forward(past == 0, x[:size], y[:size]))
-			p.attn27.flash = full
+			p.attn27.flash, p.attn27.flashSingle = full, single
 			if flashRows != want || !slices.Equal(ref, y[:size]) {
 				t.Fatalf("paired flash mismatch past=%d rows=%d", past, n)
 			}

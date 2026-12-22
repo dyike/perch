@@ -20,6 +20,11 @@ define amdgpu_kernel void @pack_v27_pair(ptr addrspace(1) %src, ptr addrspace(1)
   ret void
 }
 
+define amdgpu_kernel void @pack_v27_single(ptr addrspace(1) %src, ptr addrspace(1) %dst) #0 {
+  call void @pack_value_tiles_impl(ptr addrspace(1) %src, ptr addrspace(1) %dst, i1 true, i32 8, i32 10)
+  ret void
+}
+
 define internal void @pack_value_tiles_impl(ptr addrspace(1) %src, ptr addrspace(1) %dst, i1 %small, i32 %shift, i32 %sourceShift) alwaysinline {
 entry:
   %i = call i32 @feature()
@@ -159,13 +164,26 @@ define amdgpu_kernel void @flash27_pair(ptr addrspace(1) %queries, ptr addrspace
   ret void
 }
 
+define amdgpu_kernel void @flash27_single(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %raw) #96 {
+  call void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) null, i32 10, i1 false, ptr addrspace(1) %raw, i1 false, i1 true, i32 4)
+  ret void
+}
+
 define internal void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask, i32 %maskShift, i1 %full4k, ptr addrspace(1) %raw, i1 %packedKeys, i1 %dense27, i32 %kvShift) alwaysinline {
 entry:
   ; Start long causal rows first. Only a full 4096-group grid reverses IDs.
-  %physical = call i32 @llvm.amdgcn.workgroup.id.x()
+  ; A single packed KV head (16 half16 vectors per row) uses two
+  ; waves per group. Each wave still computes one query head.
+  %groupID = call i32 @llvm.amdgcn.workgroup.id.x()
+  %thread = call i32 @llvm.amdgcn.workitem.id.x()
+  %waveID = lshr i32 %thread, 5
+  %waveBase = shl i32 %groupID, 1
+  %waveIndex = add i32 %waveBase, %waveID
+  %singleKV = icmp eq i32 %kvShift, 4
+  %physical = select i1 %singleKV, i32 %waveIndex, i32 %groupID
   %reverse = select i1 %full4k, i32 4095, i32 0
   %g = xor i32 %physical, %reverse
-  %tid = call i32 @llvm.amdgcn.workitem.id.x()
+  %tid = and i32 %thread, 31
   ; Lanes 0..15 map to two groups of eight heads. Lanes 16..31 hold the odd keys.
   %lane = and i32 %tid, 15
   %parity = lshr i32 %tid, 4
