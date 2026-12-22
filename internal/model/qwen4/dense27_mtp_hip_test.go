@@ -117,6 +117,22 @@ func TestDense27MTP(t *testing.T) {
 	prompt := slices.Repeat(ids, 257/len(ids)+1)[:257]
 	_, err = s.PrefillMTP(prompt)
 	check(err)
+
+	// Verify every logit for four real hidden rows, including the last
+	// vocabulary group, against the original one-row-per-wave projection.
+	head := w.file.matrix("output")
+	input := s.draft.hidden[:4*dense27Width]
+	wantLogits, gotLogits := make([]float32, 4*head.Rows), make([]float32, 4*head.Rows)
+	p.DisableShortMM = true
+	check(p.Dense(head, input, wantLogits))
+	p.DisableShortMM = false
+	check(p.Dense(head, input, gotLogits))
+	for i, v := range gotLogits {
+		if math.Float32bits(v) != math.Float32bits(wantLogits[i]) {
+			t.Fatalf("verification logits differ at token %d row %d", i/head.Rows, i%head.Rows)
+		}
+	}
+
 	predict := func(wmma bool) [][]float32 {
 		p.WMMA = wmma
 		d := s.draft

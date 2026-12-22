@@ -58,7 +58,7 @@ type Packed struct {
 	verifyQ8                                                         [7]uintptr
 	verifyQ81, verifyQ8Tiles, verifyQ8Small8                         uintptr
 	mvBF16, verifyBF168, verifyF328                                  uintptr
-	headQ64, headQ68                                                 uintptr
+	headQ64, headQ68, denseHead4                                     uintptr
 	maskExtended, compactExtended, compactLocal                      uintptr
 	compactMasks, compactFlash, valueFour                            uintptr
 	screenCollect, screenSelect                                      uintptr
@@ -319,7 +319,7 @@ func OpenPacked(path string) (*Packed, error) {
 	for name, fn := range map[string]*uintptr{
 		"verify_q8_1": &p.verifyQ81, "verify_q8_tiles": &p.verifyQ8Tiles, "verify_q8_small8": &p.verifyQ8Small8,
 		"mv_bf16": &p.mvBF16, "verify_bf16_8": &p.verifyBF168, "verify_f32_8": &p.verifyF328,
-		"head4": &p.headQ64, "head8": &p.headQ68,
+		"head4": &p.headQ64, "head8": &p.headQ68, "head27_q6_4": &p.denseHead4,
 		"pair_gate_up_12": &p.pairGate[0], "pair_gate_up_13": &p.pairGate[1],
 		"swiglu_half": &p.swigluHalf, "up_fused": &p.wideSwiGLU,
 	} {

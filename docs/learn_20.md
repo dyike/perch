@@ -354,3 +354,16 @@ for n in 4096 32768 65536 131072; do
     PERCH_DENSE_LENGTHS=$n ./scripts/hip-go test -count=1 -timeout 20m -v ./internal/model/qwen4 -run '^TestDense27Long$'
 done
 ```
+
+### 27B MTP 四位置输出投影
+
+[输出内核](../internal/compute/hip/kernels/dense_quant.ll) `head27_q6_4` 的每个波前同时处理四个词表行和四个位置，复用输入和解量化后的权重，维持每个点积的 FP32 累加次序。[调度](../internal/compute/hip/prefill.go)仅在四位置、连续输入、248320 × 5120 的 Q6_K 输出矩阵上启用。单位置草稿预测仍走原路径。内核缺失或关闭短批优化时回退到通用实现。[MTP 回归](../internal/model/qwen4/dense27_mtp_hip_test.go)用四行真实隐藏状态逐位比较全部 993280 个 logits。
+
+Radeon 8060S，Qwen3.8-27B UD-Q4_K_XL，FP16 KV，MTP 深度 3。单步 HIP 事件中，主干验证的输出投影由 8.80 ms 降至 4.84 ms。与 `eb15134` 交替进行三轮 4096 词元整模测试，首词后生成吞吐中位数由 20.108 提至 20.764 tok/s（+3.26%）。六次均用 24 步生成 64 个词元，文本相同。复现时分别构建两版内核，使用同一份模型权重。
+
+```bash
+./scripts/build-quant
+PERCH_DENSE_PROFILE=step ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestDense27Profile$'
+PERCH_DENSE_TASKS=1 ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestDense27MTP$'
+PERCH_DENSE_LENGTHS=4096 ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestDense27Long$'
+```

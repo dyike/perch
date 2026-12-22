@@ -292,6 +292,9 @@ func (p *Packed) denseProjection(m compute.PackedMatrix, x, y uintptr, n, pitch,
 				}
 			}
 		}
+		if !p.DisableShortMM && m.Kind == 14 && m.Cols == denseWidth && rows == maxFloats && n == 4 && p.denseHead4 != 0 {
+			fn, gx = p.denseHead4, rows/4
+		}
 		if !p.DisableShortMM && m.Kind == 14 && m.Cols == 2048 && rows == maxFloats {
 			switch {
 			case n == 4 && p.headQ64 != 0:
