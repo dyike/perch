@@ -19,7 +19,7 @@ type denseDraft struct {
 // PrefillMTP resets the sequence and returns the first target token.
 // The predictor uses shifted tokens paired with pre-final-norm target states.
 func (s *Dense27Session) PrefillMTP(ids []int) (int, error) {
-	if len(ids) == 0 || len(ids) > s.capacity || len(ids) > compute.MaxPrefillBatch {
+	if len(ids) == 0 || len(ids) > s.capacity {
 		return 0, fmt.Errorf("invalid dense prompt")
 	}
 	if s.draft == nil {
@@ -41,17 +41,30 @@ func (s *Dense27Session) PrefillMTP(ids []int) (int, error) {
 	}
 	d := s.draft
 	d.ids = nil
-	if err := s.embed(ids); err != nil {
-		return 0, err
+	// Shift across chunk boundaries with the real next prompt token.
+	// Only the final chunk needs the target prediction as its last input.
+	for pos := 0; ; pos += compute.MaxPrefillBatch {
+		end := min(pos+compute.MaxPrefillBatch, len(ids))
+		if err := s.embed(ids[pos:end]); err != nil {
+			return 0, err
+		}
+		if cap(d.hidden) < len(s.buf) {
+			d.hidden = make([]float32, len(s.buf))
+		}
+		d.hidden = d.hidden[:len(s.buf)]
+		id, err := d.gpu.GreedyHidden(pos == 0, s.buf, d.hidden)
+		if err != nil {
+			return 0, err
+		}
+		if end == len(ids) {
+			d.ids = append(append(make([]int, 0, end-pos), ids[pos+1:]...), id)
+			d.pos = pos
+			return id, nil
+		}
+		if _, _, err := s.predict(pos, ids[pos+1:end+1], d.hidden); err != nil {
+			return 0, err
+		}
 	}
-	d.hidden = make([]float32, len(s.buf))
-	id, err := d.gpu.GreedyHidden(true, s.buf, d.hidden)
-	if err != nil {
-		return 0, err
-	}
-	d.ids = append(append(make([]int, 0, len(ids)), ids[1:]...), id)
-	d.pos = 0
-	return id, nil
 }
 
 func (s *Dense27Session) predict(pos int, ids []int, hidden []float32) (int, []float32, error) {

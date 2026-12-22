@@ -135,3 +135,22 @@ PERCH_DENSE_PREFILL_AB=1 PERCH_DENSE_TASKS=1 ./scripts/hip-go test -count=1 -v .
 ./scripts/build-quant
 PERCH_DENSE_BENCH=1 PERCH_DENSE_TASKS=1 ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestDense27MTP$'
 ```
+
+### 27B 长提示分批与首词后的等待
+
+[PrefillMTP](../internal/model/qwen4/dense27_mtp.go) 每批最多处理 4096 个词元。中间批的最后一行隐藏状态与下一批的首个真实词元配对，更新预测块独立的 KV。末批由主干给出首词，预测块处理末批提示的时间计入第一次 `StepMTP`。因此短输出下只看首词时间会漏掉一段明显的等待。
+
+[长提示测试](../internal/model/qwen4/dense27_long_hip_test.go)使用同一 27B 权重、FP16 KV、WMMA 和三候选 MTP。模型预热后每档重置前缀，重复中文资料并保留末尾问题。下表每档一次，进程内生成 64 个词元，生成速度用首词后的 63 个词元除以剩余总时间，包含首批等待。
+
+| 输入词元 | 首词（秒） | 输入 tok/s | 首词后等到首批追加输出（秒） | 生成 tok/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 1024 | 2.86 | 357.50 | 0.33 | 14.43 |
+| 4096 | 14.57 | 281.06 | 0.99 | 13.67 |
+| 8192 | 37.57 | 218.05 | 1.45 | 12.19 |
+| 16384 | 128.87 | 127.14 | 3.68 | 7.96 |
+
+独立的 4421 词元检索用例跨越批边界，从 320 条记录中取回第 17、159、303 项，结果为 `1530,7344,8592`。首词用时 17.92 秒。[注意力实现](../internal/compute/hip/dense_attention.go)分批后仍然扫描全部可见历史。32768 词元测试期间出现 GPU Hang，内核日志记录图形队列超时并重置成功，未定位根因，也未获得有效成绩。复现命令仅列已完成的档位。
+
+```bash
+PERCH_DENSE_LENGTHS=1024,4096,8192,16384,lookup ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestDense27Long$' -timeout 15m
+```
