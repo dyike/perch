@@ -25,7 +25,7 @@ func runFlashNext(args []string) (err error) {
 	dir := flags.String("dir", path, "directory containing four Flash-Next UD-Q4_K_XL shards")
 	prompt := flags.String("prompt", "", "single user message, thinking disabled")
 	file := flags.String("prompt-file", "", "read a single user message from a text file")
-	mixed := flags.Bool("mixed-precision", true, "use FP16 WMMA for wide Q8 prefill projections (may change predictions)")
+	mixed := flags.Bool("mixed-precision", true, "use FP16 WMMA for prefill projections and grouped experts (may change predictions)")
 	limit := flags.Int("tokens", 128, "maximum generated tokens")
 	if err := flags.Parse(args); err != nil {
 		return err

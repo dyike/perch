@@ -85,6 +85,7 @@ type Packed struct {
 	DisableLongAttention                                             bool // 用于对照 4K 后的 FP32 路径。
 	prefillEnd                                                       int
 	TiledKV                                                          bool // 实验性 FP16 KV 分头布局。
+	DisableFlashGrouped                                              bool // Reference Flash-Next experts with the same trunk precision.
 	DisablePairedHeads                                               bool // 对照测试时每个波前只计算一个查询头。
 	pairedHeads                                                      uintptr
 	sequences                                                        [8]sequence
@@ -181,6 +182,9 @@ type Packed struct {
 	denseMVK                              [3]uintptr
 	flashNextGateUp, flashNextDown        uintptr
 	flashNextGate                         [2]uintptr
+	flashNextSparse                       uintptr
+	flashClear, flashScatter, flashJobs   uintptr
+	flashMM                               [14]uintptr
 	flashOrder, flashOrderedGate          uintptr
 	flashOrderedDown                      uintptr
 	flashRotate, flashHead, flashBatchMix uintptr
@@ -530,6 +534,9 @@ func OpenPacked(path string) (*Packed, error) {
 		"gdn_q8_4_4":    &p.gdn27.q8,
 		"verify_conv27": &p.gdn27.verifyConv, "verify_delta27": &p.gdn27.verifyDelta,
 		"conv_norm27": &p.gdn27.conv, "gates27": &p.gdn27.gates, "delta27": &p.gdn27.delta, "head27": &p.gdn27.head,
+		"flash_next_sparse": &p.flashNextSparse,
+		"fn_clear":          &p.flashClear, "fn_scatter": &p.flashScatter, "fn_jobs": &p.flashJobs,
+		"fn_mm_7": &p.flashMM[7], "fn_mm_8": &p.flashMM[8], "fn_mm_12": &p.flashMM[12], "fn_mm_13": &p.flashMM[13],
 		"flash_next_order": &p.flashOrder, "flash_ordered_gate": &p.flashOrderedGate, "flash_ordered_down_51": &p.flashOrderedDown,
 		"flash_next_rotate": &p.flashRotate, "flash_next_head": &p.flashHead, "flash_next_batch_mix": &p.flashBatchMix,
 		"flash_next_indexed_heads": &p.flashHeads, "flash_next_indexed_split": &p.flashSplit, "flash_next_residual": &p.flashRes,

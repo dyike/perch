@@ -230,7 +230,7 @@ done
 
 ### Flash-Next 分批预填充
 
-[会话](../internal/model/qwen4/flash_next_session.go)每批最多处理 128 个词元，只对提示末行做词表投影。[GPU 主干](../internal/compute/hip/flash_next_trunk.go)跨批保留 GDN 递推状态和因果注意力的 KV。至少 16 行时，[Q4_K 路由专家内核](../internal/compute/hip/kernels/experts_mv.ll)按权重地址排列计算任务，便于不同词元复用同一专家的权重，最终仍按原路由顺序求和。命令行默认对超过 8 行且符合条件的 Q8 投影启用 FP16 WMMA，可能改变预测。加 `-mixed-precision=false` 可保留分批执行并关闭该路径。
+首版[分批会话](../internal/model/qwen4/flash_next_session.go)每批最多处理 128 个词元，只对提示末行做词表投影。[GPU 主干](../internal/compute/hip/flash_next_trunk.go)跨批保留 GDN 递推状态和因果注意力的 KV。至少 16 行时，[Q4_K 路由专家内核](../internal/compute/hip/kernels/experts_mv.ll)按权重地址排列计算任务，便于不同词元复用同一专家的权重，最终仍按原路由顺序求和。命令行默认对超过 8 行且符合条件的 Q8 投影启用 FP16 WMMA，可能改变预测。加 `-mixed-precision=false` 可保留分批执行并关闭该路径。
 
 Radeon 8060S，UD-Q4_K_XL，关闭 MTP。同一进程每项测一次，每次重置上下文，首词时间不含加载。吞吐按输入词元数除以首词时间计算。
 
@@ -241,7 +241,7 @@ Radeon 8060S，UD-Q4_K_XL，关闭 MTP。同一进程每项测一次，每次重
 | 1024 | 未测 | 14.034 s | 9.242 s | 110.80 tok/s |
 | 1920 | 未测 | 26.476 s | 17.545 s | 109.43 tok/s |
 
-512 词元首词加速 4.76 倍，映射内存同步从 2050 次降到 18 次。36 词元矩阵分块题的前 16 个预测一致。其余三档使用按词元截取的不同编号记录，保留末尾问题，各路径均正确返回第 17 号记录的编号 1530。输入和输出合计仍限 2048 个词元。
+512 词元首词加速 4.76 倍，映射内存同步从 2050 次降到 18 次。36 词元矩阵分块题的前 16 个预测一致。其余三档使用按词元截取的不同编号记录，保留末尾问题，各路径均正确返回第 17 号记录的编号 1530。此版本输入和输出合计仍限 2048 个词元。
 
 ```bash
 ./scripts/build-quant
@@ -267,3 +267,35 @@ PERCH_FLASH_NEXT_SESSION=1 PERCH_FLASH_NEXT_LONG=1 \
   ./scripts/hip-go test -v -count=1 ./internal/model/qwen4 -run '^TestFlashNext(Batch|Session)$'
 ./scripts/hip-go run ./cmd/perch run flash-next -prompt-file prompt.txt -tokens 64
 ```
+
+### Flash-Next 2048 行预填充与分组矩阵乘法
+
+[分组内核](../internal/compute/hip/kernels/flash_moe.ll)在设备端按专家归并词元。每个专家把自己的输入拆成 16 行一组，最后一组可以不满。每个波前计算 16 × 16 的输出，两半波分别解量化 32 列中的一半，交换数据后执行两次 WMMA。Gate、Up 支持 Q4_K、Q5_K 和共享 Q8_0，Down 支持 Q5_1 和 Q8_0。计算结果按槽号写回，混合顺序不受原子计数器分配任务的顺序影响。
+
+[调度](../internal/compute/hip/flash_next_trunk.go)每批最多 2048 行，混合精度下从 512 行开始使用分组内核。短批沿用专家配对或逐槽计算。[稀疏注意力](../internal/compute/hip/kernels/flash_prefill.ll)每次合并四个查询的块列表，分别处理每个 KV 头下的第 0 至 7 和第 4 至 11 个查询头，第二组只写回第 8 至 11 个头。即使在全可见的前缀也可走同一内核。KV 仍以 FP32 保存，WMMA 使用 FP16 操作数、FP32 累加。使用 `-mixed-precision=false` 可关闭这些 WMMA 路径。
+
+在 [TestFlashNextSparseHeads](../internal/compute/hip/context_test.go) 中，分别以 512、2113、262144 为结束位置，用合成 KV 和指定的选块表逐头对比 FP32，24 个头中最大的相对 L2 误差为 0.000304 以内。高位置用例只填充选块访问的窗口两端，不涉及整模加载或自动选块。
+
+```bash
+./scripts/build-quant
+PERCH_TEST_CONTEXT=1 ./scripts/hip-go test -v -count=1 ./internal/compute/hip -run '^TestFlashNextSparseHeads$'
+export PERCH_FLASH_NEXT_DIR="$HOME/gufo/models/flash-next/UD-Q4_K_XL"
+PERCH_FLASH_NEXT_SESSION=1 PERCH_FLASH_NEXT_LONG=1 PERCH_FLASH_NEXT_32K=1 \
+  ./scripts/hip-go test -v -count=1 ./internal/model/qwen4 -run '^TestFlashNext(Batch|Session)$'
+```
+
+[Q8 投影](../internal/compute/hip/prefill.go)从 256 行开始临时重排权重，复用 27B 的宽矩阵内核。注意力的 Q、K、V 共用一次输入转换，GDN 的 QKV 和输出门也共用一次转换。权重临时区位于选块列表之前。实权重对比关闭和开启这条路径，在第 0、2、3、4 层的固定输入上得到相同输出。仅比较专家分组时，三种量化组合实测最大的逐行相对 L2 误差为 9.09 × 10⁻⁶ 以内。
+
+同一台 Radeon 8060S 上，用前文截取编号清单的单题各测一次，512、1920、4096、8449 词元首词分别为 1.556、3.816、8.013、17.437 秒，均正确返回 1530。对比 128 行分批且未配对的版本，512 和 1920 词元的首词速度分别提高到 2.95 倍和 4.60 倍。解码仍按单词元执行。
+
+#### 同机三位置检索
+
+[测试代码](../internal/model/qwen4/flash_next_hip_test.go)中的 `checkFlashNextLookup` 生成编号清单，从开头、中间和末尾各取一项，输出上限 64。Radeon 8060S，Flash-Next UD-Q4_K_XL，关闭 MTP 和思考，贪心生成。[Perch](benchmarks/flash-next/perch-off.jsonl) 每次重置会话，计时从提交输入到返回第一个词元。[Gufo 0.43.0 的存档摘录](benchmarks/flash-next/gufo-0.43.0-off.jsonl)使用同一套 GGUF 和题目，单会话、32768 窗口、`--speculative off --cache-ram-bytes off`，三题缓存命中均为零。Gufo 首词时间包含本机 HTTP 流式请求开销。两边均不计模型加载，各测一次。短答案的解码速度只反映本题。
+
+| 输入词元 | Perch 首词 | 输入词元 / 首词时间 | Perch 解码 | Gufo 首词 | Gufo 解码 |
+|---:|---:|---:|---:|---:|---:|
+| 4421 | 10.812 s | 408.89 tok/s | 22.00 tok/s | 2.551 s | 31.61 tok/s |
+| 15443 | 31.161 s | 495.58 tok/s | 22.16 tok/s | 8.807 s | 29.83 tok/s |
+| 32694 | 67.096 s | 487.27 tok/s | 21.80 tok/s | 18.256 s | 29.94 tok/s |
+
+三题均命中全部目标，两边返回文本一致。32694 词元时，Perch 的首词时间仍为 Gufo 的 3.68 倍。复现 Gufo 时使用 `ghcr.io/gufo-org/toolboxes/gufo-runtime:0.43.0`，对同一用户消息调用流式聊天接口，设置 `temperature=0`、`max_tokens=64` 和 `chat_template_kwargs.enable_thinking=false`。

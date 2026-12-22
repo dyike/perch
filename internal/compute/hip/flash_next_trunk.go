@@ -188,11 +188,12 @@ func (p *Packed) flashAttention(b *flashBlock, pos, n int, rope uintptr) error {
 	offset := uintptr(pos * 512 * 4)
 	q, k, v := p.y, keys+offset, values+offset
 	out := q + uintptr(n*12288*4)
+	var packing densePacking
 	for _, proj := range [...]struct {
 		m   compute.PackedMatrix
 		dst uintptr
 	}{{a.Q, q}, {a.K, k}, {a.V, v}} {
-		if err := p.dense(proj.m, p.x, proj.dst, n, 2560, proj.m.Rows); err != nil {
+		if err := p.denseWith(proj.m, p.x, proj.dst, n, 2560, proj.m.Rows, &packing); err != nil {
 			return err
 		}
 	}
@@ -201,7 +202,11 @@ func (p *Packed) flashAttention(b *flashBlock, pos, n int, rope uintptr) error {
 		return err
 	}
 	heads := uint32(24 * n)
-	if pos >= 64 && n <= 16 {
+	if p.WMMA && !p.DisableLongAttention && p.flashNextSparse != 0 && n >= 64 && pos+n >= 256 {
+		if err := p.kernelThreads(p.flashNextSparse, uint32((n+3)/4*4), 256, q, keys, values, out, uintptr(pos), uintptr(n), list); err != nil {
+			return err
+		}
+	} else if pos >= 64 && n <= 16 {
 		if err := p.decodeKernel(p.flashSplit, heads*16, q, keys, values, p.scratch, uintptr(pos), list); err != nil {
 			return err
 		}
@@ -232,6 +237,14 @@ func (p *Packed) flashBatchExperts(b *flashBlock, desc uintptr, n int) error {
 	if err := p.dense(e.SharedGate, p.x, scalar, n, width, 1); err != nil {
 		return err
 	}
+	if n >= 512 && p.WMMA && !p.DisableFlashGrouped &&
+		p.flashJobs != 0 && p.flashClear != 0 && p.flashScatter != 0 && p.pairInput != 0 && p.swiglu != 0 &&
+		p.flashMM[e.Routed.Gate.Kind] != 0 && p.flashMM[e.Routed.Down.Kind] != 0 {
+		if err := p.flashGrouped(e, desc, table, gate, n); err != nil {
+			return err
+		}
+		return p.launchPairMix(p.flashBatchMix, width/32, n, p.y, weights, p.x, scalar)
+	}
 	// Adjacent wavefronts on the same expert reuse weight cache lines.
 	// Keep each slot's original destination and final accumulation order.
 	order := scalar + uintptr(n*4)
@@ -259,4 +272,51 @@ func (p *Packed) flashBatchExperts(b *flashBlock, desc uintptr, n int) error {
 		return err
 	}
 	return p.launchPairMix(p.flashBatchMix, width/32, n, p.y, weights, p.x, scalar)
+}
+
+// A slot belongs to one of 512 routed experts or the shared expert. Each
+// expert normally has at most n inputs. The number of partially filled jobs is
+// bounded by the expert count, so no device-to-host count transfer is needed.
+func (p *Packed) flashGrouped(e compute.ExpertWeights, desc, table, gate uintptr, n int) error {
+	const width, hidden, experts = 2560, 640, 513
+	const counters = 544 // 513 counts plus job total, rounded to a wave
+	// Allow even a non-finite router with duplicate IDs to fit in a row.
+	// 513 * 10 * 2048 slots of four bytes fit in the second 64 MiB.
+	pitch := uintptr(10 * n)
+	total := n * 11
+	tiles := (total+15)/16 + experts
+	// The first 64 MiB contain gate, weights and routes for <=2048 rows.
+	counts := p.scratch + (64 << 20)
+	jobs := counts + counters*4
+	slots := jobs + uintptr(tiles*8)
+	up := p.scratch + (128 << 20)
+	packed := p.scratch + (192 << 20)
+	if err := p.decodeKernel(p.flashClear, counters/32, counts); err != nil {
+		return err
+	}
+	if err := p.decodeKernel(p.flashScatter, uint32(n), table, desc, counts, slots, pitch); err != nil {
+		return err
+	}
+	if err := p.decodeKernel(p.flashJobs, experts, counts, jobs, pitch); err != nil {
+		return err
+	}
+	mm := func(kind, offset, rows int, out uintptr) error {
+		return p.kernelGrid(p.flashMM[kind], uint32(rows/16), uint32(tiles), 32, counts, jobs, slots, table+uintptr(offset*11*8), packed, out)
+	}
+	if err := p.decodeKernel(p.pairInput, uint32(n*width/128), p.x, packed); err != nil {
+		return err
+	}
+	if err := mm(e.Routed.Gate.Kind, 0, hidden, gate); err != nil {
+		return err
+	}
+	if err := mm(e.Routed.Up.Kind, 1, hidden, up); err != nil {
+		return err
+	}
+	if err := p.decodeKernel(p.swiglu, uint32(total*hidden/32), gate, up); err != nil {
+		return err
+	}
+	if err := p.decodeKernel(p.pairInput, uint32(total*hidden/128), gate, packed); err != nil {
+		return err
+	}
+	return mm(e.Routed.Down.Kind, 2, width, p.y)
 }

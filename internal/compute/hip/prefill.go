@@ -391,10 +391,13 @@ func (p *Packed) denseProjection(m compute.PackedMatrix, x, y uintptr, n, pitch,
 	// need a fresh activation panel.
 	kv27 := previous == packedDenseWide && m.Cols == denseWidth && rows == 1024
 	out27 := m.Cols == gdnValues && rows == denseWidth && n >= 256
-	if m.Kind == 8 && pitch == m.Cols && (kv27 || out27) && p.WMMA && p.stream == 0 &&
+	// Flash-Next Q/K/V and GDN share 2560-wide inputs. Pack weights
+	// transiently below the sparse list, without extra resident copies.
+	flashWide := n >= 256 && ((m.Cols == 2560 && (rows == 12288 || rows == 10240 || rows == 6144 || rows == 512)) || (m.Cols == 6144 && rows == 2560))
+	if m.Kind == 8 && pitch == m.Cols && (kv27 || out27 || flashWide) && p.WMMA && p.stream == 0 &&
 		p.packQ8 != 0 && p.wideQKV != 0 && p.packHalf != 0 && !p.DisableDensePanel &&
 		y%16 == 0 && (y < p.scratch || y >= p.scratch+scratchSize) {
-		if out27 {
+		if out27 || flashWide && previous != packedDenseWide {
 			tmp := p.halfWorkspace
 			pack := [5]unsafe.Pointer{unsafe.Pointer(&x), unsafe.Pointer(&tmp), unsafe.Pointer(&dims[0]), unsafe.Pointer(&dims[3]), unsafe.Pointer(&dims[4])}
 			if err := p.check("pack dense Q8 activations", p.launch(p.packHalf, dims[0]/32, uint32((n+127)/128*8), 1, 32, 1, 1, 0, p.stream, &pack[0], 0)); err != nil {
@@ -407,7 +410,7 @@ func (p *Packed) denseProjection(m compute.PackedMatrix, x, y uintptr, n, pitch,
 			return err
 		}
 		addr, x = dst, p.halfWorkspace
-		if kv27 {
+		if kv27 || flashWide && packing != nil {
 			*packing = packedDenseWide
 		}
 		status := p.launch(p.wideQKV, 2, uint32((n+127)/128), uint32(rows/512), 256, 1, 1, 0, p.stream, &args[0], 0)

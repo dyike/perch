@@ -208,6 +208,9 @@ func TestFlashNextSession(t *testing.T) {
 	size := compute.QwenDenseContext
 	if os.Getenv("PERCH_FLASH_NEXT_LONG") == "1" {
 		size = 16384
+		if os.Getenv("PERCH_FLASH_NEXT_32K") == "1" {
+			size = 32768
+		}
 	}
 	s, err := w.NewSessionWithContext(gpu, size)
 	if err != nil {
@@ -220,7 +223,14 @@ func TestFlashNextSession(t *testing.T) {
 		benchmarkFlashNextPrefill(t, w, gpu, s, []int{36, 512, 1024, 1920}, false)
 	}
 	if os.Getenv("PERCH_FLASH_NEXT_LONG") == "1" {
-		benchmarkFlashNextPrefill(t, w, gpu, s, []int{4096, 8449}, true)
+		benchmarkFlashNextPrefill(t, w, gpu, s, []int{512, 1920, 4096, 8449}, true)
+		counts := []int{320, 1100}
+		if size == 32768 {
+			counts = append(counts, 2250)
+		}
+		for _, records := range counts {
+			checkFlashNextLookup(t, w, s, records)
+		}
 	}
 	if os.Getenv("PERCH_FLASH_NEXT_AB") == "1" {
 		benchmarkFlashNextPaths(t, w, gpu, s)
@@ -456,6 +466,48 @@ func TestFlashNextBatch(t *testing.T) {
 			t.Fatal(err)
 		}
 		const wide = 4 * flashWidth
+		// Isolate the mixed-precision path under test. For attention,
+		// cover both the dense prefix and an incomplete final query group.
+		lengths := []int{513}
+		if i == 0 {
+			lengths = []int{compute.FlashNextBatch}
+		}
+		if i == 3 {
+			lengths = []int{2048, 253}
+		}
+		startPos := 0
+		for _, n := range lengths {
+			ref := make(vector, n*wide)
+			for j := range ref {
+				ref[j] = float32((j*71+j/23+(j>>5)*101)%503-251) / 128
+			}
+			got := slices.Clone(ref)
+			gpu.WMMA = true
+			gpu.DisableFlashGrouped = i != 3
+			gpu.DisableLongAttention = i == 3
+			start := time.Now()
+			if err := serial(startPos, ref); err != nil {
+				t.Fatal(err)
+			}
+			before := time.Since(start)
+			gpu.DisableFlashGrouped, gpu.DisableLongAttention = false, false
+			start = time.Now()
+			if err := batch(startPos, got); err != nil {
+				t.Fatal(err)
+			}
+			after := time.Since(start)
+			gpu.WMMA = false
+			worst := flashWorstRowError(ref, got, wide)
+			t.Logf("mixed layer=%d pos=%d n=%d worst relative L2 %.6g reference=%v optimized=%v", i, startPos, n, worst, before, after)
+			startPos += n
+			limit := 0.0001
+			if i == 3 {
+				limit = 0.005
+			}
+			if !(worst < limit) {
+				t.Errorf("mixed batch mismatch at layer %d", i)
+			}
+		}
 		pos := 0
 		sizes := []int{3, 7, 54, 5, 128, 1, 17}
 		if i == 3 {
@@ -491,17 +543,7 @@ func TestFlashNextBatch(t *testing.T) {
 			if err := batch(pos, got); err != nil {
 				t.Fatal(err)
 			}
-			var worst float64
-			for j := range n {
-				var d, norm float64
-				for k, v := range got[j*wide : (j+1)*wide] {
-					r := float64(ref[j*wide+k])
-					diff := float64(v) - r
-					d += diff * diff
-					norm += r * r
-				}
-				worst = max(worst, math.Sqrt(d/norm))
-			}
+			worst := flashWorstRowError(ref, got, wide)
 			t.Logf("layer=%d pos=%d n=%d max relative L2 %.6g", i, pos, n, worst)
 			if !(worst < 2e-5) {
 				t.Errorf("batch mismatch at layer %d pos %d", i, pos)
@@ -509,6 +551,22 @@ func TestFlashNextBatch(t *testing.T) {
 			pos += n
 		}
 	}
+}
+
+func flashWorstRowError(ref, got vector, wide int) float64 {
+	n := len(ref) / wide
+	var worst float64
+	for j := range n {
+		var d, norm float64
+		for k, v := range got[j*wide : (j+1)*wide] {
+			r := float64(ref[j*wide+k])
+			diff := float64(v) - r
+			d += diff * diff
+			norm += r * r
+		}
+		worst = max(worst, math.Sqrt(d/norm))
+	}
+	return worst
 }
 
 func benchmarkFlashNextPrefill(t *testing.T, w *FlashNextWeights, gpu *hip.Packed, s *FlashNextSession, lengths []int, mixedOnly bool) {
@@ -553,16 +611,59 @@ func benchmarkFlashNextPrefill(t *testing.T, w *FlashNextWeights, gpu *hip.Packe
 				}
 				out = append(out, next)
 			}
+			comparison := ""
 			if ref == nil {
 				ref = out
-			}
-			if mode == "batch" && !slices.Equal(ref, out) {
-				t.Errorf("FP32 batch differs from serial for %d tokens", n)
+			} else {
+				same := slices.Equal(ref, out)
+				comparison = fmt.Sprintf(" same=%t", same)
+				if mode == "batch" && !same {
+					t.Errorf("FP32 batch differs from serial for %d tokens", n)
+				}
 			}
 			if n > 36 && (len(out) < 4 || w.Decode(out[:4]) != "1530") {
 				t.Errorf("lookup failed: %q", w.Decode(out))
 			}
-			t.Logf("mode=%s n=%d first=%v rate=%.2f syncs=%d same=%t text=%q", mode, n, first, float64(n)/first.Seconds(), syncs, slices.Equal(ref, out), w.Decode(out))
+			t.Logf("mode=%s n=%d first=%v rate=%.2f syncs=%d%s text=%q", mode, n, first, float64(n)/first.Seconds(), syncs, comparison, w.Decode(out))
 		}
+	}
+}
+
+// Same three lookups as the Gufo cold runs, without truncating records.
+func checkFlashNextLookup(t *testing.T, w *FlashNextWeights, s *FlashNextSession, records int) {
+	t.Helper()
+	middle, last := records/2-1, records-17
+	code := func(i int) int { return (i*7717 + 341) % 10000 }
+	var list strings.Builder
+	list.WriteString("查阅以下清单，最后按要求回答。\n")
+	for i := 1; i <= records; i++ {
+		fmt.Fprintf(&list, "第%d号记录，编号%04d。\n", i, code(i))
+	}
+	fmt.Fprintf(&list, "请依次列出第17、%d、%d号记录的编号，只输出用逗号隔开的三个四位数。", middle, last)
+	ids, err := w.UserPrompt(list.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	next, err := s.Next(true, ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := time.Since(start)
+	decode := time.Now()
+	var out []int
+	for len(out) < 64 && next != 248044 && next != 248046 {
+		out = append(out, next)
+		next, err = s.Next(false, []int{next})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	elapsed := time.Since(decode)
+	got := w.Decode(out)
+	want := fmt.Sprintf("%04d,%04d,%04d", code(17), code(middle), code(last))
+	t.Logf("records=%d n=%d first=%v rate=%.2f decode=%.2f text=%q", records, len(ids), first, float64(len(ids))/first.Seconds(), float64(len(out))/elapsed.Seconds(), got)
+	if strings.ReplaceAll(strings.TrimSpace(got), "，", ",") != want {
+		t.Errorf("lookup got %q want %q", got, want)
 	}
 }

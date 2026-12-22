@@ -178,4 +178,4 @@ type FlashNextBlock struct {
 }
 
 // FlashNextBatch bounds the working set of one causal prefill tile.
-const FlashNextBatch = 128
+const FlashNextBatch = 2048

@@ -728,3 +728,83 @@ func TestSparseKVLayout(t *testing.T) {
 		slices.Reverse(input)
 	}
 }
+
+// Compare each of the 24 heads independently. The synthetic high-position
+// test only initializes the two ends of KV that the supplied lists visit.
+func TestFlashNextSparseHeads(t *testing.T) {
+	if os.Getenv("PERCH_TEST_CONTEXT") != "1" {
+		t.Skip("set PERCH_TEST_CONTEXT=1 for device tests")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(err)
+	defer p.Close()
+	if p.flashNextSparse == 0 || p.flashHeads == 0 {
+		t.Fatal("rebuild Flash-Next kernels")
+	}
+	const n = 129
+	q, k, v, out, list := p.scratch, p.x, p.y, p.scratch+(16<<20), p.scratch+indexListOffset
+	rng := rand.New(rand.NewPCG(24, 12))
+	fill := func(ptr uintptr, count int) {
+		x := make([]float32, count)
+		for i := range x {
+			x[i] = 2*rng.Float32() - 1
+		}
+		check(p.writeInput(ptr, x))
+	}
+	fill(q, n*12288)
+	for _, end := range []int{512, 2113, 262144} {
+		past := end - n
+		var selection uintptr
+		for _, base := range []uintptr{k, v} {
+			fill(base, min(end, 2048)*512)
+			if end > 2048 {
+				fill(base+uintptr((end-2048)*512*4), 2048*512)
+			}
+		}
+		if end > 2048 {
+			ids := make([]float32, n*513)
+			for i := range n {
+				blocks := (past + i + 1) / 4
+				for j := range 512 {
+					b := j
+					if j >= 256 {
+						b = blocks - 512 + j
+					}
+					ids[i*513+j] = math.Float32frombits(uint32(b))
+				}
+				ids[i*513+512] = math.Float32frombits(uint32(blocks))
+			}
+			check(p.writeInput(list, ids))
+			selection = list
+		}
+		ref, got := make([]float32, n*6144), make([]float32, n*6144)
+		check(p.decodeKernel(p.flashHeads, n*24, q, k, v, out, uintptr(past), selection))
+		check(p.readOutput(out, ref))
+		check(p.writeInput(out, got))
+		check(p.kernelThreads(p.flashNextSparse, (n+3)/4*4, 256, q, k, v, out, uintptr(past), n, selection))
+		check(p.readOutput(out, got))
+		var worst float64
+		for h := range 24 {
+			var d, norm float64
+			for i := range n {
+				offset := (i*24 + h) * 256
+				for j, x := range ref[offset : offset+256] {
+					diff := float64(x - got[offset+j])
+					d += diff * diff
+					norm += float64(x) * float64(x)
+				}
+			}
+			worst = max(worst, math.Sqrt(d/norm))
+		}
+		t.Logf("end=%d worst head relative L2=%g", end, worst)
+		if !(worst < .001) {
+			t.Fatalf("attention mismatch at %d", end)
+		}
+	}
+}

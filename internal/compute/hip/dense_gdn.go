@@ -203,11 +203,7 @@ func (g *DenseGDN) run(reset bool, n int) error {
 		m   compute.PackedMatrix
 		dst uintptr
 	}{{w.QKV, qkv}, {w.Gate, gate}, {w.Alpha, alpha}, {w.Beta, beta}} {
-		if w.QKV.Cols != denseWidth {
-			if err := p.dense(proj.m, p.x, proj.dst, n, proj.m.Cols, proj.m.Rows); err != nil {
-				return err
-			}
-		} else if err := p.denseWith(proj.m, p.x, proj.dst, n, denseWidth, proj.m.Rows, &packing); err != nil {
+		if err := p.denseWith(proj.m, p.x, proj.dst, n, w.QKV.Cols, proj.m.Rows, &packing); err != nil {
 			return err
 		}
 	}
