@@ -194,6 +194,7 @@ type Packed struct {
 	flashRotate, flashHead, flashBatchMix uintptr
 	flashHeads, flashSplit, flashRes      uintptr
 	flashNextHC, flashNextAct             uintptr
+	flashMixDown                          uintptr
 	flashNextRoute                        uintptr
 	flashNextDown51                       uintptr
 	flashNextMix                          uintptr
@@ -548,6 +549,7 @@ func OpenPacked(path string) (*Packed, error) {
 		"flash_next_rotate": &p.flashRotate, "flash_next_head": &p.flashHead, "flash_next_batch_mix": &p.flashBatchMix,
 		"flash_next_indexed_heads": &p.flashHeads, "flash_next_indexed_split": &p.flashSplit, "flash_next_residual": &p.flashRes,
 		"flash_next_hc": &p.flashNextHC, "flash_next_activate": &p.flashNextAct,
+		"flash_mix_down":     &p.flashMixDown,
 		"flash_next_route":   &p.flashNextRoute,
 		"flash_next_gate_12": &p.flashNextGate[0], "flash_next_gate_13": &p.flashNextGate[1], "flash_next_down_51": &p.flashNextDown51,
 		"flash_next_gate_up": &p.flashNextGateUp, "flash_next_down": &p.flashNextDown, "mix_flash_next": &p.flashNextMix,

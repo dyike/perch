@@ -264,16 +264,31 @@ func (p *Packed) runFlashMixer(down, up, inject compute.PackedMatrix, src, dst, 
 	const width, wide, rank = 2560, 10240, 320
 	low := p.scratch
 	gate := low + uintptr(n*rank*4)
-	if err := p.dense(down, src, low, n, wide, rank); err != nil {
-		return err
+	// Only target blocks have FP32 injection weights. The draft layer
+	// uses Q8, and vocabulary mixers have no injection projection.
+	fused := false
+	if n <= 4 && p.flashMixDown != 0 && inject.Rows == 4 && inject.Kind == 0 &&
+		len(down.Data) == rank*wide/32*34 && len(inject.Data) == 4*wide*4 {
+		d, i := p.cache[&down.Data[0]], p.cache[&inject.Data[0]]
+		if d != 0 && i != 0 {
+			if err := p.kernelGrid(p.flashMixDown, rank+4, uint32(n), 32, d, i, src, low, coeff); err != nil {
+				return err
+			}
+			fused = true
+		}
 	}
-	if err := p.decodeKernel(p.flashNextAct, uint32(n*rank/32), low); err != nil {
-		return err
+	if !fused {
+		if err := p.dense(down, src, low, n, wide, rank); err != nil {
+			return err
+		}
+		if err := p.decodeKernel(p.flashNextAct, uint32(n*rank/32), low); err != nil {
+			return err
+		}
 	}
 	if err := p.dense(up, low, gate, n, rank, wide); err != nil {
 		return err
 	}
-	if inject.Rows != 0 {
+	if !fused && inject.Rows != 0 {
 		if err := p.dense(inject, src, coeff, n, wide, 4); err != nil {
 			return err
 		}

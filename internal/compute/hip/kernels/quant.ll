@@ -2197,3 +2197,36 @@ define amdgpu_kernel void @flash_next_batch_mix(ptr addrspace(1) %parts, ptr add
   call void @mix_routed(ptr addrspace(1) %p, ptr addrspace(1) %w, ptr addrspace(1) %shared, ptr addrspace(1) %gate, i32 2560, i32 10, ptr addrspace(1) %out)
   ret void
 }
+
+; Flash-Next short batches. Launch the four FP32 injection rows first so
+; they overlap the 320 Q8 bottleneck rows reading the same residual.
+define amdgpu_kernel void @flash_mix_down(ptr addrspace(1) %down, ptr addrspace(1) %inject, ptr addrspace(1) %x, ptr addrspace(1) %low, ptr addrspace(1) %coeff) #0 {
+  %id = call i32 @llvm.amdgcn.workgroup.id.x()
+  %t = call i32 @llvm.amdgcn.workgroup.id.y()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %start = mul i32 %t, 10240
+  %in = getelementptr float, ptr addrspace(1) %x, i32 %start
+  %extra = icmp ult i32 %id, 4
+  br i1 %extra, label %logit, label %project
+logit:
+  %offset = mul i32 %id, 10240
+  %w = getelementptr float, ptr addrspace(1) %inject, i32 %offset
+  %i = mul i32 %t, 4
+  %c = getelementptr float, ptr addrspace(1) %coeff, i32 %i
+  call void @dot4rows(ptr addrspace(1) %w, ptr addrspace(1) %in, ptr addrspace(1) %c, i32 %id, i32 4, i32 10240, i32 0, i32 %lane, i32 1, i32 0, i32 1, i32 2, i32 3, i32 0, i32 0, i32 0, i32 0)
+  br label %end
+project:
+  %r = sub i32 %id, 4
+  %b = mul i32 %r, 10880
+  %base = getelementptr i8, ptr addrspace(1) %down, i32 %b
+  %o = mul i32 %t, 320
+  %out = getelementptr float, ptr addrspace(1) %low, i32 %o
+  call void @dot4rows(ptr addrspace(1) %base, ptr addrspace(1) %in, ptr addrspace(1) %out, i32 %r, i32 320, i32 10240, i32 8, i32 %lane, i32 1, i32 0, i32 1, i32 2, i32 3, i32 0, i32 0, i32 0, i32 0)
+  %first = icmp eq i32 %lane, 0
+  br i1 %first, label %activate, label %end
+activate:
+  call void @hc_silu(ptr addrspace(1) %out, i32 %r)
+  br label %end
+end:
+  ret void
+}

@@ -833,6 +833,11 @@ active:
   ret i32 %desc
 }
 
+; Each 640-column row has exactly twenty Q5_1 or Q8_0 blocks.
+; Schedule their loads ahead of the serial FMAs without reordering the sum.
+!8104 = distinct !{!8104, !8105}
+!8105 = !{!"llvm.loop.unroll.count", i32 20}
+
 define internal float @flash_dot_640(ptr addrspace(1) %w, ptr addrspace(1) %x, i32 %kind, i32 %lane) alwaysinline {
 entry:
   br label %loop
@@ -842,7 +847,7 @@ loop:
   %s = call float @group(ptr addrspace(1) %w, ptr addrspace(1) %x, i32 0, i32 %lane, i32 %kind, i32 %i, float %a)
   %j = add i32 %i, 1
   %more = icmp ult i32 %j, 20
-  br i1 %more, label %loop, label %join
+  br i1 %more, label %loop, label %join, !llvm.loop !8104
 join:
   %v = call float @mv_reduce(float %s, i32 %lane)
   ret float %v
@@ -1033,7 +1038,7 @@ loop:
   %s2 = call float @group(ptr addrspace(1) %weights, ptr addrspace(1) %x, i32 %start2, i32 %lane, i32 %kind, i32 %i, float %b)
   %j = add i32 %i, 1
   %more = icmp ult i32 %j, 20
-  br i1 %more, label %loop, label %join
+  br i1 %more, label %loop, label %join, !llvm.loop !8104
 join:
   %v = call float @mv_reduce(float %s, i32 %lane)
   %v2 = call float @mv_reduce(float %s2, i32 %lane)
