@@ -324,14 +324,22 @@ func (p *Packed) flashBatchExperts(b *flashBlock, desc uintptr, n int, checking 
 	table := gate + uintptr(n*slots*hidden*4)
 	weights := table + uintptr(n*3*slots*8)
 	scalar := weights + uintptr(n*32*4)
-	if err := p.dense(b.w.Router, p.x, gate, n, width, 512); err != nil {
+	dual, err := p.flashDual(b.w.Router, e.SharedGate, gate, scalar, n)
+	if err != nil {
 		return err
+	}
+	if !dual {
+		if err := p.dense(b.w.Router, p.x, gate, n, width, 512); err != nil {
+			return err
+		}
 	}
 	if err := p.decodeKernel(p.flashNextRoute, uint32(n), gate, desc, table, weights); err != nil {
 		return err
 	}
-	if err := p.dense(e.SharedGate, p.x, scalar, n, width, 1); err != nil {
-		return err
+	if !dual {
+		if err := p.dense(e.SharedGate, p.x, scalar, n, width, 1); err != nil {
+			return err
+		}
 	}
 	if n >= 512 && p.WMMA && !p.DisableFlashGrouped &&
 		p.flashJobs != 0 && p.flashClear != 0 && p.flashScatter != 0 && p.pairInput != 0 && p.swiglu != 0 &&
@@ -380,7 +388,7 @@ func (p *Packed) flashGrouped(e compute.ExpertWeights, desc, table, gate uintptr
 	// 513 * 10 * 2048 slots of four bytes fit in the second 64 MiB.
 	pitch := uintptr(10 * n)
 	total := n * 11
-	tiles := (total+15)/16 + experts
+	tiles := (total+63)/64 + experts
 	// The first 64 MiB contain gate, weights and routes for <=2048 rows.
 	counts := p.scratch + (64 << 20)
 	jobs := counts + counters*4

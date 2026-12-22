@@ -347,6 +347,18 @@ func (p *Packed) denseProjection(m compute.PackedMatrix, x, y uintptr, n, pitch,
 			fn, gy = p.verifyQ8Small8, (n+7)/8
 		}
 	}
+	// Flash-Next uses 2560 columns for routing, GDN coefficients and
+	// attention indexing. Preserve the original FP32 reduction order.
+	if !p.DisableDensePanel && pitch == m.Cols && n >= 32 {
+		switch {
+		case m.Kind == 0 && m.Cols == 2560 && (rows == 512 || rows == 48) && p.flashRouter8 != 0:
+			fn, gx, gy = p.flashRouter8, rows/8, (n+7)/8
+		case m.Kind == 30 && m.Cols == 2560 && (rows == 512 || rows == 128) && p.flashIndex8 != 0:
+			fn, gx, gy = p.flashIndex8, rows/8, (n+7)/8
+		case m.Kind == 0 && m.Cols == 10240 && rows == 4 && n >= 512 && p.flashInject4 != 0:
+			fn, gx, gy = p.flashInject4, 1, (n+3)/4
+		}
+	}
 	router := m.Kind == 0 && rows == 256
 	bf16 := m.Kind == 30 && (rows == 128 || rows == 512 || rows == 2048 || rows == 8192)
 	if p.verifyRows == 0 && p.narrowProjections && (router || bf16) && n >= 96 && p.stream == 0 && m.Cols == 2048 && pitch == 2048 && x%16 == 0 {
@@ -416,6 +428,21 @@ func (p *Packed) denseProjection(m compute.PackedMatrix, x, y uintptr, n, pitch,
 		status := p.launch(p.wideQKV, 2, uint32((n+127)/128), uint32(rows/512), 256, 1, 1, 0, p.stream, &args[0], 0)
 		runtime.KeepAlive(args)
 		return p.check("wide dense Q8", status)
+	}
+	mixer := (rows == 320 && m.Cols == 10240 && y == p.scratch) ||
+		(rows == 10240 && m.Cols == 320 && x == p.scratch)
+	if mixer && p.WMMA && !p.DisableDensePanel && m.Kind == 8 && n >= 128 &&
+		n <= compute.FlashNextBatch && pitch == m.Cols && p.stream == 0 && x%16 == 0 {
+		// At 2048 tokens the live mixer buffers occupy 82.5 MiB.
+		// Reuse the upper half of scratch for one 6.25 MiB panel.
+		dst := p.scratch + (128 << 20)
+		if err := p.kernelGrid(p.packQ8, dims[0]/32, dims[2]/16, 32, addr, dst, uintptr(stride), uintptr(rows)); err != nil {
+			return err
+		}
+		if err := p.kernelGrid(p.packHalf, dims[0]/32, uint32((n+63)/64*4), 32, x, p.halfWorkspace, uintptr(m.Cols), uintptr(pitch), uintptr(n)); err != nil {
+			return err
+		}
+		return p.kernelGrid(p.tileMM[2], uint32(rows/16), uint32((n+63)/64), 32, dst, p.halfWorkspace, y, uintptr(m.Cols), uintptr(stride), uintptr(rows), uintptr(pitch), uintptr(n))
 	}
 	if p.verifyRows == 0 && p.WMMA && m.Kind == 8 && n > 8 && rows >= 256 && pitch%4 == 0 && x%16 == 0 {
 		fn = p.wmmaQ8

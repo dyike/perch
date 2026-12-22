@@ -2230,3 +2230,26 @@ activate:
 end:
   ret void
 }
+
+; Two FP32 projections sharing the same Flash-Next input. One wave
+; handles one output row and preserves the original lane reduction.
+define amdgpu_kernel void @flash_dual_f32(ptr addrspace(1) %x, ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %ya, ptr addrspace(1) %yb, i32 %na, i32 %nb, i32 %n) #0 {
+  %id = call i32 @llvm.amdgcn.workgroup.id.x()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %first = icmp ult i32 %id, %na
+  %other = sub i32 %id, %na
+  %r = select i1 %first, i32 %id, i32 %other
+  %w = select i1 %first, ptr addrspace(1) %a, ptr addrspace(1) %b
+  %out = select i1 %first, ptr addrspace(1) %ya, ptr addrspace(1) %yb
+  %rows = select i1 %first, i32 %na, i32 %nb
+  %off = mul i32 %r, 2560
+  %base = getelementptr float, ptr addrspace(1) %w, i32 %off
+  %has1 = icmp ugt i32 %n, 1
+  %has2 = icmp ugt i32 %n, 2
+  %has3 = icmp ugt i32 %n, 3
+  %o1 = select i1 %has1, i32 2560, i32 0
+  %o2 = select i1 %has2, i32 5120, i32 0
+  %o3 = select i1 %has3, i32 7680, i32 0
+  call void @dot4rows(ptr addrspace(1) %base, ptr addrspace(1) %x, ptr addrspace(1) %out, i32 %r, i32 %rows, i32 2560, i32 0, i32 %lane, i32 %n, i32 0, i32 1, i32 2, i32 3, i32 0, i32 %o1, i32 %o2, i32 %o3)
+  ret void
+}

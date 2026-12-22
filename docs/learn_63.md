@@ -384,3 +384,36 @@ done
 C 较同轮 A 快 7.3%。按上节的命令分别在 `3f44a37` 和本版重新运行 `./scripts/build-quant`，再运行 `TestFlashNextPrediction` 的短输入并比较 `depth=3` 即可复测两端。三版交替调度仅用于本次实验。用 `PERCH_TEST_MTP=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestFlashNextMixDown$'` 对比 16 组独立权重，1 至 4 行的混合输出和注入系数均逐位一致，四行的单次混合投影中位数由 85.41 µs 降至 58.08 µs。
 
 移除测试变体并重新编译后，3556 词元、FP16 KV 的跨批用例单次实测为普通解码 23.64 tok/s、单候选 33.03 tok/s、自适应预测 38.99 tok/s。自适应预测用 108 次主干验证接受 209 个候选中的 149 个，两个预测路径的前 256 个词元均与普通解码一致。该组未做同进程新旧版本对照。
+
+### Flash-Next 预填充复用专家权重
+
+[专家分组](../internal/compute/hip/kernels/flash_moe.ll)把同一专家的任务从 16 个输入扩到 64 个。一个波前只读入、反量化一次权重，同时更新四组 16×16 WMMA 累加器。尾块中缺少输入的通道复用首个有效槽并跳过写回，最终仍按原路由顺序求和。调度端和设备端使用新入口 `fn_jobs64`，避免旧版内核按 16 行写入缩小后的任务缓冲区。
+
+[投影调度](../internal/compute/hip/prefill.go)对 2560 列的 FP32 路由、GDN 系数和 BF16 注意力索引使用 8×8 分块，对 10240 列的注入矩阵使用 4×4 分块。混合层的两次 Q8_0 投影在 128 至 2048 行时复用已有工作区，逐个重排 6.25 MiB 权重。1 至 4 行时，[双投影](../internal/compute/hip/kernels/quant.ll)把 GDN 的两个系数投影合并启动，路由与共享门同样处理。
+
+Radeon 8060S，Flash-Next UD-Q4_K_XL，32768 窗口，WMMA、FP32 KV，关闭 MTP。一次加载后用测试版切换 `f10b744` 和新内核，每题重置会话，计时从提交词元到返回首词。4421 词元按旧、新、新、旧顺序各测两次，按平均耗时计算降幅。其余各测一次。对照列取自 [Gufo 0.43.0 同题存档](benchmarks/flash-next/gufo-0.43.0-off.jsonl)，包含本机 HTTP 开销。两边均不计加载时间。
+
+| 输入词元 | 原版首词（秒） | 新版首词（秒） | 耗时降幅 | Gufo 首词（秒） |
+|---:|---:|---:|---:|---:|
+| 4421 | 9.866、8.913 | 6.478、6.461 | 31.1% | 2.551 |
+| 15443 | 未测 | 21.006 | — | 8.807 |
+| 32694 | 63.729 | 44.258 | 30.6% | 18.256 |
+
+[记录文件](benchmarks/flash-next/perch-prefill-64.jsonl)中的七次 FP32 KV 测试均命中三个编号。32694 词元的输入速度从 513.02 提至 738.72 tok/s，首词耗时仍是 Gufo 的 2.42 倍。上述数据衡量整组变更，无法单独归因到某一个内核。分别在两个版本运行下列整模测试可以复测同题，进程内切换仅用于本次对照。投影对照测试仅在新版提供。
+
+```bash
+export PERCH_FLASH_NEXT_DIR="$HOME/gufo/models/flash-next/UD-Q4_K_XL"
+./scripts/build-quant
+PERCH_FLASH_NEXT_SESSION=1 PERCH_FLASH_NEXT_LONG=1 PERCH_FLASH_NEXT_32K=1 \
+  ./scripts/hip-go test -count=1 -timeout=15m -v ./internal/model/qwen4 -run '^TestFlashNextSession$'
+PERCH_TEST_MTP=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestFlashNextProjections$'
+```
+
+用上文的 `TestFlashNextLongKV` 命令单独复测 FP16 KV 和 TiledKV，仍然关闭 MTP。下表的旧值取自历史存档，未做同进程交替对照。新数据列在同一记录文件的最后两行。
+
+| 输入词元 | Perch 历史首词（秒） | 本次首词（秒） | 本次输入 tok/s | Gufo 存档首词（秒） | 命中数（Perch / Gufo） |
+|---:|---:|---:|---:|---:|:---|
+| 131004 | 238.881 | 174.773 | 749.57 | 75.662 | 2/3，2/3 |
+| 262066 | 492.335 | 338.295 | 774.67 | 158.506 | 3/3，3/3 |
+
+128K 仍将第 4401 条的 `2858` 答成第 4404 条的 `6009`，完整答案断言失败。256K 通过，首词耗时是 Gufo 存档的 2.13 倍。该次 256K 从 131072 到 229376 词元的三个连续 32768 词元段分别用时 42.46、42.87、43.07 秒，前 32768 词元用时 40.26 秒。仅优化随上下文增长而增加的耗时，无法消除前段已有的差距。

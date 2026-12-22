@@ -199,11 +199,24 @@ func (g *DenseGDN) run(reset bool, n int) error {
 	coeff := beta + uintptr(n*gdnHeads*4)
 	out := coeff + uintptr(n*2*gdnHeads*4)
 	var packing densePacking
-	for _, proj := range [...]struct {
-		m   compute.PackedMatrix
-		dst uintptr
-	}{{w.QKV, qkv}, {w.Gate, gate}, {w.Alpha, alpha}, {w.Beta, beta}} {
-		if err := p.denseWith(proj.m, p.x, proj.dst, n, w.QKV.Cols, proj.m.Rows, &packing); err != nil {
+	project := func(m compute.PackedMatrix, dst uintptr) error {
+		return p.denseWith(m, p.x, dst, n, w.QKV.Cols, m.Rows, &packing)
+	}
+	if err := project(w.QKV, qkv); err != nil {
+		return err
+	}
+	if err := project(w.Gate, gate); err != nil {
+		return err
+	}
+	dual, err := p.flashDual(w.Alpha, w.Beta, alpha, beta, n)
+	if err != nil {
+		return err
+	}
+	if !dual {
+		if err := project(w.Alpha, alpha); err != nil {
+			return err
+		}
+		if err := project(w.Beta, beta); err != nil {
 			return err
 		}
 	}

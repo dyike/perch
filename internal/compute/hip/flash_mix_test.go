@@ -36,31 +36,10 @@ func TestFlashNextMixDown(t *testing.T) {
 		}
 	}
 	rng := rand.New(rand.NewPCG(47, 32))
-	matrix := func(kind, rows, cols int) compute.PackedMatrix {
-		size := rows * cols * 4
-		if kind == 8 {
-			size = rows * cols / 32 * 34
-		}
-		data := make([]byte, size)
-		if kind == 8 {
-			for i := range data {
-				data[i] = byte(rng.Uint32())
-				if i%34 == 1 {
-					data[i] = byte(8 + rng.IntN(10))
-				}
-			}
-		} else {
-			for i := 0; i < size; i += 4 {
-				binary.LittleEndian.PutUint32(data[i:], math.Float32bits((rng.Float32()-0.5)/64))
-			}
-		}
-		check(p.PreparePacked(data))
-		return compute.PackedMatrix{Kind: kind, Rows: rows, Cols: cols, Data: data}
-	}
 	const count = 16
 	var layers [count]compute.FlashNextMixer
 	for i := range layers {
-		layers[i] = compute.FlashNextMixer{Down: matrix(8, 320, 10240), Up: matrix(8, 10240, 320), Inject: matrix(0, 4, 10240)}
+		layers[i] = compute.FlashNextMixer{Down: flashTestMatrix(t, p, rng, 8, 320, 10240), Up: flashTestMatrix(t, p, rng, 8, 10240, 320), Inject: flashTestMatrix(t, p, rng, 0, 4, 10240)}
 	}
 	x := make([]float32, 4*10240)
 	for i := range x {
@@ -102,5 +81,120 @@ func TestFlashNextMixDown(t *testing.T) {
 			slices.Sort(v)
 		}
 		t.Logf("n=%d original=%v fused=%v", n, samples[0][3], samples[1][3])
+	}
+}
+
+func flashTestMatrix(t *testing.T, p *Packed, rng *rand.Rand, kind, rows, cols int) compute.PackedMatrix {
+	size := rows * cols * 4
+	if kind == 8 {
+		size = rows * cols / 32 * 34
+	} else if kind == 30 {
+		size = rows * cols * 2
+	}
+	data := make([]byte, size)
+	if kind == 8 {
+		for i := range data {
+			data[i] = byte(rng.Uint32())
+			if i%34 == 1 {
+				data[i] = byte(8 + rng.IntN(10))
+			}
+		}
+	} else if kind == 30 {
+		for i := 0; i < size; i += 2 {
+			binary.LittleEndian.PutUint16(data[i:], uint16(math.Float32bits((rng.Float32()-0.5)/64)>>16))
+		}
+	} else {
+		for i := 0; i < size; i += 4 {
+			binary.LittleEndian.PutUint32(data[i:], math.Float32bits((rng.Float32()-0.5)/64))
+		}
+	}
+	if err := p.PreparePacked(data); err != nil {
+		t.Fatal(err)
+	}
+	return compute.PackedMatrix{Kind: kind, Rows: rows, Cols: cols, Data: data}
+}
+
+func TestFlashNextProjections(t *testing.T) {
+	if os.Getenv("PERCH_TEST_MTP") != "1" {
+		t.Skip("set PERCH_TEST_MTP=1")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if p.flashDualF32 == 0 || p.flashRouter8 == 0 || p.flashInject4 == 0 || p.flashIndex8 == 0 {
+		t.Fatal("rebuild Flash-Next projections")
+	}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	rng := rand.New(rand.NewPCG(19, 5))
+	const wide = 10240
+	x := make([]float32, wide*2048)
+	for i := range x {
+		x[i] = rng.Float32()*2 - 1
+	}
+	check(p.writeInput(p.x, x))
+	p.WMMA = true
+	for _, shape := range [][2]int{{48, 48}, {512, 1}} {
+		a, b := flashTestMatrix(t, p, rng, 0, shape[0], 2560), flashTestMatrix(t, p, rng, 0, shape[1], 2560)
+		for _, n := range []int{1, 2, 3, 4, 33, 257, 2048} {
+			ref := make([]float32, n*(a.Rows+b.Rows))
+			got := make([]float32, len(ref))
+			yb := p.y + uintptr(a.Rows*n*4)
+			p.DisableDensePanel = true
+			check(p.dense(a, p.x, p.y, n, a.Cols, a.Rows))
+			check(p.dense(b, p.x, yb, n, b.Cols, b.Rows))
+			check(p.readOutput(p.y, ref))
+			p.DisableDensePanel = false
+			check(p.writeInput(p.y, got))
+			used, err := p.flashDual(a, b, p.y, yb, n)
+			check(err)
+			if used != (n <= 4) {
+				t.Fatalf("n=%d dual=%t", n, used)
+			}
+			if !used {
+				check(p.dense(a, p.x, p.y, n, a.Cols, a.Rows))
+				check(p.dense(b, p.x, yb, n, b.Cols, b.Rows))
+			}
+			check(p.readOutput(p.y, got))
+			if !slices.Equal(ref, got) {
+				t.Fatalf("n=%d projections %v differ", n, shape)
+			}
+		}
+	}
+	for _, rows := range []int{128, 512} {
+		m := flashTestMatrix(t, p, rng, 30, rows, 2560)
+		for _, n := range []int{33, 2048} {
+			ref, got := make([]float32, n*rows), make([]float32, n*rows)
+			for path, out := range [][]float32{ref, got} {
+				p.DisableDensePanel = path == 0
+				check(p.writeInput(p.y, out))
+				check(p.dense(m, p.x, p.y, n, m.Cols, rows))
+				check(p.readOutput(p.y, out))
+			}
+			if !slices.Equal(ref, got) {
+				t.Fatalf("n=%d BF16 index rows=%d differ", n, rows)
+			}
+		}
+	}
+	down := flashTestMatrix(t, p, rng, 8, 320, wide)
+	up := flashTestMatrix(t, p, rng, 8, wide, 320)
+	inj := flashTestMatrix(t, p, rng, 0, 4, wide)
+	for _, n := range []int{128, 129, 513, 2048} {
+		ref := make([]float32, n*2564)
+		got := make([]float32, len(ref))
+		for path, out := range [][]float32{ref, got} {
+			p.DisableDensePanel = path == 0
+			check(p.runFlashMixer(down, up, inj, p.x, p.y, p.y+uintptr(n*2560*4), n))
+			check(p.readOutput(p.y, out))
+		}
+		if !slices.Equal(ref, got) {
+			t.Fatalf("n=%d prefill mixer differs", n)
+		}
 	}
 }

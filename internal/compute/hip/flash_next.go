@@ -295,3 +295,16 @@ func (p *Packed) runFlashMixer(down, up, inject compute.PackedMatrix, src, dst, 
 	}
 	return p.kernelGrid(p.flashNextHC, width/32, uint32(n), 32, src, gate, dst)
 }
+
+func (p *Packed) flashDual(a, b compute.PackedMatrix, ya, yb uintptr, n int) (bool, error) {
+	if p.flashDualF32 == 0 || n < 1 || n > 4 ||
+		a.Kind != 0 || b.Kind != 0 || a.Cols != 2560 || b.Cols != 2560 ||
+		a.Rows < 1 || b.Rows < 1 || len(a.Data) != a.Rows*2560*4 || len(b.Data) != b.Rows*2560*4 {
+		return false, nil
+	}
+	wa, wb := p.cache[&a.Data[0]], p.cache[&b.Data[0]]
+	if wa == 0 || wb == 0 {
+		return false, nil
+	}
+	return true, p.decodeKernel(p.flashDualF32, uint32(a.Rows+b.Rows), p.x, wa, wb, ya, yb, uintptr(a.Rows), uintptr(b.Rows), uintptr(n))
+}

@@ -36,15 +36,15 @@ done:
   ret void
 }
 
-; One wave per expert reserves a contiguous range of 16-token jobs.
-define amdgpu_kernel void @fn_jobs(ptr addrspace(1) %counts, ptr addrspace(1) %jobs, i32 %n) #0 {
+; One wave per expert reserves a contiguous range of 64-token jobs.
+define amdgpu_kernel void @fn_jobs64(ptr addrspace(1) %counts, ptr addrspace(1) %jobs, i32 %n) #0 {
 entry:
   %e = call i32 @llvm.amdgcn.workgroup.id.x()
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
   %cp = getelementptr i32, ptr addrspace(1) %counts, i32 %e
   %count = load i32, ptr addrspace(1) %cp
-  %pad = add i32 %count, 15
-  %tiles = lshr i32 %pad, 4
+  %pad = add i32 %count, 63
+  %tiles = lshr i32 %pad, 6
   %first = icmp eq i32 %lane, 0
   br i1 %first, label %alloc, label %join
 alloc:
@@ -63,7 +63,7 @@ loop:
 store:
   %id = add i32 %start, %i
   %p = getelementptr <2 x i32>, ptr addrspace(1) %jobs, i32 %id
-  %offset = shl i32 %i, 4
+  %offset = shl i32 %i, 6
   %at = add i32 %row, %offset
   %left = sub i32 %count, %offset
   %a = insertelement <2 x i32> poison, i32 %at, i32 0
@@ -132,7 +132,8 @@ q8:
 
 declare i32 @llvm.amdgcn.readfirstlane(i32)
 
-; One wave multiplies 16 rows of one expert by up to 16 routed inputs.
+; One wave multiplies 16 weight rows by up to four tiles of 16 inputs.
+; Unused lanes load the first valid slot and skip their output stores.
 define internal void @fn_mm(ptr addrspace(1) %counts, ptr addrspace(1) %jobs, ptr addrspace(1) %slots, ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %kind, i1 %down) alwaysinline {
 entry:
   %job = call i32 @llvm.amdgcn.workgroup.id.y()
@@ -153,6 +154,24 @@ active:
   %i = add i32 %start, %off
   %sp = getelementptr i32, ptr addrspace(1) %slots, i32 %i
   %slot = load i32, ptr addrspace(1) %sp
+  %l2 = add i32 %l, 16
+  %valid2 = icmp ult i32 %l2, %left
+  %off2 = select i1 %valid2, i32 %l2, i32 0
+  %i2 = add i32 %start, %off2
+  %sp2 = getelementptr i32, ptr addrspace(1) %slots, i32 %i2
+  %slot2 = load i32, ptr addrspace(1) %sp2
+  %l3 = add i32 %l, 32
+  %valid3 = icmp ult i32 %l3, %left
+  %off3 = select i1 %valid3, i32 %l3, i32 0
+  %i3 = add i32 %start, %off3
+  %sp3 = getelementptr i32, ptr addrspace(1) %slots, i32 %i3
+  %slot3 = load i32, ptr addrspace(1) %sp3
+  %l4 = add i32 %l, 48
+  %valid4 = icmp ult i32 %l4, %left
+  %off4 = select i1 %valid4, i32 %l4, i32 0
+  %i4 = add i32 %start, %off4
+  %sp4 = getelementptr i32, ptr addrspace(1) %slots, i32 %i4
+  %slot4 = load i32, ptr addrspace(1) %sp4
   %leader = call i32 @llvm.amdgcn.readfirstlane(i32 %slot)
   %which = urem i32 %leader, 11
   %shared = icmp eq i32 %which, 10
@@ -175,10 +194,37 @@ active:
   %end = select i1 %down, i32 40, i32 160
   %index = mul i32 %input, %end
   %in = getelementptr <16 x half>, ptr addrspace(1) %x, i32 %index
+  %token2 = udiv i32 %slot2, 11
+  %input2 = select i1 %down, i32 %slot2, i32 %token2
+  %index2 = mul i32 %input2, %end
+  %in2 = getelementptr <16 x half>, ptr addrspace(1) %x, i32 %index2
+  %token3 = udiv i32 %slot3, 11
+  %input3 = select i1 %down, i32 %slot3, i32 %token3
+  %index3 = mul i32 %input3, %end
+  %in3 = getelementptr <16 x half>, ptr addrspace(1) %x, i32 %index3
+  %token4 = udiv i32 %slot4, 11
+  %input4 = select i1 %down, i32 %slot4, i32 %token4
+  %index4 = mul i32 %input4, %end
+  %in4 = getelementptr <16 x half>, ptr addrspace(1) %x, i32 %index4
   br label %loop
 loop:
   %k = phi i32 [0,%active],[%next,%mac]
   %acc = phi <8 x float> [zeroinitializer,%active],[%sum,%mac]
+  %acc2 = phi <8 x float> [zeroinitializer,%active],[%sum2,%mac]
+  %acc3 = phi <8 x float> [zeroinitializer,%active],[%sum3,%mac]
+  %acc4 = phi <8 x float> [zeroinitializer,%active],[%sum4,%mac]
+  %xp2 = getelementptr <16 x half>, ptr addrspace(1) %in2, i32 %k
+  %xp3 = getelementptr <16 x half>, ptr addrspace(1) %xp2, i32 1
+  %v2 = load <16 x half>, ptr addrspace(1) %xp2, align 16
+  %v3 = load <16 x half>, ptr addrspace(1) %xp3, align 16
+  %xp4 = getelementptr <16 x half>, ptr addrspace(1) %in3, i32 %k
+  %xp5 = getelementptr <16 x half>, ptr addrspace(1) %xp4, i32 1
+  %v4 = load <16 x half>, ptr addrspace(1) %xp4, align 16
+  %v5 = load <16 x half>, ptr addrspace(1) %xp5, align 16
+  %xp6 = getelementptr <16 x half>, ptr addrspace(1) %in4, i32 %k
+  %xp7 = getelementptr <16 x half>, ptr addrspace(1) %xp6, i32 1
+  %v6 = load <16 x half>, ptr addrspace(1) %xp6, align 16
+  %v7 = load <16 x half>, ptr addrspace(1) %xp7, align 16
   %xp = getelementptr <16 x half>, ptr addrspace(1) %in, i32 %k
   %xp1 = getelementptr <16 x half>, ptr addrspace(1) %xp, i32 1
   %v = load <16 x half>, ptr addrspace(1) %xp, align 16
@@ -200,6 +246,12 @@ mac:
   %hi = select i1 %lower, <16 x half> %peer, <16 x half> %a
   %partial = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %lo, <16 x half> %v, <8 x float> %acc)
   %sum = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %hi, <16 x half> %v1, <8 x float> %partial)
+  %partial2 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %lo, <16 x half> %v2, <8 x float> %acc2)
+  %sum2 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %hi, <16 x half> %v3, <8 x float> %partial2)
+  %partial3 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %lo, <16 x half> %v4, <8 x float> %acc3)
+  %sum3 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %hi, <16 x half> %v5, <8 x float> %partial3)
+  %partial4 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %lo, <16 x half> %v6, <8 x float> %acc4)
+  %sum4 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %hi, <16 x half> %v7, <8 x float> %partial4)
   %next = add i32 %k, 2
   %more = icmp ult i32 %next, %end
   br i1 %more, label %loop, label %save
@@ -207,6 +259,12 @@ save:
   %rows = select i1 %down, i32 2560, i32 640
   %dst = select i1 %valid, i32 %slot, i32 65535
   call void @save_tile(ptr addrspace(1) %y, i32 %mb, i32 %side, i32 %rows, i32 65535, i32 %dst, <8 x float> %sum)
+  %dst2 = select i1 %valid2, i32 %slot2, i32 65535
+  call void @save_tile(ptr addrspace(1) %y, i32 %mb, i32 %side, i32 %rows, i32 65535, i32 %dst2, <8 x float> %sum2)
+  %dst3 = select i1 %valid3, i32 %slot3, i32 65535
+  call void @save_tile(ptr addrspace(1) %y, i32 %mb, i32 %side, i32 %rows, i32 65535, i32 %dst3, <8 x float> %sum3)
+  %dst4 = select i1 %valid4, i32 %slot4, i32 65535
+  call void @save_tile(ptr addrspace(1) %y, i32 %mb, i32 %side, i32 %rows, i32 65535, i32 %dst4, <8 x float> %sum4)
   br label %done
 done:
   ret void

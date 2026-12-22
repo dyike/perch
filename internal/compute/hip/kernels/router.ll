@@ -56,17 +56,22 @@ done:
 
 ; Router projection: share every input across adjacent experts and every
 ; weight across several tokens, keeping the exact FP32 lane reduction order.
+define amdgpu_kernel void @flash_inject4(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @block4x4(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 0, i32 10240)
+  ret void
+}
+
 define amdgpu_kernel void @router_block(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
-  call void @block4x4(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 0)
+  call void @block4x4(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 0, i32 2048)
   ret void
 }
 
 define amdgpu_kernel void @bf16_block(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
-  call void @block4x4(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 30)
+  call void @block4x4(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 30, i32 2048)
   ret void
 }
 
-define internal void @block4x4(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 %kind) alwaysinline {
+define internal void @block4x4(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 %kind, i32 %width) alwaysinline {
 entry:
   %rx = call i32 @llvm.amdgcn.workgroup.id.x()
   %ty = call i32 @llvm.amdgcn.workgroup.id.y()
@@ -138,7 +143,7 @@ loop:
   %v32 = call float @mac(ptr addrspace(1) %x, i32 %o2, i32 %col, float %f3, float %a32)
   %v33 = call float @mac(ptr addrspace(1) %x, i32 %o3, i32 %col, float %f3, float %a33)
   %next = add i32 %col, 32
-  %more = icmp ult i32 %next, 2048
+  %more = icmp ult i32 %next, %width
   br i1 %more, label %loop, label %save, !llvm.loop !90
 save:
   call void @save_row(ptr addrspace(1) %y, i32 %r0, i32 %rows, i32 %t0, i32 %n, i32 %lane, float %v00)
@@ -213,17 +218,27 @@ done:
 
 ; One wave computes eight output rows for eight tokens. The vector
 ; holds independent rows, leaving the FP32 dot product order intact.
+define amdgpu_kernel void @flash_router8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @block8x8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 0, i32 2560)
+  ret void
+}
+
 define amdgpu_kernel void @router_block8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
-  call void @block8x8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 0)
+  call void @block8x8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 0, i32 2048)
+  ret void
+}
+
+define amdgpu_kernel void @flash_index8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @block8x8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 30, i32 2560)
   ret void
 }
 
 define amdgpu_kernel void @bf16_block8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
-  call void @block8x8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 30)
+  call void @block8x8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 30, i32 2048)
   ret void
 }
 
-define internal void @block8x8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 %kind) alwaysinline {
+define internal void @block8x8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 %kind, i32 %width) alwaysinline {
 entry:
   %rx = call i32 @llvm.amdgcn.workgroup.id.x()
   %ty = call i32 @llvm.amdgcn.workgroup.id.y()
@@ -363,7 +378,7 @@ loop:
   %prod7 = fmul contract <8 x float> %b7, %vec7
   %v7 = fadd contract <8 x float> %a7, %prod7
   %next = add i32 %col, 32
-  %more = icmp ult i32 %next, 2048
+  %more = icmp ult i32 %next, %width
   br i1 %more, label %loop, label %save, !llvm.loop !92
 save:
   call void @save_rows8(ptr addrspace(1) %y, i32 %rb, i32 %rows, i32 %t0, i32 %n, i32 %lane, <8 x float> %v0)
