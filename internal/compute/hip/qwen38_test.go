@@ -16,20 +16,22 @@ import (
 func TestDenseFFNDispatch(t *testing.T) {
 	p := &Packed{}
 	const original = 99
-	for k := range p.shortFFN {
+	for k := range p.shortDenseK {
 		m := compute.PackedMatrix{Cols: 17408, Rows: 5120, Kind: 12 + k}
 		if !validProjectionWidth(m, m.Cols, false) || validProjectionWidth(m, m.Cols, true) || validProjectionWidth(m, m.Cols+4, false) || validProjectionWidth(m, m.Cols-1, false) {
 			t.Fatalf("invalid width policy for kind %d", m.Kind)
 		}
-		for i := range p.shortFFN[k] {
+		for i := range p.shortDenseK[k] {
 			n := i + 2
 			if p.shortProjection(original, m.Kind, m.Cols, m.Rows, n) != original {
 				t.Fatal("missing kernel must fall back")
 			}
 			fn := uintptr(10*k + n)
-			p.shortFFN[k][i] = fn
-			if p.shortProjection(original, m.Kind, m.Cols, m.Rows, n) != fn || p.shortProjection(original, m.Kind, m.Rows, m.Cols, n) != fn {
-				t.Fatal("wrong FFN kernel", k, n)
+			p.shortDenseK[k][i] = fn
+			for _, shape := range [][2]int{{17408, 5120}, {5120, 17408}, {5120, 10240}, {5120, 6144}, {6144, 5120}} {
+				if p.shortProjection(original, m.Kind, shape[0], shape[1], n) != fn {
+					t.Fatal("wrong projection kernel", shape, k, n)
+				}
 			}
 			if p.shortProjection(original, m.Kind, 2048, 512, n) != original {
 				t.Fatal("unrelated projection changed")
@@ -78,7 +80,7 @@ func TestQwen38Dense(t *testing.T) {
 		_, err = f.ReadAt(m.Data, int64(len(header))+s.offset)
 		check(err)
 		check(p.PreparePacked(m.Data))
-		if p.shortFFN[m.Kind-12][0] == 0 || p.shortFFN[m.Kind-12][1] == 0 {
+		if p.shortDenseK[m.Kind-12][0] == 0 || p.shortDenseK[m.Kind-12][1] == 0 {
 			t.Fatal("rebuild HIP kernels with scripts/build-quant")
 		}
 		for n := 1; n <= 8; n++ {

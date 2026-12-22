@@ -41,6 +41,7 @@ const kvBytes = 2048 * 512 * 4
 
 // Packed 直接使用量化权重。单线程同步调用，模型的稠密矩阵常驻，专家按需上传。
 type Packed struct {
+	gdn27                                                            denseGDNKernels
 	prefillIQ4                                                       uintptr
 	DisablePackedEmbedding                                           bool
 	DisableVerifyProjections                                         bool
@@ -186,7 +187,7 @@ type Packed struct {
 	mapped                                mappedBuffers
 	special                               [15]uintptr
 	denseQuant                            [24][4]uintptr // 分组内核以及 1、2、3 个位置的独立内核。
-	shortFFN                              [3][2]uintptr  // Q4_K..Q6_K × 2..3 个位置
+	shortDenseK                           [3][2]uintptr  // Q4_K..Q6_K × 2..3 个位置
 	routed                                [15]uintptr
 	argmax, draftMass, draftProbability   uintptr
 	Generic                               bool // 仅用于对照通用投影内核。
@@ -505,6 +506,14 @@ func OpenPacked(path string) (*Packed, error) {
 			return nil, err
 		}
 	}
+	for name, fn := range map[string]*uintptr{
+		"conv_norm27": &p.gdn27.conv, "gates27": &p.gdn27.gates, "delta27": &p.gdn27.delta, "head27": &p.gdn27.head,
+		"rms27": &p.gdn27.rms, "add27": &p.gdn27.add,
+	} {
+		if getFunction(fn, p.mod, name) != 0 {
+			*fn = 0
+		}
+	}
 	for _, kind := range []int{11, 20, 23} {
 		for n := range p.denseQuant[kind] {
 			name := fmt.Sprintf("dense_quant_%d", kind)
@@ -517,15 +526,15 @@ func OpenPacked(path string) (*Packed, error) {
 		}
 	}
 	// 旧版模块仍可走原投影，Q6_K 双行沿用已有的 mm_q6k_pair。
-	for k := range p.shortFFN {
-		for i := range p.shortFFN[k] {
+	for k := range p.shortDenseK {
+		for i := range p.shortDenseK[k] {
 			if k == 2 && i == 0 {
-				p.shortFFN[k][i] = p.mmQ6Pair
+				p.shortDenseK[k][i] = p.mmQ6Pair
 				continue
 			}
 			name := fmt.Sprintf("dense_q%d_%d", k+4, i+2)
-			if getFunction(&p.shortFFN[k][i], p.mod, name) != 0 {
-				p.shortFFN[k][i] = 0
+			if getFunction(&p.shortDenseK[k][i], p.mod, name) != 0 {
+				p.shortDenseK[k][i] = 0
 			}
 		}
 	}
@@ -559,6 +568,10 @@ func (p *Packed) Close() error {
 		err = errors.Join(err, p.check("free mapped experts", p.mapped.release(p.mapped.expertHost)))
 		p.mapped.expertHost = nil
 	}
+	for _, addr := range p.gdn27.states {
+		err = errors.Join(err, p.check("release dense GDN state", p.free(addr)))
+	}
+	p.gdn27.states = nil
 	for _, addr := range p.cache {
 		err = errors.Join(err, p.check("hipFree", p.free(addr)))
 	}

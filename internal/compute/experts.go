@@ -126,3 +126,11 @@ type DraftScripts struct {
 	IDs            [12][]float32
 	Special        []float32
 }
+
+// DenseGDNWeights describes a Qwen3.8-27B recurrent block. Unlike the
+// routed model it stores QKV, the output gate, alpha and beta separately.
+type DenseGDNWeights struct {
+	QKV, Gate, Alpha, Beta, Out PackedMatrix
+	Conv, Norm, A, DT           []byte // FP32
+	Before, After               []byte // FP32 RMSNorm weights before GDN and FFN
+}

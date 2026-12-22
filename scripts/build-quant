@@ -8,7 +8,7 @@ fi
 export LD_LIBRARY_PATH="$root/lib:$root/lib/llvm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 mkdir -p build
 llvm="$root/lib/llvm/bin"
-cat internal/compute/hip/kernels/{quant,dense_quant,delta,residual,wmma,attention,flash_prefill,dot,probe,int8_tile,mmq,w8a8,pair,ple,router,decode,experts_mv,index,index_prefill,draft,dflash}.ll >build/packed.ll
+cat internal/compute/hip/kernels/{quant,dense_quant,delta,gdn27,residual,wmma,attention,flash_prefill,dot,probe,int8_tile,mmq,w8a8,pair,ple,router,decode,experts_mv,index,index_prefill,draft,dflash}.ll >build/packed.ll
 output=build/quant.hsaco
 if [[ ${PERCH_PROFILE_SLOTS:-0} == 1 ]]; then
     output=build/quant-slots.hsaco

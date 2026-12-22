@@ -39,16 +39,16 @@ define internal float @dot128_8(<4 x float> %a0, <4 x float> %a1, <4 x float> %a
 }
 
 define amdgpu_kernel void @delta8(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens) #0 {
-  call void @delta_body(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens, i1 false)
+  call void @delta_body(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens, i1 false, i32 32, i32 12288)
   ret void
 }
 
 define amdgpu_kernel void @delta8_fma(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens) #0 {
-  call void @delta_body(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens, i1 true)
+  call void @delta_body(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens, i1 true, i32 32, i32 12288)
   ret void
 }
 
-define internal void @delta_body(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens, i1 %fused) alwaysinline {
+define internal void @delta_body(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens, i1 %fused, i32 %heads, i32 %pitch) alwaysinline {
 entry:
   %wave = call i32 @llvm.amdgcn.workgroup.id.x()
   %tid = call i32 @llvm.amdgcn.workitem.id.x()
@@ -59,7 +59,9 @@ entry:
   %major = shl i32 %top, 1
   %paired = add i32 %half, %major
   %serial = mul i32 %wave, 4
-  %rb = select i1 %fused, i32 %paired, i32 %serial
+  %twoBanks = icmp eq i32 %heads, 32
+  %interleave = and i1 %twoBanks, %fused
+  %rb = select i1 %interleave, i32 %paired, i32 %serial
   %rid = lshr i32 %tid, 3
   %r = add i32 %rb, %rid
   %lane = and i32 %tid, 7
@@ -97,9 +99,11 @@ steps:
   %stateRow1 = phi <4 x float> [zeroinitializer,%entry],[%old1,%history],[%new1,%advance]
   %stateRow2 = phi <4 x float> [zeroinitializer,%entry],[%old2,%history],[%new2,%advance]
   %stateRow3 = phi <4 x float> [zeroinitializer,%entry],[%old3,%history],[%new3,%advance]
-  %xo = mul i32 %t, 12288
-  %yo = mul i32 %t, 4096
-  %po = mul i32 %t, 64
+  %xo = mul i32 %t, %pitch
+  %outPitch = shl i32 %heads, 7
+  %yo = mul i32 %t, %outPitch
+  %gatePitch = shl i32 %heads, 1
+  %po = mul i32 %t, %gatePitch
   %x = getelementptr float, ptr addrspace(1) %inputs, i32 %xo
   %y = getelementptr float, ptr addrspace(1) %outputs, i32 %yo
   %params = getelementptr float, ptr addrspace(1) %coeffs, i32 %po
@@ -149,7 +153,7 @@ pred_join:
   %vi = add i32 %r, 4096
   %vp = getelementptr float, ptr addrspace(1) %x, i32 %vi
   %v = load float, ptr addrspace(1) %vp
-  %bi = add i32 %h, 32
+  %bi = add i32 %h, %heads
   %bp = getelementptr float, ptr addrspace(1) %params, i32 %bi
   %beta = load float, ptr addrspace(1) %bp
   %err = fsub float %v, %pred1_0

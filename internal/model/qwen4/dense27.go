@@ -6,7 +6,7 @@ import (
 	"github.com/dyike/perch/internal/compute"
 )
 
-// Dense27Weights exposes only Qwen3.8-27B's dense feed-forward blocks.
+// Dense27Weights exposes Qwen3.8-27B's feed-forward and recurrent blocks.
 // Its weights must not enter the 35B routed model's inference path.
 type Dense27Weights struct {
 	file *Model
@@ -39,4 +39,21 @@ func (w *Dense27Weights) Close() error {
 	err := w.file.Close()
 	w.file = nil
 	return err
+}
+
+// GDN returns the projections and FP32 parameters for one recurrent layer.
+// Every fourth trunk block uses attention. Block 64 is the prediction head.
+func (w *Dense27Weights) GDN(block int) (compute.DenseGDNWeights, error) {
+	if w.file == nil || block < 0 || block >= 64 || block%4 == 3 {
+		return compute.DenseGDNWeights{}, fmt.Errorf("unavailable recurrent block %d", block)
+	}
+	p := fmt.Sprintf("blk.%d.", block)
+	m := w.file
+	return compute.DenseGDNWeights{
+		QKV: m.matrix(p + "attn_qkv"), Gate: m.matrix(p + "attn_gate"),
+		Alpha: m.matrix(p + "ssm_alpha"), Beta: m.matrix(p + "ssm_beta"), Out: m.matrix(p + "ssm_out"),
+		Conv: m.tensors[p+"ssm_conv1d.weight"].data, Norm: m.tensors[p+"ssm_norm.weight"].data,
+		A: m.tensors[p+"ssm_a"].data, DT: m.tensors[p+"ssm_dt.bias"].data,
+		Before: m.tensors[p+"attn_norm.weight"].data, After: m.tensors[p+"post_attention_norm.weight"].data,
+	}, nil
 }

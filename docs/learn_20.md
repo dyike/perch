@@ -46,3 +46,30 @@ PERCH_PROFILE=1 ./scripts/test-qwen4
 4. 旧路径中，输入投影结果和状态更新结果各读回一次。现在每个循环层少两次读回，每个 token 合计少 60 次。分项计时进一步降到 31.56 毫秒/token。
 
 [GPU 测试](../internal/model/qwen4/gpu_test.go)分别检查第一个和最后一个循环层，逐通道对照连续五个位置及重置后的结果，最大绝对误差为 1.49 × 10⁻⁷。两种长度下各六组 Perch 的生成 ID 均一致。Gufo 的前 7 个 token 文本相同，第 8 个仍有分歧。后续对齐时应固定相同前缀，查看候选词分数。
+
+## Qwen3.8-27B 的 48 个循环块
+
+[本机稠密 GGUF](../internal/model/qwen4/dense27.go) 的 64 个主干块中，每四个块的前三个用 Gated DeltaNet，第四个用全注意力。预测头不计入这 64 个块。27B 的 QKV 投影有 10240 个输出通道，包含 16 个查询头、16 个键头和 48 个值头，每头 128 维。值头 h 对应查询和键头 h mod 16。门控向量、衰减和写入参数各有独立投影。
+
+[卷积](../internal/compute/hip/kernels/quant.ll)和[循环更新](../internal/compute/hip/kernels/delta.ll)复用原有的计算顺序，在编译期分别指定 35B 和 27B 的行跨度与头数。[27B 门控](../internal/compute/hip/kernels/gdn27.ll)对每个输出头做 RMSNorm 后乘以 SiLU 门值。每个循环层独立保留 48 × 128 × 128 个 FP32 状态值和三行卷积历史。每条序列共需 149.625 MiB，不随输入长度增长。
+
+[DenseGDN.Block](../internal/compute/hip/dense_gdn.go) 将输入残差放在工作区末尾，避开 [FFN 升维投影](learn_63.md#从单张矩阵到完整前馈块)的输出。块内两次 RMSNorm、两次残差相加、GDN 和 FFN 均在设备执行。每个块的入口和出口仍与主机交换数据。
+
+[真实权重测试](../internal/model/qwen4/gdn27_hip_test.go)使用确定性合成输入。第 0 层 5 个位置逐一对照 CPU，输出最大相对 L2 误差为 6.18 × 10⁻⁷，最终循环状态和卷积历史分别为 3.78 × 10⁻⁷ 和 2.41 × 10⁻⁷。按 3 加 2 分批续算也通过。第 0 个完整块另用单位置输入与 CPU 比较，相对 L2 误差为 9.18 × 10⁻⁸。全部 48 个循环层各自一次处理 17 个位置与逐位置处理的输出完全一致。前三个完整块在映射缓冲区原地串联时也通过这项检查。
+
+在 Radeon 8060S 上分别对 48 个完整循环块输入相同数据，每块从零状态开始。两条路径各预热一次，再交替顺序取 5 轮中位数。对照开关 `DisableShortMM` 同时影响循环投影与 FFN，包括按尾批实际位置数选择内核。每档核对全部块的输出。
+
+| 位置数 | 关闭短批优化 | 开启短批优化 | 合计耗时降幅 |
+| ---: | ---: | ---: | ---: |
+| 2 | 135.849 ms | 94.922 ms | 30.1% |
+| 5 | 260.821 ms | 200.735 ms | 23.0% |
+
+单位置和八位置使用相同内核。计时包含各块主机传输，排除权重加载、另外 16 个注意力块、词嵌入和词表投影。48 个循环块的耗时已包含各自的 FFN，不能与 64 层 FFN 的单独计时相加。
+
+```bash
+./scripts/build-quant
+PERCH_QWEN38_GGUF="$HOME/gufo/models/qwen27-q4/Qwen3.8-27B-UD-Q4_K_XL.gguf" \
+    ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestDense27GDN$'
+```
+
+输出 `GDN27` 后依次是位置数、轮次、短批优化开关和累计毫秒数。第 0 轮预热。

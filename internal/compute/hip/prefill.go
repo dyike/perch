@@ -77,11 +77,15 @@ const (
 
 // Qwen3.8-27B 的稠密 FFN 下投影有 17408 列。专家投影和带填充输入仍沿用原上限。
 func validProjectionWidth(m compute.PackedMatrix, pitch int, routed bool) bool {
-	return pitch >= m.Cols && (pitch <= 10240 || !routed && pitch == m.Cols && denseFFNShape(m.Kind, m.Cols, m.Rows))
+	return pitch >= m.Cols && (pitch <= 10240 || !routed && pitch == m.Cols && dense27Shape(m.Kind, m.Cols, m.Rows))
 }
 
-func denseFFNShape(kind, cols, rows int) bool {
-	return (kind >= 12 && kind <= 14 || extraDenseKind(kind)) && (cols == 5120 && rows == 17408 || cols == 17408 && rows == 5120)
+func dense27Shape(kind, cols, rows int) bool {
+	if !(kind >= 12 && kind <= 14 || extraDenseKind(kind)) {
+		return false
+	}
+	return cols == denseWidth && (rows == 17408 || rows == gdnChannels || rows == gdnValues) ||
+		rows == denseWidth && (cols == 17408 || cols == gdnValues)
 }
 
 func extraDenseKind(kind int) bool { return kind == 11 || kind == 20 || kind == 23 }
@@ -98,7 +102,7 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 		return p.project(m, nil, x, y, m.Cols, rows)
 	}
 	// 四行分组的尾批单独提交，避免重复计算最后一个位置。
-	if n >= 5 && n <= 7 && !p.DisableShortMM && pitch == m.Cols && denseFFNShape(m.Kind, m.Cols, rows) {
+	if n >= 5 && n <= 7 && !p.DisableShortMM && pitch == m.Cols && dense27Shape(m.Kind, m.Cols, rows) {
 		if err := p.dense(m, x, y, 4, pitch, rows); err != nil {
 			return err
 		}
@@ -859,8 +863,8 @@ func (p *Packed) shortProjection(fallback uintptr, kind, cols, rows, n int) uint
 	if p.DisableShortMM || n < 1 || n > 3 {
 		return fallback
 	}
-	if n >= 2 && kind >= 12 && kind <= 14 && denseFFNShape(kind, cols, rows) && p.shortFFN[kind-12][n-2] != 0 {
-		return p.shortFFN[kind-12][n-2]
+	if n >= 2 && kind >= 12 && kind <= 14 && dense27Shape(kind, cols, rows) && p.shortDenseK[kind-12][n-2] != 0 {
+		return p.shortDenseK[kind-12][n-2]
 	}
 	if kind == 14 && cols == 2048 && rows == maxFloats {
 		return p.headQ6[n-1]
