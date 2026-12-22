@@ -181,6 +181,7 @@ type Packed struct {
 	denseMVK                              [3]uintptr
 	flashNextGateUp, flashNextDown        uintptr
 	flashNextGate                         [2]uintptr
+	flashNextHC, flashNextAct             uintptr
 	flashNextRoute                        uintptr
 	flashNextDown51                       uintptr
 	flashNextMix                          uintptr
@@ -525,6 +526,7 @@ func OpenPacked(path string) (*Packed, error) {
 		"gdn_q8_4_4":    &p.gdn27.q8,
 		"verify_conv27": &p.gdn27.verifyConv, "verify_delta27": &p.gdn27.verifyDelta,
 		"conv_norm27": &p.gdn27.conv, "gates27": &p.gdn27.gates, "delta27": &p.gdn27.delta, "head27": &p.gdn27.head,
+		"flash_next_hc": &p.flashNextHC, "flash_next_activate": &p.flashNextAct,
 		"flash_next_route":   &p.flashNextRoute,
 		"flash_next_gate_12": &p.flashNextGate[0], "flash_next_gate_13": &p.flashNextGate[1], "flash_next_down_51": &p.flashNextDown51,
 		"flash_next_gate_up": &p.flashNextGateUp, "flash_next_down": &p.flashNextDown, "mix_flash_next": &p.flashNextMix,

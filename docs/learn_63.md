@@ -181,3 +181,20 @@ export PERCH_FLASH_NEXT_DIR="$HOME/gufo/models/flash-next/UD-Q4_K_XL"
 export PERCH_FLASH_NEXT_MTP="$HOME/gufo/models/flash-next/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf"
 PERCH_FLASH_NEXT_ALL=1 ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^Test(Q51|FlashNext.*)$'
 ```
+
+## Flash-Next 单轮文本生成
+
+[FlashNextSession](../internal/model/qwen4/flash_next_session.go) 串起 48 层主干和词表投影。第 1 号块先查 16 行 IQ4_NL 逐层嵌入。36 个 GDN 块复用 [27B 的 48 头卷积和递推](../internal/compute/hip/dense_gdn.go)，输入宽度改为 2560，输出门使用 sigmoid。另 12 个块使用 24 个查询头和 2 个 KV 头，主机保留 FP32 KV。当前按位置串行处理提示，最多支持 2048 个词元，覆盖所有历史位置可见的区间。尚未接入稀疏选块和 MTP 验证。
+
+[HIP 上传与残差混合](../internal/compute/hip/flash_next.go) 使用 32 MiB 固定缓冲区分批上传主干，逐层嵌入表留在文件映射中。每个块分别在注意力和专家计算前混合四条残差流，词表投影前再混合一次。将 320 维瓶颈激活和 10240 维门控留在 GPU 后，每次只读回 2560 维混合结果和可选的四个写回系数。用首层真实权重对照 CPU，连续四个位置的 GDN 输出相对 L2 误差为 3.31 × 10⁻⁷，残差混合为 1.31 × 10⁻⁷。
+
+Radeon 8060S 上用下方命令做单次前后对照，输入 36 个词元，贪心生成 256 个词元。首词后的 255 步从 12.22 提升到 15.19 tok/s，两次输出逐字节一致。首词耗时从 2.78 秒降至 2.31 秒，均不含权重加载。加载耗时明显受可用内存和文件缓存影响。短题回归在同一个会话中重置历史，分别验证乘法和高矮排序。
+
+```bash
+./scripts/build-quant
+export PERCH_FLASH_NEXT_DIR="$HOME/gufo/models/flash-next/UD-Q4_K_XL"
+./scripts/hip-go run ./cmd/perch run flash-next -tokens 256 \
+  -prompt '请简述矩阵乘法的分块为何能提高缓存命中率，附上分块的伪代码，详细解释各个变量的含义。'
+PERCH_FLASH_NEXT_SESSION=1 ./scripts/hip-go test -v -count=1 \
+  ./internal/model/qwen4 -run '^TestFlashNext(Blocks|Session)$'
+```

@@ -184,3 +184,73 @@ func (p *Packed) flashNextExperts(w compute.ExpertWeights, router *compute.Packe
 	}
 	return p.readOutput(shared, y)
 }
+
+// PreparePackedBatch stages mapped GGUF pages through one bounded pinned
+// buffer. Direct HIP copies of whole banks can pin large parts of the source
+// mappings while the device allocation competes for the same physical RAM.
+func (p *Packed) PreparePackedBatch(banks [][]byte) (err error) {
+	if p.mod == 0 {
+		return errors.New("closed HIP backend")
+	}
+	const chunk = 32 << 20
+	host, _, err := p.allocateMapped(chunk)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, p.check("free weight staging", p.mapped.release(host))) }()
+	buf := unsafe.Slice((*byte)(host), chunk)
+	for _, w := range banks {
+		if len(w) == 0 {
+			return errors.New("empty weight bank")
+		}
+		if p.cache[&w[0]] != 0 {
+			continue
+		}
+		var addr uintptr
+		if err := p.check("allocate weight bank", p.malloc(&addr, uintptr(len(w)))); err != nil {
+			return err
+		}
+		for i := 0; i < len(w); i += chunk {
+			n := copy(buf, w[i:])
+			if err := p.check("upload weight chunk", p.uploadBytes(addr+uintptr(i), &buf[0], uintptr(n), hostToDevice)); err != nil {
+				return errors.Join(err, p.check("free weight bank", p.free(addr)))
+			}
+		}
+		p.cache[&w[0]] = addr
+	}
+	return nil
+}
+
+// FlashNextMix returns the 2560-wide mixed input followed by four optional
+// injection logits. Keep the 320-wide bottleneck and all gates on device.
+func (p *Packed) FlashNextMix(down, up, inject compute.PackedMatrix, x, y []float32) error {
+	const width, wide, rank = 2560, 10240, 320
+	if p.mod == 0 || p.flashNextHC == 0 || p.flashNextAct == 0 || len(x) != wide ||
+		down.Cols != wide || down.Rows != rank || down.Kind != 8 || up.Cols != rank || up.Rows != wide || up.Kind != 8 ||
+		(inject.Rows != 0 && (inject.Cols != wide || inject.Rows != 4 || inject.Kind != 0)) || len(y) != width+inject.Rows {
+		return errors.New("invalid Flash-Next mixer or missing kernels")
+	}
+	if err := p.writeInput(p.x, x); err != nil {
+		return err
+	}
+	low := p.scratch
+	gate := low + rank*4
+	if err := p.project(down, nil, p.x, low, wide, rank); err != nil {
+		return err
+	}
+	if err := p.decodeKernel(p.flashNextAct, rank/32, low); err != nil {
+		return err
+	}
+	if err := p.project(up, nil, low, gate, rank, wide); err != nil {
+		return err
+	}
+	if inject.Rows != 0 {
+		if err := p.project(inject, nil, p.x, p.y+width*4, wide, 4); err != nil {
+			return err
+		}
+	}
+	if err := p.decodeKernel(p.flashNextHC, width/32, p.x, gate, p.y); err != nil {
+		return err
+	}
+	return p.readOutput(p.y, y)
+}

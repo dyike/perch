@@ -188,3 +188,117 @@ func checkFlashNextExperts(t *testing.T, e compute.ExpertWeights, router compute
 		}
 	}
 }
+
+func TestFlashNextSession(t *testing.T) {
+	if os.Getenv("PERCH_FLASH_NEXT_SESSION") != "1" {
+		t.Skip("set PERCH_FLASH_NEXT_SESSION=1 for resident trunk")
+	}
+	w := openTestFlashNext(t)
+	gpu, err := hip.OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gpu.Close()
+	if err := gpu.SetMapped(true); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	s, err := w.NewSession(gpu)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Log("load", time.Since(start))
+	for _, tc := range []struct{ prompt, want string }{
+		{"只回答一个整数。17乘以23是多少？", "391"},
+		{"甲比乙高，乙比丙高，三个人中谁最矮？只答一个字。", "丙"},
+	} {
+		ids, err := w.UserPrompt(tc.prompt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(ids) == 0 {
+			t.Fatal("empty user prompt")
+		}
+		start = time.Now()
+		next, err := s.Next(true, ids)
+		if err != nil {
+			t.Fatal(err)
+		}
+		first := time.Since(start)
+		var out []int
+		start = time.Now()
+		for next != 248046 && next != 248044 && len(out) < 8 {
+			out = append(out, next)
+			next, err = s.Next(false, []int{next})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		elapsed := time.Since(start)
+		got := w.Decode(out)
+		t.Logf("prompt=%d first=%v prefill=%.2f decode=%.2f text=%q tokens=%v", len(ids), first, float64(len(ids))/first.Seconds(), float64(len(out))/elapsed.Seconds(), got, out)
+		if got != tc.want {
+			t.Errorf("want %q, got %q", tc.want, got)
+		}
+	}
+}
+
+func TestFlashNextBlocks(t *testing.T) {
+	m := openTestFlashNext(t).file
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	gpu, err := hip.OpenPacked("../../../build/quant.hsaco")
+	check(err)
+	defer gpu.Close()
+	compare := func(name string, got, want vector) {
+		t.Helper()
+		var d, n float64
+		for i, v := range got {
+			x := float64(v - want[i])
+			d += x * x
+			n += float64(want[i]) * float64(want[i])
+		}
+		rel := math.Sqrt(d / n)
+		t.Logf("%s relative L2 %.3g", name, rel)
+		if !(rel < 2e-5) {
+			t.Fatalf("%s mismatch", name)
+		}
+	}
+	x := make(vector, 4*flashWidth)
+	for i := range x {
+		x[i] = float32((i*71+i/23)%503-251) / 128
+	}
+	g := flashGDNWeights(m, "blk.0.")
+	forward, err := gpu.NewFlashNextGDN(g)
+	check(err)
+	ref, _, _ := gdn48Reference(g, x, sigmoid)
+	down, up, inject := m.matrix("blk.0.hc_attn_down"), m.matrix("blk.0.hc_attn_up"), m.matrix("blk.0.hc_attn_inject")
+	check(gpu.PreparePackedBatch([][]byte{down.Data, up.Data, inject.Data}))
+	low := denseReference(down, x)
+	for i, v := range low {
+		low[i] = silu(v / 4)
+	}
+	gates := denseReference(up, low)
+	mixed := make(vector, flashWidth)
+	for i, v := range x {
+		mixed[i%flashWidth] += v * sigmoid(gates[i]) / 4
+	}
+	logits := denseReference(inject, x)
+	for _, mapped := range []bool{false, true} {
+		check(gpu.SetMapped(mapped))
+		got := make(vector, len(ref))
+		for j := range 4 {
+			a, b := j*flashWidth, (j+1)*flashWidth
+			check(forward(j == 0, x[a:b], got[a:b]))
+		}
+		compare("GDN", got, ref)
+		result := make(vector, flashWidth+4)
+		check(gpu.FlashNextMix(down, up, inject, x, result))
+		compare("mixed", result[:flashWidth], mixed)
+		compare("injection", result[flashWidth:], logits)
+	}
+}

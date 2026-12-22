@@ -15,6 +15,9 @@ import (
 )
 
 func runQwen4(command string, args []string) error {
+	if command == "run" && len(args) > 0 && args[0] == "flash-next" {
+		return runFlashNext(args[1:])
+	}
 	if len(args) == 0 || args[0] != modelName {
 		return fmt.Errorf("usage: perch %s %s [flags]", command, modelName)
 	}

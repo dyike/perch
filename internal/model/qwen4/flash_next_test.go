@@ -75,3 +75,15 @@ func TestFlashNextWeights(t *testing.T) {
 		t.Fatal("accepted MTP layer in trunk")
 	}
 }
+
+func TestFlashNextRejectsInvalidInput(t *testing.T) {
+	s := &FlashNextSession{w: &FlashNextWeights{file: &Model{tokens: []string{"a"}}}, seq: &session{pos: 2047}}
+	for _, ids := range [][]int{nil, {-1}, {1}, {0, 0}} {
+		if _, err := s.Next(false, ids); err == nil || s.seq.pos != 2047 {
+			t.Fatalf("invalid continuation accepted or changed history: %v", ids)
+		}
+	}
+	if _, err := s.Next(true, []int{1}); err == nil || s.seq.pos != 2047 {
+		t.Fatal("invalid reset changed history")
+	}
+}

@@ -98,6 +98,9 @@ func norm(x, w vector) {
 	}
 }
 func grouped(x, w vector) vector {
+	return groupedWidth(x, w, width)
+}
+func groupedWidth(x, w vector, width int) vector {
 	y := slices.Clone(x)
 	for i := 0; i < len(y); i += width {
 		norm(y[i:i+width], w[i%len(w):i%len(w)+width])
@@ -195,6 +198,10 @@ func (s *session) mixRoute(name string, res vector, router compute.PackedMatrix,
 	return y, z[256:], nil
 }
 func combine(res, y, inject vector) {
+	combineWidth(res, y, inject, width)
+}
+func combineWidth(res, y, inject vector, width int) {
+	wide := streams * width
 	for t := range len(res) / wide {
 		for h, g := range inject[t*streams : (t+1)*streams] {
 			a := 2 * sigmoid(g/streams)
@@ -209,6 +216,11 @@ func combine(res, y, inject vector) {
 
 // PLE 用最近两、三个 token 的散列值在第二个 GGUF 分片中查表。
 func (s *session) ple(ids []int, res vector, state *compute.ResidualBatch) {
+	s.pleWidth(ids, res, state, width)
+}
+
+func (s *session) pleWidth(ids []int, res vector, state *compute.ResidualBatch, width int) {
+	wide := streams * width
 	const prefix = "blk.1.ple_"
 	const eos = 248044
 	x := batchBuffer(&s.buffers.ple, len(ids)*width)
@@ -280,12 +292,12 @@ func (s *session) ple(ids []int, res vector, state *compute.ResidualBatch) {
 		}
 		return
 	}
-	key := grouped(s.mat(prefix+"key", x), s.values(prefix+"norm_key"))
-	query := grouped(res, s.values(prefix+"norm_query"))
+	key := groupedWidth(s.mat(prefix+"key", x), s.values(prefix+"norm_key"), width)
+	query := groupedWidth(res, s.values(prefix+"norm_query"), width)
 	value := s.mat(prefix+"value", x)
 	gated := make(vector, len(res))
 	for i := 0; i < len(res); i += width {
-		a := dot(key[i:i+width], query[i:i+width]) / float32(math.Sqrt(width))
+		a := dot(key[i:i+width], query[i:i+width]) / float32(math.Sqrt(float64(width)))
 		if a != 0 {
 			a = float32(math.Copysign(math.Sqrt(max(1e-6, math.Abs(float64(a)))), float64(a)))
 		}
@@ -295,7 +307,7 @@ func (s *session) ple(ids []int, res vector, state *compute.ResidualBatch) {
 			gated[i+j] = v * g
 		}
 	}
-	normalized := grouped(gated, s.values(prefix+"norm_conv"))
+	normalized := groupedWidth(gated, s.values(prefix+"norm_conv"), width)
 	w := s.values(prefix + "conv1d")
 	for t := range ids {
 		start := t * wide
@@ -498,6 +510,11 @@ func (s *session) attention(p string, b *state, x vector, next *compute.Residual
 		}
 		return nil
 	}
+	return s.hostAttention(p, b, x, qw, kw, n, 16)
+}
+
+// Both trunks use two KV heads and interleave each 256-wide query with its gate.
+func (s *session) hostAttention(p string, b *state, x, qw, kw vector, n, heads int) vector {
 	qg, k, v := s.mat(p+"attn_q", x), s.mat(p+"attn_k", x), s.mat(p+"attn_v", x)
 	// 整批旋转后追加历史。每次查询的可见上限仍是自己的绝对位置。
 	for t := range n {
@@ -505,28 +522,28 @@ func (s *session) attention(p string, b *state, x vector, next *compute.Residual
 		for j := t * 512; j < (t+1)*512; j += 256 {
 			rotate(k[j:j+256], kw, pos)
 		}
-		for j := t * 8192; j < (t+1)*8192; j += 512 {
+		for j := t * (heads * 512); j < (t+1)*(heads*512); j += 512 {
 			rotate(qg[j:j+256], qw, pos)
 		}
 	}
 	b.k = append(b.k, k...)
 	b.v = append(b.v, v...)
-	out := make(vector, n*4096)
+	out := make(vector, n*(heads*256))
 	for t := range n {
 		pos := s.pos + t
-		qg := qg[t*8192 : (t+1)*8192]
-		out := out[t*4096 : (t+1)*4096]
+		qg := qg[t*(heads*512) : (t+1)*(heads*512)]
+		out := out[t*(heads*256) : (t+1)*(heads*256)]
 		scores := make(vector, pos+1)
-		for h := range 16 {
+		for h := range heads {
 			q := qg[h*512 : h*512+256]
 			for t := range scores {
-				i := t*512 + h/8*256
+				i := t*512 + h/(heads/2)*256
 				scores[t] = dot(q, b.k[i:i+256]) / 16
 			}
 			softmax(scores)
 			y := out[h*256 : h*256+256]
 			for t, a := range scores {
-				i := t*512 + h/8*256
+				i := t*512 + h/(heads/2)*256
 				for j := range y {
 					y[j] += a * b.v[i+j]
 				}

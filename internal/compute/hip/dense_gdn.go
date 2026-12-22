@@ -36,24 +36,61 @@ type DenseGDN struct {
 // NewDenseGDN shares resident matrices across sequences but allocates a
 // separate FP32 state and convolution history for each instance.
 func (p *Packed) NewDenseGDN(w compute.DenseGDNWeights) (*DenseGDN, error) {
+	return p.newGDN(w, denseWidth)
+}
+
+// NewFlashNextGDN reuses the 48-head state and convolution with the
+// narrower input projection and a sigmoid output gate. One token per call.
+func (p *Packed) NewFlashNextGDN(w compute.DenseGDNWeights) (func(bool, []float32, []float32) error, error) {
+	const width = 2560
+	g, err := p.newGDN(w, width)
+	if err != nil {
+		return nil, err
+	}
+	return func(reset bool, x, y []float32) error {
+		if p.mod == 0 || len(x) != width || len(y) != width || !reset && !g.ready {
+			return errors.New("invalid Flash-Next GDN input or history")
+		}
+		g.ready = false
+		if err := p.writeInput(p.x, x); err != nil {
+			return err
+		}
+		if err := g.run(reset, 1); err != nil {
+			return err
+		}
+		if err := p.readOutput(p.x, y); err != nil {
+			return err
+		}
+		g.ready = true
+		return nil
+	}, nil
+}
+
+func (p *Packed) newGDN(w compute.DenseGDNWeights, width int) (*DenseGDN, error) {
 	k := &p.gdn27
-	if p.mod == 0 || k.conv == 0 || k.delta == 0 || k.head == 0 || k.gates == 0 || k.rms == 0 || k.add == 0 {
-		return nil, errors.New("missing dense GDN kernels, run scripts/build-quant")
+	if p.mod == 0 || k.conv == 0 || k.delta == 0 || k.gates == 0 || p.normalize == 0 || k.head == 0 || k.rms == 0 || k.add == 0 {
+		return nil, errors.New("missing GDN kernels, run scripts/build-quant")
 	}
-	if w.QKV.Cols != denseWidth || w.QKV.Rows != gdnChannels || w.Gate.Cols != denseWidth || w.Gate.Rows != gdnValues ||
-		w.Alpha.Cols != denseWidth || w.Alpha.Rows != gdnHeads || w.Beta.Cols != denseWidth || w.Beta.Rows != gdnHeads ||
-		w.Out.Cols != gdnValues || w.Out.Rows != denseWidth ||
+	if w.QKV.Cols != width || w.QKV.Rows != gdnChannels || w.Gate.Cols != width || w.Gate.Rows != gdnValues ||
+		w.Alpha.Cols != width || w.Alpha.Rows != gdnHeads || w.Beta.Cols != width || w.Beta.Rows != gdnHeads ||
+		w.Out.Cols != gdnValues || w.Out.Rows != width ||
 		len(w.Conv) != 4*4*gdnChannels || len(w.Norm) != 4*128 || len(w.A) != 4*gdnHeads || len(w.DT) != 4*gdnHeads ||
-		len(w.Before) != 4*denseWidth || len(w.After) != 4*denseWidth {
-		return nil, errors.New("invalid dense GDN weights")
+		width == denseWidth && (len(w.Before) != 4*width || len(w.After) != 4*width) {
+		return nil, errors.New("invalid GDN weights")
 	}
-	for _, b := range [][]byte{w.QKV.Data, w.Gate.Data, w.Alpha.Data, w.Beta.Data, w.Out.Data, w.Conv, w.Norm, w.A, w.DT, w.Before, w.After} {
+	buffers := [][]byte{w.QKV.Data, w.Gate.Data, w.Alpha.Data, w.Beta.Data, w.Out.Data, w.Conv, w.Norm, w.A, w.DT}
+	if width == denseWidth {
+		buffers = append(buffers, w.Before, w.After)
+	}
+	for _, b := range buffers {
 		if err := p.PreparePacked(b); err != nil {
 			return nil, err
 		}
 	}
-	g := &DenseGDN{p: p, w: w, conv: p.cache[&w.Conv[0]], norm: p.cache[&w.Norm[0]], a: p.cache[&w.A[0]], dt: p.cache[&w.DT[0]],
-		before: p.cache[&w.Before[0]], after: p.cache[&w.After[0]]}
+	g := &DenseGDN{p: p, w: w, conv: p.cache[&w.Conv[0]], norm: p.cache[&w.Norm[0]], a: p.cache[&w.A[0]], dt: p.cache[&w.DT[0]]}
+	if width == denseWidth {
+		g.before, g.after = p.cache[&w.Before[0]], p.cache[&w.After[0]]
+	}
 	if err := p.check("allocate dense GDN state", p.malloc(&g.state, 4*(gdnMatrix+gdnHistory))); err != nil {
 		return nil, err
 	}
@@ -166,7 +203,11 @@ func (g *DenseGDN) run(reset bool, n int) error {
 		m   compute.PackedMatrix
 		dst uintptr
 	}{{w.QKV, qkv}, {w.Gate, gate}, {w.Alpha, alpha}, {w.Beta, beta}} {
-		if err := p.denseWith(proj.m, p.x, proj.dst, n, denseWidth, proj.m.Rows, &packing); err != nil {
+		if w.QKV.Cols != denseWidth {
+			if err := p.project(proj.m, nil, p.x, proj.dst, proj.m.Cols, proj.m.Rows); err != nil {
+				return err
+			}
+		} else if err := p.denseWith(proj.m, p.x, proj.dst, n, denseWidth, proj.m.Rows, &packing); err != nil {
 			return err
 		}
 	}
@@ -193,6 +234,12 @@ func (g *DenseGDN) run(reset bool, n int) error {
 		if err := p.decodeKernel(k.delta, gdnValues/4, g.state, qkv, out, clear, coeff, uintptr(n)); err != nil {
 			return err
 		}
+	}
+	if w.QKV.Cols != denseWidth {
+		if err := p.decodeKernel(p.normalize, gdnHeads, out, gate, g.norm); err != nil {
+			return err
+		}
+		return p.project(w.Out, nil, out, p.x, gdnValues, w.Out.Rows)
 	}
 	if err := p.decodeKernel(k.head, uint32(n*gdnHeads), out, gate, g.norm); err != nil {
 		return err

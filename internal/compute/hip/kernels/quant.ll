@@ -766,6 +766,22 @@ write:
   ret <16 x float> %result
 }
 
+define internal void @hc_silu(ptr addrspace(1) %z, i32 %i) alwaysinline {
+  %p = getelementptr float, ptr addrspace(1) %z, i32 %i
+  %v = load float, ptr addrspace(1) %p
+  %a = fmul float %v, 0.25
+  %s = call float @sigmoid(float %a)
+  %out = fmul float %a, %s
+  store float %out, ptr addrspace(1) %p
+  ret void
+}
+
+define amdgpu_kernel void @flash_next_activate(ptr addrspace(1) %z) #0 {
+  %i = call i32 @feature()
+  call void @hc_silu(ptr addrspace(1) %z, i32 %i)
+  ret void
+}
+
 ; Hyper-connection bottleneck. Only the first 256 outputs are activated.
 ; The optional four injection coefficients immediately following them stay raw.
 define amdgpu_kernel void @hc_activate(ptr addrspace(1) %input, ptr addrspace(1) %outbuf, i32 %rows) #0 {
@@ -773,12 +789,7 @@ define amdgpu_kernel void @hc_activate(ptr addrspace(1) %input, ptr addrspace(1)
   %start = mul i32 %t, %rows
   %z = getelementptr float, ptr addrspace(1) %input, i32 %start
   %i = call i32 @feature()
-  %p = getelementptr float, ptr addrspace(1) %z, i32 %i
-  %v = load float, ptr addrspace(1) %p
-  %a = fmul float %v, 0.25
-  %s = call float @sigmoid(float %a)
-  %out = fmul float %a, %s
-  store float %out, ptr addrspace(1) %p
+  call void @hc_silu(ptr addrspace(1) %z, i32 %i)
   %h = add i32 %i, 256
   %extra = icmp ult i32 %h, %rows
   br i1 %extra, label %inject, label %done
@@ -796,10 +807,20 @@ done:
 
 ; One thread per hidden channel, four residual streams.
 define amdgpu_kernel void @hc_mix(ptr addrspace(1) %inputs, ptr addrspace(1) %gates, ptr addrspace(1) %outputs) #0 {
+  call void @hc_mix_body(ptr addrspace(1) %inputs, ptr addrspace(1) %gates, ptr addrspace(1) %outputs, i32 2048, i32 8192)
+  ret void
+}
+
+define amdgpu_kernel void @flash_next_hc(ptr addrspace(1) %inputs, ptr addrspace(1) %gates, ptr addrspace(1) %outputs) #0 {
+  call void @hc_mix_body(ptr addrspace(1) %inputs, ptr addrspace(1) %gates, ptr addrspace(1) %outputs, i32 2560, i32 10240)
+  ret void
+}
+
+define internal void @hc_mix_body(ptr addrspace(1) %inputs, ptr addrspace(1) %gates, ptr addrspace(1) %outputs, i32 %width, i32 %wide) alwaysinline {
 entry:
   %t = call i32 @llvm.amdgcn.workgroup.id.y()
-  %start = mul i32 %t, 8192
-  %end = mul i32 %t, 2048
+  %start = mul i32 %t, %wide
+  %end = mul i32 %t, %width
   %x = getelementptr float, ptr addrspace(1) %inputs, i32 %start
   %gate = getelementptr float, ptr addrspace(1) %gates, i32 %start
   %out = getelementptr float, ptr addrspace(1) %outputs, i32 %end
@@ -816,8 +837,8 @@ loop:
   %weighted = fmul float %v, %s
   %part = fmul float %weighted, 0.25
   %sum = fadd float %acc, %part
-  %next = add i32 %j, 2048
-  %more = icmp ult i32 %next, 8192
+  %next = add i32 %j, %width
+  %more = icmp ult i32 %next, %wide
   br i1 %more, label %loop, label %write
 write:
   %dst = getelementptr float, ptr addrspace(1) %out, i32 %i
