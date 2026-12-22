@@ -299,3 +299,24 @@ PERCH_FLASH_NEXT_SESSION=1 PERCH_FLASH_NEXT_LONG=1 PERCH_FLASH_NEXT_32K=1 \
 | 32694 | 67.096 s | 487.27 tok/s | 21.80 tok/s | 18.256 s | 29.94 tok/s |
 
 三题均命中全部目标，两边返回文本一致。32694 词元时，Perch 的首词时间仍为 Gufo 的 3.68 倍。复现 Gufo 时使用 `ghcr.io/gufo-org/toolboxes/gufo-runtime:0.43.0`，对同一用户消息调用流式聊天接口，设置 `temperature=0`、`max_tokens=64` 和 `chat_template_kwargs.enable_thinking=false`。
+
+### Flash-Next 128K 和 256K 冷启动检索
+
+[设备主干](../internal/compute/hip/flash_next_trunk.go)支持用 `-kv-f16` 将旋转后的 K 和 V 存成半精度，默认仍为 FP32。满足平铺条件的稀疏预填充按 KV 头分组，进入逐词解码前恢复行布局。12 个注意力层在 262144 个位置上的 K、V 合计从 12 GiB 降到 6 GiB，未计索引和工作区。2560 维 PLE 门控、归一化和卷积也可以在 GPU 运行，历史仍跨批保留。真实权重的 `TestFlashNextPLE` 同时检查残差和卷积历史。
+
+沿用上节的清单题和首词计时方式，增加到 8804 和 17070 条记录。[Perch](benchmarks/flash-next/perch-kv-f16-off.jsonl) 开 WMMA 和 FP16 KV，预留 262144 个位置，每题重置状态。[Gufo 0.43.0](benchmarks/flash-next/gufo-0.43.0-long-off.jsonl) 分别以 `--context 131072` 和 `--context 262144` 启动，KV 沿用运行时默认配置。两边均关闭 MTP，前缀缓存命中为零，每项仅测一次。下表的输入速度按输入词元数除以首词时间计算。
+
+| 输入词元 | Perch 首词 | Gufo 首词 | Perch 输入 tok/s | Gufo 输入 tok/s | Perch 解码 tok/s | Gufo 解码 tok/s | 命中数（Perch / Gufo） |
+|---:|---:|---:|---:|---:|---:|---:|:---|
+| 131004 | 238.881 s | 75.662 s | 548.41 | 1731.43 | 20.55 | 28.51 | 2/3，2/3 |
+| 262066 | 492.335 s | 158.506 s | 532.29 | 1653.35 | 20.06 | 26.62 | 3/3，3/3 |
+
+128K 的第 4401 号应为 `2858`，Perch 返回 `6009`，Gufo 返回 `6926`。测试保留完整答案断言，因此这轮 `TestFlashNextLongKV` 失败。256K 的三个目标都答对，首词耗时仍为 Gufo 的 3.11 倍。两道题的中间目标不同，不能据此推断窗口越长检索越准。该模型 GGUF 标注的上下文上限为 262144，未外推到 1M。
+
+```bash
+export PERCH_FLASH_NEXT_DIR="$HOME/gufo/models/flash-next/UD-Q4_K_XL"
+./scripts/build-quant
+PERCH_TEST_CONTEXT=1 ./scripts/hip-go test -v -count=1 ./internal/compute/hip -run '^TestFlashNextSparseHeads$'
+./scripts/hip-go test -v -count=1 ./internal/model/qwen4 -run '^TestFlashNextPLE$'
+PERCH_FLASH_NEXT_SCALE=1 ./scripts/hip-go test -v -count=1 -timeout=45m ./internal/model/qwen4 -run '^TestFlashNextLongKV$'
+```

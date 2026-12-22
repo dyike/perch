@@ -1,0 +1,2 @@
+{"case": "8804", "model": "flash-next", "prompt_tokens": 131004, "cached_tokens": 0, "first_ms": 238880.946709, "prompt_tokens_per_second": 548.41, "decode_tokens_per_second": 20.55, "text": "1530,6009,9620", "expected": "1530,2858,9620", "matched": 2}
+{"case": "17070", "model": "flash-next", "prompt_tokens": 262066, "cached_tokens": 0, "first_ms": 492335.069692, "prompt_tokens_per_second": 532.29, "decode_tokens_per_second": 20.06, "text": "1530,7219,8342", "expected": "1530,7219,8342", "matched": 3}
