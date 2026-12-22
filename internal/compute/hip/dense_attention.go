@@ -103,6 +103,12 @@ func (a *DenseAttention) forward(reset bool, f *compute.ExpertFFN, x, y []float3
 }
 
 func (a *DenseAttention) run(reset bool, n int) error {
+	return a.runQueries(reset, n, false)
+}
+
+// The prediction layer needs KV for the whole batch but only one output.
+// The target trunk always requests all queries.
+func (a *DenseAttention) runQueries(reset bool, n int, lastOnly bool) error {
 	p, w := a.p, &a.w
 	past := a.pos
 	if reset {
@@ -129,6 +135,11 @@ func (a *DenseAttention) run(reset bool, n int) error {
 	offset := uintptr(past * 1024 * 2)
 	if err := p.decodeKernel(p.storeKV16, uint32(n*4), k, v, a.keys+offset, a.values+offset); err != nil {
 		return err
+	}
+	if lastOnly {
+		q += uintptr((n - 1) * 12288 * 4)
+		past += n - 1
+		n = 1
 	}
 	heads := uint32(n * 24)
 	// Split each short decode query across 16 non-empty segments. Each

@@ -133,20 +133,22 @@ func (p *Packed) runDenseLayer(reset bool, n int, f *compute.ExpertFFN, before, 
 		return err
 	}
 	if f != nil {
-		if err := p.decodeKernel(p.gdn27.rms, uint32(n), p.x, res, after, 1); err != nil {
-			return err
-		}
-		if err := p.runDenseFFN(*f, n); err != nil {
-			return err
-		}
-		if carryOut {
-			return nil
-		}
-		if err := p.decodeKernel(p.gdn27.add, uint32(n*denseWidth/128), p.x, res); err != nil {
-			return err
-		}
+		return p.finishDenseFFN(f, n, res, after, carryOut)
 	}
 	return nil
+}
+
+func (p *Packed) finishDenseFFN(f *compute.ExpertFFN, n int, res, after uintptr, carryOut bool) error {
+	if err := p.decodeKernel(p.gdn27.rms, uint32(n), p.x, res, after, 1); err != nil {
+		return err
+	}
+	if err := p.runDenseFFN(*f, n); err != nil {
+		return err
+	}
+	if carryOut {
+		return nil
+	}
+	return p.decodeKernel(p.gdn27.add, uint32(n*denseWidth/128), p.x, res)
 }
 
 func (g *DenseGDN) run(reset bool, n int) error {

@@ -29,7 +29,7 @@ func TestDenseFFNDispatch(t *testing.T) {
 			}
 			fn := uintptr(10*k + n)
 			p.shortDenseK[k][i] = fn
-			for _, shape := range [][2]int{{17408, 5120}, {5120, 17408}, {5120, 10240}, {5120, 12288}, {5120, 1024}, {5120, 6144}, {6144, 5120}} {
+			for _, shape := range [][2]int{{17408, 5120}, {5120, 17408}, {5120, 10240}, {5120, 12288}, {5120, 1024}, {5120, 6144}, {6144, 5120}, {10240, 5120}} {
 				if p.shortProjection(original, m.Kind, shape[0], shape[1], n) != fn {
 					t.Fatal("wrong projection kernel", shape, k, n)
 				}

@@ -66,10 +66,25 @@ func (d *DenseTrunk) Draft(pos int, input, hidden []float32) (int, error) {
 	}
 	a := m.attn
 	a.pos = pos
-	if err := p.runDenseBlock(pos == 0, n, &m.f, p.cache[&a.w.Before[0]], p.cache[&a.w.After[0]], a.run); err != nil {
+	before, after := p.cache[&a.w.Before[0]], p.cache[&a.w.After[0]]
+	last := p.x + uintptr((n-1)*denseWidth*4)
+	if n >= 128 && p.WMMA && !p.DisableDensePanel {
+		// Preserve all residuals until the attention projection has
+		// consumed x. The last residual then feeds a single FFN row.
+		res := p.x + uintptr(workspace-n*denseWidth)*4
+		if err := p.decodeKernel(p.gdn27.rms, uint32(n), p.x, res, before, 0); err != nil {
+			return 0, err
+		}
+		if err := a.runQueries(pos == 0, n, true); err != nil {
+			return 0, err
+		}
+		if err := p.finishDenseFFN(&m.f, 1, p.x+uintptr(workspace-denseWidth)*4, after, false); err != nil {
+			return 0, err
+		}
+		last = p.x
+	} else if err := p.runDenseBlock(pos == 0, n, &m.f, before, after, a.run); err != nil {
 		return 0, err
 	}
-	last := p.x + uintptr((n-1)*denseWidth*4)
 	if err := p.readDenseHidden(last, hidden); err != nil {
 		return 0, err
 	}

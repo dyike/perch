@@ -228,3 +228,24 @@ PERCH_DENSE_PROFILE=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -
 PERCH_DENSE_LENGTHS=4096,8192,16384 ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestDense27Long$'
 PERCH_DENSE_LENGTHS=lookup,4096,lookup,4096,lookup ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestDense27Long$'
 ```
+
+### 27B 长提示的 MTP 历史构建
+
+[预测层](../internal/compute/hip/dense_mtp.go)的 `eh_proj` 为 10240 × 5120，[投影调度](../internal/compute/hip/prefill.go)将它纳入 WMMA 路径。启用 WMMA 和宽分块时，128 行起仍为所有位置生成并保存 K/V，但只对末行做[注意力求和与输出投影](../internal/compute/hip/dense_attention.go)和 FFN。主干仍计算全部行。最后一批提示的预测层延迟到第一次 StepMTP，因此应分别观察首词和下一批输出。
+
+同机 Radeon 8060S、Qwen3.8-27B UD-Q4_K_XL、FP16 KV、MTP 深度 3，预热后重置序列，重复段落加固定问题，输出 64 个词元。进程内首词耗时不含分词和加载。生成速度按首词之后的 63 个词元计算，包含首次 StepMTP 的历史构建。下表为单次测量，旧版为 `06593c6`。
+
+| 输入词元 | 首词耗时（秒） | 输入 tok/s | 首词到下一批（旧 → 新，毫秒） | 生成 tok/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 4096 | 6.97 | 587.60 | 755 → 271 | 16.18 |
+| 8192 | 14.46 | 566.42 | 762 → 258 | 15.82 |
+| 16384 | 30.95 | 529.28 | 856 → 276 | 14.56 |
+| 32768 | 69.34 | 472.59 | — → 305 | 11.94 |
+
+[历史对照](../internal/compute/hip/dense_history_test.go)按 8 批 4096 行再加 325 行测试第 63 层，末行与全量注意力的相对 L2 误差低于 0.0004。[预测层对照](../internal/model/qwen4/dense27_mtp_hip_test.go)用相同的 257 行主干状态，对比 FP32 全量计算，末行和再续写一步的相对 L2 误差均低于 0.00012。三组短提示在开关 MTP 时的相同前缀分别为 51、128、128 个词元，不能假定逐词一致。
+
+运行 [test-dense27](../scripts/test-dense27) 会重建内核，检查回滚、算术和清单检索，在 `build/dense27-*` 保存日志和 CSV。可用 `PERCH_DENSE_LENGTHS` 选择长度，`lookup-1100` 表示在 1100 条记录中按顺序提取前、中、后三个编号。
+
+```bash
+PERCH_QWEN38_GGUF="$HOME/gufo/models/qwen27-q4/Qwen3.8-27B-UD-Q4_K_XL.gguf" ./scripts/test-dense27
+```

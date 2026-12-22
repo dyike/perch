@@ -33,17 +33,30 @@ func TestDense27Long(t *testing.T) {
 	filler, err := w.file.Encode("推理过程中，模型先处理输入并保存注意力的键和值。生成阶段每次使用已有的上下文，计算下一个词元的概率。\n")
 	check(err)
 	var prompts [][]int
+	var expected []string
 	capacity := 0
 	cases := strings.Split(sizes, ",")
 	for _, v := range cases {
 		var ids []int
-		if v == "lookup" {
+		var want string
+		if v == "lookup" || strings.HasPrefix(v, "lookup-") {
+			records := 320
+			if v != "lookup" {
+				records, err = strconv.Atoi(strings.TrimPrefix(v, "lookup-"))
+				check(err)
+				if records < 64 || records > 16000 {
+					t.Fatal("invalid record count")
+				}
+			}
+			code := func(i int) int { return (i*7717 + 341) % 10000 }
+			middle, last := records/2-1, records-17
+			want = fmt.Sprintf("%04d,%04d,%04d", code(17), code(middle), code(last))
 			var b strings.Builder
 			b.WriteString("阅读以下清单，最后按要求回答。\n")
-			for i := 1; i <= 320; i++ {
-				fmt.Fprintf(&b, "第%d号记录，编号%04d。\n", i, (i*7717+341)%10000)
+			for i := 1; i <= records; i++ {
+				fmt.Fprintf(&b, "第%d号记录，编号%04d。\n", i, code(i))
 			}
-			b.WriteString("请依次列出第17、159、303号记录的编号，只输出用逗号隔开的三个四位数。")
+			fmt.Fprintf(&b, "请依次列出第17、%d、%d号记录的编号，只输出用逗号隔开的三个四位数。", middle, last)
 			ids, err = w.UserPrompt(b.String())
 			check(err)
 		} else {
@@ -59,6 +72,7 @@ func TestDense27Long(t *testing.T) {
 			}
 			ids = append(ids[:n-len(prompt)+4], prompt[4:]...)
 		}
+		expected = append(expected, want)
 		prompts = append(prompts, ids)
 		capacity = max(capacity, len(ids)+limit)
 	}
@@ -99,8 +113,9 @@ func TestDense27Long(t *testing.T) {
 		}
 		span := time.Since(start) - first
 		t.Logf("n=%d generated=%d steps=%d firstBatch=%v decode=%.2f text=%q", n, len(out), steps, second, float64(len(out)-1)/span.Seconds(), w.Decode(out))
-		if cases[index] == "lookup" && (out[len(out)-1] != 248046 || w.Decode(out[:len(out)-1]) != "1530,7344,8592") {
-			t.Errorf("lookup failed: %q", w.Decode(out))
+		fmt.Printf("LONG27,%s,%d,%d,%.3f,%.3f,%.3f,%.3f,%d\n", cases[index], n, len(out), first.Seconds()*1e3, float64(n)/first.Seconds(), second.Seconds()*1e3, float64(len(out)-1)/span.Seconds(), steps)
+		if want := expected[index]; want != "" && (out[len(out)-1] != 248046 || strings.ReplaceAll(w.Decode(out[:len(out)-1]), ", ", ",") != want) {
+			t.Errorf("lookup failed: got %q want %q", w.Decode(out), want)
 		}
 		if len(out) < 2 {
 			t.Fatal("no decode")

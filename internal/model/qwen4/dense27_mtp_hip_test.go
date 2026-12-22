@@ -4,6 +4,7 @@ package qwen4
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"slices"
 	"testing"
@@ -36,6 +37,7 @@ func TestDense27MTP(t *testing.T) {
 		t.Fatal("uninitialized MTP")
 	}
 	run := func(ids []int, depth, limit int) []int {
+		begin := time.Now()
 		var id int
 		var err error
 		if depth == 0 {
@@ -67,6 +69,7 @@ func TestDense27MTP(t *testing.T) {
 			if len(out) != 128 {
 				t.Fatal("short benchmark")
 			}
+			fmt.Printf("GEN27,%d,%d,%d,%.3f,%.3f,%d\n", depth, len(ids), len(out), start.Sub(begin).Seconds()*1e3, float64(len(out)-1)/elapsed.Seconds(), steps)
 			t.Logf("depth=%d steps=%d span=%v tps=%.3f text=%q", depth, steps, elapsed, float64(len(out)-1)/elapsed.Seconds(), w.Decode(out))
 		}
 		return out
@@ -106,6 +109,35 @@ func TestDense27MTP(t *testing.T) {
 			if got[len(got)-1] != 248046 || w.Decode(got[:len(got)-1]) != task[1] {
 				t.Errorf("%s got %v", task[0], got)
 			}
+		}
+	}
+
+	// Compare draft-only changes with a full FP32 predictor block on
+	// identical target states. A subsequent single query checks its KV.
+	prompt := slices.Repeat(ids, 257/len(ids)+1)[:257]
+	_, err = s.PrefillMTP(prompt)
+	check(err)
+	predict := func(wmma bool) [][]float32 {
+		p.WMMA = wmma
+		d := s.draft
+		_, last, err := s.predict(0, d.ids, d.hidden)
+		check(err)
+		_, next, err := s.predict(len(prompt), ids[:1], d.hidden[:dense27Width])
+		check(err)
+		return [][]float32{last, next}
+	}
+	ref, fast := predict(false), predict(true)
+	for i, row := range ref {
+		var diff, sum float64
+		for j, v := range row {
+			d := float64(fast[i][j]) - float64(v)
+			diff += d * d
+			sum += float64(v) * float64(v)
+		}
+		rel := math.Sqrt(diff / sum)
+		t.Logf("draft row=%d relative L2=%.6g", i, rel)
+		if !(rel < 0.01) {
+			t.Fatal("draft hidden state mismatch")
 		}
 	}
 

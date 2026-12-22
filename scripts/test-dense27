@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Run correctness gates before the full 27B HIP benchmarks.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export PERCH_QWEN38_GGUF=${PERCH_QWEN38_GGUF:-"$HOME/gufo/models/qwen27-q4/Qwen3.8-27B-UD-Q4_K_XL.gguf"}
+export PERCH_DENSE_LENGTHS=${PERCH_DENSE_LENGTHS:-4096,lookup,8192,lookup-1100,16384,32768}
+test -r "$PERCH_QWEN38_GGUF" || { echo "Missing $PERCH_QWEN38_GGUF" >&2; exit 1; }
+./scripts/build-quant
+out=$(mktemp -d build/dense27-XXXXXX)
+echo "Results: $out"
+git rev-parse HEAD >"$out/revision.txt"
+run_test() {
+    ./scripts/hip-go test -timeout 30m -count=1 -v "$1" -run "$2" | tee "$out/$3.log"
+}
+PERCH_DENSE_HISTORY=1 run_test ./internal/compute/hip '^TestDense27(LastQuery|LayerChain|Wide|PackedFFN)$' kernels
+PERCH_DENSE_TASKS=1 PERCH_DENSE_BENCH=1 run_test ./internal/model/qwen4 '^TestDense27MTP$' generation
+{
+    echo 'depth,prompt_tokens,generated,first_ms,decode_tps,steps'
+    sed -n 's/^GEN27,//p' "$out/generation.log"
+} >"$out/generation.csv"
+status=0
+run_test ./internal/model/qwen4 '^TestDense27Long$' context || status=$?
+{
+    echo 'case,prompt_tokens,generated,first_ms,prefill_tps,next_batch_ms,decode_tps,steps'
+    sed -n 's/^LONG27,//p' "$out/context.log"
+} >"$out/context.csv"
+cat "$out/generation.csv" "$out/context.csv"
+exit "$status"

@@ -86,7 +86,7 @@ func dense27Shape(kind, cols, rows int) bool {
 		return false
 	}
 	return cols == denseWidth && (rows == 17408 || rows == gdnChannels || rows == gdnValues || rows == 12288 || rows == 1024) ||
-		rows == denseWidth && (cols == 17408 || cols == gdnValues)
+		rows == denseWidth && (cols == 17408 || cols == gdnValues || cols == 2*denseWidth)
 }
 
 // The fused SwiGLU producer must use exactly the same layout as its
