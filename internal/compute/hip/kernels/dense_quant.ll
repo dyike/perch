@@ -291,3 +291,44 @@ save:
   call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 0, i32 1, i32 %lane, float %sum)
   ret void
 }
+
+; Dense direct projection with a uniform row base and 256-column tiles.
+define amdgpu_kernel void @dense_mv_12(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %kind, i32 %rows, i32 %xstride, i32 %indirect) #0 {
+  call void @dense_k_mv(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 12, i32 144)
+  ret void
+}
+
+define amdgpu_kernel void @dense_mv_13(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %kind, i32 %rows, i32 %xstride, i32 %indirect) #0 {
+  call void @dense_k_mv(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 13, i32 176)
+  ret void
+}
+
+define amdgpu_kernel void @dense_mv_14(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %kind, i32 %rows, i32 %xstride, i32 %indirect) #0 {
+  call void @dense_k_mv(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 14, i32 210)
+  ret void
+}
+
+define internal void @dense_k_mv(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %kind, i32 %size) alwaysinline {
+entry:
+  %r = call i32 @llvm.amdgcn.workgroup.id.x()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %offset = mul i32 %r, %stride
+  %base = getelementptr i8, ptr addrspace(1) %w, i32 %offset
+  %blocks = lshr i32 %cols, 8
+  br label %loop
+loop:
+  %i = phi i32 [0,%entry],[%next,%loop]
+  %acc = phi float [0.0,%entry],[%sum,%loop]
+  %wo = mul nuw nsw i32 %i, %size
+  %src = getelementptr i8, ptr addrspace(1) %base, i32 %wo
+  %xo = shl nuw nsw i32 %i, 8
+  %xp = getelementptr float, ptr addrspace(1) %x, i32 %xo
+  %w8 = call <8 x float> @unpack_k_block(ptr addrspace(1) %src, i32 %lane, i32 %kind, i32 0)
+  %sum = call float @mac8(ptr addrspace(1) %xp, i32 0, i32 %lane, <8 x float> %w8, float %acc)
+  %next = add nuw nsw i32 %i, 1
+  %more = icmp ult i32 %next, %blocks
+  br i1 %more, label %loop, label %save, !llvm.loop !725
+save:
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 0, i32 1, i32 %lane, float %sum)
+  ret void
+}

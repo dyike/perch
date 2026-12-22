@@ -94,6 +94,7 @@ type Packed struct {
 	indexNorm, indexScore, indexSelect, sparseHeads                  uintptr
 	copyGPU                                                          func(uintptr, uintptr, uintptr) int32
 	DisableGate128                                                   bool   // 对照测试时由每个工作组计算 32 对门控和升维输出。
+	DisableDenseK                                                    bool   // Compare direct and generic single-token K-quant projections.
 	DisableIQ4MV                                                     bool   // Compare the scalar and packed IQ4 decode paths.
 	DisableReuse, DisableShortMM                                     bool   // 验证阶段对照开关。
 	disableInputReuse                                                bool   // 测试时分别打包 Gate、Up 输入，单独计算共享门。
@@ -177,6 +178,7 @@ type Packed struct {
 	tileMM                                [3]uintptr
 	wmmaHCMix                             uintptr
 	tiles                                 matrixTiles
+	denseMVK                              [3]uintptr
 	denseMVXS, denseMVNL                  uintptr
 	denseWMMA                             [3]uintptr
 	wmmaQ8, causalHeads                   uintptr
@@ -513,6 +515,7 @@ func OpenPacked(path string) (*Packed, error) {
 	}
 	for name, fn := range map[string]*uintptr{
 		"conv_norm27": &p.gdn27.conv, "gates27": &p.gdn27.gates, "delta27": &p.gdn27.delta, "head27": &p.gdn27.head,
+		"dense_mv_12": &p.denseMVK[0], "dense_mv_13": &p.denseMVK[1], "dense_mv_14": &p.denseMVK[2],
 		"dense_mv_xs":   &p.denseMVXS,
 		"dense_mv_nl":   &p.denseMVNL,
 		"wmma_dense_12": &p.denseWMMA[0], "wmma_dense_13": &p.denseWMMA[1], "wmma_dense_14": &p.denseWMMA[2],
@@ -862,6 +865,10 @@ func (p *Packed) launchProjection(addr, x, y uintptr, m compute.PackedMatrix, st
 			fn = p.special[kind]
 			if !indirect && ny == rows {
 				fn = p.shortProjection(fn, kind, cols, rows, 1)
+				if !p.DisableDenseK && kind >= 12 && kind <= 14 && p.denseMVK[kind-12] != 0 &&
+					(dense27Shape(kind, cols, rows) || cols == denseWidth && rows == maxFloats) {
+					fn = p.denseMVK[kind-12]
+				}
 			}
 		} else if kind == 30 && p.mvBF16 != 0 {
 			fn = p.mvBF16

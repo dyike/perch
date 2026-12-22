@@ -31,13 +31,13 @@ func TestDense27DecodeMV(t *testing.T) {
 	p, err := OpenPacked("../../../build/quant.hsaco")
 	check(err)
 	defer p.Close()
-	if p.denseMVXS == 0 || p.denseMVNL == 0 {
+	if slices.Contains(p.denseMVK[:], uintptr(0)) || p.denseMVXS == 0 || p.denseMVNL == 0 {
 		t.Fatal("rebuild with scripts/build-quant")
 	}
 	byKind := map[int][]compute.PackedMatrix{}
 	add := func(ms ...compute.PackedMatrix) {
 		for _, m := range ms {
-			if m.Kind != 20 && m.Kind != 23 {
+			if m.Kind != 20 && m.Kind != 23 && (m.Kind < 12 || m.Kind > 14) {
 				continue
 			}
 			check(p.PreparePacked(m.Data))
@@ -63,7 +63,7 @@ func TestDense27DecodeMV(t *testing.T) {
 		x[i] = float32((i*17+i/31)%97-48) / 32
 	}
 	check(p.writeInput(p.x, x))
-	for _, kind := range []int{20, 23} {
+	for _, kind := range []int{12, 13, 14, 20, 23} {
 		ms := byKind[kind]
 		total, size := 0, 0
 		for _, m := range ms {
@@ -77,7 +77,8 @@ func TestDense27DecodeMV(t *testing.T) {
 		for r := range 8 {
 			for j := range 2 {
 				path := (r + j) % 2
-				p.DisableIQ4MV = path == 0
+				p.DisableIQ4MV = kind >= 20 && path == 0
+				p.DisableDenseK = kind <= 14 && path == 0
 				if r == 0 {
 					check(p.writeInput(p.y, make([]float32, total)))
 				}
