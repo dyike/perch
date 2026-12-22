@@ -84,7 +84,7 @@ func dense27Shape(kind, cols, rows int) bool {
 	if !(kind >= 12 && kind <= 14 || extraDenseKind(kind)) {
 		return false
 	}
-	return cols == denseWidth && (rows == 17408 || rows == gdnChannels || rows == gdnValues) ||
+	return cols == denseWidth && (rows == 17408 || rows == gdnChannels || rows == gdnValues || rows == 12288 || rows == 1024) ||
 		rows == denseWidth && (cols == 17408 || cols == gdnValues)
 }
 
@@ -190,6 +190,9 @@ func (p *Packed) denseWith(m compute.PackedMatrix, x, y uintptr, n, pitch, rows 
 
 	if pitch == m.Cols {
 		fn = p.shortProjection(fn, m.Kind, m.Cols, rows, n)
+		if p.WMMA && n >= 16 && m.Kind >= 12 && m.Kind <= 14 && dense27Shape(m.Kind, m.Cols, rows) && p.denseWMMA[m.Kind-12] != 0 {
+			fn, gx, gy = p.denseWMMA[m.Kind-12], rows/16, (n+15)/16
+		}
 		if !p.DisableShortMM && m.Kind == 14 && m.Cols == 2048 && rows == maxFloats {
 			switch {
 			case n == 4 && p.headQ64 != 0:

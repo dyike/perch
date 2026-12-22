@@ -73,3 +73,26 @@ PERCH_QWEN38_GGUF="$HOME/gufo/models/qwen27-q4/Qwen3.8-27B-UD-Q4_K_XL.gguf" \
 ```
 
 输出 `GDN27` 后依次是位置数、轮次、短批优化开关和累计毫秒数。第 0 轮预热。
+
+## 把 Qwen3.8-27B 的 64 个块串起来
+
+每三个循环块接一个全注意力块。[Attention](../internal/model/qwen4/dense27.go) 从固定 GGUF 读取 24 个查询头、4 个 KV 头，每头 256 维。每个查询的后 256 项是门值。纯文本输入下，Q 和 K 分头做 RMSNorm，前 64 维使用底数为 10⁷ 的 RoPE。同一个 KV 头连续服务 6 个查询头。每个位置的 16 层 FP16 KV 合计 64 KiB，另加前面的固定循环状态。
+
+[DenseAttention](../internal/compute/hip/dense_attention.go) 将新 K、V 写到已有前缀之后。前缀至少 64 个位置且新输入不超过 8 个位置时，[注意力内核](../internal/compute/hip/kernels/attention.ll)将每个头的可见历史分成 16 段。各段维护自己的最大值、分母和加权和，归并后乘一次 sigmoid 门值。真实权重测试中，第 3 层前 5 个位置对照 CPU FP32 KV 的最大相对 L2 误差为 2.82 × 10⁻⁴。一次处理 69 个位置与先 64 后 5 的末五行相比，相对 L2 误差为 2.61 × 10⁻⁷。
+
+[Dense27Session.Next](../internal/model/qwen4/dense27_session.go) 在 CPU 解包当前词嵌入，[DenseTrunk.Greedy](../internal/compute/hip/dense_trunk.go) 在设备端依次执行 64 个块，层间不再回传。最后仅对末行做 RMSNorm 和 248320 行词表投影，返回最大分数的词元。当前每次最多输入 4096 个词元，续算时保留 KV 和循环状态。这里没有使用第 64 号预测块。
+
+### 预填充的矩阵指令
+
+当后端开启 `WMMA` 且输入至少 16 行时，[投影分派](../internal/compute/hip/prefill.go)让匹配 27B 形状的 Q4_K、Q5_K 和 Q6_K 走 [16 × 16 WMMA](../internal/compute/hip/kernels/wmma.ll)。两个半波各解包 16 列，在寄存器中交换数据后共享同一组 32 列权重。复用的 `pair_codes` 按 0、2、1、3 排列，连续输入需要先将权重恢复成 0、1、2、3。六张真实 FFN 矩阵均用 19 个位置覆盖末块，FP16 操作数、FP32 累加对照原路径的相对 L2 误差均低于 3.57 × 10⁻⁴。
+
+Radeon 8060S、Qwen3.8-27B UD-Q4_K_XL、FP16 KV、贪心解码、无投机。关闭 WMMA 时，三次首词为 2053、2115、2073 ms。开启后为 1063、1092、1056 ms，中位数从 2073 ms 降至 1063 ms，缩短 48.7%。开启后的三次生成速度为 9.99、10.08、10.09 tok/s。单词解码仍走矩阵向量内核，不能把生成速度的波动归因于 WMMA。预填充的中间结果有舍入差异，长回答可能选择不同词元。
+
+在仓库根目录执行以下命令。测试用固定 GGUF 的单轮非思考模板，先做算术预热，再用三条 44 词元中文提示各生成 128 个词元。每条提示重置序列。首词从收到词元 ID 到返回首个 ID，排除分词、模型加载和 HTTP。生成速度取余下 127 个词元除以所用时间。设置 `PERCH_DENSE_FP32=1` 可在整模测试中关闭 WMMA，KV 仍为 FP16。
+
+```bash
+./scripts/build-quant
+export PERCH_QWEN38_GGUF="$HOME/gufo/models/qwen27-q4/Qwen3.8-27B-UD-Q4_K_XL.gguf"
+./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestQwen38Dense$'
+PERCH_DENSE_BENCH=1 PERCH_DENSE_TASKS=1 ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestDense27(Attention|Session)$'
+```

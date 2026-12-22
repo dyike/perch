@@ -3,16 +3,31 @@
 declare <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half>, <16 x half>, <8 x float>)
 
 define amdgpu_kernel void @wmma_q8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
-  call void @wmma_dense(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 false)
+  call void @wmma_dense(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 8)
   ret void
 }
 
 define amdgpu_kernel void @wmma_draft(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
-  call void @wmma_dense(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 true)
+  call void @wmma_dense(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 1)
   ret void
 }
 
-define internal void @wmma_dense(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 %halfWeights) alwaysinline {
+define amdgpu_kernel void @wmma_dense_12(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @wmma_dense(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 12)
+  ret void
+}
+
+define amdgpu_kernel void @wmma_dense_13(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @wmma_dense(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 13)
+  ret void
+}
+
+define amdgpu_kernel void @wmma_dense_14(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @wmma_dense(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 14)
+  ret void
+}
+
+define internal void @wmma_dense(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 %kind) alwaysinline {
 entry:
   %m = call i32 @llvm.amdgcn.workgroup.id.x()
   %b = call i32 @llvm.amdgcn.workgroup.id.y()
@@ -36,7 +51,34 @@ entry:
 loop:
   %i = phi i32 [0,%entry],[%next,%compute]
   %sum = phi <8 x float> [zeroinitializer,%entry],[%acc,%compute]
-  br i1 %halfWeights, label %half, label %q8
+  switch i32 %kind, label %q45 [ i32 1, label %half
+                                i32 8, label %q8
+                                i32 14, label %q6 ]
+q6:
+  %six = call <16 x half> @down_q6(ptr addrspace(1) %wp, i32 %i, i32 %parity)
+  br label %packed
+q45:
+  %five = icmp eq i32 %kind, 13
+  %bs = select i1 %five, i32 176, i32 144
+  %group = call {<8 x i32>, float, float} @expert_group(ptr addrspace(1) %wp, i32 %i, i32 %bs, i1 %five, i32 %parity)
+  %raw = extractvalue {<8 x i32>, float, float} %group, 0
+  %ds = extractvalue {<8 x i32>, float, float} %group, 1
+  %bias = extractvalue {<8 x i32>, float, float} %group, 2
+  %s = fptrunc float %ds to half
+  %o = fptrunc float %bias to half
+  %lo = shufflevector <8 x i32> %raw, <8 x i32> poison, <4 x i32> <i32 0,i32 1,i32 2,i32 3>
+  %affine = call <16 x half> @pair_codes(<4 x i32> %lo, half %s, half %o)
+  br label %packed
+packed:
+  ; Each half-wave expands 16 columns. Both need the same ordered K32 pair.
+  ; pair_codes and down_q6 exchange bytes 1 and 2 in each word.
+  %codes = phi <16 x half> [%six,%q6],[%affine,%q45]
+  %own = shufflevector <16 x half> %codes, <16 x half> poison, <16 x i32> <i32 0,i32 2,i32 1,i32 3,i32 4,i32 6,i32 5,i32 7,i32 8,i32 10,i32 9,i32 11,i32 12,i32 14,i32 13,i32 15>
+  %peer = call <16 x half> @swap_half16(<16 x half> %own)
+  %lower = icmp eq i32 %parity, 0
+  %lo16 = select i1 %lower, <16 x half> %own, <16 x half> %peer
+  %hi16 = select i1 %lower, <16 x half> %peer, <16 x half> %own
+  br label %compute
 half:
   %halfPair = shl i32 %i, 1
   %hp0 = getelementptr <16 x half>, ptr addrspace(1) %wp, i32 %halfPair
@@ -60,8 +102,8 @@ q8:
   %qv1 = fmul <16 x half> %scale, %h1
   br label %compute
 compute:
-  %a0 = phi <16 x half> [%f0,%half],[%qv0,%q8]
-  %a1 = phi <16 x half> [%f1,%half],[%qv1,%q8]
+  %a0 = phi <16 x half> [%f0,%half],[%qv0,%q8],[%lo16,%packed]
+  %a1 = phi <16 x half> [%f1,%half],[%qv1,%q8],[%hi16,%packed]
   %k = shl i32 %i, 5
   %x0 = getelementptr float, ptr addrspace(1) %xp, i32 %k
   %x1 = getelementptr float, ptr addrspace(1) %x0, i32 16

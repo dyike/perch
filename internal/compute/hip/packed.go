@@ -42,6 +42,8 @@ const kvBytes = 2048 * 512 * 4
 // Packed 直接使用量化权重。单线程同步调用，模型的稠密矩阵常驻，专家按需上传。
 type Packed struct {
 	gdn27                                                            denseGDNKernels
+	attn27                                                           denseAttentionKernels
+	denseStates                                                      []uintptr
 	prefillIQ4                                                       uintptr
 	DisablePackedEmbedding                                           bool
 	DisableVerifyProjections                                         bool
@@ -174,6 +176,7 @@ type Packed struct {
 	tileMM                                [3]uintptr
 	wmmaHCMix                             uintptr
 	tiles                                 matrixTiles
+	denseWMMA                             [3]uintptr
 	wmmaQ8, causalHeads                   uintptr
 	mmQ8Pair, mmQ6Pair                    uintptr
 	mmK                                   [3]uintptr
@@ -508,6 +511,8 @@ func OpenPacked(path string) (*Packed, error) {
 	}
 	for name, fn := range map[string]*uintptr{
 		"conv_norm27": &p.gdn27.conv, "gates27": &p.gdn27.gates, "delta27": &p.gdn27.delta, "head27": &p.gdn27.head,
+		"wmma_dense_12": &p.denseWMMA[0], "wmma_dense_13": &p.denseWMMA[1], "wmma_dense_14": &p.denseWMMA[2],
+		"rotate27": &p.attn27.rotate, "heads27": &p.attn27.heads, "split27": &p.attn27.split,
 		"rms27": &p.gdn27.rms, "add27": &p.gdn27.add,
 	} {
 		if getFunction(fn, p.mod, name) != 0 {
@@ -568,10 +573,14 @@ func (p *Packed) Close() error {
 		err = errors.Join(err, p.check("free mapped experts", p.mapped.release(p.mapped.expertHost)))
 		p.mapped.expertHost = nil
 	}
-	for _, addr := range p.gdn27.states {
-		err = errors.Join(err, p.check("release dense GDN state", p.free(addr)))
+	if p.attn27.angles != 0 {
+		err = errors.Join(err, p.check("free dense angles", p.free(p.attn27.angles)))
+		p.attn27.angles = 0
 	}
-	p.gdn27.states = nil
+	for _, addr := range p.denseStates {
+		err = errors.Join(err, p.check("release dense state", p.free(addr)))
+	}
+	p.denseStates = nil
 	for _, addr := range p.cache {
 		err = errors.Join(err, p.check("hipFree", p.free(addr)))
 	}

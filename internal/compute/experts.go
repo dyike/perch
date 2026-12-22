@@ -134,3 +134,20 @@ type DenseGDNWeights struct {
 	Conv, Norm, A, DT           []byte // FP32
 	Before, After               []byte // FP32 RMSNorm weights before GDN and FFN
 }
+
+// DenseAttentionWeights uses interleaved query/gate heads and separate K and V.
+type DenseAttentionWeights struct {
+	Q, K, V, Out        PackedMatrix
+	Norm, Before, After []byte    // FP32, query and key scales concatenated in Norm
+	Angles              []float32 // 32 sine and 32 cosine values per text position
+}
+
+type Dense27Source interface {
+	FFN(int) (ExpertFFN, error)
+	GDN(int) (DenseGDNWeights, error)
+	Attention(int, int) (DenseAttentionWeights, error)
+}
+
+type Dense27Trunk interface {
+	Greedy(reset bool, x []float32) (int, error)
+}

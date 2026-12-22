@@ -19,7 +19,6 @@ const (
 
 type denseGDNKernels struct {
 	conv, gates, delta, head, rms, add uintptr
-	states                             []uintptr
 }
 
 // DenseGDN owns the recurrent state of one layer and one sequence. The
@@ -56,7 +55,7 @@ func (p *Packed) NewDenseGDN(w compute.DenseGDNWeights) (*DenseGDN, error) {
 	if err := p.check("allocate dense GDN state", p.malloc(&g.state, 4*(gdnMatrix+gdnHistory))); err != nil {
 		return nil, err
 	}
-	k.states = append(k.states, g.state)
+	p.denseStates = append(p.denseStates, g.state)
 	return g, nil
 }
 
@@ -84,6 +83,17 @@ func (g *DenseGDN) forward(reset bool, f *compute.ExpertFFN, x, y []float32) err
 	if !reset && !g.ready {
 		return errors.New("reset dense GDN before continuing")
 	}
+	g.ready = false
+	if err := p.denseBlock(reset, f, x, y, g.before, g.after, g.run); err != nil {
+		return err
+	}
+	g.ready = true
+	return nil
+}
+
+// denseBlock shares the pre-norm and residual path between recurrent and attention layers.
+func (p *Packed) denseBlock(reset bool, f *compute.ExpertFFN, x, y []float32, before, after uintptr, run func(bool, int) error) error {
+	n := len(x) / denseWidth
 	if f != nil {
 		for _, m := range [...]compute.PackedMatrix{f.Gate, f.Up, f.Down} {
 			if err := p.PreparePacked(m.Data); err != nil {
@@ -94,19 +104,25 @@ func (g *DenseGDN) forward(reset bool, f *compute.ExpertFFN, x, y []float32) err
 	if err := p.writeInput(p.x, x); err != nil {
 		return err
 	}
+	if err := p.runDenseBlock(reset, n, f, before, after, run); err != nil {
+		return err
+	}
+	return p.readOutput(p.x, y)
+}
+
+func (p *Packed) runDenseBlock(reset bool, n int, f *compute.ExpertFFN, before, after uintptr, run func(bool, int) error) error {
 	// Keep the residual at the end of x, beyond the FFN up projection.
 	res := p.x + uintptr(workspace-n*denseWidth)*4
 	if f != nil {
-		if err := p.decodeKernel(p.gdn27.rms, uint32(n), p.x, res, g.before, 0); err != nil {
+		if err := p.decodeKernel(p.gdn27.rms, uint32(n), p.x, res, before, 0); err != nil {
 			return err
 		}
 	}
-	g.ready = false
-	if err := g.run(reset, n); err != nil {
+	if err := run(reset, n); err != nil {
 		return err
 	}
 	if f != nil {
-		if err := p.decodeKernel(p.gdn27.rms, uint32(n), p.x, res, g.after, 1); err != nil {
+		if err := p.decodeKernel(p.gdn27.rms, uint32(n), p.x, res, after, 1); err != nil {
 			return err
 		}
 		if err := p.runDenseFFN(*f, n); err != nil {
@@ -116,10 +132,6 @@ func (g *DenseGDN) forward(reset bool, f *compute.ExpertFFN, x, y []float32) err
 			return err
 		}
 	}
-	if err := p.readOutput(p.x, y); err != nil {
-		return err
-	}
-	g.ready = true
 	return nil
 }
 

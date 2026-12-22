@@ -5,6 +5,7 @@ package hip
 import (
 	"crypto/sha256"
 	"fmt"
+	"math"
 	"os"
 	"slices"
 	"testing"
@@ -28,7 +29,7 @@ func TestDenseFFNDispatch(t *testing.T) {
 			}
 			fn := uintptr(10*k + n)
 			p.shortDenseK[k][i] = fn
-			for _, shape := range [][2]int{{17408, 5120}, {5120, 17408}, {5120, 10240}, {5120, 6144}, {6144, 5120}} {
+			for _, shape := range [][2]int{{17408, 5120}, {5120, 17408}, {5120, 10240}, {5120, 12288}, {5120, 1024}, {5120, 6144}, {6144, 5120}} {
 				if p.shortProjection(original, m.Kind, shape[0], shape[1], n) != fn {
 					t.Fatal("wrong projection kernel", shape, k, n)
 				}
@@ -82,6 +83,30 @@ func TestQwen38Dense(t *testing.T) {
 		check(p.PreparePacked(m.Data))
 		if p.shortDenseK[m.Kind-12][0] == 0 || p.shortDenseK[m.Kind-12][1] == 0 {
 			t.Fatal("rebuild HIP kernels with scripts/build-quant")
+		}
+		if p.denseWMMA[m.Kind-12] == 0 {
+			t.Fatal("rebuild dense WMMA")
+		}
+		x := make([]float32, 19*m.Cols)
+		for i := range x {
+			x[i] = float32((i*17+i/31)%97-48) / 32
+		}
+		ref, fast := make([]float32, 19*m.Rows), make([]float32, 19*m.Rows)
+		p.WMMA = false
+		check(p.Dense(m, x, ref))
+		p.WMMA = true
+		check(p.Dense(m, x, fast))
+		p.WMMA = false
+		var d, norm float64
+		for i, v := range ref {
+			diff := float64(fast[i] - v)
+			d += diff * diff
+			norm += float64(v) * float64(v)
+		}
+		rel := math.Sqrt(d / norm)
+		t.Logf("%s WMMA relative L2 %.5g", s.name, rel)
+		if !(rel < 0.002) {
+			t.Errorf("mismatch %v %v", ref[:4], fast[:4])
 		}
 		for n := 1; n <= 8; n++ {
 			x := make([]float32, s.cols*n)

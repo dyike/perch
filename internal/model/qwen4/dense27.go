@@ -6,7 +6,7 @@ import (
 	"github.com/dyike/perch/internal/compute"
 )
 
-// Dense27Weights exposes Qwen3.8-27B's feed-forward and recurrent blocks.
+// Dense27Weights exposes Qwen3.8-27B's trunk and feed-forward blocks.
 // Its weights must not enter the 35B routed model's inference path.
 type Dense27Weights struct {
 	file *Model
@@ -55,5 +55,23 @@ func (w *Dense27Weights) GDN(block int) (compute.DenseGDNWeights, error) {
 		Conv: m.tensors[p+"ssm_conv1d.weight"].data, Norm: m.tensors[p+"ssm_norm.weight"].data,
 		A: m.tensors[p+"ssm_a"].data, DT: m.tensors[p+"ssm_dt.bias"].data,
 		Before: m.tensors[p+"attn_norm.weight"].data, After: m.tensors[p+"post_attention_norm.weight"].data,
+	}, nil
+}
+
+// Attention returns one full attention layer with text RoPE for the requested context.
+func (w *Dense27Weights) Attention(block, capacity int) (compute.DenseAttentionWeights, error) {
+	if w.file == nil || block < 0 || block >= 64 || block%4 != 3 || capacity < 1 || capacity > 262144 {
+		return compute.DenseAttentionWeights{}, fmt.Errorf("unavailable attention block %d or capacity %d", block, capacity)
+	}
+	m := w.file
+	p := fmt.Sprintf("blk.%d.", block)
+	scales := make([]byte, 0, 512*4)
+	for _, name := range []string{"attn_q_norm", "attn_k_norm"} {
+		scales = append(scales, m.tensors[p+name+".weight"].data...)
+	}
+	return compute.DenseAttentionWeights{
+		Q: m.matrix(p + "attn_q"), K: m.matrix(p + "attn_k"), V: m.matrix(p + "attn_v"), Out: m.matrix(p + "attn_output"),
+		Norm: scales, Before: m.tensors[p+"attn_norm.weight"].data, After: m.tensors[p+"post_attention_norm.weight"].data,
+		Angles: ropeTable(capacity)[:capacity*64],
 	}, nil
 }

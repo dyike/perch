@@ -1,0 +1,145 @@
+//go:build hip && linux && amd64
+
+package hip
+
+import (
+	"errors"
+	"unsafe"
+
+	"github.com/dyike/perch/internal/compute"
+)
+
+type denseAttentionKernels struct {
+	rotate, heads, split uintptr
+	angles               uintptr
+	rows                 int
+}
+
+// DenseAttention owns an append-only FP16 KV cache for one layer and sequence.
+// Reset discards the prefix. Packed.Close frees all device allocations.
+type DenseAttention struct {
+	p             *Packed
+	w             compute.DenseAttentionWeights
+	keys, values  uintptr
+	pos, capacity int
+}
+
+func (p *Packed) NewDenseAttention(w compute.DenseAttentionWeights) (*DenseAttention, error) {
+	k := &p.attn27
+	if p.mod == 0 || k.rotate == 0 || k.heads == 0 || k.split == 0 || p.storeKV16 == 0 || p.mergeAttention == 0 || p.gdn27.rms == 0 || p.gdn27.add == 0 {
+		return nil, errors.New("missing dense attention kernels, run scripts/build-quant")
+	}
+	rows := len(w.Angles) / 64
+	if rows < 1 || rows > 262144 || len(w.Angles) != 64*rows ||
+		w.Q.Cols != denseWidth || w.Q.Rows != 12288 || w.K.Cols != denseWidth || w.K.Rows != 1024 ||
+		w.V.Cols != denseWidth || w.V.Rows != 1024 || w.Out.Cols != 6144 || w.Out.Rows != denseWidth ||
+		len(w.Norm) != 512*4 || len(w.Before) != denseWidth*4 || len(w.After) != denseWidth*4 {
+		return nil, errors.New("invalid dense attention weights")
+	}
+	for _, b := range [][]byte{w.Q.Data, w.K.Data, w.V.Data, w.Out.Data, w.Norm, w.Before, w.After} {
+		if err := p.PreparePacked(b); err != nil {
+			return nil, err
+		}
+	}
+	// All 16 layers use the same text position table.
+	if rows > k.rows {
+		var addr uintptr
+		size := uintptr(rows * 64 * 4)
+		if err := p.check("allocate dense angles", p.malloc(&addr, size)); err != nil {
+			return nil, err
+		}
+		if err := p.check("upload dense angles", p.upload(addr, &w.Angles[0], size, hostToDevice)); err != nil {
+			p.free(addr)
+			return nil, err
+		}
+		if k.angles != 0 {
+			if err := p.check("free dense angles", p.free(k.angles)); err != nil {
+				p.free(addr)
+				return nil, err
+			}
+		}
+		k.angles, k.rows = addr, rows
+	}
+	a := &DenseAttention{p: p, w: w, capacity: rows, pos: -1}
+	size := uintptr(rows * 1024 * 2)
+	if err := p.check("allocate dense KV", p.malloc(&a.keys, 2*size)); err != nil {
+		return nil, err
+	}
+	a.values = a.keys + size
+	p.denseStates = append(p.denseStates, a.keys)
+	return a, nil
+}
+
+// Forward consumes normalized rows and returns the gated output projection.
+func (a *DenseAttention) Forward(reset bool, x, y []float32) error {
+	return a.forward(reset, nil, x, y)
+}
+
+// Block includes both residual updates and the feed-forward network.
+func (a *DenseAttention) Block(reset bool, f compute.ExpertFFN, x, y []float32) error {
+	if !validDenseFFN(f) {
+		return errors.New("invalid attention block FFN")
+	}
+	return a.forward(reset, &f, x, y)
+}
+
+func (a *DenseAttention) forward(reset bool, f *compute.ExpertFFN, x, y []float32) error {
+	p := a.p
+	n := len(x) / denseWidth
+	start := a.pos
+	if reset {
+		start = 0
+	}
+	if p == nil || p.mod == 0 || start < 0 || n < 1 || n > maxTokens || start+n > a.capacity || len(x) != denseWidth*n || len(y) != len(x) {
+		return errors.New("invalid dense attention input or prefix")
+	}
+	if err := p.denseBlock(reset, f, x, y, p.cache[&a.w.Before[0]], p.cache[&a.w.After[0]], a.run); err != nil {
+		a.pos = -1
+		return err
+	}
+	a.pos = start + n
+	return nil
+}
+
+func (a *DenseAttention) run(reset bool, n int) error {
+	p, w := a.p, &a.w
+	past := a.pos
+	if reset {
+		past = 0
+	}
+	q := p.y
+	k := q + uintptr(n*12288*4)
+	v := k + uintptr(n*1024*4)
+	out := v + uintptr(n*1024*4)
+	for _, proj := range [...]struct {
+		m   compute.PackedMatrix
+		dst uintptr
+	}{{w.Q, q}, {w.K, k}, {w.V, v}} {
+		if err := p.dense(proj.m, p.x, proj.dst, n, denseWidth, proj.m.Rows); err != nil {
+			return err
+		}
+	}
+	norm, angles := p.cache[&w.Norm[0]], p.attn27.angles+uintptr(past*64*4)
+	args := [4]unsafe.Pointer{unsafe.Pointer(&q), unsafe.Pointer(&k), unsafe.Pointer(&norm), unsafe.Pointer(&angles)}
+	if err := p.check("dense RoPE", p.launch(p.attn27.rotate, 28, uint32(n), 1, 32, 1, 1, 0, p.stream, &args[0], 0)); err != nil {
+		return err
+	}
+	offset := uintptr(past * 1024 * 2)
+	if err := p.decodeKernel(p.storeKV16, uint32(n*4), k, v, a.keys+offset, a.values+offset); err != nil {
+		return err
+	}
+	heads := uint32(n * 24)
+	// Split each short decode query across 16 non-empty segments. Each
+	// partial holds 256 values and softmax statistics padded to 264 floats.
+	if past >= 64 && n <= 8 {
+		if err := p.decodeKernel(p.attn27.split, heads*16, q, a.keys, a.values, p.scratch, uintptr(past)); err != nil {
+			return err
+		}
+		if err := p.decodeKernel(p.mergeAttention, heads, q, p.scratch, out); err != nil {
+			return err
+		}
+	} else if err := p.decodeKernel(p.attn27.heads, heads, q, a.keys, a.values, out, uintptr(past)); err != nil {
+		return err
+	}
+	return p.dense(w.Out, out, p.x, n, 6144, denseWidth)
+}
