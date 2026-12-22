@@ -405,16 +405,26 @@ func (p *Packed) flashGrouped(e compute.ExpertWeights, desc, table, gate uintptr
 	if err := p.decodeKernel(p.flashJobs, experts, counts, jobs, pitch); err != nil {
 		return err
 	}
-	mm := func(kind, offset, rows int, out uintptr) error {
-		return p.kernelGrid(p.flashMM[kind], uint32(rows/16), uint32(tiles), 32, counts, jobs, slots, table+uintptr(offset*11*8), packed, out)
+	mm := func(fn uintptr, offset, rows int, input, out uintptr) error {
+		return p.kernelGrid(fn, uint32(rows/16), uint32(tiles), 32, counts, jobs, slots, table+uintptr(offset*11*8), input, out)
 	}
 	if err := p.decodeKernel(p.pairInput, uint32(n*width/128), p.x, packed); err != nil {
 		return err
 	}
-	if err := mm(e.Routed.Gate.Kind, 0, hidden, gate); err != nil {
+	// Gate and Up share the same input. At most 1217 jobs of 64 rows
+	// occupy less than 381 MiB of y before Down writes its output there.
+	gateFn, upFn, input := p.flashMM[e.Routed.Gate.Kind], p.flashMM[e.Routed.Up.Kind], packed
+	if n >= 2048 && !p.DisableFlashPanel && p.flashPackJobs != 0 &&
+		p.flashPanel[e.Routed.Gate.Kind] != 0 && p.flashPanel[e.Routed.Up.Kind] != 0 {
+		if err := p.kernelGrid(p.flashPackJobs, 2*(width/32), uint32(tiles), 32, counts, jobs, slots, packed, p.y); err != nil {
+			return err
+		}
+		gateFn, upFn, input = p.flashPanel[e.Routed.Gate.Kind], p.flashPanel[e.Routed.Up.Kind], p.y
+	}
+	if err := mm(gateFn, 0, hidden, input, gate); err != nil {
 		return err
 	}
-	if err := mm(e.Routed.Up.Kind, 1, hidden, up); err != nil {
+	if err := mm(upFn, 1, hidden, input, up); err != nil {
 		return err
 	}
 	if p.flashSwiGLUPack != 0 {
@@ -429,5 +439,5 @@ func (p *Packed) flashGrouped(e compute.ExpertWeights, desc, table, gate uintptr
 			return err
 		}
 	}
-	return mm(e.Routed.Down.Kind, 2, width, p.y)
+	return mm(p.flashMM[e.Routed.Down.Kind], 2, width, packed, p.y)
 }

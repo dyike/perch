@@ -453,3 +453,25 @@ PERCH_FLASH_NEXT_SCALE=1 PERCH_FLASH_NEXT_32K=1 ./scripts/hip-go test -v -count=
 PERCH_FLASH_NEXT_SCALE=1 ./scripts/hip-go test -v -count=1 -timeout=35m ./internal/model/qwen4 -run '^TestFlashNextLongKV$'
 PERCH_FLASH_NEXT_PREDICT=1 PERCH_FLASH_NEXT_PREDICT_LONG=1 ./scripts/hip-go test -v -count=1 -timeout=15m ./internal/model/qwen4 -run '^TestFlashNextPrediction$'
 ```
+
+### Flash-Next 按专家任务重排输入
+
+[fn_pack_jobs](../internal/compute/hip/kernels/flash_moe.ll)在路由后把输入按任务、32 列分组、64 个槽、组内列的顺序连续存储。Gate 和 Up 的不同输出行可以反复使用这份数据。尾块缺少的槽复用该任务首个有效输入，写回仍使用原始槽号并检查有效性。[调度](../internal/compute/hip/flash_next_trunk.go)在 2048 至 4096 行的分组专家路径上使用该布局，借用 Down 写回之前空闲的输出工作区。每批最多预留 1217 个任务，共不到 381 MiB。Down 只消费一次激活，保留原布局。
+
+同上一节的 FP16 KV、TiledKV 和 4096 行设置，固定混合层融合，只切换专家输入布局。在同一进程中按关、开、开、关顺序运行，每次重置会话。[实测记录](benchmarks/flash-next/perch-expert-panel.jsonl)中两道题的八个答案均正确。
+
+| 输入词元 | 关闭重排（秒） | 开启重排（秒） | 平均耗时降幅 |
+|---:|---:|---:|---:|
+| 4421 | 7.145、6.470 | 5.605、5.516 | 18.3% |
+| 32694 | 36.814、36.786 | 34.390、34.422 | 6.5% |
+
+4421 词元的第一轮波动较大。32694 词元的两次输入速度分别为 950.68、949.79 tok/s，首词平均耗时仍是 Gufo 存档的 1.88 倍。复测可沿用上一节命令，在 `TestFlashNextLongKV` 创建会话前设置 `gpu.DisableFlashPanel = true` 作为对照。运行 `./scripts/hip-go test -v -count=1 ./internal/model/qwen4 -run '^TestFlashNextBatch$'`，用第 0、2、4 层真实权重分别检查 4096、2049、4096 行，开启与关闭重排的输出逐项相同。
+
+同一进程继续使用新布局，各跑一次长题。下表比较本轮两项优化前后的单次记录，包含增大批次、融合混合层和重排输入的综合影响及跨次波动。128K 仍将 `2858` 返回为 `6009`，导致 `TestFlashNextLongKV` 整体失败。256K 的三个编号全部正确。
+
+| 输入词元 | 29db92e 首词（秒） | 最终首词（秒） | 输入 tok/s | 首词降幅 | 相对 Gufo 存档耗时 |
+|---:|---:|---:|---:|---:|---:|
+| 131004 | 174.773 | 142.340 | 920.36 | 18.6% | 1.88 倍 |
+| 262066 | 338.295 | 290.801 | 901.19 | 14.0% | 1.83 倍 |
+
+用同一条 4656 词元跨批题验证最终路径，普通解码 23.65 tok/s、单候选 33.81 tok/s、自适应预测 38.87 tok/s。两种预测的前 256 个词元均与普通解码一致，强制接受和回滚验证通过。新增路径只在预填充大批次生效。

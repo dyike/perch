@@ -516,6 +516,31 @@ func TestFlashNextBatch(t *testing.T) {
 			t.Fatal(err)
 		}
 		const wide = 4 * flashWidth
+		// Exercise both expert formats with a partial job and a full batch.
+		// Packing only rearranges FP16 operands, so no tolerance is needed.
+		if i != 3 {
+			n := compute.FlashNextBatch
+			if i == 2 {
+				n = 2049
+			}
+			direct := make(vector, n*wide)
+			for j := range direct {
+				direct[j] = float32((j*71+j/23+(j>>5)*101)%503-251) / 128
+			}
+			panel := slices.Clone(direct)
+			gpu.WMMA = true
+			gpu.DisableFlashPanel = true
+			if err := serial(0, direct); err != nil {
+				t.Fatal(err)
+			}
+			gpu.DisableFlashPanel = false
+			if err := batch(0, panel); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(direct, panel) {
+				t.Fatalf("layer %d: packed expert input differs at n=%d", i, n)
+			}
+		}
 		// Isolate the mixed-precision path under test. For attention,
 		// cover both the dense prefix and an incomplete final query group.
 		lengths := []int{513}

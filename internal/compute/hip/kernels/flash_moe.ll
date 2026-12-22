@@ -132,9 +132,51 @@ q8:
 
 declare i32 @llvm.amdgcn.readfirstlane(i32)
 
+; Gather pair_input vectors once in [job, K/32, slot, 32] order.
+; Each wave fills half a job. Pad inactive slots with the first valid
+; input so the matrix kernels can read full tiles without masking.
+define amdgpu_kernel void @fn_pack_jobs(ptr addrspace(1) %counts, ptr addrspace(1) %jobs, ptr addrspace(1) %slots, ptr addrspace(1) %x, ptr addrspace(1) %y) #0 {
+entry:
+  %job = call i32 @llvm.amdgcn.workgroup.id.y()
+  %total = getelementptr i32, ptr addrspace(1) %counts, i32 513
+  %num = load i32, ptr addrspace(1) %total
+  %ok = icmp ult i32 %job, %num
+  br i1 %ok, label %active, label %done
+active:
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %b = call i32 @llvm.amdgcn.workgroup.id.x()
+  %part = and i32 %b, 1
+  %base = shl i32 %part, 5
+  %l = add i32 %lane, %base
+  %dp = getelementptr <2 x i32>, ptr addrspace(1) %jobs, i32 %job
+  %desc = load <2 x i32>, ptr addrspace(1) %dp, align 8
+  %start = extractelement <2 x i32> %desc, i32 0
+  %left = extractelement <2 x i32> %desc, i32 1
+  %valid = icmp ult i32 %l, %left
+  %off = select i1 %valid, i32 %l, i32 0
+  %i = add i32 %start, %off
+  %sp = getelementptr i32, ptr addrspace(1) %slots, i32 %i
+  %slot = load i32, ptr addrspace(1) %sp
+  %tok = udiv i32 %slot, 11
+  %ib = mul i32 %tok, 80
+  %k = lshr i32 %b, 1
+  %input = add i32 %ib, %k
+  %ob = mul i32 %job, 80
+  %offk = add i32 %ob, %k
+  %oi = shl i32 %offk, 6
+  %dst = add i32 %oi, %l
+  %xp = getelementptr <32 x half>, ptr addrspace(1) %x, i32 %input
+  %yp = getelementptr <32 x half>, ptr addrspace(1) %y, i32 %dst
+  %v = load <32 x half>, ptr addrspace(1) %xp, align 16
+  store <32 x half> %v, ptr addrspace(1) %yp, align 16
+  br label %done
+done:
+  ret void
+}
+
 ; One wave multiplies 16 weight rows by up to four tiles of 16 inputs.
 ; Unused lanes load the first valid slot and skip their output stores.
-define internal void @fn_mm(ptr addrspace(1) %counts, ptr addrspace(1) %jobs, ptr addrspace(1) %slots, ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %kind, i1 %down) alwaysinline {
+define internal void @fn_mm(ptr addrspace(1) %counts, ptr addrspace(1) %jobs, ptr addrspace(1) %slots, ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %kind, i1 %down, i1 %panel) alwaysinline {
 entry:
   %job = call i32 @llvm.amdgcn.workgroup.id.y()
   %total = getelementptr i32, ptr addrspace(1) %counts, i32 513
@@ -192,19 +234,35 @@ active:
   %token = udiv i32 %slot, 11
   %input = select i1 %down, i32 %slot, i32 %token
   %end = select i1 %down, i32 40, i32 160
-  %index = mul i32 %input, %end
+  ; A panel contains 64 consecutive 32-column inputs per K step.
+  %span = shl i32 %end, 6
+  %baseJ = mul i32 %job, %span
+  %step = select i1 %panel, i32 6, i32 0
+  %direct = mul i32 %input, %end
+  %laneOffset = shl i32 %l, 1
+  %panelIndex = add i32 %baseJ, %laneOffset
+  %index = select i1 %panel, i32 %panelIndex, i32 %direct
   %in = getelementptr <16 x half>, ptr addrspace(1) %x, i32 %index
   %token2 = udiv i32 %slot2, 11
   %input2 = select i1 %down, i32 %slot2, i32 %token2
-  %index2 = mul i32 %input2, %end
+  %direct2 = mul i32 %input2, %end
+  %laneOffset2 = shl i32 %l2, 1
+  %panelIndex2 = add i32 %baseJ, %laneOffset2
+  %index2 = select i1 %panel, i32 %panelIndex2, i32 %direct2
   %in2 = getelementptr <16 x half>, ptr addrspace(1) %x, i32 %index2
   %token3 = udiv i32 %slot3, 11
   %input3 = select i1 %down, i32 %slot3, i32 %token3
-  %index3 = mul i32 %input3, %end
+  %direct3 = mul i32 %input3, %end
+  %laneOffset3 = shl i32 %l3, 1
+  %panelIndex3 = add i32 %baseJ, %laneOffset3
+  %index3 = select i1 %panel, i32 %panelIndex3, i32 %direct3
   %in3 = getelementptr <16 x half>, ptr addrspace(1) %x, i32 %index3
   %token4 = udiv i32 %slot4, 11
   %input4 = select i1 %down, i32 %slot4, i32 %token4
-  %index4 = mul i32 %input4, %end
+  %direct4 = mul i32 %input4, %end
+  %laneOffset4 = shl i32 %l4, 1
+  %panelIndex4 = add i32 %baseJ, %laneOffset4
+  %index4 = select i1 %panel, i32 %panelIndex4, i32 %direct4
   %in4 = getelementptr <16 x half>, ptr addrspace(1) %x, i32 %index4
   br label %loop
 loop:
@@ -213,19 +271,20 @@ loop:
   %acc2 = phi <8 x float> [zeroinitializer,%active],[%sum2,%mac]
   %acc3 = phi <8 x float> [zeroinitializer,%active],[%sum3,%mac]
   %acc4 = phi <8 x float> [zeroinitializer,%active],[%sum4,%mac]
-  %xp2 = getelementptr <16 x half>, ptr addrspace(1) %in2, i32 %k
+  %offsetK = shl i32 %k, %step
+  %xp2 = getelementptr <16 x half>, ptr addrspace(1) %in2, i32 %offsetK
   %xp3 = getelementptr <16 x half>, ptr addrspace(1) %xp2, i32 1
   %v2 = load <16 x half>, ptr addrspace(1) %xp2, align 16
   %v3 = load <16 x half>, ptr addrspace(1) %xp3, align 16
-  %xp4 = getelementptr <16 x half>, ptr addrspace(1) %in3, i32 %k
+  %xp4 = getelementptr <16 x half>, ptr addrspace(1) %in3, i32 %offsetK
   %xp5 = getelementptr <16 x half>, ptr addrspace(1) %xp4, i32 1
   %v4 = load <16 x half>, ptr addrspace(1) %xp4, align 16
   %v5 = load <16 x half>, ptr addrspace(1) %xp5, align 16
-  %xp6 = getelementptr <16 x half>, ptr addrspace(1) %in4, i32 %k
+  %xp6 = getelementptr <16 x half>, ptr addrspace(1) %in4, i32 %offsetK
   %xp7 = getelementptr <16 x half>, ptr addrspace(1) %xp6, i32 1
   %v6 = load <16 x half>, ptr addrspace(1) %xp6, align 16
   %v7 = load <16 x half>, ptr addrspace(1) %xp7, align 16
-  %xp = getelementptr <16 x half>, ptr addrspace(1) %in, i32 %k
+  %xp = getelementptr <16 x half>, ptr addrspace(1) %in, i32 %offsetK
   %xp1 = getelementptr <16 x half>, ptr addrspace(1) %xp, i32 1
   %v = load <16 x half>, ptr addrspace(1) %xp, align 16
   %v1 = load <16 x half>, ptr addrspace(1) %xp1, align 16
@@ -271,22 +330,32 @@ done:
 }
 
 define amdgpu_kernel void @fn_mm_7(ptr addrspace(1) %counts, ptr addrspace(1) %jobs, ptr addrspace(1) %slots, ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y) #0 {
-  call void @fn_mm(ptr addrspace(1) %counts, ptr addrspace(1) %jobs, ptr addrspace(1) %slots, ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 7, i1 true)
+  call void @fn_mm(ptr addrspace(1) %counts, ptr addrspace(1) %jobs, ptr addrspace(1) %slots, ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 7, i1 true, i1 false)
   ret void
 }
 
 define amdgpu_kernel void @fn_mm_8(ptr addrspace(1) %counts, ptr addrspace(1) %jobs, ptr addrspace(1) %slots, ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y) #0 {
-  call void @fn_mm(ptr addrspace(1) %counts, ptr addrspace(1) %jobs, ptr addrspace(1) %slots, ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 8, i1 true)
+  call void @fn_mm(ptr addrspace(1) %counts, ptr addrspace(1) %jobs, ptr addrspace(1) %slots, ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 8, i1 true, i1 false)
   ret void
 }
 
 define amdgpu_kernel void @fn_mm_12(ptr addrspace(1) %counts, ptr addrspace(1) %jobs, ptr addrspace(1) %slots, ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y) #0 {
-  call void @fn_mm(ptr addrspace(1) %counts, ptr addrspace(1) %jobs, ptr addrspace(1) %slots, ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 12, i1 false)
+  call void @fn_mm(ptr addrspace(1) %counts, ptr addrspace(1) %jobs, ptr addrspace(1) %slots, ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 12, i1 false, i1 false)
   ret void
 }
 
 define amdgpu_kernel void @fn_mm_13(ptr addrspace(1) %counts, ptr addrspace(1) %jobs, ptr addrspace(1) %slots, ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y) #0 {
-  call void @fn_mm(ptr addrspace(1) %counts, ptr addrspace(1) %jobs, ptr addrspace(1) %slots, ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 13, i1 false)
+  call void @fn_mm(ptr addrspace(1) %counts, ptr addrspace(1) %jobs, ptr addrspace(1) %slots, ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 13, i1 false, i1 false)
+  ret void
+}
+
+define amdgpu_kernel void @fn_panel_12(ptr addrspace(1) %counts, ptr addrspace(1) %jobs, ptr addrspace(1) %slots, ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y) #0 {
+  call void @fn_mm(ptr addrspace(1) %counts, ptr addrspace(1) %jobs, ptr addrspace(1) %slots, ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 12, i1 false, i1 true)
+  ret void
+}
+
+define amdgpu_kernel void @fn_panel_13(ptr addrspace(1) %counts, ptr addrspace(1) %jobs, ptr addrspace(1) %slots, ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y) #0 {
+  call void @fn_mm(ptr addrspace(1) %counts, ptr addrspace(1) %jobs, ptr addrspace(1) %slots, ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 13, i1 false, i1 true)
   ret void
 }
 
