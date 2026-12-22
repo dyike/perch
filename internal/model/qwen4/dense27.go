@@ -63,6 +63,10 @@ func (w *Dense27Weights) Attention(block, capacity int) (compute.DenseAttentionW
 	if w.file == nil || block < 0 || block >= 64 || block%4 != 3 || capacity < 1 || capacity > 262144 {
 		return compute.DenseAttentionWeights{}, fmt.Errorf("unavailable attention block %d or capacity %d", block, capacity)
 	}
+	return w.attentionWeights(block, capacity), nil
+}
+
+func (w *Dense27Weights) attentionWeights(block, capacity int) compute.DenseAttentionWeights {
 	m := w.file
 	p := fmt.Sprintf("blk.%d.", block)
 	scales := make([]byte, 0, 512*4)
@@ -73,5 +77,5 @@ func (w *Dense27Weights) Attention(block, capacity int) (compute.DenseAttentionW
 		Q: m.matrix(p + "attn_q"), K: m.matrix(p + "attn_k"), V: m.matrix(p + "attn_v"), Out: m.matrix(p + "attn_output"),
 		Norm: scales, Before: m.tensors[p+"attn_norm.weight"].data, After: m.tensors[p+"post_attention_norm.weight"].data,
 		Angles: ropeTable(capacity)[:capacity*64],
-	}, nil
+	}
 }

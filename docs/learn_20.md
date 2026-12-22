@@ -115,3 +115,23 @@ PERCH_DENSE_BENCH=1 PERCH_DENSE_TASKS=1 ./scripts/hip-go test -count=1 -v ./inte
 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestDense27Panels$'
 PERCH_DENSE_PREFILL_AB=1 PERCH_DENSE_TASKS=1 ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestDense27Session$'
 ```
+
+### 27B 内置 MTP 批量验证
+
+[会话](../internal/model/qwen4/dense27_mtp.go)把主干最终归一化前的隐藏状态和后一词的嵌入配对，交给 GGUF 的第 64 号预测块。预测块独立维护 KV，主干一次处理已知词和最多三个候选。[HIP 验证](../internal/compute/hip/dense_mtp.go)在首次不匹配时返回主干纠正词，回退注意力位置，恢复 48 层的循环矩阵和卷积历史。三个检查点共占 448.875 MiB，首次启用时分配，另需预测块权重和 KV。
+
+同机同权重开启 WMMA，三条仅编号不同的 44 词元中文提示交替安排两条路径的先后顺序。每条生成 128 个词元，从返回首词起计时，按后续 127 个词元计算，包含预测块处理提示、草稿、验证、回退和末批超出长度的计算。
+
+| 路径 | 三次生成速度（tok/s） | 中位数（tok/s） | 主干调用次数（首词后） |
+| --- | --- | ---: | --- |
+| 逐词贪心 | 11.824、11.838、11.854 | 11.838 | 127、127、127 |
+| 三候选 MTP | 15.472、15.295、14.694 | 15.295 | 53、54、56 |
+
+中位吞吐提高 29.2%，收益取决于候选接受率。三组输出的相同前缀长度分别为 51、128、128，开启批量混合精度时不保证与逐词路径完全一致。三候选通过 10 道算术题。[回归测试](../internal/model/qwen4/dense27_mtp_hip_test.go)关闭 WMMA 后强制在各位置拒绝候选或全部接受，分别用拷贝和映射内存检查下一步隐藏状态与逐词结果逐元素相等。
+
+沿用上面的权重环境变量，重新构建包含验证内核的 GPU 模块后运行。
+
+```bash
+./scripts/build-quant
+PERCH_DENSE_BENCH=1 PERCH_DENSE_TASKS=1 ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestDense27MTP$'
+```

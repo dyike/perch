@@ -151,3 +151,11 @@ type Dense27Source interface {
 type Dense27Trunk interface {
 	Greedy(reset bool, x []float32) (int, error)
 }
+
+// Dense27MTP is the optional prediction and verification path for dense sessions.
+type Dense27MTP interface {
+	PrepareMTP(DenseAttentionWeights, ExpertFFN, PackedMatrix, []byte) error
+	GreedyHidden(reset bool, x, hidden []float32) (int, error)
+	Draft(pos int, input, hidden []float32) (int, error)
+	Verify(x, hidden []float32, drafts []int) ([]int, error)
+}

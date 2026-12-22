@@ -9,6 +9,8 @@ import (
 )
 
 type denseLayer struct {
+	gdn           *DenseGDN
+	slots         uintptr
 	f             compute.ExpertFFN
 	before, after uintptr
 	run           func(bool, int) error
@@ -18,6 +20,7 @@ type denseLayer struct {
 // DenseTrunk keeps activations on device between blocks, with one sequence
 // per instance. All GPU allocations are owned by the associated Packed.
 type DenseTrunk struct {
+	draft         *densePrediction
 	p             *Packed
 	layers        [64]denseLayer
 	pos, capacity int
@@ -73,6 +76,7 @@ func (p *Packed) NewDenseTrunk(src compute.Dense27Source, capacity int, norm []b
 			if err != nil {
 				return nil, err
 			}
+			l.gdn = g
 			l.before, l.after, l.run = g.before, g.after, g.run
 		}
 	}
@@ -81,6 +85,10 @@ func (p *Packed) NewDenseTrunk(src compute.Dense27Source, capacity int, norm []b
 
 // Greedy appends token embeddings and projects only the final position.
 func (d *DenseTrunk) Greedy(reset bool, x []float32) (int, error) {
+	return d.GreedyHidden(reset, x, nil)
+}
+
+func (d *DenseTrunk) forward(reset bool, x []float32, verify bool) (int, error) {
 	p := d.p
 	n := len(x) / denseWidth
 	pos := d.pos
@@ -88,19 +96,44 @@ func (d *DenseTrunk) Greedy(reset bool, x []float32) (int, error) {
 		pos = 0
 	}
 	if p.mod == 0 || pos < 0 || n < 1 || n > maxTokens || n*denseWidth != len(x) || n+pos > d.capacity {
-		return 0, fmt.Errorf("invalid dense batch of %d at %d", n, pos)
+		return -1, fmt.Errorf("invalid dense batch of %d at %d", n, pos)
 	}
 	d.pos = -1
 	if err := p.writeInput(p.x, x); err != nil {
-		return 0, err
+		return -1, err
 	}
 	for i := range d.layers {
 		l := &d.layers[i]
+		if verify && l.gdn != nil {
+			l.gdn.snap = l.slots
+		}
 		if l.attention != nil {
 			l.attention.pos = pos
 		}
-		if err := p.runDenseBlock(reset, n, &l.f, l.before, l.after, l.run); err != nil {
-			return 0, fmt.Errorf("layer %d: %w", i, err)
+		err := p.runDenseBlock(reset, n, &l.f, l.before, l.after, l.run)
+		if verify && l.gdn != nil {
+			l.gdn.snap = 0
+		}
+		if err != nil {
+			return -1, fmt.Errorf("layer %d: %w", i, err)
+		}
+	}
+	return pos, nil
+}
+
+func (d *DenseTrunk) GreedyHidden(reset bool, x, hidden []float32) (int, error) {
+	if hidden != nil && len(hidden) != len(x) {
+		return 0, fmt.Errorf("bad hidden buffer")
+	}
+	pos, err := d.forward(reset, x, false)
+	if err != nil {
+		return 0, err
+	}
+	p := d.p
+	n := len(x) / denseWidth
+	if hidden != nil {
+		if err := p.readDenseHidden(p.x, hidden); err != nil {
+			return 0, err
 		}
 	}
 	last := p.x + uintptr((n-1)*denseWidth*4)

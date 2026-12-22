@@ -18,12 +18,14 @@ const (
 )
 
 type denseGDNKernels struct {
+	verifyConv, verifyDelta            uintptr
 	conv, gates, delta, head, rms, add uintptr
 }
 
 // DenseGDN owns the recurrent state of one layer and one sequence. The
 // Packed backend releases it on Close. Calls sharing a backend must be serialized.
 type DenseGDN struct {
+	snap                     uintptr
 	p                        *Packed
 	w                        compute.DenseGDNWeights
 	state, conv, norm, a, dt uintptr
@@ -161,11 +163,21 @@ func (g *DenseGDN) run(reset bool, n int) error {
 	if err := p.decodeKernel(k.gates, uint32((n*gdnHeads+31)/32), alpha, beta, g.a, g.dt, coeff, uintptr(n)); err != nil {
 		return err
 	}
-	if err := p.decodeKernel(k.conv, gdnChannels/128, qkv, g.conv, g.state+4*gdnMatrix, clear, uintptr(n)); err != nil {
-		return err
-	}
-	if err := p.decodeKernel(k.delta, gdnValues/4, g.state, qkv, out, clear, coeff, uintptr(n)); err != nil {
-		return err
+	if g.snap != 0 {
+		hist := g.snap + 4*gdnMatrix
+		if err := p.decodeKernel(k.verifyConv, gdnChannels/128, qkv, g.conv, g.state+4*gdnMatrix, clear, uintptr(n), hist, hist+denseStateBytes, hist+2*denseStateBytes); err != nil {
+			return err
+		}
+		if err := p.decodeKernel(k.verifyDelta, gdnValues/4, g.state, qkv, out, clear, coeff, uintptr(n), g.snap); err != nil {
+			return err
+		}
+	} else {
+		if err := p.decodeKernel(k.conv, gdnChannels/128, qkv, g.conv, g.state+4*gdnMatrix, clear, uintptr(n)); err != nil {
+			return err
+		}
+		if err := p.decodeKernel(k.delta, gdnValues/4, g.state, qkv, out, clear, coeff, uintptr(n)); err != nil {
+			return err
+		}
 	}
 	if err := p.decodeKernel(k.head, uint32(n*gdnHeads), out, gate, g.norm); err != nil {
 		return err

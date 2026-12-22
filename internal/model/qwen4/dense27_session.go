@@ -15,6 +15,9 @@ type Dense27Backend interface {
 // Dense27Session runs greedy text inference. Keep the weights and backend
 // alive until the last call. The backend releases the sequence on Close.
 type Dense27Session struct {
+	w         *Dense27Weights
+	capacity  int
+	draft     *denseDraft
 	trunk     compute.Dense27Trunk
 	embedding compute.PackedMatrix
 	buf       []float32
@@ -29,13 +32,23 @@ func (w *Dense27Weights) NewSession(p Dense27Backend, capacity int) (*Dense27Ses
 	if err != nil {
 		return nil, err
 	}
-	return &Dense27Session{trunk: trunk, embedding: m.matrix("token_embd")}, nil
+	return &Dense27Session{w: w, capacity: capacity, trunk: trunk, embedding: m.matrix("token_embd")}, nil
 }
 
 // Next consumes one batch of at most MaxPrefillBatch tokens.
 func (s *Dense27Session) Next(reset bool, ids []int) (int, error) {
+	if s.draft != nil {
+		s.draft.ids = nil
+	}
+	if err := s.embed(ids); err != nil {
+		return 0, err
+	}
+	return s.trunk.Greedy(reset, s.buf)
+}
+
+func (s *Dense27Session) embed(ids []int) error {
 	if len(ids) == 0 || len(ids) > compute.MaxPrefillBatch {
-		return 0, errors.New("invalid token batch")
+		return errors.New("invalid token batch")
 	}
 	e := s.embedding
 	stride := rowBytes(e.Kind, e.Cols)
@@ -46,11 +59,11 @@ func (s *Dense27Session) Next(reset bool, ids []int) (int, error) {
 	s.buf = s.buf[:size]
 	for i, id := range ids {
 		if id < 0 || id >= e.Rows {
-			return 0, fmt.Errorf("invalid token %d", id)
+			return fmt.Errorf("invalid token %d", id)
 		}
 		unpack(e.Kind, e.Data[id*stride:], s.buf[i*e.Cols:(i+1)*e.Cols])
 	}
-	return s.trunk.Greedy(reset, s.buf)
+	return nil
 }
 
 // UserPrompt formats a single user turn with thinking disabled.

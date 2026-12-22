@@ -39,16 +39,16 @@ define internal float @dot128_8(<4 x float> %a0, <4 x float> %a1, <4 x float> %a
 }
 
 define amdgpu_kernel void @delta8(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens) #0 {
-  call void @delta_body(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens, i1 false, i32 32, i32 12288)
+  call void @delta_body(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens, i1 false, i32 32, i32 12288, ptr addrspace(1) null)
   ret void
 }
 
 define amdgpu_kernel void @delta8_fma(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens) #0 {
-  call void @delta_body(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens, i1 true, i32 32, i32 12288)
+  call void @delta_body(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens, i1 true, i32 32, i32 12288, ptr addrspace(1) null)
   ret void
 }
 
-define internal void @delta_body(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens, i1 %fused, i32 %heads, i32 %pitch) alwaysinline {
+define internal void @delta_body(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens, i1 %fused, i32 %heads, i32 %pitch, ptr addrspace(1) %snap) alwaysinline {
 entry:
   %wave = call i32 @llvm.amdgcn.workgroup.id.x()
   %tid = call i32 @llvm.amdgcn.workitem.id.x()
@@ -165,6 +165,25 @@ pred_join:
   %new2 = call <4 x float> @delta_update(<4 x float> %row2, <4 x float> %k2, <4 x float> %f, i1 %fused)
   %new3 = call <4 x float> @delta_update(<4 x float> %row3, <4 x float> %k3, <4 x float> %f, i1 %fused)
   %score1_0 = call float @dot128_8(<4 x float> %new0, <4 x float> %new1, <4 x float> %new2, <4 x float> %new3, <4 x float> %q0, <4 x float> %q1, <4 x float> %q2, <4 x float> %q3, i32 %lane, i1 %fused)
+  %keep = icmp ne ptr addrspace(1) %snap, null
+  %nextPos = add i32 %t, 1
+  %notLast = icmp ult i32 %nextPos, %tokens
+  %checkpoint = and i1 %keep, %notLast
+  br i1 %checkpoint, label %snapshot, label %emit
+snapshot:
+  ; Each 27B slot holds 48*128*128 state floats and three raw QKV rows.
+  %slotOffset = mul i32 %t, 817152
+  %slotBase = getelementptr float, ptr addrspace(1) %snap, i32 %slotOffset
+  %save0 = getelementptr <4 x float>, ptr addrspace(1) %slotBase, i32 %col0
+  store <4 x float> %new0, ptr addrspace(1) %save0
+  %save1 = getelementptr <4 x float>, ptr addrspace(1) %slotBase, i32 %col1
+  store <4 x float> %new1, ptr addrspace(1) %save1
+  %save2 = getelementptr <4 x float>, ptr addrspace(1) %slotBase, i32 %col2
+  store <4 x float> %new2, ptr addrspace(1) %save2
+  %save3 = getelementptr <4 x float>, ptr addrspace(1) %slotBase, i32 %col3
+  store <4 x float> %new3, ptr addrspace(1) %save3
+  br label %emit
+emit:
   %leader = icmp eq i32 %lane, 0
   br i1 %leader, label %write, label %advance
 write:

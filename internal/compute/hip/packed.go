@@ -516,6 +516,7 @@ func OpenPacked(path string) (*Packed, error) {
 		}
 	}
 	for name, fn := range map[string]*uintptr{
+		"verify_conv27": &p.gdn27.verifyConv, "verify_delta27": &p.gdn27.verifyDelta,
 		"conv_norm27": &p.gdn27.conv, "gates27": &p.gdn27.gates, "delta27": &p.gdn27.delta, "head27": &p.gdn27.head,
 		"dense_mv_12": &p.denseMVK[0], "dense_mv_13": &p.denseMVK[1], "dense_mv_14": &p.denseMVK[2],
 		"dense_mv_xs":   &p.denseMVXS,
