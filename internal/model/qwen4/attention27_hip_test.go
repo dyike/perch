@@ -7,6 +7,7 @@ import (
 	"os"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/dyike/perch/internal/compute"
 	"github.com/dyike/perch/internal/compute/hip"
@@ -128,6 +129,71 @@ func TestDense27Attention(t *testing.T) {
 		if !slices.Equal(serial, y[:len(batch)]) {
 			t.Log("layer", b)
 			compare(serial, y[:len(batch)], 2e-5)
+		}
+	}
+}
+
+func TestDense27Flash(t *testing.T) {
+	path := os.Getenv("PERCH_QWEN38_GGUF")
+	if path == "" {
+		t.Skip("set PERCH_QWEN38_GGUF")
+	}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	w, err := OpenDense27(path)
+	check(err)
+	defer w.Close()
+	p, err := hip.OpenPacked("../../../build/quant.hsaco")
+	check(err)
+	defer p.Close()
+	p.WMMA = true
+	weights, err := w.Attention(3, 4096)
+	check(err)
+	a, err := p.NewDenseAttention(weights)
+	check(err)
+	x := make([]float32, 4096*5120)
+	for i := range x {
+		x[i] = float32((i*71+i/23)%503-251) / 128
+	}
+	for _, n := range []int{256, 1031, 4096} {
+		count := n * 5120
+		ref, y := make([]float32, count), make([]float32, count)
+		for _, scalar := range []bool{true, false} {
+			p.DisablePairedHeads = scalar
+			dst := y
+			if scalar {
+				dst = ref
+			}
+			start := time.Now()
+			if n == 1031 {
+				const split = 512 * 5120
+				check(a.Forward(true, x[:split], dst[:split]))
+				check(a.Forward(false, x[split:count], dst[split:]))
+			} else {
+				check(a.Forward(true, x[:count], dst))
+			}
+			t.Logf("n=%d scalar=%t elapsed=%v", n, scalar, time.Since(start))
+		}
+		var peak float64
+		for i := 0; i < count; i += 5120 {
+			var d, s float64
+			for j, v := range ref[i : i+5120] {
+				diff := float64(y[i+j] - v)
+				d += diff * diff
+				s += float64(v) * float64(v)
+			}
+			peak = max(peak, math.Sqrt(d/s))
+		}
+		t.Logf("max row relative L2 %.6g", peak)
+		if peak == 0 {
+			t.Fatal("flash path did not change any result, rebuild quant.hsaco")
+		}
+		if !(peak < 0.005) {
+			t.Fatal("flash mismatch")
 		}
 	}
 }

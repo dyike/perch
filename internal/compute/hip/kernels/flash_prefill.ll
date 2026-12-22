@@ -1,20 +1,27 @@
 ; One wave consumes 16 keys at a time for two adjacent tokens and eight
 ; queries sharing one KV head. V is transposed only within each key tile.
 define amdgpu_kernel void @pack_value_tiles(ptr addrspace(1) %src, ptr addrspace(1) %dst) #0 {
-  call void @pack_value_tiles_impl(ptr addrspace(1) %src, ptr addrspace(1) %dst, i1 false)
+  call void @pack_value_tiles_impl(ptr addrspace(1) %src, ptr addrspace(1) %dst, i1 false, i32 9)
   ret void
 }
 
 define amdgpu_kernel void @pack_value_tiles_f16(ptr addrspace(1) %src, ptr addrspace(1) %dst) #0 {
-  call void @pack_value_tiles_impl(ptr addrspace(1) %src, ptr addrspace(1) %dst, i1 true)
+  call void @pack_value_tiles_impl(ptr addrspace(1) %src, ptr addrspace(1) %dst, i1 true, i32 9)
   ret void
 }
 
-define internal void @pack_value_tiles_impl(ptr addrspace(1) %src, ptr addrspace(1) %dst, i1 %small) alwaysinline {
+define amdgpu_kernel void @pack_v27(ptr addrspace(1) %src, ptr addrspace(1) %dst) #0 {
+  call void @pack_value_tiles_impl(ptr addrspace(1) %src, ptr addrspace(1) %dst, i1 true, i32 10)
+  ret void
+}
+
+define internal void @pack_value_tiles_impl(ptr addrspace(1) %src, ptr addrspace(1) %dst, i1 %small, i32 %shift) alwaysinline {
 entry:
   %i = call i32 @feature()
-  %ch = and i32 %i, 511
-  %base = and i32 %i, -512
+  %width = shl i32 1, %shift
+  %mask = sub i32 %width, 1
+  %ch = and i32 %i, %mask
+  %base = sub i32 %i, %ch
   %start = shl i32 %base, 4
   %idx = add i32 %start, %ch
   %pitch = select i1 %small, i32 2, i32 4
@@ -23,7 +30,7 @@ entry:
 loop:
   %j = phi i32 [0,%entry],[%next,%loop]
   %vec = phi <16 x half> [poison,%entry],[%v,%loop]
-  %off = shl i32 %j, 9
+  %off = shl i32 %j, %shift
   %at = add i32 %idx, %off
   %bytes = mul i32 %at, %pitch
   %p = getelementptr i8, ptr addrspace(1) %src, i32 %bytes
@@ -116,26 +123,31 @@ done:
 }
 
 define amdgpu_kernel void @flash_prefill(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask) #0 {
-  call void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask, i32 10, i1 false, ptr addrspace(1) null, i1 false)
+  call void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask, i32 10, i1 false, ptr addrspace(1) null, i1 false, i1 false)
   ret void
 }
 
 define amdgpu_kernel void @flash_prefill_4096(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask, ptr addrspace(1) %raw) #0 {
-  call void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask, i32 10, i1 true, ptr addrspace(1) %raw, i1 false)
+  call void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask, i32 10, i1 true, ptr addrspace(1) %raw, i1 false, i1 false)
   ret void
 }
 
 define amdgpu_kernel void @flash_prefill_long(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask) #0 {
-  call void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask, i32 12, i1 false, ptr addrspace(1) null, i1 false)
+  call void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask, i32 12, i1 false, ptr addrspace(1) null, i1 false, i1 false)
   ret void
 }
 
 define amdgpu_kernel void @flash_prefill_compact(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask) #0 {
-  call void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask, i32 12, i1 false, ptr addrspace(1) null, i1 true)
+  call void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask, i32 12, i1 false, ptr addrspace(1) null, i1 true, i1 false)
   ret void
 }
 
-define internal void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask, i32 %maskShift, i1 %full4k, ptr addrspace(1) %raw, i1 %packedKeys) alwaysinline {
+define amdgpu_kernel void @flash27(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %raw) #0 {
+  call void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) null, i32 10, i1 false, ptr addrspace(1) %raw, i1 false, i1 true)
+  ret void
+}
+
+define internal void @flash_prefill_impl(ptr addrspace(1) %queries, ptr addrspace(1) %keys, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %mask, i32 %maskShift, i1 %full4k, ptr addrspace(1) %raw, i1 %packedKeys, i1 %dense27) alwaysinline {
 entry:
   ; Start long causal rows first. Only a full 4096-group grid reverses IDs.
   %physical = call i32 @llvm.amdgcn.workgroup.id.x()
@@ -145,22 +157,40 @@ entry:
   ; Lanes 0..15 map to two groups of eight heads. Lanes 16..31 hold the odd keys.
   %lane = and i32 %tid, 15
   %parity = lshr i32 %tid, 4
-  %kv = and i32 %g, 1
-  %pair = and i32 %g, -2
-  %token = lshr i32 %lane, 3
+  %kv16 = and i32 %g, 1
+  %pair16 = and i32 %g, -2
+  %token16 = lshr i32 %lane, 3
+  ; 27B maps one wave to 16 positions of one query head. Six adjacent
+  ; query heads share a KV head. Raw Q includes an interleaved gate.
+  %panel27 = udiv i32 %g, 24
+  %head27 = urem i32 %g, 24
+  %kv27 = udiv i32 %head27, 6
+  %base27 = shl i32 %panel27, 4
+  %kv = select i1 %dense27, i32 %kv27, i32 %kv16
+  %pair = select i1 %dense27, i32 %base27, i32 %pair16
+  %token = select i1 %dense27, i32 %lane, i32 %token16
   %row = add i32 %pair, %token
   %pos = add i32 %row, %past
   %visible = add i32 %pos, 1
   %head = and i32 %lane, 7
   %offset = shl i32 %kv, 3
-  %headid = add i32 %head, %offset
-  %rb = shl i32 %row, 4
+  %headid16 = add i32 %head, %offset
+  %rb16 = shl i32 %row, 4
+  %headid = select i1 %dense27, i32 %head27, i32 %headid16
+  %rb27 = mul i32 %row, 24
+  %rb = select i1 %dense27, i32 %rb27, i32 %rb16
   %r = add i32 %rb, %headid
   ; pack_half stores 16 consecutive rows for each group of 16 channels.
   %ql = and i32 %r, 15
   %qr = and i32 %r, -16
   %qt = shl i32 %qr, 4
-  %qi = add i32 %qt, %ql
+  %qi16 = add i32 %qt, %ql
+  %panelOffset = mul i32 %panel27, 12288
+  %headOffset = shl i32 %head27, 9
+  %qBase27 = add i32 %panelOffset, %headOffset
+  %qi27 = add i32 %qBase27, %lane
+  %qi = select i1 %dense27, i32 %qi27, i32 %qi16
+  %kvShift = select i1 %dense27, i32 6, i32 5
   %q = getelementptr <16 x half>, ptr addrspace(1) %queries, i32 %qi
   %ks = shl i32 %kv, 8
   %ko = add i32 %ks, %lane
@@ -171,7 +201,8 @@ entry:
   %sparse = and i1 %large, %indexed
   %mb = shl i32 %row, %maskShift
   %start = add i32 %pair, %past
-  %last = add i32 %start, 1
+  %span = select i1 %dense27, i32 15, i32 1
+  %last = add i32 %start, %span
   %rowIndex = mul i32 %pair, 516
   %table = getelementptr i32, ptr addrspace(1) %mask, i32 %rowIndex
   br i1 %packedKeys, label %header, label %begin
@@ -246,7 +277,7 @@ gather:
   %gathered = add i32 %highOffset, %smallHead
   br label %project
 linear:
-  %kbase = shl i32 %j, 5
+  %kbase = shl i32 %j, %kvShift
   %ki = add i32 %kbase, %ko
   br label %project
 project:
@@ -332,7 +363,7 @@ normalize:
   %even = select i1 %upper, <8 x half> %other, <8 x half> %ph
   %odd = select i1 %upper, <8 x half> %ph, <8 x half> %other
   %prob = shufflevector <8 x half> %even, <8 x half> %odd, <16 x i32> <i32 0,i32 8,i32 1,i32 9,i32 2,i32 10,i32 3,i32 11,i32 4,i32 12,i32 5,i32 13,i32 6,i32 14,i32 7,i32 15>
-  %vb = shl i32 %j, 5
+  %vb = shl i32 %j, %kvShift
   %vi = add i32 %vb, %vo
   %vp = getelementptr <16 x half>, ptr addrspace(1) %v, i32 %vi
   %bases = shl <4 x i32> %ids, splat (i32 9)
@@ -411,7 +442,8 @@ store:
   %dst = getelementptr float, ptr addrspace(1) %out, i32 %base
   %inv = fdiv float 1.0, %z
   %norm = call <8 x float> @broadcast8(float %inv)
-  br i1 %full4k, label %gated, label %plain
+  %gateOutput = or i1 %full4k, %dense27
+  br i1 %gateOutput, label %gated, label %plain
 gated:
   call void @gated_tile(ptr addrspace(1) %raw, ptr addrspace(1) %out, i32 %r, i32 %parity, i32 0, float %z, <8 x float> %sum0)
   call void @gated_tile(ptr addrspace(1) %raw, ptr addrspace(1) %out, i32 %r, i32 %parity, i32 2, float %z, <8 x float> %sum1)

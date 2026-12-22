@@ -154,3 +154,23 @@ PERCH_DENSE_BENCH=1 PERCH_DENSE_TASKS=1 ./scripts/hip-go test -count=1 -v ./inte
 ```bash
 PERCH_DENSE_LENGTHS=1024,4096,8192,16384,lookup ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestDense27Long$' -timeout 15m
 ```
+
+### 27B 分块 Flash Attention
+
+[HIP 调度](../internal/compute/hip/dense_attention.go)在 WMMA 开启、历史起点按 16 行对齐、完整行数至少 64 且连同历史达到 256 行时，重用 256 MiB 临时区打包 FP16 K/V，最多容纳 65536 行。解码 KV 保持原布局。[flash27](../internal/compute/hip/kernels/flash_prefill.ll) 每个波前计算同一查询头的 16 个连续位置，六个相邻查询头共用一个 KV 头，逐位置应用因果遮罩。单次调度最多 512 个查询位置，尾行、未对齐的前缀和超出临时区的历史走分段逐行路径。
+
+[单层对照](../internal/model/qwen4/attention27_hip_test.go)覆盖 256、1031 和 4096 行，1031 行拆成 512 和 519 两批。最大逐行相对 L2 误差为 0.000399 以内。4096 行包含投影和数据传输的单层耗时由约 184 ms 降到 66 ms。整模沿用上一节的提示和计时方法，各档单次实测。
+
+| 输入词元 | 原首词 | Flash 首词 | 新输入 tok/s | 新生成 tok/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 4096 | 14.57 s | 12.13 s | 337.61 | 13.69 |
+| 8192 | 37.57 s | 25.54 s | 320.76 | 13.71 |
+| 16384 | 128.87 s | 53.89 s | 304.05 | 12.57 |
+
+16K 首词后等待首批追加输出由 3.68 秒降至 0.96 秒，生成吞吐包含这段等待。4421 词元的检索用例仍然答对，首词 14.53 秒。分段调度尚未在 32K 整模上验证。沿用上面的权重环境变量复现。
+
+```bash
+./scripts/build-quant
+./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestDense27Flash$'
+PERCH_DENSE_LENGTHS=4096,lookup,8192,16384 ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestDense27Long$' -timeout 10m
+```

@@ -11,6 +11,7 @@ import (
 
 type denseAttentionKernels struct {
 	rotate, heads, split uintptr
+	flash, packV         uintptr
 	angles               uintptr
 	rows                 int
 }
@@ -138,8 +139,63 @@ func (a *DenseAttention) run(reset bool, n int) error {
 		if err := p.decodeKernel(p.mergeAttention, heads, q, p.scratch, out); err != nil {
 			return err
 		}
-	} else if err := p.decodeKernel(p.attn27.heads, heads, q, a.keys, a.values, out, uintptr(past)); err != nil {
+	} else if err := a.prefillHeads(q, out, past, n); err != nil {
 		return err
 	}
 	return p.dense(w.Out, out, p.x, n, 6144, denseWidth)
+}
+
+// Keep each dispatch bounded as the history grows. Flash consumes complete
+// 16-row panels. The scalar path also handles arbitrary unaligned prefixes.
+func (a *DenseAttention) prefillHeads(q, out uintptr, past, n int) error {
+	p := a.p
+	const qBytes = 12288 * 4
+	const outBytes = 6144 * 4
+	rows := n &^ 15
+	history := past + rows
+	const kvRowBytes = 1024 * 2
+	flashReady := p.WMMA && !p.DisablePairedHeads && p.attn27.flash != 0 &&
+		p.attn27.packV != 0 && p.pack16 != 0 && p.packHalf != 0
+	if flashReady && past%16 == 0 && rows >= 64 && history >= 256 && 2*history*kvRowBytes <= scratchSize {
+		// Reuse the consumed projection input for packed Q, below the residual.
+		// K and V are tiled into scratch, leaving the decode KV layout untouched.
+		keys := p.scratch
+		values := keys + uintptr(history*kvRowBytes)
+		pack := func(fn, src, dst uintptr, width, count uint32) error {
+			args := [5]unsafe.Pointer{unsafe.Pointer(&src), unsafe.Pointer(&dst), unsafe.Pointer(&width), unsafe.Pointer(&width), unsafe.Pointer(&count)}
+			return p.check("pack dense attention", p.launch(fn, width/32, count/16, 1, 32, 1, 1, 0, p.stream, &args[0], 0))
+		}
+		if err := pack(p.packHalf, q, p.x, 12288, uint32(rows)); err != nil {
+			return err
+		}
+		if err := pack(p.pack16, a.keys, keys, 1024, uint32(history)); err != nil {
+			return err
+		}
+		if err := p.decodeKernel(p.attn27.packV, uint32(history/16*1024/32), a.values, values); err != nil {
+			return err
+		}
+		for i := 0; i < rows; {
+			size := min(512, rows-i)
+			if err := p.decodeKernel(p.attn27.flash, uint32(size/16*24), p.x+uintptr(i*qBytes/2), keys, values, out, uintptr(past), q); err != nil {
+				return err
+			}
+			i += size
+			past += size
+			n -= size
+			q += uintptr(size * qBytes)
+			out += uintptr(size * outBytes)
+		}
+	}
+	// Limit scalar launches to roughly two million query/key pairs per head.
+	for n > 0 {
+		size := min(n, max(16, (1<<21)/(past+n)))
+		if err := p.decodeKernel(p.attn27.heads, uint32(size*24), q, a.keys, a.values, out, uintptr(past)); err != nil {
+			return err
+		}
+		past += size
+		n -= size
+		q += uintptr(size * qBytes)
+		out += uintptr(size * outBytes)
+	}
+	return nil
 }
