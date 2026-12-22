@@ -3,9 +3,11 @@
 package qwen4
 
 import (
+	"cmp"
 	"math"
 	"os"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -18,19 +20,45 @@ func TestFlashNextExperts(t *testing.T) {
 	if path == "" {
 		t.Skip("set PERCH_FLASH_NEXT_MTP")
 	}
+	w, err := OpenFlashNextMTP(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	checkFlashNextExperts(t, w.Experts, w.Router)
+}
+
+func TestFlashNextTrunkExperts(t *testing.T) {
+	w := openTestFlashNext(t)
+	layers := []int{0, 2, 4, 47}
+	if os.Getenv("PERCH_FLASH_NEXT_ALL") == "1" {
+		layers = make([]int, 48)
+		for i := range layers {
+			layers[i] = i
+		}
+	}
+	for _, layer := range layers {
+		t.Run(strconv.Itoa(layer), func(t *testing.T) {
+			e, router, err := w.Experts(layer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkFlashNextExperts(t, e, router)
+		})
+	}
+}
+
+func checkFlashNextExperts(t *testing.T, e compute.ExpertWeights, router compute.PackedMatrix) {
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	w, err := OpenFlashNextMTP(path)
-	check(err)
-	defer w.Close()
 	p, err := hip.OpenPacked("../../../build/quant.hsaco")
 	check(err)
 	defer p.Close()
-	e := w.Experts
+
 	for _, f := range []compute.ExpertFFN{e.Shared, e.Routed} {
 		for _, m := range []compute.PackedMatrix{f.Gate, f.Up, f.Down} {
 			check(p.PreparePacked(m.Data))
@@ -102,6 +130,61 @@ func TestFlashNextExperts(t *testing.T) {
 		for i, v := range times {
 			slices.Sort(v)
 			t.Logf("mapped=%t generic=%t median=%v", mapped, i == 0, v[len(v)/2])
+		}
+	}
+
+	check(p.PreparePacked(router.Data))
+	for _, tie := range []bool{false, true} {
+		if tie {
+			router.Data = make([]byte, len(router.Data))
+			check(p.PreparePacked(router.Data))
+		}
+		scores := denseReference(router, x)
+		sorted := make([]int, len(scores))
+		for j := range sorted {
+			sorted[j] = j
+		}
+		slices.SortStableFunc(sorted, func(a, b int) int { return cmp.Compare(scores[b], scores[a]) })
+		ids = sorted[:10]
+		for i, id := range ids {
+			weights[i] = scores[id]
+		}
+		softmax(weights)
+		p.SplitDecodeExperts = false
+		check(p.FlashNextExperts(e, ids, weights, x, ref))
+		for _, mapped := range []bool{false, true} {
+			check(p.SetMapped(mapped))
+			check(p.FlashNextMoE(e, router, x, got))
+			var diff, norm float64
+			for i, v := range got {
+				d := float64(v - ref[i])
+				diff += d * d
+				norm += float64(ref[i]) * float64(ref[i])
+			}
+			rel := math.Sqrt(diff / norm)
+			t.Logf("router mapped=%t tie=%t relative L2=%g", mapped, tie, rel)
+			if !(rel < 0.0001) {
+				t.Fatal("routing mismatch")
+			}
+			if !tie && mapped {
+				var times [2][]time.Duration
+				for r := range 32 {
+					for j := range 2 {
+						k := (r + j) % 2
+						p.SplitDecodeExperts = k == 0
+						start := time.Now()
+						check(p.FlashNextMoE(e, router, x, got))
+						elapsed := time.Since(start)
+						if r > 0 {
+							times[k] = append(times[k], elapsed)
+						}
+					}
+				}
+				for i, v := range times {
+					slices.Sort(v)
+					t.Logf("MoE with router generic=%t median=%v", i == 0, v[len(v)/2])
+				}
+			}
 		}
 	}
 }

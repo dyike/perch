@@ -199,7 +199,7 @@ define internal float @unpack(ptr addrspace(1) %base, i32 %lane, i32 %kind, i32 
   %blocksize = select i1 %five, i32 176, i32 144
   %b = lshr i32 %i, 3
   %g = and i32 %i, 7
-  switch i32 %kind, label %q45 [i32 8, label %q8 i32 14, label %q6 i32 0, label %fp32 i32 30, label %bf16]
+  switch i32 %kind, label %q45 [i32 7, label %q51 i32 8, label %q8 i32 14, label %q6 i32 0, label %fp32 i32 30, label %bf16]
 fp32:
   %fp = getelementptr float, ptr addrspace(1) %base, i32 %col
   %fw = load float, ptr addrspace(1) %fp
@@ -210,6 +210,29 @@ bf16:
   %bw = zext i16 %bv to i32
   %bt = shl i32 %bw, 16
   %bf = bitcast i32 %bt to float
+  br label %join
+q51:
+  ; GGML Q5_1: two halfs, a 32-bit high-bit mask, then 16 nibble pairs.
+  %off51 = mul i32 %i, 24
+  %p51 = getelementptr i8, ptr addrspace(1) %base, i32 %off51
+  %d51 = call float @scale(ptr addrspace(1) %p51, i32 0)
+  %m51 = call float @scale(ptr addrspace(1) %p51, i32 2)
+  %hp51 = getelementptr i8, ptr addrspace(1) %p51, i32 4
+  %mask51 = load i32, ptr addrspace(1) %hp51, align 1
+  %bits51 = lshr i32 %mask51, %lane
+  %bit51 = and i32 %bits51, 1
+  %high51 = shl i32 %bit51, 4
+  %idx51 = and i32 %lane, 15
+  %pos51 = add i32 %idx51, 8
+  %byte51 = call i32 @byte(ptr addrspace(1) %p51, i32 %pos51)
+  %half51 = lshr i32 %lane, 4
+  %shift51 = shl i32 %half51, 2
+  %pair51 = lshr i32 %byte51, %shift51
+  %low51 = and i32 %pair51, 15
+  %code51 = or i32 %low51, %high51
+  %q51f = uitofp i32 %code51 to float
+  %scaled51 = fmul float %d51, %q51f
+  %w51 = fadd float %scaled51, %m51
   br label %join
 q8:
   %o8 = mul i32 %i, 34
@@ -307,7 +330,7 @@ q45:
   %w45 = fsub float %scaled, %bias
   br label %join
 join:
-  %weight = phi float [%w8,%q8],[%w6,%q6],[%w45,%q45],[%fw,%fp32],[%bf,%bf16]
+  %weight = phi float [%w51,%q51],[%w8,%q8],[%w6,%q6],[%w45,%q45],[%fw,%fp32],[%bf,%bf16]
   ret float %weight
 }
 

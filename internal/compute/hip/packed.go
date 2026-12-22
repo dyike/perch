@@ -180,6 +180,9 @@ type Packed struct {
 	tiles                                 matrixTiles
 	denseMVK                              [3]uintptr
 	flashNextGateUp, flashNextDown        uintptr
+	flashNextGate                         [2]uintptr
+	flashNextRoute                        uintptr
+	flashNextDown51                       uintptr
 	flashNextMix                          uintptr
 	denseMVXS, denseMVNL                  uintptr
 	densePanel                            [24][3]uintptr
@@ -522,6 +525,8 @@ func OpenPacked(path string) (*Packed, error) {
 		"gdn_q8_4_4":    &p.gdn27.q8,
 		"verify_conv27": &p.gdn27.verifyConv, "verify_delta27": &p.gdn27.verifyDelta,
 		"conv_norm27": &p.gdn27.conv, "gates27": &p.gdn27.gates, "delta27": &p.gdn27.delta, "head27": &p.gdn27.head,
+		"flash_next_route":   &p.flashNextRoute,
+		"flash_next_gate_12": &p.flashNextGate[0], "flash_next_gate_13": &p.flashNextGate[1], "flash_next_down_51": &p.flashNextDown51,
 		"flash_next_gate_up": &p.flashNextGateUp, "flash_next_down": &p.flashNextDown, "mix_flash_next": &p.flashNextMix,
 		"dense_mv_12": &p.denseMVK[0], "dense_mv_13": &p.denseMVK[1], "dense_mv_14": &p.denseMVK[2],
 		"dense_mv_xs":   &p.denseMVXS,
@@ -743,6 +748,8 @@ func (p *Packed) projectInput(m compute.PackedMatrix, experts []int, x, y uintpt
 		stride = cols * 4
 	case 30:
 		stride = cols * 2
+	case 7:
+		stride = cols / 32 * 24
 	case 8:
 		stride = cols / 32 * 34
 	case 12, 13, 14:

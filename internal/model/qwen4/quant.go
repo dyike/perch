@@ -8,6 +8,7 @@ import (
 const (
 	f32   = 0
 	f16   = 1
+	q5_1  = 7
 	q8    = 8
 	q3k   = 11
 	q4k   = 12
@@ -24,6 +25,8 @@ func rowBytes(kind, n int) int {
 		return 4 * n
 	case f16, bf16:
 		return 2 * n
+	case q5_1:
+		return n / 32 * 24
 	case q8:
 		return n / 32 * 34
 	case iq4:
@@ -121,6 +124,18 @@ func unpack(kind int, b []byte, y []float32) {
 				y[i+16] = d * codebook[x>>4]
 			}
 			b, y = b[18:], y[32:]
+		}
+	case q5_1:
+		for len(y) > 0 {
+			scale, offset := half(b), half(b[2:])
+			high := binary.LittleEndian.Uint32(b[4:])
+			for i, pair := range b[8:24] {
+				lo := uint32(pair&15) | (high>>i&1)<<4
+				hi := uint32(pair>>4) | (high>>(i+16)&1)<<4
+				y[i] = float32(lo)*scale + offset
+				y[i+16] = float32(hi)*scale + offset
+			}
+			b, y = b[24:], y[32:]
 		}
 	case q8:
 		for len(y) > 0 {

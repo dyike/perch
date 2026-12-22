@@ -157,3 +157,27 @@ Radeon 8060S 上使用真实 Q8_0 权重、固定合成输入和预选路由（�
 PERCH_FLASH_NEXT_MTP="$HOME/gufo/models/flash-next/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf" \
   ./scripts/hip-go test -count=3 -v ./internal/model/qwen4 -run '^TestFlashNextExperts$'
 ```
+
+## Flash-Next 主干的混合量化专家与设备路由
+
+[OpenFlashNext](../internal/model/qwen4/flash_next.go) 映射 Unsloth Qwen3.8-Flash-Next UD-Q4_K_XL 的四个 GGUF 分片。第一个分片只有元数据，第二、三个分片包含主干，第四个分片存放 320001536 行、每行 160 个元素的 IQ4_NL 逐层嵌入表。加载器检查文件长度和头部摘要，完整文件的 SHA-256 需在下载后独立校验。本次验证使用的仓库版本为 `d96201194f103c906994f283f504209dc8d2a10c`。
+
+48 层中有 43 层的专家 Down 使用 Q5_1。每 32 项占 24 字节，依次为 FP16 缩放和偏移、32 位高位掩码、16 字节低位数据。每个字节的两个半字节分别对应相距 16 列的两个值。[CPU 解量化](../internal/model/qwen4/quant.go) 与 [HIP 解量化](../internal/compute/hip/kernels/quant.ll) 都按这一顺序读取。
+
+[FlashNextMoE](../internal/compute/hip/flash_next.go) 对一个词元计算 512 个分数。[路由内核](../internal/compute/hip/kernels/router.ll) 每个线程负责连续 16 项，一个波前选出十项，同分时优先选小编号。设备直接计算归一化权重和三组专家地址，避免把分数读回主机。[专家内核](../internal/compute/hip/kernels/experts_mv.ll) 融合 Q4_K 或 Q5_K 的 Gate、Up 和 SwiGLU，在第 11 个槽处理 Q8_0 共享专家。Down 根据层号对应的权重格式选择 Q5_1 或 Q8_0 路径。
+
+在 Radeon 8060S 上逐层上传真实权重，用固定合成输入，开启共享内存映射。各层预热后交替运行 31 轮，先取层内中位数，再取 48 层的中位数。两列使用相同路由方式，比较通用投影和专用专家内核。计时包含输入和输出传输，排除权重上传。
+
+| 单词元测量范围 | 通用投影 | 专用内核 | 耗时降低 |
+|---|---:|---:|---:|
+| 预选十路专家及共享专家 | 302.03 µs | 225.90 µs | 25.2% |
+| 含路由投影、选取与归一化的 MoE | 351.48 µs | 282.17 µs | 19.7% |
+
+固定路由时，48 层相对 CPU 解量化参考的最大 L2 相对误差为 2.60 × 10⁻⁷。设备路由与 CPU 选路后使用同一专用内核的最大相对误差为 2.44 × 10⁻⁷。上述测试只覆盖 MoE 子层，不包含注意力、状态更新及整模生成。
+
+```bash
+./scripts/build-quant
+export PERCH_FLASH_NEXT_DIR="$HOME/gufo/models/flash-next/UD-Q4_K_XL"
+export PERCH_FLASH_NEXT_MTP="$HOME/gufo/models/flash-next/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf"
+PERCH_FLASH_NEXT_ALL=1 ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^Test(Q51|FlashNext.*)$'
+```

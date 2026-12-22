@@ -378,3 +378,90 @@ save:
 }
 !92 = distinct !{!92, !93}
 !93 = !{!"llvm.loop.unroll.count", i32 2}
+
+; One wave selects ten of 512 logits. Lane r keeps the r-th winner.
+; Contiguous groups and first-set-bit tie breaking favor smaller IDs.
+declare float @llvm.vector.reduce.fmax.v16f32(<16 x float>)
+define amdgpu_kernel void @flash_next_route(ptr addrspace(1) %scores, ptr addrspace(1) %banks, ptr addrspace(1) %table, ptr addrspace(1) %coeff) #0 {
+entry:
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %src = getelementptr <16 x float>, ptr addrspace(1) %scores, i32 %lane
+  %raw = load <16 x float>, ptr addrspace(1) %src, align 16
+  ; Keep NaN logits from generating an out-of-range address.
+  %valid = fcmp ord <16 x float> %raw, %raw
+  %neg = insertelement <16 x float> poison, float 0xFFF0000000000000, i32 0
+  %floor = shufflevector <16 x float> %neg, <16 x float> poison, <16 x i32> zeroinitializer
+  %values = select <16 x i1> %valid, <16 x float> %raw, <16 x float> %floor
+  %first = shl i32 %lane, 4
+  br label %rank
+rank:
+  %r = phi i32 [0,%entry],[%next,%rank]
+  %v = phi <16 x float> [%values,%entry],[%remaining,%rank]
+  %peak = phi float [0.0,%entry],[%maximum,%rank]
+  %id = phi i32 [0,%entry],[%expert,%rank]
+  %score = phi float [0.0,%entry],[%logit,%rank]
+  %local = call float @llvm.vector.reduce.fmax.v16f32(<16 x float> %v)
+  %a = call float @max_peer(float %local, i32 %lane, i32 16)
+  %b = call float @max_peer(float %a, i32 %lane, i32 8)
+  %c = call float @max_peer(float %b, i32 %lane, i32 4)
+  %d = call float @max_peer(float %c, i32 %lane, i32 2)
+  %best = call float @max_peer(float %d, i32 %lane, i32 1)
+  %match = fcmp oeq float %best, %local
+  %mask = call i32 @llvm.amdgcn.ballot.i32(i1 %match)
+  %winner = call i32 @llvm.cttz.i32(i32 %mask, i1 false)
+  %take = icmp eq i32 %winner, %lane
+  %single = insertelement <16 x float> poison, float %local, i32 0
+  %broadcast = shufflevector <16 x float> %single, <16 x float> poison, <16 x i32> zeroinitializer
+  %matches = fcmp oeq <16 x float> %v, %broadcast
+  %bits = bitcast <16 x i1> %matches to i16
+  %wide = zext i16 %bits to i32
+  %j = call i32 @llvm.cttz.i32(i32 %wide, i1 false)
+  %index = add i32 %first, %j
+  %from = shl i32 %winner, 2
+  %selected = call i32 @llvm.amdgcn.ds.bpermute(i32 %from, i32 %index)
+  %own = icmp eq i32 %lane, %r
+  %expert = select i1 %own, i32 %selected, i32 %id
+  %logit = select i1 %own, float %best, float %score
+  %top = icmp eq i32 %r, 0
+  %maximum = select i1 %top, float %best, float %peak
+  %updated = insertelement <16 x float> %v, float 0xFFF0000000000000, i32 %j
+  %remaining = select i1 %take, <16 x float> %updated, <16 x float> %v
+  %next = add i32 %r, 1
+  %more = icmp ult i32 %next, 10
+  br i1 %more, label %rank, label %normalize, !llvm.loop !725
+normalize:
+  %active = icmp ult i32 %lane, 10
+  %delta = fsub float %logit, %maximum
+  %base2 = fmul float %delta, 0x3FF7154760000000
+  %e = call float @llvm.exp2.f32(float %base2)
+  %w = select i1 %active, float %e, float 0.0
+  %total = call float @mv_reduce(float %w, i32 %lane)
+  %weight = fdiv float %w, %total
+  %wp = getelementptr float, ptr addrspace(1) %coeff, i32 %lane
+  store float %weight, ptr addrspace(1) %wp
+  %use = icmp ult i32 %lane, 11
+  br i1 %use, label %bank, label %done
+bank:
+  ; Each bank descriptor contains routed base, bytes per expert, shared base.
+  %i = phi i32 [0,%normalize],[%inc,%bank]
+  %offset = mul i32 %i, 3
+  %rp = getelementptr i64, ptr addrspace(1) %banks, i32 %offset
+  %sp = getelementptr i64, ptr addrspace(1) %rp, i32 1
+  %hp = getelementptr i64, ptr addrspace(1) %rp, i32 2
+  %base = load i64, ptr addrspace(1) %rp
+  %size = load i64, ptr addrspace(1) %sp
+  %shared = load i64, ptr addrspace(1) %hp
+  %ext = zext i32 %expert to i64
+  %bytes = mul i64 %size, %ext
+  %routed = add i64 %base, %bytes
+  %addr = select i1 %active, i64 %routed, i64 %shared
+  %start = mul i32 %i, 11
+  %slot = add i32 %start, %lane
+  %dst = getelementptr i64, ptr addrspace(1) %table, i32 %slot
+  store i64 %addr, ptr addrspace(1) %dst
+  %inc = add i32 %i, 1
+  %again = icmp ult i32 %inc, 3
+  br i1 %again, label %bank, label %done
+done:
+  ret void
+}
