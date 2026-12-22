@@ -1,4 +1,4 @@
-; PLE: one wave owns a token and one of four 2048-channel streams.
+; PLE: one wave owns a token and one of four residual streams.
 ; As on the host, dot products accumulate in double before rounding to float.
 define internal float @ple_reduce(double %v, i32 %lane) alwaysinline {
   %a = call double @peer64(double %v, i32 %lane, i32 16)
@@ -10,7 +10,7 @@ define internal float @ple_reduce(double %v, i32 %lane) alwaysinline {
   ret float %s
 }
 
-define internal float @ple_rms(ptr addrspace(1) %src, i32 %lane) alwaysinline {
+define internal float @ple_rms(ptr addrspace(1) %src, i32 %lane, i32 %width) alwaysinline {
 entry:
   br label %loop
 loop:
@@ -22,11 +22,12 @@ loop:
   %sq = fmul double %x, %x
   %acc = fadd double %sum, %sq
   %next = add i32 %i, 32
-  %more = icmp ult i32 %next, 2048
+  %more = icmp ult i32 %next, %width
   br i1 %more, label %loop, label %done, !llvm.loop !0
 done:
   %s = call float @ple_reduce(double %acc, i32 %lane)
-  %avg = fmul float %s, 0.00048828125
+  %size = uitofp i32 %width to float
+  %avg = fdiv float %s, %size
   %eps = fadd float %avg, 0x3EB0C6F7A0000000
   %wide = fpext float %eps to double
   %root = call double @llvm.sqrt.f64(double %wide)
@@ -36,21 +37,31 @@ done:
 }
 
 define amdgpu_kernel void @ple_gate(ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %res, ptr addrspace(1) %weights, ptr addrspace(1) %norm) #0 {
+  call void @ple_gate_impl(ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %res, ptr addrspace(1) %weights, ptr addrspace(1) %norm, i32 2048)
+  ret void
+}
+
+define amdgpu_kernel void @ple_gate_2560(ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %res, ptr addrspace(1) %weights, ptr addrspace(1) %norm) #0 {
+  call void @ple_gate_impl(ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %res, ptr addrspace(1) %weights, ptr addrspace(1) %norm, i32 2560)
+  ret void
+}
+
+define internal void @ple_gate_impl(ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %res, ptr addrspace(1) %weights, ptr addrspace(1) %norm, i32 %width) alwaysinline {
 entry:
   %r = call i32 @llvm.amdgcn.workgroup.id.x()
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
   %token = lshr i32 %r, 2
   %stream = and i32 %r, 3
-  %rb = shl i32 %r, 11
-  %tb = shl i32 %token, 11
-  %wb = shl i32 %stream, 11
+  %rb = mul i32 %r, %width
+  %tb = mul i32 %token, %width
+  %wb = mul i32 %stream, %width
   %k = getelementptr float, ptr addrspace(1) %keys, i32 %rb
   %q = getelementptr float, ptr addrspace(1) %res, i32 %rb
   %w = getelementptr float, ptr addrspace(1) %weights, i32 %wb
   %val = getelementptr float, ptr addrspace(1) %values, i32 %tb
   %dst = getelementptr float, ptr addrspace(1) %norm, i32 %rb
-  %ks = call float @ple_rms(ptr addrspace(1) %k, i32 %lane)
-  %qs = call float @ple_rms(ptr addrspace(1) %q, i32 %lane)
+  %ks = call float @ple_rms(ptr addrspace(1) %k, i32 %lane, i32 %width)
+  %qs = call float @ple_rms(ptr addrspace(1) %q, i32 %lane, i32 %width)
   br label %dot
 dot:
   %i = phi i32 [%lane,%entry],[%next,%dot]
@@ -58,7 +69,8 @@ dot:
   %kp = getelementptr float, ptr addrspace(1) %k, i32 %i
   %qp = getelementptr float, ptr addrspace(1) %q, i32 %i
   %wk = getelementptr float, ptr addrspace(1) %w, i32 %i
-  %wq = getelementptr float, ptr addrspace(1) %wk, i32 8192
+  %stride = mul i32 %width, 4
+  %wq = getelementptr float, ptr addrspace(1) %wk, i32 %stride
   %ka = load float, ptr addrspace(1) %kp
   %qa = load float, ptr addrspace(1) %qp
   %kw = load float, ptr addrspace(1) %wk
@@ -72,11 +84,13 @@ dot:
   %prod = fmul double %kd, %qd
   %acc = fadd double %sum, %prod
   %next = add i32 %i, 32
-  %more = icmp ult i32 %next, 2048
+  %more = icmp ult i32 %next, %width
   br i1 %more, label %dot, label %gate, !llvm.loop !0
 gate:
   %s = call float @ple_reduce(double %acc, i32 %lane)
-  %a = fdiv float %s, 0x4046A09E60000000
+  %size = uitofp i32 %width to float
+  %divisor = call float @llvm.sqrt.f32(float %size)
+  %a = fdiv float %s, %divisor
   %mag = call float @llvm.fabs.f32(float %a)
   %clamp = call float @llvm.maxnum.f32(float %mag, float 0x3EB0C6F7A0000000)
   %root = call float @llvm.sqrt.f32(float %clamp)
@@ -95,11 +109,12 @@ apply:
   %gv = fmul float %g, %v
   store float %gv, ptr addrspace(1) %gp
   %inc = add i32 %j, 32
-  %again = icmp ult i32 %inc, 2048
+  %again = icmp ult i32 %inc, %width
   br i1 %again, label %apply, label %normalize, !llvm.loop !0
 normalize:
-  %gs = call float @ple_rms(ptr addrspace(1) %k, i32 %lane)
-  %conv = getelementptr float, ptr addrspace(1) %w, i32 16384
+  %gs = call float @ple_rms(ptr addrspace(1) %k, i32 %lane, i32 %width)
+  %normOff = mul i32 %width, 8
+  %conv = getelementptr float, ptr addrspace(1) %w, i32 %normOff
   br label %save
 save:
   %h = phi i32 [%lane,%normalize],[%step,%save]
@@ -112,7 +127,7 @@ save:
   %out = fmul float %scaled, %wc
   store float %out, ptr addrspace(1) %op
   %step = add i32 %h, 32
-  %keep = icmp ult i32 %step, 2048
+  %keep = icmp ult i32 %step, %width
   br i1 %keep, label %save, label %done, !llvm.loop !0
 done:
   ret void
@@ -121,14 +136,28 @@ done:
 ; Prefix the normalized batch with nine history rows. Four taps at
 ; offsets 0, 3, 6 and 9 are independent across time, with no in-place shift.
 define amdgpu_kernel void @ple_conv(ptr addrspace(1) %history, ptr addrspace(1) %w, ptr addrspace(1) %gated, ptr addrspace(1) %res) #0 {
+  call void @ple_conv_impl(ptr addrspace(1) %history, ptr addrspace(1) %w, ptr addrspace(1) %gated, ptr addrspace(1) %res, i32 2048)
+  ret void
+}
+
+define amdgpu_kernel void @ple_conv_2560(ptr addrspace(1) %history, ptr addrspace(1) %w, ptr addrspace(1) %gated, ptr addrspace(1) %res) #0 {
+  call void @ple_conv_impl(ptr addrspace(1) %history, ptr addrspace(1) %w, ptr addrspace(1) %gated, ptr addrspace(1) %res, i32 2560)
+  ret void
+}
+
+define internal void @ple_conv_impl(ptr addrspace(1) %history, ptr addrspace(1) %w, ptr addrspace(1) %gated, ptr addrspace(1) %res, i32 %width) alwaysinline {
   %i = call i32 @feature()
-  %channel = and i32 %i, 8191
+  %stride = mul i32 %width, 4
+  %channel = urem i32 %i, %stride
   %wp = getelementptr <4 x float>, ptr addrspace(1) %w, i32 %channel
   %ws = load <4 x float>, ptr addrspace(1) %wp
   %p0 = getelementptr float, ptr addrspace(1) %history, i32 %i
-  %p1 = getelementptr float, ptr addrspace(1) %p0, i32 24576
-  %p2 = getelementptr float, ptr addrspace(1) %p0, i32 49152
-  %p3 = getelementptr float, ptr addrspace(1) %p0, i32 73728
+  %off1 = mul i32 %stride, 3
+  %p1 = getelementptr float, ptr addrspace(1) %p0, i32 %off1
+  %off2 = mul i32 %stride, 6
+  %p2 = getelementptr float, ptr addrspace(1) %p0, i32 %off2
+  %off3 = mul i32 %stride, 9
+  %p3 = getelementptr float, ptr addrspace(1) %p0, i32 %off3
   %x0 = load float, ptr addrspace(1) %p0
   %x1 = load float, ptr addrspace(1) %p1
   %x2 = load float, ptr addrspace(1) %p2

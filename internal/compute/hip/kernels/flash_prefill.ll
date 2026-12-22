@@ -1952,6 +1952,16 @@ define amdgpu_kernel void @flash_next_sparse(ptr addrspace(1) %q, ptr addrspace(
   ret void
 }
 
+define amdgpu_kernel void @flash_next_sparse_f16(ptr addrspace(1) %q, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, i32 %n, ptr addrspace(1) %selection) #94 {
+  call void @flash_sparse_impl(ptr addrspace(1) %q, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, i32 %n, ptr addrspace(1) %selection, i1 true, i1 false, i1 true)
+  ret void
+}
+
+define amdgpu_kernel void @flash_next_sparse_tiled(ptr addrspace(1) %q, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, i32 %n, ptr addrspace(1) %selection) #94 {
+  call void @flash_sparse_impl(ptr addrspace(1) %q, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, i32 %n, ptr addrspace(1) %selection, i1 true, i1 true, i1 true)
+  ret void
+}
+
 define amdgpu_kernel void @flash_sparse(ptr addrspace(1) %q, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, i32 %n, ptr addrspace(1) %selection) #93 {
   call void @flash_sparse_impl(ptr addrspace(1) %q, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, i32 %n, ptr addrspace(1) %selection, i1 false, i1 false, i1 false)
   ret void

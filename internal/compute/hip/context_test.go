@@ -744,10 +744,15 @@ func TestFlashNextSparseHeads(t *testing.T) {
 	}
 	check(err)
 	defer p.Close()
-	if p.flashNextSparse == 0 || p.flashHeads == 0 {
+	if p.flashNextSparse == 0 || p.flashHeads == 0 || p.flashNextSparse16 == 0 || p.flashNextTiled == 0 || p.flashHeads16 == 0 || p.flashSplit16 == 0 || p.storeKV16 == 0 {
 		t.Fatal("rebuild Flash-Next kernels")
 	}
 	const n = 129
+	const plane = 262144 * 512 * 2
+	var hk uintptr
+	check(p.check("allocate FP16 KV", p.malloc(&hk, plane*2)))
+	defer p.free(hk)
+	hv := hk + plane
 	q, k, v, out, list := p.scratch, p.x, p.y, p.scratch+(16<<20), p.scratch+indexListOffset
 	rng := rand.New(rand.NewPCG(24, 12))
 	fill := func(ptr uintptr, count int) {
@@ -786,25 +791,54 @@ func TestFlashNextSparseHeads(t *testing.T) {
 		ref, got := make([]float32, n*6144), make([]float32, n*6144)
 		check(p.decodeKernel(p.flashHeads, n*24, q, k, v, out, uintptr(past), selection))
 		check(p.readOutput(out, ref))
-		check(p.writeInput(out, got))
-		check(p.kernelThreads(p.flashNextSparse, (n+3)/4*4, 256, q, k, v, out, uintptr(past), n, selection))
-		check(p.readOutput(out, got))
-		var worst float64
-		for h := range 24 {
-			var d, norm float64
-			for i := range n {
-				offset := (i*24 + h) * 256
-				for j, x := range ref[offset : offset+256] {
-					diff := float64(x - got[offset+j])
-					d += diff * diff
-					norm += float64(x) * float64(x)
-				}
-			}
-			worst = max(worst, math.Sqrt(d/norm))
+		convert := func(start, rows int) {
+			off := uintptr(start * 512)
+			check(p.decodeKernel(p.storeKV16, uint32(rows*2), k+off*4, v+off*4, hk+off*2, hv+off*2))
 		}
-		t.Logf("end=%d worst head relative L2=%g", end, worst)
-		if !(worst < .001) {
-			t.Fatalf("attention mismatch at %d", end)
+		convert(0, min(end, 2048))
+		if end > 2048 {
+			convert(end-2048, 2048)
+		}
+		for _, mode := range []string{"sparse", "sparse16", "heads16", "split16", "tiled16"} {
+			if mode == "tiled16" && end%4 != 0 {
+				continue
+			}
+			clear(got)
+			check(p.writeInput(out, got))
+			switch mode {
+			case "sparse":
+				check(p.kernelThreads(p.flashNextSparse, (n+3)/4*4, 256, q, k, v, out, uintptr(past), n, selection))
+			case "tiled16":
+				check(p.kernelThreads(p.transposeKV, uint32(end/4), 256, hk, hv, 0))
+				check(p.kernelThreads(p.flashNextTiled, (n+3)/4*4, 256, q, hk, hv, out, uintptr(past), n, selection))
+				check(p.kernelThreads(p.transposeKV, uint32(end/4), 256, hk, hv, 1))
+			case "sparse16":
+				check(p.kernelThreads(p.flashNextSparse16, (n+3)/4*4, 256, q, hk, hv, out, uintptr(past), n, selection))
+			case "heads16":
+				check(p.decodeKernel(p.flashHeads16, n*24, q, hk, hv, out, uintptr(past), selection))
+			case "split16":
+				tmp := p.scratch + (32 << 20)
+				check(p.decodeKernel(p.flashSplit16, n*24*16, q, hk, hv, tmp, uintptr(past), selection))
+				check(p.decodeKernel(p.mergeAttention, n*24, q, tmp, out))
+			}
+			check(p.readOutput(out, got))
+			var worst float64
+			for h := range 24 {
+				var d, norm float64
+				for i := range n {
+					offset := (i*24 + h) * 256
+					for j, x := range ref[offset : offset+256] {
+						diff := float64(x - got[offset+j])
+						d += diff * diff
+						norm += float64(x) * float64(x)
+					}
+				}
+				worst = max(worst, math.Sqrt(d/norm))
+			}
+			t.Logf("end=%d mode=%s worst head relative L2=%g", end, mode, worst)
+			if !(worst < .001) {
+				t.Fatalf("attention mismatch at %d in %s", end, mode)
+			}
 		}
 	}
 }

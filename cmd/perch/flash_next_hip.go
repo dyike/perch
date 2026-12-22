@@ -26,12 +26,13 @@ func runFlashNext(args []string) (err error) {
 	prompt := flags.String("prompt", "", "single user message, thinking disabled")
 	file := flags.String("prompt-file", "", "read a single user message from a text file")
 	mixed := flags.Bool("mixed-precision", true, "use FP16 WMMA for prefill projections and grouped experts (may change predictions)")
+	halfKV := flags.Bool("kv-f16", false, "store attention keys and values in FP16 (may change generated tokens)")
 	limit := flags.Int("tokens", 128, "maximum generated tokens")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if flags.NArg() != 0 || (*prompt == "") == (*file == "") || *limit < 1 {
-		return errors.New("usage: perch run flash-next (-prompt TEXT | -prompt-file PATH) [-tokens N] [-dir DIR] [-mixed-precision=false]")
+		return errors.New("usage: perch run flash-next (-prompt TEXT | -prompt-file PATH) [-tokens N] [-dir DIR] [-mixed-precision=false] [-kv-f16]")
 	}
 	if *file != "" {
 		data, err := os.ReadFile(*file)
@@ -62,6 +63,12 @@ func runFlashNext(args []string) (err error) {
 	}
 	defer func() { err = errors.Join(err, gpu.Close()) }()
 	gpu.WMMA = *mixed
+	if *halfKV {
+		gpu.TiledKV = true
+		if err := gpu.EnableHalfKV(); err != nil {
+			return err
+		}
+	}
 	if err := gpu.SetMapped(true); err != nil {
 		return err
 	}

@@ -164,6 +164,7 @@ type Packed struct {
 	routerBlock, router8, bf16Block8      uintptr
 	dotDown, routeTop8                    uintptr
 	pleGate, pleConv                      uintptr
+	pleGate2560, pleConv2560              uintptr
 	mixedTokens, mixedRows                int // 上一次 MixStreams 留在输入区的批大小和附加投影行数。
 	hcReadyX                              uintptr
 	hcReadyN                              int
@@ -183,6 +184,8 @@ type Packed struct {
 	flashNextGateUp, flashNextDown        uintptr
 	flashNextGate                         [2]uintptr
 	flashNextSparse                       uintptr
+	flashNextSparse16, flashNextTiled     uintptr
+	flashHeads16, flashSplit16            uintptr
 	flashClear, flashScatter, flashJobs   uintptr
 	flashMM                               [14]uintptr
 	flashOrder, flashOrderedGate          uintptr
@@ -492,6 +495,7 @@ func OpenPacked(path string) (*Packed, error) {
 		p.deltaGates = 0
 	}
 	for name, fn := range map[string]*uintptr{
+		"ple_gate_2560": &p.pleGate2560, "ple_conv_2560": &p.pleConv2560,
 		"ple_gate": &p.pleGate, "ple_conv": &p.pleConv,
 		"pair_half_12": &p.pairHalf[0], "pair_half_13": &p.pairHalf[1], "down_13": &p.downHalf[0], "down_14": &p.downHalf[1],
 		"pair_input": &p.pairInput, "pair_12": &p.pairKernel[0], "pair_13": &p.pairKernel[1],
@@ -534,8 +538,9 @@ func OpenPacked(path string) (*Packed, error) {
 		"gdn_q8_4_4":    &p.gdn27.q8,
 		"verify_conv27": &p.gdn27.verifyConv, "verify_delta27": &p.gdn27.verifyDelta,
 		"conv_norm27": &p.gdn27.conv, "gates27": &p.gdn27.gates, "delta27": &p.gdn27.delta, "head27": &p.gdn27.head,
-		"flash_next_sparse": &p.flashNextSparse,
-		"fn_clear":          &p.flashClear, "fn_scatter": &p.flashScatter, "fn_jobs": &p.flashJobs,
+		"flash_next_sparse_tiled": &p.flashNextTiled, "flash_next_sparse": &p.flashNextSparse, "flash_next_sparse_f16": &p.flashNextSparse16,
+		"flash_next_indexed_heads_f16": &p.flashHeads16, "flash_next_indexed_split_f16": &p.flashSplit16,
+		"fn_clear": &p.flashClear, "fn_scatter": &p.flashScatter, "fn_jobs": &p.flashJobs,
 		"fn_mm_7": &p.flashMM[7], "fn_mm_8": &p.flashMM[8], "fn_mm_12": &p.flashMM[12], "fn_mm_13": &p.flashMM[13],
 		"flash_next_order": &p.flashOrder, "flash_ordered_gate": &p.flashOrderedGate, "flash_ordered_down_51": &p.flashOrderedDown,
 		"flash_next_rotate": &p.flashRotate, "flash_next_head": &p.flashHead, "flash_next_batch_mix": &p.flashBatchMix,

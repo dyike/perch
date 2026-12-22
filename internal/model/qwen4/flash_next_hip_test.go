@@ -191,6 +191,50 @@ func checkFlashNextExperts(t *testing.T, e compute.ExpertWeights, router compute
 	}
 }
 
+// Exercise independent cold prompts at the model limit. Keep the dense
+// regression test separate because its reference retains FP32 KV.
+func TestFlashNextLongKV(t *testing.T) {
+	if os.Getenv("PERCH_FLASH_NEXT_SCALE") != "1" {
+		t.Skip("set PERCH_FLASH_NEXT_SCALE=1 for 128K and 256K")
+	}
+	w := openTestFlashNext(t)
+	gpu, err := hip.OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gpu.Close()
+	if err := gpu.SetMapped(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := gpu.EnableHalfKV(); err != nil {
+		t.Fatal(err)
+	}
+	gpu.WMMA, gpu.TiledKV = true, true
+	start := time.Now()
+	s, err := w.NewSessionWithContext(gpu, compute.FlashNextContext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Log("load", time.Since(start))
+	// Report only completed batches. The span already synchronizes to
+	// expose its output, so this does not add a device barrier.
+	span := s.spans[1]
+	s.spans[1] = func(pos int, res []float32) error {
+		if pos == 0 {
+			start = time.Now()
+		}
+		err := span(pos, res)
+		end := pos + len(res)/(4*flashWidth)
+		if err == nil && end%32768 == 0 {
+			t.Logf("prefilled %d tokens in %v", end, time.Since(start))
+		}
+		return err
+	}
+	for _, records := range []int{8804, 17070} {
+		t.Run(strconv.Itoa(records), func(t *testing.T) { checkFlashNextLookup(t, w, s, records) })
+	}
+}
+
 func TestFlashNextSession(t *testing.T) {
 	if os.Getenv("PERCH_FLASH_NEXT_SESSION") != "1" {
 		t.Skip("set PERCH_FLASH_NEXT_SESSION=1 for resident trunk")
@@ -665,5 +709,56 @@ func checkFlashNextLookup(t *testing.T, w *FlashNextWeights, s *FlashNextSession
 	t.Logf("records=%d n=%d first=%v rate=%.2f decode=%.2f text=%q", records, len(ids), first, float64(len(ids))/first.Seconds(), float64(len(out))/elapsed.Seconds(), got)
 	if strings.ReplaceAll(strings.TrimSpace(got), "，", ",") != want {
 		t.Errorf("lookup got %q want %q", got, want)
+	}
+}
+
+func TestFlashNextPLE(t *testing.T) {
+	w := openTestFlashNext(t)
+	p, err := hip.OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	p.WMMA = true
+	if err := p.SetMapped(true); err != nil {
+		t.Fatal(err)
+	}
+	m := w.file
+	for _, name := range []string{"blk.1.ple_key", "blk.1.ple_value"} {
+		if err := p.PreparePacked(m.matrix(name).Data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	model := &Model{gpu: p, tensors: m.tensors, mult: m.mult, mod: m.mod, offset: m.offset}
+	ref, fast := &session{Model: model}, &session{Model: model}
+	for _, n := range []int{17, 2048, 1, 128} {
+		ids := make([]int, n)
+		for i := range ids {
+			ids[i] = 100 + i%150
+		}
+		const wide = flashWidth * 4
+		x := make(vector, n*wide)
+		for i := range x {
+			x[i] = float32(i%113-56) / 128
+		}
+		y := slices.Clone(x)
+		p.HostPLE = true
+		start := time.Now()
+		ref.pleWidth(ids, x, nil, flashWidth)
+		host := time.Since(start)
+		p.HostPLE = false
+		start = time.Now()
+		fast.pleWidth(ids, y, nil, flashWidth)
+		device := time.Since(start)
+		if ref.err != nil || fast.err != nil {
+			t.Fatalf("reference=%v gpu=%v", ref.err, fast.err)
+		}
+		for name, pair := range map[string][2]vector{"residual": {x, y}, "history": {ref.pleHistory, fast.pleHistory}} {
+			worst := flashWorstRowError(pair[0], pair[1], wide)
+			t.Logf("n=%d %s worst L2=%g host=%v device=%v", n, name, worst, host, device)
+			if !(worst < 1e-5) {
+				t.Errorf("%s mismatch", name)
+			}
+		}
 	}
 }
