@@ -662,3 +662,27 @@ write:
 end:
   ret void
 }
+
+; Flash-Next MTP. Grid Y indexes ten selected experts and the shared
+; expert. Gate and up use the same input, down uses one vector per slot.
+define amdgpu_kernel void @flash_next_gate_up(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y) #0 {
+  %slot = call i32 @llvm.amdgcn.workgroup.id.y()
+  %ptr = getelementptr ptr addrspace(1), ptr addrspace(1) %table, i32 %slot
+  %w = load ptr addrspace(1), ptr addrspace(1) %ptr
+  %off = mul i32 %slot, 640
+  %out = getelementptr float, ptr addrspace(1) %y, i32 %off
+  call void @verify_vec4_1(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %out, i32 2560, i32 2720, i32 8)
+  ret void
+}
+
+define amdgpu_kernel void @flash_next_down(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %y) #0 {
+  %slot = call i32 @llvm.amdgcn.workgroup.id.y()
+  %ptr = getelementptr ptr addrspace(1), ptr addrspace(1) %table, i32 %slot
+  %w = load ptr addrspace(1), ptr addrspace(1) %ptr
+  %src = mul i32 %slot, 640
+  %dst = mul i32 %slot, 2560
+  %in = getelementptr float, ptr addrspace(1) %x, i32 %src
+  %out = getelementptr float, ptr addrspace(1) %y, i32 %dst
+  call void @verify_vec4_1(ptr addrspace(1) %w, ptr addrspace(1) %in, ptr addrspace(1) %out, i32 640, i32 680, i32 8)
+  ret void
+}

@@ -143,3 +143,17 @@ PERCH_DENSE_BENCH=1 PERCH_DENSE_AB=1 PERCH_DENSE_TASKS=1 \
 PERCH_DENSE_BENCH=1 PERCH_DENSE_AB=k PERCH_DENSE_TASKS=1 \
     ./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestDense27Session$'
 ```
+
+## Qwen3.8-Flash-Next 预测层的 Q8_0 专家
+
+[预测层加载器](../internal/model/qwen4/flash_next.go)只映射独立的 `mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf`，检查文件大小和头部摘要。第 48 号块有 512 个路由专家，输入宽度 2560，中间宽度 640。它与 35B 模型的八路调度不同，不能把专家编号限制在 255 以内。
+
+[单词元调度](../internal/compute/hip/flash_next.go)把十个指定专家和一个共享专家的 Gate、Up、Down 地址一次写入设备表。[投影内核](../internal/compute/hip/kernels/experts_mv.ll)把 Gate 和 Up 合成一个网格，每波前处理四个输出行。Down 读取每个槽自己的 SwiGLU 结果，最后按给定顺序累加十路加权输出和共享门控输出。
+
+Radeon 8060S 上使用真实 Q8_0 权重、固定合成输入和预选路由（含 0、256 和 511）。每组预热后交替运行 31 轮，三组中位数再取中位数。共享内存映射开启时，从通用 HIP 投影的 371.57 µs 降到 301.08 µs（降低 19.0%），关闭映射时从 393.39 µs 降到 320.52 µs。两条路径相对 CPU 解量化参考的 L2 误差均约 2.4 × 10⁻⁷。计时覆盖输入、专家计算、合并和读回，排除上传权重、路由选择及其他模型层。
+
+```bash
+./scripts/build-quant
+PERCH_FLASH_NEXT_MTP="$HOME/gufo/models/flash-next/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf" \
+  ./scripts/hip-go test -count=3 -v ./internal/model/qwen4 -run '^TestFlashNextExperts$'
+```

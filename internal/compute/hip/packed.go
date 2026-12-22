@@ -179,6 +179,8 @@ type Packed struct {
 	wmmaHCMix                             uintptr
 	tiles                                 matrixTiles
 	denseMVK                              [3]uintptr
+	flashNextGateUp, flashNextDown        uintptr
+	flashNextMix                          uintptr
 	denseMVXS, denseMVNL                  uintptr
 	densePanel                            [24][3]uintptr
 	denseWide, denseExpand                [24]uintptr
@@ -520,6 +522,7 @@ func OpenPacked(path string) (*Packed, error) {
 		"gdn_q8_4_4":    &p.gdn27.q8,
 		"verify_conv27": &p.gdn27.verifyConv, "verify_delta27": &p.gdn27.verifyDelta,
 		"conv_norm27": &p.gdn27.conv, "gates27": &p.gdn27.gates, "delta27": &p.gdn27.delta, "head27": &p.gdn27.head,
+		"flash_next_gate_up": &p.flashNextGateUp, "flash_next_down": &p.flashNextDown, "mix_flash_next": &p.flashNextMix,
 		"dense_mv_12": &p.denseMVK[0], "dense_mv_13": &p.denseMVK[1], "dense_mv_14": &p.denseMVK[2],
 		"dense_mv_xs":   &p.denseMVXS,
 		"dense_mv_nl":   &p.denseMVNL,

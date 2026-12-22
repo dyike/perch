@@ -645,21 +645,31 @@ define internal float @swiglu_value(ptr addrspace(1) %gate, ptr addrspace(1) %up
   ret float %value
 }
 
-; Sum eight routed experts in router order, then add the gated shared expert.
+; Sum routed experts in router order, then add the gated shared expert.
 define amdgpu_kernel void @mix_experts(ptr addrspace(1) %parts, ptr addrspace(1) %weights, ptr addrspace(1) %shared, ptr addrspace(1) %gate) #0 {
+  call void @mix_routed(ptr addrspace(1) %parts, ptr addrspace(1) %weights, ptr addrspace(1) %shared, ptr addrspace(1) %gate, i32 2048, i32 8)
+  ret void
+}
+
+define amdgpu_kernel void @mix_flash_next(ptr addrspace(1) %parts, ptr addrspace(1) %weights, ptr addrspace(1) %shared, ptr addrspace(1) %gate) #0 {
+  call void @mix_routed(ptr addrspace(1) %parts, ptr addrspace(1) %weights, ptr addrspace(1) %shared, ptr addrspace(1) %gate, i32 2560, i32 10)
+  ret void
+}
+
+define internal void @mix_routed(ptr addrspace(1) %parts, ptr addrspace(1) %weights, ptr addrspace(1) %shared, ptr addrspace(1) %gate, i32 %width, i32 %routes) alwaysinline {
 entry:
   %t = call i32 @llvm.amdgcn.workgroup.id.y()
   %i = call i32 @feature()
-  %base = shl i32 %t, 11
+  %base = mul i32 %t, %width
   %dst = add i32 %base, %i
   %gptr = getelementptr float, ptr addrspace(1) %gate, i32 %t
-  %slots = shl i32 %t, 3
+  %slots = mul i32 %t, %routes
   br label %loop
 loop:
   %j = phi i32 [0,%entry],[%next,%loop]
   %acc = phi float [0.0,%entry],[%sum,%loop]
   %route = add i32 %slots, %j
-  %offset = shl i32 %route, 11
+  %offset = mul i32 %route, %width
   %index = add i32 %offset, %i
   %pp = getelementptr float, ptr addrspace(1) %parts, i32 %index
   %wp = getelementptr float, ptr addrspace(1) %weights, i32 %route
@@ -668,7 +678,7 @@ loop:
   %prod = fmul float %p, %w
   %sum = fadd float %acc, %prod
   %next = add i32 %j, 1
-  %more = icmp ult i32 %next, 8
+  %more = icmp ult i32 %next, %routes
   br i1 %more, label %loop, label %write
 write:
   %sp = getelementptr float, ptr addrspace(1) %shared, i32 %dst
