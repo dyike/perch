@@ -210,9 +210,13 @@ func (p *Packed) growBank(bank *attentionBank, past, history int) error {
 }
 
 func (p *Packed) indexBlocks(bank *attentionBank, b compute.AttentionBatch, n int, kvOnly bool, angles, input uintptr) (uintptr, error) {
+	return p.indexBlocksWidth(bank, b, n, kvOnly, angles, input, 2048)
+}
+
+func (p *Packed) indexBlocksWidth(bank *attentionBank, b compute.AttentionBatch, n int, kvOnly bool, angles, input uintptr, width int) (uintptr, error) {
 	idx := b.Index
 	past, end := b.Past, b.Past+n
-	if len(idx.Rope) < end*64 || len(idx.Rope) > compute.QwenContext*64 || idx.Query.Kind != 30 || idx.Key.Kind != 30 || idx.Key.Rows != 128 || idx.Query.Rows != 512 || idx.Query.Cols != 2048 || idx.Key.Cols != 2048 || len(idx.KNorm.Data) != 512 || len(idx.QNorm.Data) != 512 {
+	if len(idx.Rope) < end*64 || len(idx.Rope) > compute.QwenContext*64 || idx.Query.Kind != 30 || idx.Key.Kind != 30 || idx.Key.Rows != 128 || idx.Query.Rows != 512 || idx.Query.Cols != width || idx.Key.Cols != width || len(idx.KNorm.Data) != 512 || len(idx.QNorm.Data) != 512 {
 		return 0, errors.New("invalid attention index")
 	}
 	kn, qn := p.cache[&idx.KNorm.Data[0]], p.cache[&idx.QNorm.Data[0]]
@@ -234,7 +238,7 @@ func (p *Packed) indexBlocks(bank *attentionBank, b compute.AttentionBatch, n in
 	}
 	raw, pooled := bank.raw(), bank.pooled()
 	var indexPacking densePacking
-	if err := p.denseWith(idx.Key, input, raw+uintptr((past-bank.rawBase)*128*4), n, 2048, 128, &indexPacking); err != nil {
+	if err := p.denseWith(idx.Key, input, raw+uintptr((past-bank.rawBase)*128*4), n, width, 128, &indexPacking); err != nil {
 		return 0, err
 	}
 	if blocks := end/4 - past/4; blocks > 0 {
@@ -251,7 +255,7 @@ func (p *Packed) indexBlocks(bank *attentionBank, b compute.AttentionBatch, n in
 	}
 	// 查询、分数、按时间排序的块号分开，选块之后的 QKV 投影不使用这段空间。
 	q := p.scratch + (128 << 20)
-	if err := p.denseWith(idx.Query, input, q, n, 2048, 512, &indexPacking); err != nil {
+	if err := p.denseWith(idx.Query, input, q, n, width, 512, &indexPacking); err != nil {
 		return 0, err
 	}
 	if err := p.decodeKernel(p.indexNorm, uint32(n*4), q, q, qn, angles, 0); err != nil {

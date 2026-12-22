@@ -205,7 +205,11 @@ func TestFlashNextSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	s, err := w.NewSession(gpu)
+	size := compute.QwenDenseContext
+	if os.Getenv("PERCH_FLASH_NEXT_LONG") == "1" {
+		size = 16384
+	}
+	s, err := w.NewSessionWithContext(gpu, size)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,7 +217,10 @@ func TestFlashNextSession(t *testing.T) {
 	gpu.WMMA = true
 	checkFlashNextSpans(t, w, gpu)
 	if os.Getenv("PERCH_FLASH_NEXT_PREFILL") == "1" {
-		benchmarkFlashNextPrefill(t, w, gpu, s)
+		benchmarkFlashNextPrefill(t, w, gpu, s, []int{36, 512, 1024, 1920}, false)
+	}
+	if os.Getenv("PERCH_FLASH_NEXT_LONG") == "1" {
+		benchmarkFlashNextPrefill(t, w, gpu, s, []int{4096, 8449}, true)
 	}
 	if os.Getenv("PERCH_FLASH_NEXT_AB") == "1" {
 		benchmarkFlashNextPaths(t, w, gpu, s)
@@ -423,9 +430,14 @@ func TestFlashNextBatch(t *testing.T) {
 	if err := gpu.SetMapped(true); err != nil {
 		t.Fatal(err)
 	}
-	angles := ropeTable(compute.QwenDenseContext)[:64*compute.QwenDenseContext]
+	denseAngles := ropeTable(compute.QwenDenseContext)[:64*compute.QwenDenseContext]
 	for _, i := range []int{0, 2, 3, 4} {
 		block := flashBlockWeights(w.file, i)
+		angles := denseAngles
+		if i == 3 {
+			angles = ropeTable(2304)[:2304*64]
+			block.Index = w.file.attentionIndexWeights("blk.3.", angles)
+		}
 		var data [][]byte
 		for name, m := range w.file.tensors {
 			if strings.HasPrefix(name, "blk."+strconv.Itoa(i)+".") {
@@ -445,7 +457,27 @@ func TestFlashNextBatch(t *testing.T) {
 		}
 		const wide = 4 * flashWidth
 		pos := 0
-		for _, n := range []int{3, 7, 54, 5, 128, 1} {
+		sizes := []int{3, 7, 54, 5, 128, 1, 17}
+		if i == 3 {
+			// Seed the same history up to 2045. The next batch straddles
+			// the first sparse block and the following decode uses split heads.
+			for pos < 2045 {
+				n := min(128, 2045-pos)
+				x := make(vector, wide*n)
+				for j := range x {
+					x[j] = float32((j*71+j/23+pos*31)%503-251) / 128
+				}
+				if err := serial(pos, slices.Clone(x)); err != nil {
+					t.Fatal(err)
+				}
+				if err := batch(pos, x); err != nil {
+					t.Fatal(err)
+				}
+				pos += n
+			}
+			sizes = []int{19, 1, 3, 127, 1}
+		}
+		for _, n := range sizes {
 			ref := make(vector, wide*n)
 			for j := range ref {
 				ref[j] = float32((j*71+j/23+pos*31)%503-251) / 128
@@ -479,10 +511,10 @@ func TestFlashNextBatch(t *testing.T) {
 	}
 }
 
-func benchmarkFlashNextPrefill(t *testing.T, w *FlashNextWeights, gpu *hip.Packed, s *FlashNextSession) {
+func benchmarkFlashNextPrefill(t *testing.T, w *FlashNextWeights, gpu *hip.Packed, s *FlashNextSession, lengths []int, mixedOnly bool) {
 	old := gpu.WMMA
 	defer func() { s.seq.SerialPrefill = false; gpu.WMMA = old }()
-	for _, n := range []int{36, 512, 1024, 1920} {
+	for _, n := range lengths {
 		prompt := "请简述矩阵乘法的分块为何能提高缓存命中率，附上分块的伪代码，详细解释各个变量的含义。"
 		if n > 36 {
 			var list strings.Builder
@@ -500,7 +532,7 @@ func benchmarkFlashNextPrefill(t *testing.T, w *FlashNextWeights, gpu *hip.Packe
 		}
 		var ref []int
 		for _, mode := range []string{"serial", "batch", "wmma"} {
-			if mode == "serial" && n > 512 {
+			if mixedOnly && mode != "wmma" || mode == "serial" && n > 512 {
 				continue
 			}
 			gpu.WMMA = mode == "wmma"

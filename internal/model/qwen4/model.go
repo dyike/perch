@@ -456,7 +456,11 @@ func (s *session) attentionIndex(prefix string, angles []float32) compute.Attent
 	if !s.indexed {
 		return compute.AttentionIndex{}
 	}
-	return compute.AttentionIndex{Rope: angles, Query: s.matrix(prefix + "indexer.q_proj"), Key: s.matrix(prefix + "indexer.k_proj"), QNorm: s.matrix(prefix + "indexer.q_norm"), KNorm: s.matrix(prefix + "indexer.k_norm")}
+	return s.attentionIndexWeights(prefix, angles)
+}
+
+func (m *Model) attentionIndexWeights(prefix string, angles []float32) compute.AttentionIndex {
+	return compute.AttentionIndex{Rope: angles, Query: m.matrix(prefix + "indexer.q_proj"), Key: m.matrix(prefix + "indexer.k_proj"), QNorm: m.matrix(prefix + "indexer.q_norm"), KNorm: m.matrix(prefix + "indexer.k_norm")}
 }
 
 func (s *session) attention(p string, b *state, x vector, next *compute.ResidualBatch) vector {

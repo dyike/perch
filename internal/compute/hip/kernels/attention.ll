@@ -561,13 +561,13 @@ done:
 !8751 = !{!"llvm.loop.unroll.count", i32 4}
 
 ; Flash-Next uses 24 gated queries, 12 per FP32 KV head.
-define amdgpu_kernel void @flash_next_heads(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past) #0 {
-  call void @causal_heads_impl(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) null, i1 false, i1 false, i1 false, i32 24, i32 12, i32 64)
+define amdgpu_kernel void @flash_next_indexed_heads(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %list) #0 {
+  call void @causal_heads_impl(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %list, i1 false, i1 false, i1 false, i32 24, i32 12, i32 64)
   ret void
 }
 
-define amdgpu_kernel void @flash_next_split(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past) #0 {
-  call void @causal_heads_impl(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) null, i1 false, i1 true, i1 false, i32 24, i32 12, i32 64)
+define amdgpu_kernel void @flash_next_indexed_split(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %list) #0 {
+  call void @causal_heads_impl(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %past, ptr addrspace(1) %list, i1 false, i1 true, i1 false, i32 24, i32 12, i32 64)
   ret void
 }
 

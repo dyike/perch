@@ -77,7 +77,7 @@ func TestFlashNextWeights(t *testing.T) {
 }
 
 func TestFlashNextRejectsInvalidInput(t *testing.T) {
-	s := &FlashNextSession{w: &FlashNextWeights{file: &Model{tokens: []string{"a"}}}, seq: &session{pos: 2047}}
+	s := &FlashNextSession{w: &FlashNextWeights{file: &Model{tokens: []string{"a"}}}, capacity: 2048, seq: &session{pos: 2047}}
 	for _, ids := range [][]int{nil, {-1}, {1}, {0, 0}} {
 		if _, err := s.Next(false, ids); err == nil || s.seq.pos != 2047 {
 			t.Fatalf("invalid continuation accepted or changed history: %v", ids)

@@ -11,6 +11,7 @@ const (
 	QwenContext       = 1 << 20 // Qwen4-35B-A3B GGUF 的 qwen4exp.context_length
 	QwenDFlashContext = 16384   // 独立草稿模型的固定缓存
 	QwenDenseContext  = 2048
+	FlashNextContext  = 1 << 18 // Flash-Next GGUF context_length
 )
 
 type AttentionIndex struct {
@@ -168,6 +169,7 @@ type FlashNextMixer struct {
 
 // FlashNextBlock contains one recurrent or attention sublayer and one MoE.
 type FlashNextBlock struct {
+	Index      AttentionIndex
 	Input, FFN FlashNextMixer
 	GDN        *DenseGDNWeights
 	Attention  *DenseAttentionWeights

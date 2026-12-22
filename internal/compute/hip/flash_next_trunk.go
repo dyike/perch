@@ -9,9 +9,10 @@ import (
 )
 
 type flashBlock struct {
-	w                  compute.FlashNextBlock
-	g                  *DenseGDN
-	keys, values, norm uintptr
+	w    compute.FlashNextBlock
+	g    *DenseGDN
+	bank attentionBank
+	norm uintptr
 }
 
 // NewFlashNextSpan keeps the residual, GDN states and FP32 KV on the GPU.
@@ -24,8 +25,8 @@ func (p *Packed) NewFlashNextSpan(weights []compute.FlashNextBlock, angles []flo
 		p.flashNextAct == 0 || p.flashNextMix == 0 || p.flashNextRoute == 0 {
 		return nil, errors.New("missing Flash-Next kernels, run scripts/build-quant")
 	}
-	const capacity = compute.QwenDenseContext
-	if len(weights) < 1 || len(weights) > 48 || len(angles) != 64*capacity {
+	capacity := len(angles) / 64
+	if len(weights) < 1 || len(weights) > 48 || capacity < compute.QwenDenseContext || capacity > compute.FlashNextContext || capacity%4 != 0 || len(angles) != 64*capacity {
 		return nil, errors.New("invalid Flash-Next span")
 	}
 	layers := make([]flashBlock, len(weights))
@@ -73,20 +74,34 @@ func (p *Packed) NewFlashNextSpan(weights []compute.FlashNextBlock, angles []flo
 		}
 		b.norm = p.cache[&a.Norm[0]]
 		if rope == 0 {
-			if err := p.check("allocate Flash-Next angles", p.malloc(&rope, capacity*64*4)); err != nil {
+			if err := p.check("allocate Flash-Next angles", p.malloc(&rope, uintptr(capacity*64*4))); err != nil {
 				return nil, err
 			}
 			p.denseStates = append(p.denseStates, rope)
-			if err := p.check("upload Flash-Next angles", p.upload(rope, &angles[0], capacity*64*4, hostToDevice)); err != nil {
+			if err := p.check("upload Flash-Next angles", p.upload(rope, &angles[0], uintptr(capacity*64*4), hostToDevice)); err != nil {
 				return nil, err
 			}
 		}
-		const size = capacity * 512 * 4
-		if err := p.check("allocate Flash-Next KV", p.malloc(&b.keys, 2*size)); err != nil {
+		b.bank.rows = capacity
+		size := 2 * b.bank.planeBytes()
+		if capacity > compute.QwenDenseContext {
+			if len(w.Index.Rope) != len(angles) || p.indexNorm == 0 || p.indexScore == 0 || p.indexSelect == 0 {
+				return nil, errors.New("missing Flash-Next attention index")
+			}
+			for _, m := range []compute.PackedMatrix{w.Index.Key, w.Index.Query, w.Index.KNorm, w.Index.QNorm} {
+				if len(m.Data) == 0 {
+					return nil, errors.New("empty Flash-Next attention index weight")
+				}
+				if err := p.PreparePacked(m.Data); err != nil {
+					return nil, err
+				}
+			}
+			size = b.bank.bytes()
+		}
+		if err := p.check("allocate Flash-Next KV", p.malloc(&b.bank.ptr, size)); err != nil {
 			return nil, err
 		}
-		p.denseStates = append(p.denseStates, b.keys)
-		b.values = b.keys + size
+		p.denseStates = append(p.denseStates, b.bank.ptr)
 	}
 	next := 0
 	return func(pos int, res []float32) error {
@@ -160,8 +175,18 @@ func (p *Packed) NewFlashNextSpan(weights []compute.FlashNextBlock, angles []flo
 
 func (p *Packed) flashAttention(b *flashBlock, pos, n int, rope uintptr) error {
 	a := b.w.Attention
+	var list uintptr
+	angles := rope + uintptr(pos*64*4)
+	if b.bank.rows > compute.QwenDenseContext {
+		var err error
+		list, err = p.indexBlocksWidth(&b.bank, compute.AttentionBatch{Index: b.w.Index, Past: pos}, n, false, angles, p.x, 2560)
+		if err != nil {
+			return err
+		}
+	}
+	keys, values := b.bank.ptr, b.bank.ptr+b.bank.planeBytes()
 	offset := uintptr(pos * 512 * 4)
-	q, k, v := p.y, b.keys+offset, b.values+offset
+	q, k, v := p.y, keys+offset, values+offset
 	out := q + uintptr(n*12288*4)
 	for _, proj := range [...]struct {
 		m   compute.PackedMatrix
@@ -172,18 +197,18 @@ func (p *Packed) flashAttention(b *flashBlock, pos, n int, rope uintptr) error {
 		}
 	}
 
-	if err := p.kernelGrid(p.flashRotate, 26, uint32(n), 32, q, k, b.norm, rope+uintptr(pos*64*4)); err != nil {
+	if err := p.kernelGrid(p.flashRotate, 26, uint32(n), 32, q, k, b.norm, angles); err != nil {
 		return err
 	}
 	heads := uint32(24 * n)
 	if pos >= 64 && n <= 16 {
-		if err := p.decodeKernel(p.flashSplit, heads*16, q, b.keys, b.values, p.scratch, uintptr(pos)); err != nil {
+		if err := p.decodeKernel(p.flashSplit, heads*16, q, keys, values, p.scratch, uintptr(pos), list); err != nil {
 			return err
 		}
 		if err := p.decodeKernel(p.mergeAttention, heads, q, p.scratch, out); err != nil {
 			return err
 		}
-	} else if err := p.decodeKernel(p.flashHeads, heads, q, b.keys, b.values, out, uintptr(pos)); err != nil {
+	} else if err := p.decodeKernel(p.flashHeads, heads, q, keys, values, out, uintptr(pos), list); err != nil {
 		return err
 	}
 	return p.dense(a.Out, out, p.x, n, 6144, 2560)

@@ -117,7 +117,7 @@ define internal i32 @partner(ptr addrspace(1) %table, i32 %slot) alwaysinline {
   ret i32 %v
 }
 
-define internal <2 x float> @two_swiglu(ptr addrspace(1) %gate, ptr addrspace(1) %up, ptr addrspace(1) %x, i32 %kind, i32 %lane, i32 %distance) alwaysinline {
+define internal <2 x float> @two_swiglu(ptr addrspace(1) %gate, ptr addrspace(1) %up, ptr addrspace(1) %x, i32 %kind, i32 %lane, i32 %distance, i32 %blocks) alwaysinline {
 entry:
   %koff = sub i32 %kind, 12
   %kquant = icmp ult i32 %koff, 3
@@ -137,7 +137,7 @@ kloop:
   %kb1 = call float @mac8(ptr addrspace(1) %x, i32 0, i32 %kcol, <8 x float> %uw, float %kb_acc)
   %kd1 = call float @mac8(ptr addrspace(1) %x, i32 %distance, i32 %kcol, <8 x float> %uw, float %kd)
   %kb_next = add i32 %kb, 1
-  %kb_more = icmp ult i32 %kb_next, 8
+  %kb_more = icmp ult i32 %kb_next, %blocks
   br i1 %kb_more, label %kloop, label %done, !llvm.loop !725
 loop:
   %i = phi i32 [0,%entry],[%next,%loop]
@@ -159,7 +159,8 @@ loop:
   %b1 = call float @llvm.fma.f32(float %xf0, float %u, float %b)
   %d1 = call float @llvm.fma.f32(float %xf1, float %u, float %d)
   %next = add i32 %i, 1
-  %more = icmp ult i32 %next, 64
+  %groups = shl i32 %blocks, 3
+  %more = icmp ult i32 %next, %groups
   br i1 %more, label %loop, label %done, !llvm.loop !725
 done:
   %fa = phi float [%ka1,%kloop],[%a1,%loop]
@@ -313,7 +314,7 @@ dual:
   %peerToken = lshr i32 %peer1, 3
   %gap = sub i32 %peerToken, %rt
   %distance = shl i32 %gap, 11
-  %both = call <2 x float> @two_swiglu(ptr addrspace(1) %gp, ptr addrspace(1) %up, ptr addrspace(1) %x, i32 %kind, i32 %lane, i32 %distance)
+  %both = call <2 x float> @two_swiglu(ptr addrspace(1) %gp, ptr addrspace(1) %up, ptr addrspace(1) %x, i32 %kind, i32 %lane, i32 %distance, i32 8)
   %leader = icmp eq i32 %lane, 0
   br i1 %leader, label %put2, label %end
 put2:
@@ -391,7 +392,7 @@ shared_multi:
   br i1 %shared_only2, label %shared_dual, label %shared_quad
 shared_dual:
   %shared_peer = add i32 %slots, %st1
-  %shared_both = call <2 x float> @two_swiglu(ptr addrspace(1) %sgp, ptr addrspace(1) %sup, ptr addrspace(1) %x, i32 8, i32 %lane, i32 2048)
+  %shared_both = call <2 x float> @two_swiglu(ptr addrspace(1) %sgp, ptr addrspace(1) %sup, ptr addrspace(1) %x, i32 8, i32 %lane, i32 2048, i32 8)
   %shared_leader = icmp eq i32 %lane, 0
   br i1 %shared_leader, label %shared_put, label %end
 shared_put:
@@ -710,6 +711,7 @@ entry:
   br label %loop
 loop:
   %base = phi i32 [0,%entry],[%next,%loop]
+  %local = phi i32 [0,%entry],[%ordinal,%loop]
   %sum = phi i32 [0,%entry],[%rank,%loop]
   %i = add i32 %base, %lane
   %valid = icmp ult i32 %i, %count
@@ -719,6 +721,9 @@ loop:
   %equal = icmp eq i64 %other, %key
   %earlier = icmp ult i32 %at, %slot
   %tie = and i1 %equal, %earlier
+  %tied = call i32 @llvm.amdgcn.ballot.i32(i1 %tie)
+  %matches = call i32 @llvm.ctpop.i32(i32 %tied)
+  %ordinal = add i32 %local, %matches
   %before = or i1 %less, %tie
   %bits = call i32 @llvm.amdgcn.ballot.i32(i1 %before)
   %hits = call i32 @llvm.ctpop.i32(i32 %bits)
@@ -731,25 +736,19 @@ finish:
   br i1 %first, label %store, label %done
 store:
   %dst = getelementptr i32, ptr addrspace(1) %order, i32 %rank
-  store i32 %slot, ptr addrspace(1) %dst
+  ; Odd ordinal slots are consumed by the preceding wave. The final
+  ; entry also carries a stop bit so lookahead never crosses the array.
+  %odd = and i32 %ordinal, 1
+  %tag = shl i32 %odd, 16
+  %last = sub i32 %count, 1
+  %end = icmp eq i32 %rank, %last
+  %stop = select i1 %end, i32 131072, i32 0
+  %marks = or i32 %tag, %stop
+  %item = or i32 %marks, %slot
+  store i32 %item, ptr addrspace(1) %dst
   br label %done
 done:
   ret void
-}
-
-; Neighbouring waves reuse the same 64-row tile of an expert.
-define internal i32 @flash_row(ptr addrspace(1) %order, i32 %rows) alwaysinline {
-  %x = call i32 @llvm.amdgcn.workgroup.id.x()
-  %y = call i32 @llvm.amdgcn.workgroup.id.y()
-  %index = lshr i32 %x, 6
-  %p = getelementptr i32, ptr addrspace(1) %order, i32 %index
-  %slot = load i32, ptr addrspace(1) %p
-  %base = mul i32 %slot, %rows
-  %block = shl i32 %y, 6
-  %low = and i32 %x, 63
-  %row = or i32 %block, %low
-  %flat = add i32 %base, %row
-  ret i32 %flat
 }
 
 ; Flash-Next has ten routed slots and a final Q8_0 shared slot.
@@ -805,6 +804,50 @@ define amdgpu_kernel void @flash_next_gate_13(ptr addrspace(1) %table, ptr addrs
   ret void
 }
 
+; A zero pair descriptor skips the follower. Otherwise each half is
+; a one-based slot, with the upper half zero for an unpaired row.
+define internal i32 @flash_pair_slots(ptr addrspace(1) %order) alwaysinline {
+  %xid = call i32 @llvm.amdgcn.workgroup.id.x()
+  %index = lshr i32 %xid, 6
+  %p = getelementptr i32, ptr addrspace(1) %order, i32 %index
+  %item = load i32, ptr addrspace(1) %p
+  %covered = and i32 %item, 65536
+  %skip = icmp ne i32 %covered, 0
+  br i1 %skip, label %covered_slot, label %active
+covered_slot:
+  ret i32 0
+active:
+  %stop = lshr i32 %item, 17
+  %advance = xor i32 %stop, 1
+  %np = getelementptr i32, ptr addrspace(1) %p, i32 %advance
+  %next = load i32, ptr addrspace(1) %np
+  %tag = and i32 %next, 65536
+  %paired = icmp ne i32 %tag, 0
+  %slot = and i32 %item, 65535
+  %slot2 = and i32 %next, 65535
+  %hi = add i32 %slot2, 1
+  %bits = shl i32 %hi, 16
+  %upper = select i1 %paired, i32 %bits, i32 0
+  %lo = add i32 %slot, 1
+  %desc = or i32 %upper, %lo
+  ret i32 %desc
+}
+
+define internal float @flash_dot_640(ptr addrspace(1) %w, ptr addrspace(1) %x, i32 %kind, i32 %lane) alwaysinline {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [0,%entry],[%j,%loop]
+  %a = phi float [0.0,%entry],[%s,%loop]
+  %s = call float @group(ptr addrspace(1) %w, ptr addrspace(1) %x, i32 0, i32 %lane, i32 %kind, i32 %i, float %a)
+  %j = add i32 %i, 1
+  %more = icmp ult i32 %j, 20
+  br i1 %more, label %loop, label %join
+join:
+  %v = call float @mv_reduce(float %s, i32 %lane)
+  ret float %v
+}
+
 define internal void @flash_next_down_51_body(ptr addrspace(1) %tableFN, ptr addrspace(1) %xFN, ptr addrspace(1) %outFN, i32 %tokenFN, i32 %raw) alwaysinline {
   %tableOffFN = mul i32 %tokenFN, 33
   %table = getelementptr i64, ptr addrspace(1) %tableFN, i32 %tableOffFN
@@ -825,10 +868,10 @@ define internal void @flash_next_down_51_body(ptr addrspace(1) %tableFN, ptr add
   %in = getelementptr float, ptr addrspace(1) %x, i32 %start
   br i1 %last, label %shared, label %routed
 shared:
-  %s = call float @mv_dot(ptr addrspace(1) %w, ptr addrspace(1) %in, i32 8, i32 20, i32 %lane)
+  %s = call float @flash_dot_640(ptr addrspace(1) %w, ptr addrspace(1) %in, i32 8, i32 %lane)
   br label %join
 routed:
-  %r = call float @mv_dot(ptr addrspace(1) %w, ptr addrspace(1) %in, i32 7, i32 20, i32 %lane)
+  %r = call float @flash_dot_640(ptr addrspace(1) %w, ptr addrspace(1) %in, i32 7, i32 %lane)
   br label %join
 join:
   %value = phi float [%s,%shared],[%r,%routed]
@@ -843,10 +886,70 @@ done:
 }
 
 define amdgpu_kernel void @flash_ordered_gate(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %order) #0 {
-  %flat = call i32 @flash_row(ptr addrspace(1) %order, i32 640)
+  %desc = call i32 @flash_pair_slots(ptr addrspace(1) %order)
+  %skip = icmp eq i32 %desc, 0
+  br i1 %skip, label %done, label %active
+active:
+  %xid = call i32 @llvm.amdgcn.workgroup.id.x()
+  %yid = call i32 @llvm.amdgcn.workgroup.id.y()
+  %lo = and i32 %desc, 65535
+  %slot = sub i32 %lo, 1
+  %hi = lshr i32 %desc, 16
+  %paired = icmp ne i32 %hi, 0
+  %base = mul i32 %slot, 640
+  %block = shl i32 %yid, 6
+  %low = and i32 %xid, 63
+  %r = or i32 %block, %low
+  %flat = add i32 %base, %r
+  br i1 %paired, label %pair, label %single
+single:
   %token = udiv i32 %flat, 7040
   %row = urem i32 %flat, 7040
   call void @flash_next_gate(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, i32 12, i32 1440, i32 %token, i32 %row)
+  br label %done
+pair:
+  %slot2 = sub i32 %hi, 1
+  %base2 = mul i32 %slot2, 640
+  %flat2 = add i32 %base2, %r
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %t = udiv i32 %slot, 11
+  %extra = mul i32 %t, 22
+  %idx = add i32 %slot, %extra
+  %tp = getelementptr ptr addrspace(1), ptr addrspace(1) %table, i32 %idx
+  %w = load ptr addrspace(1), ptr addrspace(1) %tp
+  %local = urem i32 %slot, 11
+  %shared = icmp eq i32 %local, 10
+  %stride = select i1 %shared, i32 2720, i32 1440
+  %offset = mul i32 %r, %stride
+  %ut = getelementptr ptr addrspace(1), ptr addrspace(1) %tp, i32 11
+  %ub = load ptr addrspace(1), ptr addrspace(1) %ut
+  %g = getelementptr i8, ptr addrspace(1) %w, i32 %offset
+  %u = getelementptr i8, ptr addrspace(1) %ub, i32 %offset
+  %t2 = udiv i32 %slot2, 11
+  %dt = sub i32 %t2, %t
+  %dist = mul i32 %dt, 2560
+  %start = mul i32 %t, 2560
+  %in = getelementptr float, ptr addrspace(1) %x, i32 %start
+  br i1 %shared, label %q8, label %q4
+q8:
+  %a = call <2 x float> @two_swiglu(ptr addrspace(1) %g, ptr addrspace(1) %u, ptr addrspace(1) %in, i32 8, i32 %lane, i32 %dist, i32 10)
+  br label %join
+q4:
+  %b = call <2 x float> @two_swiglu(ptr addrspace(1) %g, ptr addrspace(1) %u, ptr addrspace(1) %in, i32 12, i32 %lane, i32 %dist, i32 10)
+  br label %join
+join:
+  %both = phi <2 x float> [%a,%q8],[%b,%q4]
+  %v = extractelement <2 x float> %both, i32 0
+  %v2 = extractelement <2 x float> %both, i32 1
+  %first = icmp eq i32 %lane, 0
+  br i1 %first, label %put, label %done
+put:
+  %dst = getelementptr float, ptr addrspace(1) %out, i32 %flat
+  %dst2 = getelementptr float, ptr addrspace(1) %out, i32 %flat2
+  store float %v, ptr addrspace(1) %dst
+  store float %v2, ptr addrspace(1) %dst2
+  br label %done
+done:
   ret void
 }
 
@@ -858,9 +961,83 @@ define amdgpu_kernel void @flash_next_down_51(ptr addrspace(1) %table, ptr addrs
 }
 
 define amdgpu_kernel void @flash_ordered_down_51(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, ptr addrspace(1) %order) #0 {
-  %flat = call i32 @flash_row(ptr addrspace(1) %order, i32 2560)
+  %desc = call i32 @flash_pair_slots(ptr addrspace(1) %order)
+  %skip = icmp eq i32 %desc, 0
+  br i1 %skip, label %done, label %active
+active:
+  %xid = call i32 @llvm.amdgcn.workgroup.id.x()
+  %yid = call i32 @llvm.amdgcn.workgroup.id.y()
+  %lo = and i32 %desc, 65535
+  %slot = sub i32 %lo, 1
+  %hi = lshr i32 %desc, 16
+  %paired = icmp ne i32 %hi, 0
+  %base = mul i32 %slot, 2560
+  %block = shl i32 %yid, 6
+  %low = and i32 %xid, 63
+  %r = or i32 %block, %low
+  %flat = add i32 %base, %r
+  br i1 %paired, label %pair, label %single
+single:
   %token = udiv i32 %flat, 28160
   %row = urem i32 %flat, 28160
   call void @flash_next_down_51_body(ptr addrspace(1) %table, ptr addrspace(1) %x, ptr addrspace(1) %out, i32 %token, i32 %row)
+  br label %done
+pair:
+  %slot2 = sub i32 %hi, 1
+  %base2 = mul i32 %slot2, 2560
+  %flat2 = add i32 %base2, %r
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %t = udiv i32 %slot, 11
+  %extra = mul i32 %t, 22
+  %idx = add i32 %slot, %extra
+  %tp = getelementptr ptr addrspace(1), ptr addrspace(1) %table, i32 %idx
+  %w = load ptr addrspace(1), ptr addrspace(1) %tp
+  %local = urem i32 %slot, 11
+  %shared = icmp eq i32 %local, 10
+  %stride = select i1 %shared, i32 680, i32 480
+  %offset = mul i32 %r, %stride
+  %weights = getelementptr i8, ptr addrspace(1) %w, i32 %offset
+  %start = mul i32 %slot, 640
+  %start2 = mul i32 %slot2, 640
+  br i1 %shared, label %q8, label %q5
+q8:
+  %p8 = call <2 x float> @flash_two_down(ptr addrspace(1) %weights, ptr addrspace(1) %x, i32 %start, i32 %start2, i32 %lane, i32 8)
+  br label %join
+q5:
+  %p5 = call <2 x float> @flash_two_down(ptr addrspace(1) %weights, ptr addrspace(1) %x, i32 %start, i32 %start2, i32 %lane, i32 7)
+  br label %join
+join:
+  %both = phi <2 x float> [%p8,%q8],[%p5,%q5]
+  %v = extractelement <2 x float> %both, i32 0
+  %v2 = extractelement <2 x float> %both, i32 1
+  %first = icmp eq i32 %lane, 0
+  br i1 %first, label %put, label %done
+put:
+  %dst = getelementptr float, ptr addrspace(1) %out, i32 %flat
+  %dst2 = getelementptr float, ptr addrspace(1) %out, i32 %flat2
+  store float %v, ptr addrspace(1) %dst
+  store float %v2, ptr addrspace(1) %dst2
+  br label %done
+done:
   ret void
+}
+
+define internal <2 x float> @flash_two_down(ptr addrspace(1) %weights, ptr addrspace(1) %x, i32 %start, i32 %start2, i32 %lane, i32 %kind) alwaysinline {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [0,%entry],[%j,%loop]
+  %a = phi float [0.0,%entry],[%s,%loop]
+  %b = phi float [0.0,%entry],[%s2,%loop]
+  %s = call float @group(ptr addrspace(1) %weights, ptr addrspace(1) %x, i32 %start, i32 %lane, i32 %kind, i32 %i, float %a)
+  %s2 = call float @group(ptr addrspace(1) %weights, ptr addrspace(1) %x, i32 %start2, i32 %lane, i32 %kind, i32 %i, float %b)
+  %j = add i32 %i, 1
+  %more = icmp ult i32 %j, 20
+  br i1 %more, label %loop, label %join
+join:
+  %v = call float @mv_reduce(float %s, i32 %lane)
+  %v2 = call float @mv_reduce(float %s2, i32 %lane)
+  %lo = insertelement <2 x float> poison, float %v, i32 0
+  %both = insertelement <2 x float> %lo, float %v2, i32 1
+  ret <2 x float> %both
 }

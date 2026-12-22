@@ -532,7 +532,7 @@ func OpenPacked(path string) (*Packed, error) {
 		"conv_norm27": &p.gdn27.conv, "gates27": &p.gdn27.gates, "delta27": &p.gdn27.delta, "head27": &p.gdn27.head,
 		"flash_next_order": &p.flashOrder, "flash_ordered_gate": &p.flashOrderedGate, "flash_ordered_down_51": &p.flashOrderedDown,
 		"flash_next_rotate": &p.flashRotate, "flash_next_head": &p.flashHead, "flash_next_batch_mix": &p.flashBatchMix,
-		"flash_next_heads": &p.flashHeads, "flash_next_split": &p.flashSplit, "flash_next_residual": &p.flashRes,
+		"flash_next_indexed_heads": &p.flashHeads, "flash_next_indexed_split": &p.flashSplit, "flash_next_residual": &p.flashRes,
 		"flash_next_hc": &p.flashNextHC, "flash_next_activate": &p.flashNextAct,
 		"flash_next_route":   &p.flashNextRoute,
 		"flash_next_gate_12": &p.flashNextGate[0], "flash_next_gate_13": &p.flashNextGate[1], "flash_next_down_51": &p.flashNextDown51,

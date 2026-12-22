@@ -251,3 +251,19 @@ PERCH_FLASH_NEXT_DIR="$HOME/gufo/models/flash-next/UD-Q4_K_XL" \
 ```
 
 独立命令行复测上一节的矩阵分块题，使用 `./scripts/hip-go run ./cmd/perch run flash-next -tokens 256 -prompt "$prompt"`。逐词、分批关闭 WMMA、分批开启 WMMA 的首词分别为 1.759、0.737、0.718 秒（排除加载），解码分别为 21.40、21.29、21.09 tok/s。关闭 WMMA 的分批结果与逐词基线逐字节一致，默认混合精度在第 5 行开始出现差异。
+
+### Flash-Next 专家配对和稀疏上下文
+
+[专家排序内核](../internal/compute/hip/kernels/experts_mv.ll)统计同一专家在当前槽之前出现的次数，偶数序号与紧随的奇数序号配对。一个波前复用 Gate、Up 和 Q5_1 Down 解量化结果，分别写回两个原始槽。未配对的末槽独立计算。Q5_1 和 Q8_0 Down 的 20 个量化块按格式分别编译。
+
+Radeon 8060S 同权重、同题、同 128 行分批，默认混合精度各测一次，排除加载。512、1024 和 1920 词元首词分别从 4.587、9.242、17.545 秒降到 3.025、6.110、11.616 秒，均返回 1530。复现使用上一节的预填充测试。
+
+[FlashNextSession](../internal/model/qwen4/flash_next_session.go) 的 NewSessionWithContext 按需预留 FP32 KV。命令行按提示加输出预算申请，最大值取本地 GGUF 的 262144。超过稠密区时，12 个注意力层分别保存索引键。[索引投影](../internal/compute/hip/context.go)使用 2560 列输入，每 4 个位置池化一组，选 512 个完整块并保留因果尾部。第 3 层从位置 2045 开始连续对比分批和逐词，最大相对 L2 误差 1.89 × 10⁻⁷ 以内。整模 4096 和 8449 词元编号检索首词分别为 26.123 和 54.156 秒，均返回 1530。8449 还覆盖原始索引键的窗口搬移。声明窗口上限不代表已实测该长度。
+
+```bash
+./scripts/build-quant
+export PERCH_FLASH_NEXT_DIR="$HOME/gufo/models/flash-next/UD-Q4_K_XL"
+PERCH_FLASH_NEXT_SESSION=1 PERCH_FLASH_NEXT_LONG=1 \
+  ./scripts/hip-go test -v -count=1 ./internal/model/qwen4 -run '^TestFlashNext(Batch|Session)$'
+./scripts/hip-go run ./cmd/perch run flash-next -prompt-file prompt.txt -tokens 64
+```

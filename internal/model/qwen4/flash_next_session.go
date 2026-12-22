@@ -22,28 +22,40 @@ type FlashNextBackend interface {
 // FlashNextSession holds one greedy text sequence. The backend owns GPU
 // allocations. Keep it and the GGUF mappings alive until inference ends.
 type FlashNextSession struct {
-	w     *FlashNextWeights
-	gpu   FlashNextBackend
-	seq   *session
-	attn  [12]state
-	spans [2]func(int, []float32) error
-	gdn   [48]func(bool, []float32, []float32) error
+	w        *FlashNextWeights
+	gpu      FlashNextBackend
+	seq      *session
+	capacity int
+	attn     [12]state
+	spans    [2]func(int, []float32) error
+	gdn      [48]func(bool, []float32, []float32) error
 }
 
 // NewSession uploads the trunk once, leaving the large PLE table mapped
 // on the host. Each token reads just sixteen rows from that table.
 func (w *FlashNextWeights) NewSession(gpu FlashNextBackend) (*FlashNextSession, error) {
+	return w.NewSessionWithContext(gpu, compute.QwenDenseContext)
+}
+
+// NewSessionWithContext reserves KV for the requested prompt and output.
+// Only the device backend supports sparse attention beyond the dense prefix.
+func (w *FlashNextWeights) NewSessionWithContext(gpu FlashNextBackend, capacity int) (*FlashNextSession, error) {
+	if capacity < 1 || capacity > compute.FlashNextContext {
+		return nil, errors.New("invalid Flash-Next context")
+	}
+	requested := capacity
+	capacity = max(compute.QwenDenseContext, (capacity+3)&^3)
 	m := w.file
 	if m == nil || gpu == nil {
 		return nil, errors.New("closed Flash-Next weights or missing backend")
 	}
-	s := &FlashNextSession{w: w, gpu: gpu}
+	s := &FlashNextSession{w: w, gpu: gpu, capacity: requested}
 	s.seq = &session{Model: &Model{gpu: gpu, tensors: m.tensors, mult: m.mult, mod: m.mod, offset: m.offset}}
 	var names []string
 	for name, t := range m.tensors {
 		// Lookup tables stay on the host. Each GDN or device span
 		// prepares its own convolution and normalization parameters.
-		if name == "token_embd.weight" || name == "per_layer_token_embd.weight" || strings.Contains(name, ".indexer.") {
+		if name == "token_embd.weight" || name == "per_layer_token_embd.weight" || capacity <= compute.QwenDenseContext && strings.Contains(name, ".indexer.") {
 			continue
 		}
 		if t.cols == 4 || t.rows == 1 && !strings.HasSuffix(name, ".ffn_gate_inp_shexp.weight") {
@@ -62,10 +74,13 @@ func (w *FlashNextWeights) NewSession(gpu FlashNextBackend) (*FlashNextSession, 
 	if device, ok := gpu.(interface {
 		NewFlashNextSpan([]compute.FlashNextBlock, []float32) (func(int, []float32) error, error)
 	}); ok {
-		angles := ropeTable(compute.QwenDenseContext)[:compute.QwenDenseContext*64]
+		angles := ropeTable(capacity)[:capacity*64]
 		blocks := make([]compute.FlashNextBlock, 48)
 		for i := range blocks {
 			blocks[i] = flashBlockWeights(m, i)
+			if blocks[i].Attention != nil && capacity > compute.QwenDenseContext {
+				blocks[i].Index = m.attentionIndexWeights(fmt.Sprintf("blk.%d.", i), angles)
+			}
 		}
 		for i, layers := range [][]compute.FlashNextBlock{blocks[:1], blocks[1:]} {
 			span, err := device.NewFlashNextSpan(layers, angles)
@@ -75,6 +90,9 @@ func (w *FlashNextWeights) NewSession(gpu FlashNextBackend) (*FlashNextSession, 
 			s.spans[i] = span
 		}
 		return s, nil
+	}
+	if capacity > compute.QwenDenseContext {
+		return nil, errors.New("Flash-Next sparse attention requires device spans")
 	}
 	for i := range s.gdn {
 		if i%4 == 3 {
@@ -143,8 +161,7 @@ func (s *FlashNextSession) mix(name string, res vector) (vector, vector) {
 	return out[:flashWidth], out[flashWidth:]
 }
 
-// Next consumes a nonempty prompt or continuation. Until sparse block
-// selection is enabled, reject sequences beyond the all-visible window.
+// Next consumes a nonempty prompt or continuation.
 func (s *FlashNextSession) Next(reset bool, ids []int) (int, error) {
 	q := s.seq
 	if s.w.file == nil || len(ids) == 0 {
@@ -154,8 +171,8 @@ func (s *FlashNextSession) Next(reset bool, ids []int) (int, error) {
 	if reset {
 		pos = 0
 	}
-	if len(ids) > compute.QwenDenseContext-pos {
-		return 0, errors.New("Flash-Next dense context exceeded")
+	if len(ids) > s.capacity-pos {
+		return 0, errors.New("Flash-Next context exceeded")
 	}
 	for _, id := range ids {
 		if id < 0 || id >= len(s.w.file.tokens) {

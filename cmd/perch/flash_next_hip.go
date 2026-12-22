@@ -24,13 +24,24 @@ func runFlashNext(args []string) (err error) {
 	}
 	dir := flags.String("dir", path, "directory containing four Flash-Next UD-Q4_K_XL shards")
 	prompt := flags.String("prompt", "", "single user message, thinking disabled")
+	file := flags.String("prompt-file", "", "read a single user message from a text file")
 	mixed := flags.Bool("mixed-precision", true, "use FP16 WMMA for wide Q8 prefill projections (may change predictions)")
 	limit := flags.Int("tokens", 128, "maximum generated tokens")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	if flags.NArg() != 0 || strings.TrimSpace(*prompt) == "" || *limit < 1 {
-		return errors.New("usage: perch run flash-next -prompt TEXT [-tokens N] [-dir DIR]")
+	if flags.NArg() != 0 || (*prompt == "") == (*file == "") || *limit < 1 {
+		return errors.New("usage: perch run flash-next (-prompt TEXT | -prompt-file PATH) [-tokens N] [-dir DIR] [-mixed-precision=false]")
+	}
+	if *file != "" {
+		data, err := os.ReadFile(*file)
+		if err != nil {
+			return err
+		}
+		*prompt = string(data)
+	}
+	if strings.TrimSpace(*prompt) == "" {
+		return errors.New("empty Flash-Next prompt")
 	}
 	begin := time.Now()
 	w, err := qwen4.OpenFlashNext(*dir)
@@ -42,8 +53,8 @@ func runFlashNext(args []string) (err error) {
 	if err != nil {
 		return err
 	}
-	if *limit > compute.QwenDenseContext-len(ids) {
-		return fmt.Errorf("prompt (%d tokens) and generation must fit %d tokens", len(ids), compute.QwenDenseContext)
+	if *limit > compute.FlashNextContext-len(ids) {
+		return fmt.Errorf("prompt (%d tokens) and generation must fit %d tokens", len(ids), compute.FlashNextContext)
 	}
 	gpu, err := hip.OpenPacked("build/quant.hsaco")
 	if err != nil {
@@ -54,7 +65,7 @@ func runFlashNext(args []string) (err error) {
 	if err := gpu.SetMapped(true); err != nil {
 		return err
 	}
-	s, err := w.NewSession(gpu)
+	s, err := w.NewSessionWithContext(gpu, len(ids)+*limit)
 	if err != nil {
 		return err
 	}
