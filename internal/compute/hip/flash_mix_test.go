@@ -123,7 +123,7 @@ func TestFlashNextProjections(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Close()
-	if p.flashDualF32 == 0 || p.flashRouter8 == 0 || p.flashInject4 == 0 || p.flashIndex8 == 0 {
+	if p.flashDualF32 == 0 || p.flashRouter8 == 0 || p.flashInject4 == 0 || p.flashIndex8 == 0 || p.flashHCMix == 0 {
 		t.Fatal("rebuild Flash-Next projections")
 	}
 	check := func(err error) {
@@ -134,7 +134,7 @@ func TestFlashNextProjections(t *testing.T) {
 	}
 	rng := rand.New(rand.NewPCG(19, 5))
 	const wide = 10240
-	x := make([]float32, wide*2048)
+	x := make([]float32, wide*compute.FlashNextBatch)
 	for i := range x {
 		x[i] = rng.Float32()*2 - 1
 	}
@@ -185,16 +185,23 @@ func TestFlashNextProjections(t *testing.T) {
 	down := flashTestMatrix(t, p, rng, 8, 320, wide)
 	up := flashTestMatrix(t, p, rng, 8, wide, 320)
 	inj := flashTestMatrix(t, p, rng, 0, 4, wide)
-	for _, n := range []int{128, 129, 513, 2048} {
+	for _, n := range []int{128, 129, 513, 2048, compute.FlashNextBatch} {
 		ref := make([]float32, n*2564)
 		got := make([]float32, len(ref))
-		for path, out := range [][]float32{ref, got} {
+		fused := p.flashHCMix
+		for path, out := range [][]float32{ref, got, got} {
 			p.DisableDensePanel = path == 0
+			p.flashHCMix = fused
+			if path == 1 {
+				p.flashHCMix = 0
+			}
+			clear(out)
+			check(p.writeInput(p.y, out))
 			check(p.runFlashMixer(down, up, inj, p.x, p.y, p.y+uintptr(n*2560*4), n))
 			check(p.readOutput(p.y, out))
-		}
-		if !slices.Equal(ref, got) {
-			t.Fatalf("n=%d prefill mixer differs", n)
+			if path > 0 && !slices.Equal(ref, got) {
+				t.Fatalf("n=%d path=%d prefill mixer differs", n, path)
+			}
 		}
 	}
 }

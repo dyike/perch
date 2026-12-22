@@ -263,6 +263,13 @@ func (p *Packed) FlashNextMix(down, up, inject compute.PackedMatrix, x, y []floa
 func (p *Packed) runFlashMixer(down, up, inject compute.PackedMatrix, src, dst, coeff uintptr, n int) error {
 	const width, wide, rank = 2560, 10240, 320
 	low := p.scratch
+	if n >= 128 && n <= compute.FlashNextBatch && p.WMMA && !p.DisableDensePanel && p.stream == 0 && src%16 == 0 &&
+		down.Kind == 8 && up.Kind == 8 && len(down.Data) == rank*wide/32*34 && len(up.Data) == rank*wide/32*34 {
+		d, u := p.cache[&down.Data[0]], p.cache[&up.Data[0]]
+		if d != 0 && u != 0 {
+			return p.flashMixerPrefill(d, u, inject, src, dst, coeff, n)
+		}
+	}
 	gate := low + uintptr(n*rank*4)
 	// Only target blocks have FP32 injection weights. The draft layer
 	// uses Q8, and vocabulary mixers have no injection projection.
@@ -307,4 +314,45 @@ func (p *Packed) flashDual(a, b compute.PackedMatrix, ya, yb uintptr, n int) (bo
 		return false, nil
 	}
 	return true, p.decodeKernel(p.flashDualF32, uint32(a.Rows+b.Rows), p.x, wa, wb, ya, yb, uintptr(a.Rows), uintptr(b.Rows), uintptr(n))
+}
+
+// flashMixerPrefill keeps the rank-320 intermediate in scratch. At 4096
+// tokens even the unfused gate fits below 165 MiB, leaving room for a
+// temporary Q8 panel at 192 MiB.
+func (p *Packed) flashMixerPrefill(down, up uintptr, inject compute.PackedMatrix, src, dst, coeff uintptr, n int) error {
+	const width, wide, rank = 2560, 10240, 320
+	low, panel := p.scratch, p.scratch+(192<<20)
+	tiles := uint32((n + 63) / 64)
+	project := func(w, x, y uintptr, cols, rows int) error {
+		stride := uintptr(cols / 32 * 34)
+		if err := p.kernelGrid(p.packQ8, uint32(cols/32), uint32(rows/16), 32, w, panel, stride, uintptr(rows)); err != nil {
+			return err
+		}
+		if err := p.kernelGrid(p.packHalf, uint32(cols/32), tiles*4, 32, x, p.halfWorkspace, uintptr(cols), uintptr(cols), uintptr(n)); err != nil {
+			return err
+		}
+		if rows == wide && p.flashHCMix != 0 {
+			return p.kernelGrid(p.flashHCMix, width/16, uint32((n+31)/32), 32, panel, p.halfWorkspace, src, dst, uintptr(n))
+		}
+		return p.kernelGrid(p.tileMM[2], uint32(rows/16), tiles, 32, panel, p.halfWorkspace, y, uintptr(cols), stride, uintptr(rows), uintptr(cols), uintptr(n))
+	}
+	if err := project(down, src, low, wide, rank); err != nil {
+		return err
+	}
+	if err := p.decodeKernel(p.flashNextAct, uint32(n*rank/32), low); err != nil {
+		return err
+	}
+	gate := low + uintptr(n*rank*4)
+	if err := project(up, low, gate, rank, wide); err != nil {
+		return err
+	}
+	if p.flashHCMix == 0 {
+		if err := p.kernelGrid(p.flashNextHC, width/32, uint32(n), 32, src, gate, dst); err != nil {
+			return err
+		}
+	}
+	if inject.Rows != 0 {
+		return p.dense(inject, src, coeff, n, wide, 4)
+	}
+	return nil
 }

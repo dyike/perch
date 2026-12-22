@@ -429,21 +429,6 @@ func (p *Packed) denseProjection(m compute.PackedMatrix, x, y uintptr, n, pitch,
 		runtime.KeepAlive(args)
 		return p.check("wide dense Q8", status)
 	}
-	mixer := (rows == 320 && m.Cols == 10240 && y == p.scratch) ||
-		(rows == 10240 && m.Cols == 320 && x == p.scratch)
-	if mixer && p.WMMA && !p.DisableDensePanel && m.Kind == 8 && n >= 128 &&
-		n <= compute.FlashNextBatch && pitch == m.Cols && p.stream == 0 && x%16 == 0 {
-		// At 2048 tokens the live mixer buffers occupy 82.5 MiB.
-		// Reuse the upper half of scratch for one 6.25 MiB panel.
-		dst := p.scratch + (128 << 20)
-		if err := p.kernelGrid(p.packQ8, dims[0]/32, dims[2]/16, 32, addr, dst, uintptr(stride), uintptr(rows)); err != nil {
-			return err
-		}
-		if err := p.kernelGrid(p.packHalf, dims[0]/32, uint32((n+63)/64*4), 32, x, p.halfWorkspace, uintptr(m.Cols), uintptr(pitch), uintptr(n)); err != nil {
-			return err
-		}
-		return p.kernelGrid(p.tileMM[2], uint32(rows/16), uint32((n+63)/64), 32, dst, p.halfWorkspace, y, uintptr(m.Cols), uintptr(stride), uintptr(rows), uintptr(pitch), uintptr(n))
-	}
 	if p.verifyRows == 0 && p.WMMA && m.Kind == 8 && n > 8 && rows >= 256 && pitch%4 == 0 && x%16 == 0 {
 		fn = p.wmmaQ8
 		gx, gy = (rows+15)/16, (n+15)/16

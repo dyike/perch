@@ -230,7 +230,12 @@ func TestFlashNextLongKV(t *testing.T) {
 		}
 		return err
 	}
-	for _, records := range []int{8804, 17070} {
+	counts := []int{8804, 17070}
+	// Allow the short lookup cases to use the same FP16 KV allocation.
+	if os.Getenv("PERCH_FLASH_NEXT_32K") == "1" {
+		counts = append([]int{320, 2250}, counts...)
+	}
+	for _, records := range counts {
 		t.Run(strconv.Itoa(records), func(t *testing.T) { checkFlashNextLookup(t, w, s, records) })
 	}
 }
@@ -484,12 +489,13 @@ func TestFlashNextBatch(t *testing.T) {
 	if err := gpu.SetMapped(true); err != nil {
 		t.Fatal(err)
 	}
-	denseAngles := ropeTable(compute.QwenDenseContext)[:64*compute.QwenDenseContext]
+	denseAngles := ropeTable(compute.FlashNextBatch)[:64*compute.FlashNextBatch]
 	for _, i := range []int{0, 2, 3, 4} {
 		block := flashBlockWeights(w.file, i)
 		angles := denseAngles
 		if i == 3 {
-			angles = ropeTable(2304)[:2304*64]
+			const capacity = compute.FlashNextBatch + 256
+			angles = ropeTable(capacity)[:capacity*64]
 			block.Index = w.file.attentionIndexWeights("blk.3.", angles)
 		}
 		var data [][]byte
@@ -517,7 +523,7 @@ func TestFlashNextBatch(t *testing.T) {
 			lengths = []int{compute.FlashNextBatch}
 		}
 		if i == 3 {
-			lengths = []int{2048, 253}
+			lengths = []int{compute.FlashNextBatch, 253}
 		}
 		startPos := 0
 		for _, n := range lengths {
@@ -731,7 +737,7 @@ func TestFlashNextPLE(t *testing.T) {
 	}
 	model := &Model{gpu: p, tensors: m.tensors, mult: m.mult, mod: m.mod, offset: m.offset}
 	ref, fast := &session{Model: model}, &session{Model: model}
-	for _, n := range []int{17, 2048, 1, 128} {
+	for _, n := range []int{17, compute.FlashNextBatch, 1, 128} {
 		ids := make([]int, n)
 		for i := range ids {
 			ids[i] = 100 + i%150
@@ -785,8 +791,9 @@ func TestFlashNextPrediction(t *testing.T) {
 		t.Fatal(err)
 	}
 	message := "请简述矩阵乘法的分块为何能提高缓存命中率，附上分块的伪代码，详细解释各个变量的含义。"
-	if os.Getenv("PERCH_FLASH_NEXT_PREDICT_LONG") == "1" {
-		message = strings.Repeat("矩阵乘法的分块有助于提高缓存命中率。\n", 320) + message
+	long := os.Getenv("PERCH_FLASH_NEXT_PREDICT_LONG") == "1"
+	if long {
+		message = strings.Repeat("矩阵乘法的分块有助于提高缓存命中率。\n", 420) + message
 		gpu.TiledKV = true
 		if err := gpu.EnableHalfKV(); err != nil {
 			t.Fatal(err)
@@ -797,6 +804,9 @@ func TestFlashNextPrediction(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("prompt=%d", len(prompt))
+	if long && len(prompt) <= compute.FlashNextBatch {
+		t.Fatal("long prediction test must cross a prefill batch")
+	}
 	const n = 256
 	s, err := w.NewSessionWithContext(gpu, len(prompt)+n+1)
 	if err != nil {

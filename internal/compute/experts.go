@@ -178,7 +178,7 @@ type FlashNextBlock struct {
 }
 
 // FlashNextBatch bounds the working set of one causal prefill tile.
-const FlashNextBatch = 2048
+const FlashNextBatch = 4096
 
 // FlashNextVerify checkpoints a target batch. On rejection the
 // caller retains the accepted prefix and rewinds the recurrent state.

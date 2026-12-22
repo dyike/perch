@@ -385,16 +385,17 @@ func (p *Packed) flashGrouped(e compute.ExpertWeights, desc, table, gate uintptr
 	const width, hidden, experts = 2560, 640, 513
 	const counters = 544 // 513 counts plus job total, rounded to a wave
 	// Allow even a non-finite router with duplicate IDs to fit in a row.
-	// 513 * 10 * 2048 slots of four bytes fit in the second 64 MiB.
+	// 513 * 10 * 4096 slots of four bytes fit in the second 128 MiB.
 	pitch := uintptr(10 * n)
 	total := n * 11
 	tiles := (total+63)/64 + experts
-	// The first 64 MiB contain gate, weights and routes for <=2048 rows.
-	counts := p.scratch + (64 << 20)
+	// The first 128 MiB contain gate, weights and routes for <=4096 rows.
+	counts := p.scratch + (128 << 20)
 	jobs := counts + counters*4
 	slots := jobs + uintptr(tiles*8)
-	up := p.scratch + (128 << 20)
-	packed := p.scratch + (192 << 20)
+	// Up occupies 110 MiB and the packed SwiGLU product 55 MiB.
+	up := p.halfWorkspace
+	packed := p.halfWorkspace + (128 << 20)
 	if err := p.decodeKernel(p.flashClear, counters/32, counts); err != nil {
 		return err
 	}

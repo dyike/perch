@@ -417,3 +417,39 @@ PERCH_TEST_MTP=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '
 | 262066 | 492.335 | 338.295 | 774.67 | 158.506 | 3/3，3/3 |
 
 128K 仍将第 4401 条的 `2858` 答成第 4404 条的 `6009`，完整答案断言失败。256K 通过，首词耗时是 Gufo 存档的 2.13 倍。该次 256K 从 131072 到 229376 词元的三个连续 32768 词元段分别用时 42.46、42.87、43.07 秒，前 32768 词元用时 40.26 秒。仅优化随上下文增长而增加的耗时，无法消除前段已有的差距。
+
+### Flash-Next 4096 行预填充与混合层融合
+
+[每批上限](../internal/compute/experts.go)由 2048 提到 4096，单个专家任务仍处理最多 64 个输入。更多同路由的词元进入一批，减少尾块浪费。[分组专家](../internal/compute/hip/flash_next_trunk.go)把 Up 和打包后的激活移到现有半精度工作区，两者峰值分别为 110 MiB、55 MiB。原工作区的前 128 MiB 保存 Gate 与路由，后 128 MiB 存放分组表。[PLE](../internal/compute/hip/ple.go)在 2560 维路径中把卷积历史紧接在值投影之后，避免归一化结果超出 512 MiB 缓冲区。
+
+[flash_hc_mix](../internal/compute/hip/kernels/wmma.ll)在 320 → 10240 的 Q8_0 升维时直接应用 sigmoid 并按顺序混合四路残差。在 4096 行时，每次调用省去 160 MiB FP32 门值的写入和再次读取。输入与前馈子层各调用一次。[调度](../internal/compute/hip/flash_next.go)在缺少新内核时保留分离路径。
+
+同一台 Radeon 8060S，Flash-Next UD-Q4_K_XL，FP16 KV、TiledKV、WMMA，关闭 MTP，预留 262144 个位置。测试版在同一驻留进程切换批次上限与融合开关，每题清空会话，按旧、新、新、旧顺序测量。[首词记录](benchmarks/flash-next/perch-prefill-4096.jsonl)不含加载时间。下表按两次平均耗时计算降幅，全部八次检索均命中三个编号。
+
+| 输入词元 | 2048 行、分离（秒） | 4096 行、融合（秒） | 平均耗时降幅 |
+|---:|---:|---:|---:|
+| 4421 | 7.267、6.267 | 5.993、5.817 | 12.7% |
+| 32694 | 40.029、40.369 | 36.349、36.179 | 9.8% |
+
+32694 词元的优化后输入速度为 899.45、903.68 tok/s。用同题 Gufo 0.43.0 存档的 18.256 秒比较，首词时间仍为其 1.99 倍。Gufo 当时使用 32768 窗口，首词计时包含本机 HTTP 开销。上一节 32K 的 44.258 秒使用 FP32 KV，未用作本轮基线。
+
+跨批预测用例随批次增大到 4656 词元。普通解码、单候选和自适应预测分别为 22.29、33.08、39.03 tok/s，两个预测路径的 256 个输出词元都与普通解码一致。该用例与此前 3556 词元的题目长度不同。
+
+独立编译后沿用上节的长上下文设置，分别重置会话，各跑一次。下表是跨次比较。128K 的中间编号仍然答成 `6009`，完整断言失败。256K 通过，首词时间是同题 Gufo 存档的 1.97 倍。
+
+| 输入词元 | 上版首词（秒） | 本次首词（秒） | 本次输入 tok/s | Gufo 存档首词（秒） | 命中数（Perch / Gufo） |
+|---:|---:|---:|---:|---:|:---|
+| 131004 | 174.773 | 154.838 | 846.07 | 75.662 | 2/3，2/3 |
+| 262066 | 338.295 | 312.200 | 839.42 | 158.506 | 3/3，3/3 |
+
+下列命令复测正式路径。短题沿用长题的 KV 配置和容量，进程内交替切换仅用于上面的对照。
+
+```bash
+export PERCH_FLASH_NEXT_DIR="$HOME/gufo/models/flash-next/UD-Q4_K_XL"
+export PERCH_FLASH_NEXT_MTP="$HOME/gufo/models/flash-next/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf"
+./scripts/build-quant
+PERCH_TEST_MTP=1 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestFlashNextProjections$'
+PERCH_FLASH_NEXT_SCALE=1 PERCH_FLASH_NEXT_32K=1 ./scripts/hip-go test -v -count=1 -timeout=15m ./internal/model/qwen4 -run '^TestFlashNextLongKV$/^(320|2250)$'
+PERCH_FLASH_NEXT_SCALE=1 ./scripts/hip-go test -v -count=1 -timeout=35m ./internal/model/qwen4 -run '^TestFlashNextLongKV$'
+PERCH_FLASH_NEXT_PREDICT=1 PERCH_FLASH_NEXT_PREDICT_LONG=1 ./scripts/hip-go test -v -count=1 -timeout=15m ./internal/model/qwen4 -run '^TestFlashNextPrediction$'
+```

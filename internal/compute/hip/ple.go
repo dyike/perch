@@ -45,6 +45,11 @@ func (p *Packed) PLE(w compute.PLEBatch, x, res, history []float32) (bool, error
 	// 九行历史与本批归一化结果相邻，卷积只读这段连续内存。
 	// 短批的九行历史可能覆盖尚未消费的专家输出，放到增量尾部之后。
 	past := p.y + uintptr(n*9*width*4)
+	// Flash-Next has no pending expert delta. Keep history next to values
+	// so the 4096-row normalized output fits in the 512 MiB workspace.
+	if width == 2560 {
+		past = values + uintptr(4*len(x))
+	}
 	norm := past + uintptr(4*len(history))
 	if p.step.recording {
 		d := &p.step
