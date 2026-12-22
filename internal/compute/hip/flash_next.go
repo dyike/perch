@@ -22,7 +22,7 @@ func (p *Packed) FlashNextMoE(w compute.ExpertWeights, router compute.PackedMatr
 }
 
 func (p *Packed) flashNextExperts(w compute.ExpertWeights, router *compute.PackedMatrix, ids []int, weights, x, y []float32) error {
-	const width, hidden, routes, slots = 2560, 640, 10, 11
+	const width, routes = 2560, 10
 	if p.mod == 0 || p.flashNextMix == 0 || w.Next != nil || len(x) != width || len(y) != width {
 		return errors.New("invalid Flash-Next expert inputs or missing kernels")
 	}
@@ -38,13 +38,27 @@ func (p *Packed) flashNextExperts(w compute.ExpertWeights, router *compute.Packe
 			return errors.New("Flash-Next expert index out of bounds")
 		}
 	}
+	banks, err := p.flashBanks(w)
+	if err != nil {
+		return err
+	}
+	if err := p.writeInput(p.x, x); err != nil {
+		return err
+	}
+	if err := p.runFlashExperts(w, router, ids, weights, banks, 0); err != nil {
+		return err
+	}
+	return p.readOutput(p.y+routes*width*4, y)
+}
+
+func (p *Packed) flashBanks(w compute.ExpertWeights) (banks [9]uintptr, err error) {
+	const width, hidden = 2560, 640
 	kind, down := w.Routed.Gate.Kind, w.Routed.Down.Kind
 	if w.Routed.Up.Kind != kind || !(kind == 8 && down == 8 || kind == 12 && (down == 7 || down == 8) || kind == 13 && down == 8) {
-		return errors.New("invalid Flash-Next routed formats")
+		return banks, errors.New("invalid Flash-Next routed formats")
 	}
 	// Each descriptor holds routed base, bytes per expert and shared base.
 	// Host-selected routes and device-selected routes use the same layout.
-	var banks [9]uintptr
 	for j, pair := range [3][2]compute.PackedMatrix{
 		{w.Routed.Gate, w.Shared.Gate},
 		{w.Routed.Up, w.Shared.Up},
@@ -66,21 +80,25 @@ func (p *Packed) flashNextExperts(w compute.ExpertWeights, router *compute.Packe
 		}
 		if routed.Cols != cols || routed.Rows != rows || len(routed.Data) != size*512 ||
 			shared.Kind != 8 || shared.Cols != cols || shared.Rows != rows || len(shared.Data) != rows*(cols/32)*34 {
-			return errors.New("invalid Flash-Next expert bank")
+			return banks, errors.New("invalid Flash-Next expert bank")
 		}
 		base, common := p.cache[&routed.Data[0]], p.cache[&shared.Data[0]]
 		if base == 0 || common == 0 {
-			return errors.New("Flash-Next expert bank not resident")
+			return banks, errors.New("Flash-Next expert bank not resident")
 		}
 		banks[3*j], banks[3*j+1], banks[3*j+2] = base, uintptr(size), common
 	}
 	m := w.SharedGate
 	if m.Kind != 0 || m.Cols != width || m.Rows != 1 || len(m.Data) != 4*width || p.cache[&m.Data[0]] == 0 {
-		return errors.New("invalid or missing Flash-Next shared gate")
+		return banks, errors.New("invalid or missing Flash-Next shared gate")
 	}
-	if err := p.writeInput(p.x, x); err != nil {
-		return err
-	}
+	return banks, nil
+}
+
+// A resident span supplies all layer descriptors in one upload.
+func (p *Packed) runFlashExperts(w compute.ExpertWeights, router *compute.PackedMatrix, ids []int, weights []float32, banks [9]uintptr, desc uintptr) error {
+	const width, hidden, routes, slots = 2560, 640, 10, 11
+	kind, down := w.Routed.Gate.Kind, w.Routed.Down.Kind
 	coeff := p.x + width*4
 	var table uintptr
 	if router == nil {
@@ -100,9 +118,12 @@ func (p *Packed) flashNextExperts(w compute.ExpertWeights, router *compute.Packe
 			return err
 		}
 	} else {
-		desc, err := p.expertTable(banks[:])
-		if err != nil {
-			return err
+		if desc == 0 {
+			var err error
+			desc, err = p.expertTable(banks[:])
+			if err != nil {
+				return err
+			}
 		}
 		// The projections reuse the score buffer once the route table is ready.
 		table = p.scratch + 2*slots*hidden*4
@@ -118,7 +139,7 @@ func (p *Packed) flashNextExperts(w compute.ExpertWeights, router *compute.Packe
 	scalar := shared + width*4
 	gate := p.scratch
 	up := gate + slots*hidden*4
-	if err := p.project(m, nil, p.x, scalar, width, 1); err != nil {
+	if err := p.project(w.SharedGate, nil, p.x, scalar, width, 1); err != nil {
 		return err
 	}
 	projectQ8 := func(fn, addr, in, out uintptr, cols, rows, batch int, perSlot bool) error {
@@ -182,7 +203,7 @@ func (p *Packed) flashNextExperts(w compute.ExpertWeights, router *compute.Packe
 	if err := p.launchPairMix(p.flashNextMix, width/32, 1, p.y, coeff, shared, scalar); err != nil {
 		return err
 	}
-	return p.readOutput(shared, y)
+	return nil
 }
 
 // PreparePackedBatch stages mapped GGUF pages through one bounded pinned
@@ -233,9 +254,17 @@ func (p *Packed) FlashNextMix(down, up, inject compute.PackedMatrix, x, y []floa
 	if err := p.writeInput(p.x, x); err != nil {
 		return err
 	}
+	if err := p.runFlashMixer(down, up, inject, p.x, p.y, p.y+width*4); err != nil {
+		return err
+	}
+	return p.readOutput(p.y, y)
+}
+
+func (p *Packed) runFlashMixer(down, up, inject compute.PackedMatrix, src, dst, coeff uintptr) error {
+	const width, wide, rank = 2560, 10240, 320
 	low := p.scratch
 	gate := low + rank*4
-	if err := p.project(down, nil, p.x, low, wide, rank); err != nil {
+	if err := p.project(down, nil, src, low, wide, rank); err != nil {
 		return err
 	}
 	if err := p.decodeKernel(p.flashNextAct, rank/32, low); err != nil {
@@ -245,12 +274,9 @@ func (p *Packed) FlashNextMix(down, up, inject compute.PackedMatrix, x, y []floa
 		return err
 	}
 	if inject.Rows != 0 {
-		if err := p.project(inject, nil, p.x, p.y+width*4, wide, 4); err != nil {
+		if err := p.project(inject, nil, src, coeff, wide, 4); err != nil {
 			return err
 		}
 	}
-	if err := p.decodeKernel(p.flashNextHC, width/32, p.x, gate, p.y); err != nil {
-		return err
-	}
-	return p.readOutput(p.y, y)
+	return p.decodeKernel(p.flashNextHC, width/32, src, gate, dst)
 }

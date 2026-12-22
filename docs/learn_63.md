@@ -198,3 +198,32 @@ export PERCH_FLASH_NEXT_DIR="$HOME/gufo/models/flash-next/UD-Q4_K_XL"
 PERCH_FLASH_NEXT_SESSION=1 ./scripts/hip-go test -v -count=1 \
   ./internal/model/qwen4 -run '^TestFlashNext(Blocks|Session)$'
 ```
+
+## Flash-Next 在 GPU 上连续执行主干
+
+旧路径按层回传混合结果、子层增量及注意力投影，主机遍历全部可见 KV。在上一节的 256 词元生成题中，前 64 个解码步骤的注意力平均耗时为 9.74 ms，随后两组各 64 步升到 14.05 和 18.40 ms。同期 MoE 约为 15.8 ms。随着历史增长，注意力成为最大的单项开销。
+
+[会话](../internal/model/qwen4/flash_next_session.go)在第 1 号块之前保留主机 PLE，将第 0 号块和后续 47 个块分成两段。[HIP 主干](../internal/compute/hip/flash_next_trunk.go)每段一次提交全部层的专家地址描述，四条残差流在设备上连续更新。[残差内核](../internal/compute/hip/kernels/residual.ll)将上一步输出按注入系数加回各流并做分组 RMSNorm。[注意力内核](../internal/compute/hip/kernels/attention.ll)在 GPU 上保留 FP32 KV，每个 KV 头对应 12 个查询头。已有 64 个历史位置后，每头切成 16 段，按共同最大值合并部分 softmax。
+
+Radeon 8060S，关闭 MTP，输入 36 个词元。先运行主机路径，再在同一进程中用独立状态重放完全相同的输入。解码统计首词后的 255 步，首词时间排除模型加载。
+
+| 路径 | 首词 | 每步映射内存同步 | 解码 |
+|---|---:|---:|---:|
+| 主机逐层调度 | 2.059 s | 232 | 14.95 tok/s |
+| GPU 分段执行 | 1.520 s | 6 | 22.01 tok/s |
+
+解码吞吐提升 47.2%，256 次贪心预测一致。两次独立命令行生成也得到相同文本，分别为 15.19 和 21.40 tok/s。48 层使用固定合成输入逐层验证，GDN 覆盖四个位置，注意力覆盖位置 0 至 66，最后均回到位置 0 验证重置，最大相对 L2 误差为 1.22 × 10⁻⁷。
+
+同题 35B 关闭 MTP 为 47.6 tok/s，打开后为 67.4 tok/s，聊天模板产生 47 个输入词元。估算普通解码的权重用量时，按 GGUF 块大小统计各层的稠密矩阵、共享专家、路由器、归一化和输出头，路由专家只计选中的 8 或 10 个。排除 MTP、未启用的索引器和按行查表的嵌入。35B 约 3.08 GB，Flash-Next 约 6.30 GB，其中路由专家分别约 0.67 和 1.50 GB。这个估算用于解释模型差异，实际显存流量还受到缓存、重复读取和中间状态读写的影响。
+
+沿用上一节的构建命令和目录，复现同进程对照及 35B 基线。
+
+```bash
+PERCH_FLASH_NEXT_SESSION=1 PERCH_FLASH_NEXT_AB=1 \
+  ./scripts/hip-go test -v -count=1 ./internal/model/qwen4 -run '^TestFlashNextSession$'
+for mtp in false true; do
+  ./scripts/hip-go run ./cmd/perch run qwen4-35b-a3b -mtp="$mtp" -warmup=false \
+    -context 2048 -tokens 256 \
+    -prompt '请简述矩阵乘法的分块为何能提高缓存命中率，附上分块的伪代码，详细解释各个变量的含义。'
+done
+```

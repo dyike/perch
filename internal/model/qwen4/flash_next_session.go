@@ -22,11 +22,12 @@ type FlashNextBackend interface {
 // FlashNextSession holds one greedy text sequence. The backend owns GPU
 // allocations. Keep it and the GGUF mappings alive until inference ends.
 type FlashNextSession struct {
-	w    *FlashNextWeights
-	gpu  FlashNextBackend
-	seq  *session
-	attn [12]state
-	gdn  [48]func(bool, []float32, []float32) error
+	w     *FlashNextWeights
+	gpu   FlashNextBackend
+	seq   *session
+	attn  [12]state
+	spans [2]func(int, []float32) error
+	gdn   [48]func(bool, []float32, []float32) error
 }
 
 // NewSession uploads the trunk once, leaving the large PLE table mapped
@@ -40,7 +41,7 @@ func (w *FlashNextWeights) NewSession(gpu FlashNextBackend) (*FlashNextSession, 
 	s.seq = &session{Model: &Model{gpu: gpu, tensors: m.tensors, mult: m.mult, mod: m.mod, offset: m.offset}}
 	var names []string
 	for name, t := range m.tensors {
-		// Lookup tables and scalar norms stay on the host. NewFlashNextGDN
+		// Lookup tables stay on the host. Each GDN or device span
 		// prepares its own convolution and normalization parameters.
 		if name == "token_embd.weight" || name == "per_layer_token_embd.weight" || strings.Contains(name, ".indexer.") {
 			continue
@@ -58,6 +59,23 @@ func (w *FlashNextWeights) NewSession(gpu FlashNextBackend) (*FlashNextSession, 
 	if err := gpu.PreparePackedBatch(buffers); err != nil {
 		return nil, err
 	}
+	if device, ok := gpu.(interface {
+		NewFlashNextSpan([]compute.FlashNextBlock, []float32) (func(int, []float32) error, error)
+	}); ok {
+		angles := ropeTable(compute.QwenDenseContext)[:compute.QwenDenseContext*64]
+		blocks := make([]compute.FlashNextBlock, 48)
+		for i := range blocks {
+			blocks[i] = flashBlockWeights(m, i)
+		}
+		for i, layers := range [][]compute.FlashNextBlock{blocks[:1], blocks[1:]} {
+			span, err := device.NewFlashNextSpan(layers, angles)
+			if err != nil {
+				return nil, err
+			}
+			s.spans[i] = span
+		}
+		return s, nil
+	}
 	for i := range s.gdn {
 		if i%4 == 3 {
 			continue
@@ -71,6 +89,26 @@ func (w *FlashNextWeights) NewSession(gpu FlashNextBackend) (*FlashNextSession, 
 		s.gdn[i] = g
 	}
 	return s, nil
+}
+
+func flashBlockWeights(m *Model, i int) compute.FlashNextBlock {
+	p := fmt.Sprintf("blk.%d.", i)
+	mix := func(name string) compute.FlashNextMixer {
+		base := p + "hc_" + name
+		return compute.FlashNextMixer{Norm: m.tensors[base+"_norm.weight"].data, Down: m.matrix(base + "_down"), Up: m.matrix(base + "_up"), Inject: m.matrix(base + "_inject")}
+	}
+	b := compute.FlashNextBlock{Input: mix("attn"), FFN: mix("ffn"), Router: m.matrix(p + "ffn_gate_inp"), Experts: m.expertWeights(p)}
+	if i%4 == 3 {
+		norms := make([]byte, 0, 512*4)
+		for _, name := range []string{"attn_q_norm", "attn_k_norm"} {
+			norms = append(norms, m.matrix(p+name).Data...)
+		}
+		b.Attention = &compute.DenseAttentionWeights{Q: m.matrix(p + "attn_q"), K: m.matrix(p + "attn_k"), V: m.matrix(p + "attn_v"), Out: m.matrix(p + "attn_output"), Norm: norms}
+	} else {
+		g := flashGDNWeights(m, p)
+		b.GDN = &g
+	}
+	return b
 }
 
 func flashGDNWeights(m *Model, p string) compute.DenseGDNWeights {
@@ -158,34 +196,54 @@ func (s *FlashNextSession) step(id int) vector {
 	for i := range streams {
 		copy(res[i*flashWidth:], emb)
 	}
-	y := make(vector, flashWidth)
-	for i, g := range s.gdn {
-		p := fmt.Sprintf("blk.%d.", i)
+	if s.spans[0] != nil {
+		if q.err = s.spans[0](q.pos, res); q.err != nil {
+			return nil
+		}
+		q.pleWidth([]int{id}, res, nil, flashWidth)
+		if q.err == nil {
+			q.err = s.spans[1](q.pos, res)
+		}
+		return res
+	}
+	for i := range s.gdn {
 		if i == 1 {
 			q.pleWidth([]int{id}, res, nil, flashWidth)
 		}
-		x, inject := s.mix(p+"hc_attn", res)
-		if q.err != nil {
+		if err := s.hostBlock(i, res); err != nil {
+			q.err = err
 			return nil
 		}
-		if g != nil {
-			q.err = g(q.pos == 0, x, y)
-		} else {
-			y = q.hostAttention(p, &s.attn[i/4], x, q.values(p+"attn_q_norm"), q.values(p+"attn_k_norm"), 1, 24)
-		}
-		if q.err != nil {
-			return nil
-		}
-		combineWidth(res, y, inject, flashWidth)
-		x, inject = s.mix(p+"hc_ffn", res)
-		if q.err != nil {
-			return nil
-		}
-		q.err = s.gpu.FlashNextMoE(q.expertWeights(p), q.matrix(p+"ffn_gate_inp"), x, y)
-		if q.err != nil {
-			return nil
-		}
-		combineWidth(res, y, inject, flashWidth)
 	}
 	return res
+}
+
+func (s *FlashNextSession) hostBlock(i int, res vector) error {
+	q := s.seq
+	p := fmt.Sprintf("blk.%d.", i)
+	g := s.gdn[i]
+	y := make(vector, flashWidth)
+	x, inject := s.mix(p+"hc_attn", res)
+	if q.err != nil {
+		return q.err
+	}
+	if g != nil {
+		q.err = g(q.pos == 0, x, y)
+	} else {
+		y = q.hostAttention(p, &s.attn[i/4], x, q.values(p+"attn_q_norm"), q.values(p+"attn_k_norm"), 1, 24)
+	}
+	if q.err != nil {
+		return q.err
+	}
+	combineWidth(res, y, inject, flashWidth)
+	x, inject = s.mix(p+"hc_ffn", res)
+	if q.err != nil {
+		return q.err
+	}
+	q.err = s.gpu.FlashNextMoE(q.expertWeights(p), q.matrix(p+"ffn_gate_inp"), x, y)
+	if q.err != nil {
+		return q.err
+	}
+	combineWidth(res, y, inject, flashWidth)
+	return nil
 }

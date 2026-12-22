@@ -208,6 +208,10 @@ func TestFlashNextSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Log("load", time.Since(start))
+	checkFlashNextSpans(t, w, gpu)
+	if os.Getenv("PERCH_FLASH_NEXT_AB") == "1" {
+		benchmarkFlashNextPaths(t, w, gpu, s)
+	}
 	for _, tc := range []struct{ prompt, want string }{
 		{"只回答一个整数。17乘以23是多少？", "391"},
 		{"甲比乙高，乙比丙高，三个人中谁最矮？只答一个字。", "丙"},
@@ -300,5 +304,99 @@ func TestFlashNextBlocks(t *testing.T) {
 		check(gpu.FlashNextMix(down, up, inject, x, result))
 		compare("mixed", result[:flashWidth], mixed)
 		compare("injection", result[flashWidth:], logits)
+	}
+}
+
+// Hide the span implementation to exercise the host fallback with the
+// same resident weights but independent KV, convolution and DeltaNet state.
+type flashHostBackend struct{ FlashNextBackend }
+
+func checkFlashNextSpans(t *testing.T, w *FlashNextWeights, gpu *hip.Packed) {
+	host, err := w.NewSession(flashHostBackend{gpu})
+	if err != nil {
+		t.Fatal(err)
+	}
+	angles := ropeTable(compute.QwenDenseContext)[:64*compute.QwenDenseContext]
+	var worst float64
+	for i := range 48 {
+		block := flashBlockWeights(w.file, i)
+		run, err := gpu.NewFlashNextSpan([]compute.FlashNextBlock{block}, angles)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 4
+		if block.Attention != nil {
+			n = 67
+		}
+		for step := range n + 1 {
+			pos := step % n
+			host.seq.pos = pos
+			ref := make(vector, 4*flashWidth)
+			for j := range ref {
+				ref[j] = float32((j*71+j/23+pos*31)%503-251) / 128
+			}
+			got := slices.Clone(ref)
+			if err := host.hostBlock(i, ref); err != nil {
+				t.Fatal(err)
+			}
+			if err := run(pos, got); err != nil {
+				t.Fatal(err)
+			}
+			var d, norm float64
+			for j, v := range got {
+				diff := float64(v - ref[j])
+				d += diff * diff
+				norm += float64(ref[j]) * float64(ref[j])
+			}
+			rel := math.Sqrt(d / norm)
+			worst = max(worst, rel)
+			if !(rel < 2e-5) {
+				t.Errorf("layer %d position %d relative L2 %.6g", i, pos, rel)
+				break
+			}
+		}
+	}
+	t.Logf("max relative L2 %.6g", worst)
+}
+
+// Replay identical inputs to isolate throughput from different greedy choices.
+func benchmarkFlashNextPaths(t *testing.T, w *FlashNextWeights, gpu *hip.Packed, device *FlashNextSession) {
+	host, err := w.NewSession(flashHostBackend{gpu})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, err := w.UserPrompt("请简述矩阵乘法的分块为何能提高缓存命中率，附上分块的伪代码，详细解释各个变量的含义。")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const steps = 255
+	var tokens [steps + 1]int
+	for i, s := range []*FlashNextSession{host, device} {
+		syncs := gpu.MappedSyncs
+		start := time.Now()
+		next, err := s.Next(true, ids)
+		if err != nil {
+			t.Fatal(err)
+		}
+		first := time.Since(start)
+		before := gpu.MappedSyncs
+		mismatch := 0
+		start = time.Now()
+		for j := range steps + 1 {
+			if i == 0 {
+				tokens[j] = next
+			} else if next != tokens[j] {
+				mismatch++
+			}
+			if j == steps {
+				break
+			}
+			next, err = s.Next(false, []int{tokens[j]})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		elapsed := time.Since(start)
+		t.Logf("device=%t prompt=%d first=%v prefill_syncs=%d decode=%.2f tok/s syncs/step=%.1f mismatched predictions=%d", i == 1, len(ids), first, before-syncs, steps/elapsed.Seconds(), float64(gpu.MappedSyncs-before)/steps, mismatch)
 	}
 }

@@ -159,3 +159,18 @@ type Dense27MTP interface {
 	Draft(pos int, input, hidden []float32) (int, error)
 	Verify(x, hidden []float32, drafts []int) ([]int, error)
 }
+
+// FlashNextMixer combines four residual streams and projects injection logits.
+type FlashNextMixer struct {
+	Norm             []byte
+	Down, Up, Inject PackedMatrix
+}
+
+// FlashNextBlock contains one recurrent or attention sublayer and one MoE.
+type FlashNextBlock struct {
+	Input, FFN FlashNextMixer
+	GDN        *DenseGDNWeights
+	Attention  *DenseAttentionWeights
+	Experts    ExpertWeights
+	Router     PackedMatrix
+}
