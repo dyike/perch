@@ -3,6 +3,7 @@
 package hip
 
 import (
+	"os"
 	"slices"
 	"testing"
 
@@ -80,4 +81,44 @@ func TestScriptHistory(t *testing.T) {
 	check(append(h, make([]int, 29)...), true, a+5, a, a+1, a+2)
 	p.SyncDraftHistory(nil)
 	check([]int{1, a + 5}, true, a+5)
+}
+
+// The predictor may miss an ID beyond its prefix. The target must still
+// return that ID at any position in a multi-token verification batch.
+func TestFlashNextDraftVocabulary(t *testing.T) {
+	if os.Getenv("PERCH_TEST_MTP") != "1" {
+		t.Skip("set PERCH_TEST_MTP=1")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	const cols = 2560
+	const stride = cols / 32 * 34
+	const last = maxFloats - 1
+	w := compute.PackedMatrix{Kind: 8, Cols: cols, Rows: maxFloats, Data: make([]byte, maxFloats*stride)}
+	// Scale 1.0 in the first Q8_0 block, with a single nonzero coefficient.
+	for id, weight := range map[int]byte{131071: 16, last: 32} {
+		copy(w.Data[id*stride:], []byte{0, 0x3c, weight})
+	}
+	if err := p.PreparePacked(w.Data); err != nil {
+		t.Fatal(err)
+	}
+	x := make([]float32, cols*4)
+	for i := range 4 {
+		x[i*cols] = 1
+	}
+	for _, sample := range [][2]int{{131071, 131071}, {131072, last}, {last, last}} {
+		got, prob, err := p.DraftToken(w, x[:cols], sample[0], nil)
+		if err != nil || got != sample[1] || !(prob > 0.9 && prob <= 1) {
+			t.Fatalf("anchor %d predicted %d p=%g err=%v", sample[0], got, prob, err)
+		}
+	}
+	for n := 2; n <= 4; n++ {
+		got, err := p.GreedyBatch(w, x[:n*cols])
+		if err != nil || !slices.Equal(got, []int{last, last, last, last}[:n]) {
+			t.Fatalf("target rows=%d got=%v err=%v", n, got, err)
+		}
+	}
 }

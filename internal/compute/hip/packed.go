@@ -1857,11 +1857,25 @@ func (p *Packed) selectToken() (int, error) { return p.selectRows(maxFloats, nil
 
 // DraftToken 计算草稿词表内的最大概率。主干仍用完整词表确认结果。
 func (p *Packed) DraftToken(w compute.PackedMatrix, x []float32, anchor int, recent []int) (int, float32, error) {
-	if w.Rows != maxFloats || len(x) != w.Cols || w.Cols != 2048 || p.mod == 0 {
+	if w.Rows != maxFloats || len(x) != w.Cols || (w.Cols != 2048 && !(w.Cols == 2560 && w.Kind == 8)) || p.mod == 0 {
 		return 0, 0, errors.New("invalid draft projection")
 	}
 	if err := p.writeInput(p.x, x); err != nil {
 		return 0, 0, err
+	}
+	if w.Cols == 2560 {
+		// Flash-Next shares the Q8 head. Outside the frequent prefix,
+		// keep the full vocabulary so rare scripts can continue a run.
+		const frequent = 131072
+		if anchor >= 0 && anchor < frequent && !p.SplitDraft {
+			w.Rows = frequent
+		}
+		if err := p.project(w, nil, p.x, p.scratch, len(x), w.Rows); err != nil {
+			return 0, 0, err
+		}
+		var prob float32
+		id, err := p.selectRows(uint32(w.Rows), &prob)
+		return id, prob, err
 	}
 	prefix := 32768
 	if !p.SplitDraft {
@@ -2084,7 +2098,7 @@ func (p *Packed) argmaxBatch(rows, batch uint32, result uintptr) error {
 // GreedyBatch 对所有验证行共用一次词表读取，最后只取回每行胜出的 ID。
 func (p *Packed) GreedyBatch(w compute.PackedMatrix, x []float32) ([]int, error) {
 	width := w.Cols
-	if width != 2048 && !(width == 2560 && w.Kind == 8 && len(x) == 2*width) {
+	if width != 2048 && !(width == 2560 && w.Kind == 8 && len(x) <= 4*width) {
 		return nil, errors.New("invalid verification head width")
 	}
 	n := len(x) / width

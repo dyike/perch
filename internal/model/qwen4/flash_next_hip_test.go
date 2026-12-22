@@ -822,40 +822,46 @@ func TestFlashNextPrediction(t *testing.T) {
 	if err != nil || first != ref[0] {
 		t.Fatalf("prefill=%d want %d err=%v", first, ref[0], err)
 	}
-	for i := 1; i < 16; {
-		guess := ref[i]
-		count := 2
-		if i%3 == 1 {
-			guess = (guess + 1) % len(w.file.tokens)
-			count = 1
+	// Force every possible accepted prefix and continue without a reset.
+	i := 1
+	for width := 2; width <= 4; width++ {
+		for count := 1; count <= width; count++ {
+			chain := slices.Clone(ref[i-1 : i-1+width])
+			if count < width {
+				chain[count] = (chain[count] + 1) % len(w.file.tokens)
+			}
+			ids, err := s.verifyPrediction(chain...)
+			if err != nil || !slices.Equal(ids, ref[i:i+count]) {
+				t.Fatalf("forced verification width=%d at %d got %v want %v err=%v", width, i, ids, ref[i:i+count], err)
+			}
+			i += count
 		}
-		ids, err := s.verifyPrediction(ref[i-1], guess)
-		if err != nil || !slices.Equal(ids, ref[i:i+count]) {
-			t.Fatalf("forced verification at %d got %v want %v err=%v", i, ids, ref[i:i+count], err)
-		}
-		i += count
 	}
 	t.Log("forced acceptance and rollback passed")
-	first, err = s.Next(true, prompt)
-	if err != nil || first != ref[0] {
-		t.Fatalf("reset=%d want %d err=%v", first, ref[0], err)
-	}
-	start = time.Now()
-	calls, accepted := 0, 0
-	for i := 1; i < n; {
-		ids, err := s.StepMTP()
-		if err != nil || len(ids) < 1 || len(ids) > 2 {
-			t.Fatalf("step %d: %v %v", i, ids, err)
+	for _, depth := range []int{1, 3} {
+		s.draft.depth = depth
+		first, err = s.Next(true, prompt)
+		if err != nil || first != ref[0] {
+			t.Fatalf("reset=%d want %d err=%v", first, ref[0], err)
 		}
-		calls++
-		accepted += len(ids) - 1
-		end := min(n, i+len(ids))
-		if !slices.Equal(ids[:end-i], ref[i:end]) {
-			t.Fatalf("target mismatch at %d: got %v want %v", i, ids, ref[i:end])
+		start = time.Now()
+		calls, accepted, proposed := 0, 0, 0
+		for i := 1; i < n; {
+			ids, err := s.StepMTP()
+			if err != nil || len(ids) < 1 || len(ids) > 4 {
+				t.Fatalf("step %d: %v %v", i, ids, err)
+			}
+			calls++
+			accepted += len(ids) - 1
+			proposed += s.draft.proposed
+			end := min(n, i+len(ids))
+			if !slices.Equal(ids[:end-i], ref[i:end]) {
+				t.Fatalf("target mismatch at %d: got %v want %v", i, ids, ref[i:end])
+			}
+			i = end
 		}
-		i = end
+		t.Logf("MTP depth=%d %.2f tok/s accepted=%d/%d calls=%d", depth, float64(n-1)/time.Since(start).Seconds(), accepted, proposed, calls)
 	}
-	t.Logf("MTP %.2f tok/s accepted=%d/%d", float64(n-1)/time.Since(start).Seconds(), accepted, calls)
 	// A single free position must not launch a pair past the context.
 	s.capacity = len(prompt) + 1
 	if _, err := s.Next(true, prompt); err != nil {

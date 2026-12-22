@@ -7,18 +7,22 @@ import (
 )
 
 type flashNextDevice interface {
+	DraftToken(compute.PackedMatrix, []float32, int, []int) (int, float32, error)
 	GreedyBatch(compute.PackedMatrix, []float32) ([]int, error)
 	FlashNextSpan([]compute.FlashNextBlock, []float32, *compute.FlashNextVerify) (func(int, []float32) error, error)
 }
 
 type flashPredictor struct {
-	w      *FlashNextMTP
-	layer  *FlashNextSession
-	device flashNextDevice
-	en, hn vector
-	pos    int
-	ids    []int
-	hidden vector
+	w          *FlashNextMTP
+	layer      *FlashNextSession
+	device     flashNextDevice
+	en, hn     vector
+	pos        int
+	ids        []int
+	hidden     vector
+	confidence float32
+	proposed   int
+	depth      int
 }
 
 // EnableMTP attaches the shared-head predictor before a fresh prompt.
@@ -49,7 +53,7 @@ func (s *FlashNextSession) EnableMTP(w *FlashNextMTP) error {
 	seq := &FlashNextSession{gpu: s.gpu, seq: &session{Model: &Model{gpu: s.gpu, tensors: m.tensors}}}
 	seq.spans[0] = run
 	s.draft = &flashPredictor{
-		w: w, layer: seq, device: device,
+		w: w, layer: seq, device: device, depth: 3,
 		en: m.tensors["blk.48.nextn.enorm.weight"].values(),
 		hn: m.tensors["blk.48.nextn.hnorm.weight"].values(),
 	}
@@ -62,7 +66,7 @@ func (s *FlashNextSession) forecast(kvOnly bool) (int, error) {
 	d := s.draft
 	const wide = 4 * flashWidth
 	n := len(d.ids)
-	if n == 0 || len(d.hidden) != n*wide || d.pos+n != s.seq.pos {
+	if n == 0 || len(d.hidden) != n*wide {
 		return 0, errors.New("missing Flash-Next prediction history")
 	}
 	q := d.layer.seq
@@ -102,16 +106,23 @@ func (s *FlashNextSession) forecast(kvOnly bool) (int, error) {
 	if q.err != nil {
 		return 0, q.err
 	}
-	return s.gpu.Greedy(s.seq.matrix("output"), x)
+	d.hidden = res[len(res)-wide:]
+	if d.depth == 1 {
+		return s.gpu.Greedy(s.seq.matrix("output"), x)
+	}
+	id, prob, err := d.device.DraftToken(s.seq.matrix("output"), x, d.ids[n-1], nil)
+	d.confidence = prob
+	return id, err
 }
 
-// StepMTP returns one or two target-confirmed predictions. If the draft
+// StepMTP returns up to four target-confirmed predictions. If the draft
 // misses, discard its KV row and restore all 36 GDNs plus the PLE history.
 func (s *FlashNextSession) StepMTP() ([]int, error) {
 	d, q := s.draft, s.seq
 	if d == nil || d.w.file == nil || s.w.file == nil || len(d.ids) == 0 || q.pos >= s.capacity || q.err != nil {
 		return nil, errors.New("inactive or exhausted Flash-Next predictor")
 	}
+	d.proposed = 0
 	token := d.ids[len(d.ids)-1]
 	if q.pos+1 == s.capacity {
 		next, err := s.Next(false, []int{token})
@@ -120,33 +131,51 @@ func (s *FlashNextSession) StepMTP() ([]int, error) {
 		}
 		return []int{next}, nil
 	}
-	guess, err := s.forecast(false)
-	d.ids = nil
-	if err != nil {
-		return nil, err
+	if d.pos+len(d.ids) != q.pos {
+		return nil, errors.New("misaligned prediction history")
 	}
-	return s.verifyPrediction(token, guess)
+	limit := min(d.depth, s.capacity-q.pos-1)
+	chain := []int{token}
+	// A low-confidence guess still gets verified, but do not condition
+	// further predictions on it. Always verify with the full target head.
+	for len(chain) <= limit {
+		guess, err := s.forecast(false)
+		d.ids = nil
+		if err != nil {
+			return nil, err
+		}
+		chain = append(chain, guess)
+		if d.confidence < 0.90 || guess == 248044 || guess == 248046 {
+			break
+		}
+		d.ids = []int{guess}
+	}
+	d.proposed = len(chain) - 1
+	// Discard speculative predictor KV. Replay the confirmed hidden rows
+	// from the target on the next call.
+	d.pos = q.pos
+	return s.verifyPrediction(chain...)
 }
 
-func (s *FlashNextSession) verifyPrediction(token, guess int) ([]int, error) {
+func (s *FlashNextSession) verifyPrediction(chain ...int) ([]int, error) {
 	const wide = 4 * flashWidth
 	q, d := s.seq, s.draft
+	n := len(chain)
 	prev := q.prev
-	// Two appended rows displace two old rows. Keep the second displaced
-	// row to reconstruct the nine-row window after a rejection.
-	saved := append(vector(nil), q.pleHistory[wide:2*wide]...)
+	// Keep displaced rows for any shorter prefix.
+	saved := append(vector(nil), q.pleHistory[wide:n*wide]...)
 	for i := range s.verify {
-		s.verify[i].Pair = true
+		s.verify[i].Active = true
 	}
-	res := s.step([]int{token, guess})
+	res := s.step(chain)
 	for i := range s.verify {
-		s.verify[i].Pair = false
+		s.verify[i].Active = false
 	}
 	if q.err != nil {
 		return nil, q.err
 	}
-	rows := make(vector, 0, 2*flashWidth)
-	for i := range 2 {
+	rows := make(vector, 0, n*flashWidth)
+	for i := range n {
 		x, _ := s.mix("output_hc", res[i*wide:(i+1)*wide])
 		if q.err != nil {
 			return nil, q.err
@@ -158,23 +187,39 @@ func (s *FlashNextSession) verifyPrediction(token, guess int) ([]int, error) {
 		q.err = err
 		return nil, err
 	}
-	if ids[0] != guess {
-		ids = ids[:1]
+	keep := 1
+	for keep < n && ids[keep-1] == chain[keep] {
+		keep++
+	}
+	if keep < n {
+		ids = ids[:keep]
 		for j := range s.verify {
-			if err := s.verify[j].Rewind(); err != nil {
+			if err := s.verify[j].Rewind(keep); err != nil {
 				q.err = err
 				return nil, err
 			}
 		}
-		copy(q.pleHistory[wide:], q.pleHistory)
-		copy(q.pleHistory, saved)
-		q.prev = [2]uint64{uint64(token), prev[0]}
-		if token == 248044 {
-			q.prev[1] = 248044
-		}
+		q.restoreFlashPLE(saved, prev, chain[:keep])
 	}
 	q.pos += len(ids)
 	d.hidden = res[:len(ids)*wide]
 	d.ids = append(d.ids[:0], ids...)
 	return ids, nil
+}
+
+// Each input shifts out one row. The first is always consumed, so saved
+// contains old rows 1..n-1. Put back only the rows displaced by rejected
+// inputs and replay the confirmed token IDs for the next hash lookup.
+func (q *session) restoreFlashPLE(saved vector, prev [2]uint64, kept []int) {
+	const wide = 4 * flashWidth
+	restore := saved[(len(kept)-1)*wide:]
+	copy(q.pleHistory[len(restore):], q.pleHistory)
+	copy(q.pleHistory, restore)
+	q.prev = prev
+	for _, token := range kept {
+		q.prev = [2]uint64{uint64(token), q.prev[0]}
+		if token == 248044 {
+			q.prev[1] = 248044
+		}
+	}
 }

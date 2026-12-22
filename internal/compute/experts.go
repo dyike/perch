@@ -180,9 +180,9 @@ type FlashNextBlock struct {
 // FlashNextBatch bounds the working set of one causal prefill tile.
 const FlashNextBatch = 2048
 
-// FlashNextVerify checkpoints a two-token target step. On rejection the
-// caller retains only its first row and rewinds the recurrent state.
+// FlashNextVerify checkpoints a target batch. On rejection the
+// caller retains the accepted prefix and rewinds the recurrent state.
 type FlashNextVerify struct {
-	Pair   bool
-	Rewind func() error
+	Active bool
+	Rewind func(keep int) error
 }

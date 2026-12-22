@@ -2,6 +2,7 @@ package qwen4
 
 import (
 	"os"
+	"slices"
 	"testing"
 )
 
@@ -85,5 +86,24 @@ func TestFlashNextRejectsInvalidInput(t *testing.T) {
 	}
 	if _, err := s.Next(true, []int{1}); err == nil || s.seq.pos != 2047 {
 		t.Fatal("invalid reset changed history")
+	}
+}
+
+func TestFlashNextRestorePLE(t *testing.T) {
+	const wide = 4 * flashWidth
+	rows := make(vector, 13*wide)
+	for i := range rows {
+		rows[i] = float32(i)
+	}
+	tokens := []int{23, 248044, 47, 51}
+	want := [][2]uint64{{23, 17}, {248044, 248044}, {47, 248044}}
+	for n := 2; n <= 4; n++ {
+		for keep := 1; keep < n; keep++ {
+			q := session{pleHistory: slices.Clone(rows[n*wide : (n+9)*wide])}
+			q.restoreFlashPLE(rows[wide:n*wide], [2]uint64{17, 13}, tokens[:keep])
+			if q.prev != want[keep-1] || !slices.Equal(q.pleHistory, rows[keep*wide:(keep+9)*wide]) {
+				t.Fatalf("verify %d keep %d: wrong history or prev %v", n, keep, q.prev)
+			}
+		}
 	}
 }

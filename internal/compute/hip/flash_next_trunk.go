@@ -118,36 +118,40 @@ func (p *Packed) FlashNextSpan(weights []compute.FlashNextBlock, angles []float3
 		p.denseStates = append(p.denseStates, b.bank.ptr)
 	}
 	next := 0
-	canRewind := false
+	verified := 0
 	if verify != nil {
-		verify.Rewind = func() error {
-			if !canRewind || p.mod == 0 {
+		verify.Rewind = func(keep int) error {
+			if keep < 1 || keep >= verified || p.mod == 0 {
 				return errors.New("no Flash-Next verification to rewind")
 			}
-			canRewind = false
 			for i := range layers {
 				b := &layers[i]
 				if b.g != nil {
-					if err := p.check("rewind Flash-Next GDN", p.copyGPU(b.g.state, b.checkpoint, denseStateBytes)); err != nil {
+					checkpoint := b.checkpoint + uintptr(keep-1)*denseStateBytes
+					if err := p.check("rewind Flash-Next GDN", p.copyGPU(b.g.state, checkpoint, denseStateBytes)); err != nil {
 						return err
 					}
 				}
 			}
-			// KV is append-only. The next input overwrites the rejected row.
-			next--
+			// The next input overwrites the rejected KV suffix.
+			next -= verified - keep
+			verified = 0
 			return nil
 		}
 	}
 	return func(pos int, res []float32) error {
 		n := len(res) / 10240
-		if p.mod == 0 || pos < 0 || pos > capacity-n || pos != 0 && pos != next || n < 1 || n > compute.FlashNextBatch || len(res) != n*10240 {
+		// Only the predictor may replay speculative rows. Its first row
+		// used the confirmed hidden state, so at most two need replacing.
+		replay := draft && pos < next && next-pos <= 2
+		if p.mod == 0 || pos < 0 || pos > capacity-n || pos != 0 && pos != next && !replay || n < 1 || n > compute.FlashNextBatch || len(res) != n*10240 {
 			return errors.New("invalid Flash-Next span input or history")
 		}
-		pair := verify != nil && verify.Pair
-		if pair && (n != 2 || p.gdn27.verifyConv == 0 || p.gdn27.verifyDelta == 0) {
+		checking := verify != nil && verify.Active
+		if checking && (n < 2 || n > 4 || p.gdn27.verifyConv == 0 || p.gdn27.verifyDelta == 0) {
 			return errors.New("invalid Flash-Next verification batch")
 		}
-		canRewind = false
+		verified = 0
 		end := pos + n
 		next = -1
 		if err := p.beginInput(); err != nil {
@@ -179,7 +183,7 @@ func (p *Packed) FlashNextSpan(weights []compute.FlashNextBlock, angles []float3
 				return err
 			}
 			if b.g != nil {
-				if pair {
+				if checking {
 					if b.checkpoint == 0 {
 						if err := p.check("allocate Flash-Next checkpoints", p.malloc(&b.checkpoint, 3*denseStateBytes)); err != nil {
 							return err
@@ -216,7 +220,7 @@ func (p *Packed) FlashNextSpan(weights []compute.FlashNextBlock, angles []float3
 				}
 				delta = p.y + 10*2560*4
 			} else {
-				if err := p.flashBatchExperts(b, desc, n); err != nil {
+				if err := p.flashBatchExperts(b, desc, n, checking); err != nil {
 					return err
 				}
 				delta = p.x
@@ -229,7 +233,9 @@ func (p *Packed) FlashNextSpan(weights []compute.FlashNextBlock, angles []float3
 			return err
 		}
 		next = end
-		canRewind = pair
+		if checking {
+			verified = end - pos
+		}
 		return nil
 	}, nil
 }
@@ -311,7 +317,7 @@ func (p *Packed) flashAttention(b *flashBlock, pos, n int, rope uintptr) error {
 
 // Each position has a separate set of ten expert IDs and one shared slot.
 // Reuse the score buffer for the gated activations after selecting routes.
-func (p *Packed) flashBatchExperts(b *flashBlock, desc uintptr, n int) error {
+func (p *Packed) flashBatchExperts(b *flashBlock, desc uintptr, n int, checking bool) error {
 	const width, hidden, slots = 2560, 640, 11
 	e := b.w.Experts
 	gate := p.scratch
@@ -338,7 +344,7 @@ func (p *Packed) flashBatchExperts(b *flashBlock, desc uintptr, n int) error {
 	// Adjacent wavefronts on the same expert reuse weight cache lines.
 	// Keep each slot's original destination and final accumulation order.
 	order := scalar + uintptr(n*4)
-	ordered := n >= 16 && e.Routed.Gate.Kind == 12 && p.flashOrder != 0 && p.flashOrderedGate != 0 && p.flashOrderedDown != 0
+	ordered := (checking || n >= 16) && e.Routed.Gate.Kind == 12 && p.flashOrder != 0 && p.flashOrderedGate != 0 && p.flashOrderedDown != 0
 	if ordered {
 		if err := p.decodeKernel(p.flashOrder, uint32(n*slots), table, order, uintptr(n*slots)); err != nil {
 			return err
