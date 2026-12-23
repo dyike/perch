@@ -1169,7 +1169,12 @@ define amdgpu_kernel void @wmma_draft_wide(ptr addrspace(1) %w, ptr addrspace(1)
 }
 
 define amdgpu_kernel void @wmma_qkv_conv(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, ptr addrspace(1) %conv, ptr addrspace(1) %filtered) #94 {
-  call void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 false, ptr addrspace(1) %conv, ptr addrspace(1) %filtered, i32 0, ptr addrspace(1) null)
+  call void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 12288, i32 %pitch, i32 %n, i1 false, ptr addrspace(1) %conv, ptr addrspace(1) %filtered, i32 0, ptr addrspace(1) null)
+  ret void
+}
+
+define amdgpu_kernel void @wmma_qkv_conv27(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, ptr addrspace(1) %conv, ptr addrspace(1) %filtered) #94 {
+  call void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 10240, i32 %pitch, i32 %n, i1 false, ptr addrspace(1) %conv, ptr addrspace(1) %filtered, i32 0, ptr addrspace(1) null)
   ret void
 }
 
@@ -1367,7 +1372,11 @@ output:
   %rowHalf = and i32 %l, 1
   %rowL = shl i32 %rowHalf, 4
   %enabled = icmp ne ptr addrspace(1) %conv, null
-  %qkv = icmp ult i32 %mb, 8192
+  ; Only the 12288-wide projection has a separate gate suffix.
+  %separate = icmp eq i32 %rows, 10240
+  %qkvRows = select i1 %separate, i32 10240, i32 8192
+  %convStride = select i1 %separate, i32 2560, i32 3072
+  %qkv = icmp ult i32 %mb, %qkvRows
   %fuse = and i1 %enabled, %qkv
   br i1 %fuse, label %conv_entry, label %plain_entry
 conv_entry:
@@ -1376,14 +1385,14 @@ conv_entry:
   %cw1 = extractvalue {<4 x float>, <4 x float>, <4 x float>, <4 x float>} %cw, 1
   %cw2 = extractvalue {<4 x float>, <4 x float>, <4 x float>, <4 x float>} %cw, 2
   %cw3 = extractvalue {<4 x float>, <4 x float>, <4 x float>, <4 x float>} %cw, 3
-  call void @conv_tile(ptr addrspace(1) %y, ptr addrspace(1) %filtered, i32 %row0, i32 %tb, i32 0, i32 %tid, <8 x float> %acc00, <8 x float> %acc10, <4 x float> %cw0, <4 x float> %cw1, <4 x float> %cw2, <4 x float> %cw3)
-  call void @conv_tile(ptr addrspace(1) %y, ptr addrspace(1) %filtered, i32 %row0, i32 %tb, i32 16, i32 %tid, <8 x float> %acc01, <8 x float> %acc11, <4 x float> %cw0, <4 x float> %cw1, <4 x float> %cw2, <4 x float> %cw3)
-  call void @conv_tile(ptr addrspace(1) %y, ptr addrspace(1) %filtered, i32 %row0, i32 %tb, i32 32, i32 %tid, <8 x float> %acc02, <8 x float> %acc12, <4 x float> %cw0, <4 x float> %cw1, <4 x float> %cw2, <4 x float> %cw3)
-  call void @conv_tile(ptr addrspace(1) %y, ptr addrspace(1) %filtered, i32 %row0, i32 %tb, i32 48, i32 %tid, <8 x float> %acc03, <8 x float> %acc13, <4 x float> %cw0, <4 x float> %cw1, <4 x float> %cw2, <4 x float> %cw3)
-  call void @conv_tile(ptr addrspace(1) %y, ptr addrspace(1) %filtered, i32 %row0, i32 %tb, i32 64, i32 %tid, <8 x float> %acc04, <8 x float> %acc14, <4 x float> %cw0, <4 x float> %cw1, <4 x float> %cw2, <4 x float> %cw3)
-  call void @conv_tile(ptr addrspace(1) %y, ptr addrspace(1) %filtered, i32 %row0, i32 %tb, i32 80, i32 %tid, <8 x float> %acc05, <8 x float> %acc15, <4 x float> %cw0, <4 x float> %cw1, <4 x float> %cw2, <4 x float> %cw3)
-  call void @conv_tile(ptr addrspace(1) %y, ptr addrspace(1) %filtered, i32 %row0, i32 %tb, i32 96, i32 %tid, <8 x float> %acc06, <8 x float> %acc16, <4 x float> %cw0, <4 x float> %cw1, <4 x float> %cw2, <4 x float> %cw3)
-  call void @conv_tile(ptr addrspace(1) %y, ptr addrspace(1) %filtered, i32 %row0, i32 %tb, i32 112, i32 %tid, <8 x float> %acc07, <8 x float> %acc17, <4 x float> %cw0, <4 x float> %cw1, <4 x float> %cw2, <4 x float> %cw3)
+  call void @conv_tile(i32 %convStride, ptr addrspace(1) %y, ptr addrspace(1) %filtered, i32 %row0, i32 %tb, i32 0, i32 %tid, <8 x float> %acc00, <8 x float> %acc10, <4 x float> %cw0, <4 x float> %cw1, <4 x float> %cw2, <4 x float> %cw3)
+  call void @conv_tile(i32 %convStride, ptr addrspace(1) %y, ptr addrspace(1) %filtered, i32 %row0, i32 %tb, i32 16, i32 %tid, <8 x float> %acc01, <8 x float> %acc11, <4 x float> %cw0, <4 x float> %cw1, <4 x float> %cw2, <4 x float> %cw3)
+  call void @conv_tile(i32 %convStride, ptr addrspace(1) %y, ptr addrspace(1) %filtered, i32 %row0, i32 %tb, i32 32, i32 %tid, <8 x float> %acc02, <8 x float> %acc12, <4 x float> %cw0, <4 x float> %cw1, <4 x float> %cw2, <4 x float> %cw3)
+  call void @conv_tile(i32 %convStride, ptr addrspace(1) %y, ptr addrspace(1) %filtered, i32 %row0, i32 %tb, i32 48, i32 %tid, <8 x float> %acc03, <8 x float> %acc13, <4 x float> %cw0, <4 x float> %cw1, <4 x float> %cw2, <4 x float> %cw3)
+  call void @conv_tile(i32 %convStride, ptr addrspace(1) %y, ptr addrspace(1) %filtered, i32 %row0, i32 %tb, i32 64, i32 %tid, <8 x float> %acc04, <8 x float> %acc14, <4 x float> %cw0, <4 x float> %cw1, <4 x float> %cw2, <4 x float> %cw3)
+  call void @conv_tile(i32 %convStride, ptr addrspace(1) %y, ptr addrspace(1) %filtered, i32 %row0, i32 %tb, i32 80, i32 %tid, <8 x float> %acc05, <8 x float> %acc15, <4 x float> %cw0, <4 x float> %cw1, <4 x float> %cw2, <4 x float> %cw3)
+  call void @conv_tile(i32 %convStride, ptr addrspace(1) %y, ptr addrspace(1) %filtered, i32 %row0, i32 %tb, i32 96, i32 %tid, <8 x float> %acc06, <8 x float> %acc16, <4 x float> %cw0, <4 x float> %cw1, <4 x float> %cw2, <4 x float> %cw3)
+  call void @conv_tile(i32 %convStride, ptr addrspace(1) %y, ptr addrspace(1) %filtered, i32 %row0, i32 %tb, i32 112, i32 %tid, <8 x float> %acc07, <8 x float> %acc17, <4 x float> %cw0, <4 x float> %cw1, <4 x float> %cw2, <4 x float> %cw3)
   ret void
 plain_entry:
   %tb1 = add i32 %tb, 16
@@ -1687,7 +1696,7 @@ define internal {<4 x float>, <4 x float>, <4 x float>, <4 x float>} @conv_load_
   ret {<4 x float>, <4 x float>, <4 x float>, <4 x float>} %r3
 }
 
-define internal void @conv_tile(ptr addrspace(1) %raw, ptr addrspace(1) %dst, i32 %row, i32 %tb, i32 %j, i32 %tid, <8 x float> %a, <8 x float> %b, <4 x float> %w0, <4 x float> %w1, <4 x float> %w2, <4 x float> %w3) alwaysinline {
+define internal void @conv_tile(i32 %convStride, ptr addrspace(1) %raw, ptr addrspace(1) %dst, i32 %row, i32 %tb, i32 %j, i32 %tid, <8 x float> %a, <8 x float> %b, <4 x float> %w0, <4 x float> %w1, <4 x float> %w2, <4 x float> %w3) alwaysinline {
 entry:
   %wave = lshr i32 %tid, 5
   %l = and i32 %tid, 15
@@ -1731,7 +1740,7 @@ loop:
   %r = phi i32 [0,%ready],[%next,%advance]
   %pos = add i32 %first, %r
   %token = add i32 %tb, %pos
-  %pitch = mul i32 %token, 3072
+  %pitch = mul i32 %token, %convStride
   %index = add i32 %pitch, %i
   %before = icmp ult i32 %pos, 3
   %after = icmp uge i32 %pos, 125

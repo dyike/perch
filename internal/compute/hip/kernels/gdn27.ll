@@ -53,16 +53,22 @@ done:
 ; The query scale 1/sqrt(128) is folded into head_norm's RMS epsilon.
 ; Unlike Qwen4-35B the output gate is SiLU, not sigmoid.
 define amdgpu_kernel void @head27(ptr addrspace(1) %x, ptr addrspace(1) %gate, ptr addrspace(1) %weight) #0 {
-  call void @gdn48_head(ptr addrspace(1) %x, ptr addrspace(1) %gate, ptr addrspace(1) %weight, i1 true)
+  %out = call <4 x float> @gdn48_head(ptr addrspace(1) %x, ptr addrspace(1) %gate, ptr addrspace(1) %weight, i1 true)
+  %i = call i32 @feature()
+  %dst = getelementptr <4 x float>, ptr addrspace(1) %x, i32 %i
+  store <4 x float> %out, ptr addrspace(1) %dst
   ret void
 }
 
 define amdgpu_kernel void @flash_next_head(ptr addrspace(1) %x, ptr addrspace(1) %gate, ptr addrspace(1) %weight) #0 {
-  call void @gdn48_head(ptr addrspace(1) %x, ptr addrspace(1) %gate, ptr addrspace(1) %weight, i1 false)
+  %out = call <4 x float> @gdn48_head(ptr addrspace(1) %x, ptr addrspace(1) %gate, ptr addrspace(1) %weight, i1 false)
+  %i = call i32 @feature()
+  %dst = getelementptr <4 x float>, ptr addrspace(1) %x, i32 %i
+  store <4 x float> %out, ptr addrspace(1) %dst
   ret void
 }
 
-define internal void @gdn48_head(ptr addrspace(1) %x, ptr addrspace(1) %gate, ptr addrspace(1) %weight, i1 %useSilu) alwaysinline {
+define internal <4 x float> @gdn48_head(ptr addrspace(1) %x, ptr addrspace(1) %gate, ptr addrspace(1) %weight, i1 %useSilu) alwaysinline {
   %i = call i32 @feature()
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
   %xp = getelementptr <4 x float>, ptr addrspace(1) %x, i32 %i
@@ -79,8 +85,7 @@ define internal void @gdn48_head(ptr addrspace(1) %x, ptr addrspace(1) %gate, pt
   %activation = fdiv <4 x float> %num, %den
   %weighted = fmul <4 x float> %norm, %w
   %out = fmul <4 x float> %weighted, %activation
-  store <4 x float> %out, ptr addrspace(1) %xp
-  ret void
+  ret <4 x float> %out
 }
 
 ; One wave per 5120-wide row. Keep the residual in a separate slice of
@@ -447,5 +452,28 @@ done:
   store <4 x float> %nC_2, ptr addrspace(1) %spC_2, align 16
   store <4 x float> %nB_3, ptr addrspace(1) %spB_3, align 16
   store <4 x float> %nC_3, ptr addrspace(1) %spC_3, align 16
+  ret void
+}
+
+; Complete tiles only. Store the gated head directly in pack_half order.
+define amdgpu_kernel void @flash_next_head_pack(ptr addrspace(1) %x, ptr addrspace(1) %gate, ptr addrspace(1) %weight, ptr addrspace(1) %packed) #0 {
+  %out = call <4 x float> @gdn48_head(ptr addrspace(1) %x, ptr addrspace(1) %gate, ptr addrspace(1) %weight, i1 false)
+  %rounded = call <4 x float> asm sideeffect "", "=v,0"(<4 x float> %out)
+  %value = fptrunc <4 x float> %rounded to <4 x half>
+  %i = call i32 @feature()
+  %token = udiv i32 %i, 1536
+  %col = urem i32 %i, 1536
+  %tile = lshr i32 %token, 4
+  %base = mul i32 %tile, 24576
+  %row = and i32 %token, 15
+  %r = shl i32 %row, 2
+  %chunk = and i32 %col, -4
+  %c = shl i32 %chunk, 4
+  %sub = and i32 %col, 3
+  %a = add i32 %base, %r
+  %b = add i32 %a, %c
+  %idx = add i32 %b, %sub
+  %dst = getelementptr <4 x half>, ptr addrspace(1) %packed, i32 %idx
+  store <4 x half> %value, ptr addrspace(1) %dst
   ret void
 }

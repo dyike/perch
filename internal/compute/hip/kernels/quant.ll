@@ -1044,23 +1044,34 @@ plain:
 ; One wave owns a 128-channel head for 32 tokens. Only tile zero
 ; consumes and replaces history. Other tiles read immutable raw QKV.
 define amdgpu_kernel void @conv_heads(ptr addrspace(1) %x, ptr addrspace(1) %w, ptr addrspace(1) %history, i32 %reset, i32 %n, ptr addrspace(1) %dst) #0 {
-  call void @conv_heads_impl(ptr addrspace(1) %x, ptr addrspace(1) %w, ptr addrspace(1) %history, i32 %reset, i32 %n, ptr addrspace(1) %dst, i1 false)
+  call void @conv_heads_impl(ptr addrspace(1) %x, ptr addrspace(1) %w, ptr addrspace(1) %history, i32 %reset, i32 %n, ptr addrspace(1) %dst, i1 false, i32 3072, i32 2048)
   ret void
 }
 
 define amdgpu_kernel void @conv_boundary(ptr addrspace(1) %x, ptr addrspace(1) %w, ptr addrspace(1) %history, i32 %reset, i32 %n, ptr addrspace(1) %dst) #0 {
-  call void @conv_heads_impl(ptr addrspace(1) %x, ptr addrspace(1) %w, ptr addrspace(1) %history, i32 %reset, i32 %n, ptr addrspace(1) %dst, i1 true)
+  call void @conv_heads_impl(ptr addrspace(1) %x, ptr addrspace(1) %w, ptr addrspace(1) %history, i32 %reset, i32 %n, ptr addrspace(1) %dst, i1 true, i32 3072, i32 2048)
   ret void
 }
 
-define internal void @conv_heads_impl(ptr addrspace(1) %x, ptr addrspace(1) %w, ptr addrspace(1) %history, i32 %reset, i32 %n, ptr addrspace(1) %dst, i1 %boundary) alwaysinline {
+define amdgpu_kernel void @conv_boundary27(ptr addrspace(1) %x, ptr addrspace(1) %w, ptr addrspace(1) %history, i32 %reset, i32 %n, ptr addrspace(1) %dst) #0 {
+  call void @conv_heads_impl(ptr addrspace(1) %x, ptr addrspace(1) %w, ptr addrspace(1) %history, i32 %reset, i32 %n, ptr addrspace(1) %dst, i1 true, i32 2560, i32 2560)
+  ret void
+}
+
+define internal void @conv_heads_impl(ptr addrspace(1) %x, ptr addrspace(1) %w, ptr addrspace(1) %history, i32 %reset, i32 %n, ptr addrspace(1) %dst, i1 %boundary, i32 %pitch, i32 %channels) alwaysinline {
 entry:
   %i = call i32 @feature()
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
   %tile = call i32 @llvm.amdgcn.workgroup.id.y()
   %shift = select i1 %boundary, i32 7, i32 5
   %start = shl i32 %tile, %shift
-  %base = mul i32 %start, 3072
+  ; Strides in float4s. The 35B projection includes gate rows. The
+  ; 48-head projection has separate gate storage and a wider V.
+  %hstride2 = mul i32 %channels, 2
+  %back1 = sub i32 0, %pitch
+  %back2 = mul i32 %pitch, -2
+  %back3 = mul i32 %pitch, -3
+  %base = mul i32 %start, %pitch
   %offset = add i32 %base, %i
   %xp = getelementptr <4 x float>, ptr addrspace(1) %x, i32 %offset
   %dp = getelementptr <4 x float>, ptr addrspace(1) %dst, i32 %offset
@@ -1076,31 +1087,31 @@ entry:
   %w2 = shufflevector <16 x float> %weights, <16 x float> poison, <4 x i32> <i32 2, i32 6, i32 10, i32 14>
   %w3 = shufflevector <16 x float> %weights, <16 x float> poison, <4 x i32> <i32 3, i32 7, i32 11, i32 15>
   %h0 = getelementptr <4 x float>, ptr addrspace(1) %hp, i32 0
-  %prev0 = getelementptr <4 x float>, ptr addrspace(1) %xp, i32 -9216
+  %prev0 = getelementptr <4 x float>, ptr addrspace(1) %xp, i32 %back3
   %src0 = select i1 %first, ptr addrspace(1) %h0, ptr addrspace(1) %prev0
   %v0 = load <4 x float>, ptr addrspace(1) %src0, align 16
   %init0 = select i1 %zero, <4 x float> zeroinitializer, <4 x float> %v0
-  %h1 = getelementptr <4 x float>, ptr addrspace(1) %hp, i32 2048
-  %prev1 = getelementptr <4 x float>, ptr addrspace(1) %xp, i32 -6144
+  %h1 = getelementptr <4 x float>, ptr addrspace(1) %hp, i32 %channels
+  %prev1 = getelementptr <4 x float>, ptr addrspace(1) %xp, i32 %back2
   %src1 = select i1 %first, ptr addrspace(1) %h1, ptr addrspace(1) %prev1
   %v1 = load <4 x float>, ptr addrspace(1) %src1, align 16
   %init1 = select i1 %zero, <4 x float> zeroinitializer, <4 x float> %v1
-  %h2 = getelementptr <4 x float>, ptr addrspace(1) %hp, i32 4096
-  %prev2 = getelementptr <4 x float>, ptr addrspace(1) %xp, i32 -3072
+  %h2 = getelementptr <4 x float>, ptr addrspace(1) %hp, i32 %hstride2
+  %prev2 = getelementptr <4 x float>, ptr addrspace(1) %xp, i32 %back1
   %src2 = select i1 %first, ptr addrspace(1) %h2, ptr addrspace(1) %prev2
   %v2 = load <4 x float>, ptr addrspace(1) %src2, align 16
   %init2 = select i1 %zero, <4 x float> zeroinitializer, <4 x float> %v2
   br i1 %first, label %save, label %begin
 save:
-  %end = mul i32 %n, 3072
+  %end = mul i32 %n, %pitch
   %tail = getelementptr <4 x float>, ptr addrspace(1) %xp, i32 %end
-  %last0 = getelementptr <4 x float>, ptr addrspace(1) %tail, i32 -9216
+  %last0 = getelementptr <4 x float>, ptr addrspace(1) %tail, i32 %back3
   %next0 = load <4 x float>, ptr addrspace(1) %last0, align 16
   store <4 x float> %next0, ptr addrspace(1) %h0, align 16
-  %last1 = getelementptr <4 x float>, ptr addrspace(1) %tail, i32 -6144
+  %last1 = getelementptr <4 x float>, ptr addrspace(1) %tail, i32 %back2
   %next1 = load <4 x float>, ptr addrspace(1) %last1, align 16
   store <4 x float> %next1, ptr addrspace(1) %h1, align 16
-  %last2 = getelementptr <4 x float>, ptr addrspace(1) %tail, i32 -3072
+  %last2 = getelementptr <4 x float>, ptr addrspace(1) %tail, i32 %back1
   %next2 = load <4 x float>, ptr addrspace(1) %last2, align 16
   store <4 x float> %next2, ptr addrspace(1) %h2, align 16
   br label %begin
@@ -1114,7 +1125,7 @@ loop:
   %u0 = phi <4 x float> [%init0,%begin],[%u1,%store]
   %u1 = phi <4 x float> [%init1,%begin],[%u2,%store]
   %u2 = phi <4 x float> [%init2,%begin],[%v,%store]
-  %off = mul i32 %t, 3072
+  %off = mul i32 %t, %pitch
   %src = getelementptr <4 x float>, ptr addrspace(1) %xp, i32 %off
   %v = load <4 x float>, ptr addrspace(1) %src, align 16
   %p0 = fmul <4 x float> %u0, %w0

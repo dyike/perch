@@ -258,3 +258,63 @@ func TestFlashNextResidualPack(t *testing.T) {
 		}
 	}
 }
+
+// Compare whole and partial tiles in one stream, including the three
+// history rows used by the next convolution and the transition to decode.
+func TestFlashNextGDNFusion(t *testing.T) {
+	if os.Getenv("PERCH_FLASH_NEXT_DIR") == "" {
+		t.Skip("enable Flash Next HIP integration tests")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	p.WMMA = true
+	k := p.gdn27
+	if k.qkvConv == 0 || k.boundary == 0 || k.headPack == 0 {
+		t.Fatal("rebuild quant.hsaco with Flash Next GDN kernels")
+	}
+	check := func(e error) {
+		t.Helper()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	rng := rand.New(rand.NewPCG(48, 128))
+	const width = 2560
+	matrix := func(kind, rows, cols int) compute.PackedMatrix { return flashTestMatrix(t, p, rng, kind, rows, cols) }
+	weights := compute.DenseGDNWeights{
+		QKV: matrix(8, gdnChannels, width), Gate: matrix(8, gdnValues, width), Out: matrix(8, width, gdnValues),
+		Alpha: matrix(0, gdnHeads, width), Beta: matrix(0, gdnHeads, width),
+		Conv: matrix(0, gdnChannels, 4).Data, Norm: matrix(0, 1, 128).Data,
+		A: matrix(0, 1, gdnHeads).Data, DT: matrix(0, 1, gdnHeads).Data,
+	}
+	ref, err := p.newGDN(weights, width)
+	check(err)
+	fused, err := p.newGDN(weights, width)
+	check(err)
+	for step, n := range []int{512, 640, 513, 512, 1} {
+		x := make([]float32, n*width)
+		for i := range x {
+			x[i] = rng.Float32()*2 - 1
+		}
+		run := func(g *DenseGDN) []float32 {
+			check(p.writeInput(p.x, x))
+			check(g.run(step == 0, n))
+			v := make([]float32, len(x)+gdnMatrix+gdnHistory)
+			check(p.readOutput(p.x, v[:len(x)]))
+			check(p.readOutput(g.state, v[len(x):]))
+			return v
+		}
+		p.gdn27.qkvConv, p.gdn27.headPack = 0, 0
+		want := run(ref)
+		p.gdn27 = k
+		got := run(fused)
+		for i, v := range got {
+			if math.Float32bits(v) != math.Float32bits(want[i]) || math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+				t.Fatalf("step %d n=%d output/state/history[%d]=%g want %g", step, n, i, v, want[i])
+			}
+		}
+	}
+}

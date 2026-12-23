@@ -4,6 +4,8 @@ package hip
 
 import (
 	"errors"
+	"runtime"
+	"unsafe"
 
 	"github.com/dyike/perch/internal/compute"
 )
@@ -18,6 +20,7 @@ const (
 )
 
 type denseGDNKernels struct {
+	qkvConv, boundary, headPack        uintptr
 	verifyConv, verifyDelta, q8        uintptr
 	triple                             uintptr
 	conv, gates, delta, head, rms, add uintptr
@@ -189,6 +192,35 @@ func (p *Packed) finishDenseFFN(f *compute.ExpertFFN, n int, res, after uintptr,
 	return p.decodeKernel(p.gdn27.add, uint32(n*denseWidth/128), p.x, res)
 }
 
+// Convolve inside each 128-token projection tile. Its first and last
+// three raw rows live in the future DeltaNet output region until the
+// boundary kernel has consumed them. At 4096 rows, the end of this
+// temporary plane is below 422 MiB in the 512 MiB y allocation.
+func (g *DenseGDN) flashQKV(n int, raw, filtered uintptr) error {
+	p := g.p
+	const width = 2560
+	const stride = width / 32 * 34
+	w := p.cache[&g.w.QKV.Data[0]]
+	if w == 0 {
+		return errors.New("Flash Next QKV weights not resident")
+	}
+	if err := p.kernelGrid(p.packHalf, width/32, uint32(n/16), 32, p.x, p.halfWorkspace, width, width, uintptr(n)); err != nil {
+		return err
+	}
+	if err := p.kernelGrid(p.packQ8, width/32, gdnChannels/16, 32, w, p.scratch, stride, gdnChannels); err != nil {
+		return err
+	}
+	dims := [5]uint32{width, stride, gdnChannels, width, uint32(n)}
+	args := [10]unsafe.Pointer{
+		unsafe.Pointer(&p.scratch), unsafe.Pointer(&p.halfWorkspace), unsafe.Pointer(&raw),
+		unsafe.Pointer(&dims[0]), unsafe.Pointer(&dims[1]), unsafe.Pointer(&dims[2]),
+		unsafe.Pointer(&dims[3]), unsafe.Pointer(&dims[4]), unsafe.Pointer(&g.conv), unsafe.Pointer(&filtered),
+	}
+	rc := p.launch(p.gdn27.qkvConv, 2, uint32(n/128), gdnChannels/512, 256, 1, 1, 0, p.stream, &args[0], 0)
+	runtime.KeepAlive(args)
+	return p.check("Flash Next QKV convolution", rc)
+}
+
 func (g *DenseGDN) run(reset bool, n int) error {
 	p, w := g.p, &g.w
 	// 22720 FP32 values per position fit in y. Reuse x only after all four
@@ -203,7 +235,17 @@ func (g *DenseGDN) run(reset bool, n int) error {
 	project := func(m compute.PackedMatrix, dst uintptr) error {
 		return p.denseWith(m, p.x, dst, n, w.QKV.Cols, m.Rows, &packing)
 	}
-	if err := project(w.QKV, qkv); err != nil {
+	k := &p.gdn27
+	full := w.QKV.Cols == 2560 && n >= 512 && n <= compute.FlashNextBatch && n%128 == 0 &&
+		p.WMMA && !p.DisableDensePanel && !p.mixed && p.Probe == 0 && p.stream == 0 &&
+		p.packHalf != 0 && p.packQ8 != 0 && p.wideQKV != 0 && g.snap == 0
+	fused := full && w.QKV.Kind == 8 && len(w.QKV.Data) >= gdnChannels*2560/32*34 && k.qkvConv != 0 && k.boundary != 0
+	if fused {
+		if err := g.flashQKV(n, out, qkv); err != nil {
+			return err
+		}
+		packing = packedDenseWide
+	} else if err := project(w.QKV, qkv); err != nil {
 		return err
 	}
 	if err := project(w.Gate, gate); err != nil {
@@ -225,7 +267,6 @@ func (g *DenseGDN) run(reset bool, n int) error {
 	if reset {
 		clear = 1
 	}
-	k := &p.gdn27
 	if err := p.decodeKernel(k.gates, uint32((n*gdnHeads+31)/32), alpha, beta, g.a, g.dt, coeff, uintptr(n)); err != nil {
 		return err
 	}
@@ -238,7 +279,11 @@ func (g *DenseGDN) run(reset bool, n int) error {
 			return err
 		}
 	} else {
-		if err := p.decodeKernel(k.conv, gdnChannels/128, qkv, g.conv, g.state+4*gdnMatrix, clear, uintptr(n)); err != nil {
+		if fused {
+			if err := p.kernelGrid(k.boundary, gdnChannels/128, uint32(n/128), 32, out, g.conv, g.state+4*gdnMatrix, clear, uintptr(n), qkv); err != nil {
+				return err
+			}
+		} else if err := p.decodeKernel(k.conv, gdnChannels/128, qkv, g.conv, g.state+4*gdnMatrix, clear, uintptr(n)); err != nil {
 			return err
 		}
 		fn, waves := k.delta, uint32(gdnValues/4)
@@ -250,6 +295,13 @@ func (g *DenseGDN) run(reset bool, n int) error {
 		}
 	}
 	if w.QKV.Cols != denseWidth {
+		if full && w.Out.Kind == 8 && k.headPack != 0 {
+			if err := p.decodeKernel(k.headPack, uint32(n*gdnHeads), out, gate, g.norm, p.halfWorkspace); err != nil {
+				return err
+			}
+			packing = packedDenseWide
+			return p.denseWith(w.Out, out, p.x, n, gdnValues, w.Out.Rows, &packing)
+		}
 		if err := p.decodeKernel(p.flashHead, uint32(n*gdnHeads), out, gate, g.norm); err != nil {
 			return err
 		}

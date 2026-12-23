@@ -428,8 +428,12 @@ func (p *Packed) flashGrouped(e compute.ExpertWeights, desc, table, gate uintptr
 		if err := p.kernelGrid(fn, hidden/64, uint32(tiles), 256, counts, jobs, slots, table, packed, up, pitch); err != nil {
 			return err
 		}
-		if e.Routed.Down.Kind == 8 && p.flashDown8 != 0 {
-			return p.kernelGrid(p.flashDown8, width/128, uint32(tiles), 256, counts, jobs, slots, table, up, p.y, pitch)
+		down := p.flashDown8
+		if e.Routed.Down.Kind == 7 {
+			down = p.flashDown7
+		}
+		if down != 0 {
+			return p.kernelGrid(down, width/128, uint32(tiles), 256, counts, jobs, slots, table, up, p.y, pitch)
 		}
 		return mm(p.flashMM[e.Routed.Down.Kind], 2, width, up, p.y)
 	}

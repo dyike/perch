@@ -191,7 +191,7 @@ type Packed struct {
 	flashMM, flashPanel                   [14]uintptr
 	flashPackJobs                         uintptr
 	flashPair                             [14]uintptr
-	flashDown8                            uintptr
+	flashDown7, flashDown8                uintptr
 	flashOrder, flashOrderedGate          uintptr
 	flashOrderedDown                      uintptr
 	flashRotate, flashHead, flashBatchMix uintptr
@@ -548,12 +548,13 @@ func OpenPacked(path string) (*Packed, error) {
 	for name, fn := range map[string]*uintptr{
 		"gdn_q8_4_4":    &p.gdn27.q8,
 		"verify_conv27": &p.gdn27.verifyConv, "verify_delta27": &p.gdn27.verifyDelta,
+		"wmma_qkv_conv27": &p.gdn27.qkvConv, "conv_boundary27": &p.gdn27.boundary, "flash_next_head_pack": &p.gdn27.headPack,
 		"delta27_three": &p.gdn27.triple,
 		"conv_norm27":   &p.gdn27.conv, "gates27": &p.gdn27.gates, "delta27": &p.gdn27.delta, "head27": &p.gdn27.head,
 		"flash_next_sparse_tiled": &p.flashNextTiled, "flash_next_sparse": &p.flashNextSparse, "flash_next_sparse_f16": &p.flashNextSparse16,
 		"flash_next_indexed_heads_f16": &p.flashHeads16, "flash_next_indexed_split_f16": &p.flashSplit16,
 		"fn_clear": &p.flashClear, "fn_scatter": &p.flashScatter, "fn_jobs64": &p.flashJobs,
-		"fn_down_8": &p.flashDown8, "fn_pair_12": &p.flashPair[12], "fn_pair_13": &p.flashPair[13],
+		"fn_down_7": &p.flashDown7, "fn_down_8": &p.flashDown8, "fn_pair_12": &p.flashPair[12], "fn_pair_13": &p.flashPair[13],
 		"fn_swiglu_pack": &p.flashSwiGLUPack,
 		"fn_pack_jobs":   &p.flashPackJobs,
 		"fn_panel_12":    &p.flashPanel[12], "fn_panel_13": &p.flashPanel[13],

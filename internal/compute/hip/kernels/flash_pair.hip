@@ -352,27 +352,30 @@ fn_pair_13(const int *counts, const int2 *jobs, const int *slots,
   dispatch<13>(counts, jobs, slots, table, x, out, pitch);
 }
 
-// Q8_0 Down. Each of eight waves computes 16 output rows. Use the same
+// Q5_1 and Q8_0 Down. Each of eight waves computes 16 output rows. Use the same
 // pair of 64-token jobs as Gate/Up but read the packed activation by slot
 // and write FP32 directly, preserving the original reduction order.
-extern "C" __attribute__((global, launch_bounds(256))) void
-fn_down_8(const int *counts, const int2 *jobs, const int *slots,
-          const unsigned char *const *table, const _Float16 *x, float *out,
-          unsigned pitch) {
+template <bool Q51>
+DEVICE void down(const int *counts, const int2 *jobs, const int *slots,
+                 const unsigned char *const *table, const _Float16 *x,
+                 float *out, unsigned pitch) {
   constexpr int BN = 128;
   const unsigned id = __builtin_amdgcn_workgroup_id_y();
   if (id >= unsigned(counts[513]))
     return;
   const int2 job = jobs[id];
-  if (((job.x % pitch) & 64))
+  if ((job.x % pitch) & 64)
     return;
   slots += job.x;
   const int leader = slots[0];
   const int tid = __builtin_amdgcn_workitem_id_x(), wave = tid / 32,
             l = tid % 16, h = (tid % 32) / 16;
   const int row0 = __builtin_amdgcn_workgroup_id_x() * 128;
-  const auto w =
-      table[leader + 22 * (leader / 11) + 22] + (row0 + wave * 16 + l) * 680;
+  // Shared slots always use Q8_0. Q5_1 stores an additive minimum.
+  const bool five = Q51 && leader % 11 != 10;
+  const int blockBytes = five ? 24 : 34;
+  const auto w = table[leader + 22 * (leader / 11) + 22] +
+                 (row0 + wave * 16 + l) * (20 * blockBytes);
   constexpr int stride = BN + 1;
   __attribute__((shared, aligned(16))) unsigned char buf[8 * stride * 16];
   auto a = reinterpret_cast<uint4 *>(buf);
@@ -397,9 +400,27 @@ fn_down_8(const int *counts, const int2 *jobs, const int *slots,
     v16h own[2];
 #pragma unroll
     for (int b = 0; b < 2; b++) {
-      const auto p = w + (k + b) * 34;
-      own[b] = q8Values(p + 2 + 16 * (h ^ (l & 1)),
-                        *reinterpret_cast<const _Float16 *>(p));
+      const auto p = w + (k + b) * blockBytes;
+      const int half = h ^ (l & 1);
+      if (five) {
+        Half2 dm = *reinterpret_cast<const Half2 *>(p);
+        unsigned high =
+            *reinterpret_cast<const unsigned *>(p + 4) >> (16 * half);
+        uint4 words;
+        __builtin_memcpy(&words, p + 8, 16);
+        Half2 v[8];
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+          auto nib = ((words[i] >> (4 * half)) & 0x0f0f0f0fU) |
+                     SpreadHighBits((high >> (4 * i)) & 15);
+          CodesToHalves(nib, Half2{-1024, -1024}, dm.xx, dm.yy, v[2 * i],
+                        v[2 * i + 1]);
+        }
+        __builtin_memcpy(&own[b], v, 32);
+      } else {
+        own[b] =
+            q8Values(p + 2 + 16 * half, *reinterpret_cast<const _Float16 *>(p));
+      }
     }
 #pragma unroll
     for (int i = 0; i < BN / 32; i++)
@@ -438,4 +459,16 @@ fn_down_8(const int *counts, const int2 *jobs, const int *slots,
       for (int i = 0; i < 8; i++)
         dst[2 * i] = acc[j][i];
     }
+}
+extern "C" __attribute__((global, launch_bounds(256))) void
+fn_down_7(const int *counts, const int2 *jobs, const int *slots,
+          const unsigned char *const *table, const _Float16 *x, float *out,
+          unsigned pitch) {
+  down<true>(counts, jobs, slots, table, x, out, pitch);
+}
+extern "C" __attribute__((global, launch_bounds(256))) void
+fn_down_8(const int *counts, const int2 *jobs, const int *slots,
+          const unsigned char *const *table, const _Float16 *x, float *out,
+          unsigned pitch) {
+  down<false>(counts, jobs, slots, table, x, out, pitch);
 }

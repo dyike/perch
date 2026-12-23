@@ -556,3 +556,29 @@ PERCH_FLASH_NEXT_SCALE=1 PERCH_FLASH_NEXT_32K=1 ./scripts/hip-go test -v -count=
 ```
 
 另用 27B UD-Q4_K_XL 第 0 层在 `TestDense27GDN` 中开启 WMMA，每次重置状态，交替切换 `p.gdn27.triple`，每版预热一次再测七次 `Forward`。256、513、4096 行的输出和状态逐项相同，4096 行中位耗时从 41.729 降到 40.499 毫秒。Flash-Next 按上节的 4656 词元长题复测，普通解码 23.47 tok/s，单候选 35.75 tok/s，自适应预测 38.85 tok/s。两种预测的前 256 个词元均与普通解码一致。
+
+### Flash-Next 在 QKV 投影内完成卷积
+
+[DenseGDN.run](../internal/compute/hip/dense_gdn.go) 在 Flash-Next 的 Q8_0 投影使用 WMMA、批次至少 512 行且能整分为 128 行时，复用 [wmma_qkv_conv 的分块卷积](../internal/compute/hip/kernels/wmma.ll)。Flash-Next 的 Gate 单独投影，QKV 行宽为 10240，卷积历史也为每行 10240。35B 的投影含 Gate，行宽 12288，历史每行只有 8192。[conv_heads_impl](../internal/compute/hip/kernels/quant.ll) 分别传入投影和历史的步长。每块开头三行需要上一块的原始输入，投影保留各块首尾三行，[边界内核](../internal/compute/hip/kernels/quant.ll)补算块首并保存批末历史。临时数据占用稍后才写入的 DeltaNet 输出区及其后方空间。
+
+[flash_next_head_pack](../internal/compute/hip/kernels/gdn27.ll) 直接写出供 Q8_0 输出投影使用的 FP16 面板。用真实权重、4096 行固定输入，四种路径交替运行，预热后各取七轮中位数。第 0 层整层耗时从 71.981 降到 69.212 毫秒，第 2 层从 71.865 降到 68.978 毫秒。另将 [128 行 Down](../internal/compute/hip/kernels/flash_pair.hip) 扩展到 Q5_1，路由专家按缩放值和最小值还原，仍为共享专家使用 Q8_0。固定上述两项后，单独开关 Q5_1 分块，第 0、1 层耗时分别从 69.341、70.030 降到 66.933、67.492 毫秒。各次整层输出逐项相同。
+
+沿用上一节同机同进程交替设置，测试中仅切换 `p.gdn27.qkvConv`、`p.gdn27.headPack` 和 `p.flashDown7` 三个符号，置零为旧版。下表八次均答对三个编号。[完整记录](benchmarks/flash-next/perch-conv-head-down.jsonl)保留首次请求。
+
+| 输入词元 | 旧版首词（秒） | 新版首词（秒） | [Gufo 0.43.0 存档](benchmarks/flash-next/gufo-0.43.0-off.jsonl)（秒） |
+|---:|---:|---:|---:|
+| 4421 | 5.207、3.828 | 3.780、3.608 | 2.551 |
+| 32694 | 27.011、26.889 | 25.088、25.168 | 18.256 |
+
+32694 词元的平均首词耗时从 26.950 降至 25.128 秒（降 6.76%），输入吞吐从 1213 提至 1301 tok/s（增 7.25%）。4421 词元首轮偏慢，不据此估算稳定收益。
+
+同一进程再各测一次长题，131004 词元首词 103.592 秒，1264.61 tok/s。262066 词元首词 212.847 秒，1231.24 tok/s。分别为 [Gufo 0.43.0 存档](benchmarks/flash-next/gufo-0.43.0-long-off.jsonl)的 1.37 和 1.34 倍。128K 中间编号仍错答为 `6009`（预期 `2858`），完整测试失败。256K 三个编号全部正确。
+
+[状态回归](../internal/compute/hip/flash_mix_test.go)用固定随机权重连续跑 512、640、513、512 和 1 行，覆盖分块、非整批和解码切换。每批输出、递归矩阵、卷积历史和关闭两项 GDN 融合时逐位相同。实权重用第 0、2、4 层，连续跑 512、640、513、2048、1 行，输出逐项相同。设置上文的模型目录并重新构建后，可分别复测状态与整层输出。
+
+```bash
+./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestFlashNextGDNFusion$'
+./scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestFlashNextBatch$'
+```
+
+沿用上文的预测测试设置，4656 词元跨批题普通解码 23.25 tok/s，单候选 35.88 tok/s，自适应预测 38.19 tok/s，前 256 个词元均与普通解码一致。强制接受和回滚检查通过。
