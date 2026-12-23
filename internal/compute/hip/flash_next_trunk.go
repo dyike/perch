@@ -392,11 +392,6 @@ func (p *Packed) flashBatchExperts(b *flashBlock, desc uintptr, n int, checking 
 	if err := p.decodeKernel(p.flashNextRoute, uint32(n), gate, desc, table, weights); err != nil {
 		return err
 	}
-	if !dual {
-		if err := p.dense(e.SharedGate, p.x, scalar, n, width, 1); err != nil {
-			return err
-		}
-	}
 	// Fusing Gate, Up and SwiGLU pays for grouping smaller prompts and
 	// tails. Older modules keep the original 96-row crossover.
 	pair := p.flashPair[e.Routed.Gate.Kind]
@@ -416,10 +411,15 @@ func (p *Packed) flashBatchExperts(b *flashBlock, desc uintptr, n int, checking 
 		if p.HalfOutput && !checking && pair != 0 && half != 0 && p.flashMixHalf != 0 {
 			down, mix, groups = half, p.flashMixHalf, width/(32*16)
 		}
-		if err := p.flashGrouped(e, desc, table, gate, pair, down, n); err != nil {
+		if err := p.flashGrouped(e, desc, table, gate, scalar, pair, down, n); err != nil {
 			return err
 		}
 		return p.launchPairMix(mix, groups, n, p.y, weights, p.x, scalar)
+	}
+	if !dual {
+		if err := p.dense(e.SharedGate, p.x, scalar, n, width, 1); err != nil {
+			return err
+		}
 	}
 	// Adjacent wavefronts on the same expert reuse weight cache lines.
 	// Keep each slot's original destination and final accumulation order.
@@ -450,10 +450,25 @@ func (p *Packed) flashBatchExperts(b *flashBlock, desc uintptr, n int, checking 
 	return p.launchPairMix(p.flashBatchMix, width/32, n, p.y, weights, p.x, scalar)
 }
 
+// Grouped batches are too large for flashDual. Accumulate the shared
+// gate in FP32 while packing the same input for expert projections.
+func (p *Packed) flashGroupInput(g compute.PackedMatrix, packed, scalar uintptr, n int) error {
+	const width = 2560
+	if p.flashInputGate != 0 && !p.disableInputReuse && g.Kind == 0 && g.Rows == 1 && g.Cols == width && len(g.Data) == width*4 {
+		if w := p.cache[&g.Data[0]]; w != 0 {
+			return p.decodeKernel(p.flashInputGate, uint32(n), p.x, packed, w, scalar)
+		}
+	}
+	if err := p.dense(g, p.x, scalar, n, width, 1); err != nil {
+		return err
+	}
+	return p.decodeKernel(p.pairInput, uint32(n*width/128), p.x, packed)
+}
+
 // A slot belongs to one of 512 routed experts or the shared expert. Each
 // expert normally has at most n inputs. The number of partially filled jobs is
 // bounded by the expert count, so no device-to-host count transfer is needed.
-func (p *Packed) flashGrouped(e compute.ExpertWeights, desc, table, gate, pair, down uintptr, n int) error {
+func (p *Packed) flashGrouped(e compute.ExpertWeights, desc, table, gate, scalar, pair, down uintptr, n int) error {
 	const width, hidden, experts = 2560, 640, 513
 	const counters = 544 // 513 counts plus job total, rounded to a wave
 	// Allow even a non-finite router with duplicate IDs to fit in a row.
@@ -480,7 +495,7 @@ func (p *Packed) flashGrouped(e compute.ExpertWeights, desc, table, gate, pair, 
 	mm := func(fn uintptr, offset, rows int, input, out uintptr) error {
 		return p.kernelGrid(fn, uint32(rows/16), uint32(tiles), 32, counts, jobs, slots, table+uintptr(offset*11*8), input, out)
 	}
-	if err := p.decodeKernel(p.pairInput, uint32(n*width/128), p.x, packed); err != nil {
+	if err := p.flashGroupInput(e.SharedGate, packed, scalar, n); err != nil {
 		return err
 	}
 	// Pair Gate and Up in one WMMA and store packed SwiGLU directly for Down.

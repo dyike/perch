@@ -803,3 +803,18 @@ PERCH_FLASH_NEXT_DIR="$HOME/gufo/models/flash-next/UD-Q4_K_XL" scripts/hip-go te
 在 8060S 上使用 UD-Q4_K_XL 和 4421 词元检索题，对每层同一组实际路由和 SwiGLU 输出交替调用旧、新 Down，前后同步同一条流，预热一次后各取九次的中位数。[逐层记录](benchmarks/flash-next/perch-down.jsonl)中，4096 词元的 48 层中位数之和在原型和正式版分别下降 4.01% 和 3.73%。正式版从 359.065 降到 345.655 毫秒，44 层更快。325 词元尾批从 93.742 降到 91.389 毫秒，其中五层 Q8_0 合计增加 0.077 毫秒。
 
 沿用上节整模配置，32694 词元旧、新、新、旧首词分别为 25.582、24.230、24.179、24.299 秒，四轮均命中三个编号。旧版两轮相差 1.283 秒，无法据此确定整模提速幅度。运行 `scripts/build-quant` 后，使用上节的 `TestFlashNextBatch` 命令验证两种格式的 FP32 输出与独立投影逐项相等。
+
+### Flash-Next 合并 Gate/Up 输入打包与共享门控
+
+[flashGroupInput](../internal/compute/hip/flash_next_trunk.go) 对使用 FP32 共享门控权重的分组批次调用 [fn_input_gate](../internal/compute/hip/kernels/pair.ll)。每个波前处理一个词元，在同一次读取中按原顺序累加 FP32 门控分数，并将输入按 0、2、1、3 排列写成 FP16。2560 列和原有的 2048 列版本共用内核实现，列数在编译时确定。4096 词元时每层省去一次内核启动和 40 MiB 的输入读取。旧模块仍可分别计算门控和打包。
+
+```bash
+scripts/build-quant
+PERCH_TEST_MTP=1 scripts/hip-go test -v -count=2 ./internal/compute/hip -run '^TestPairKernelInputGate$'
+```
+
+在 Radeon 8060S 上，48、96、325、1024、2049、4096 行的打包输入和门控值均与独立计算逐位一致。两条路径交替执行，每轮十次，预热后取十五轮中位数。4096 行的两次测试分别从 500.699、503.212 微秒降至 388.778、388.777 微秒。
+
+在 4421 词元检索题上，对 [48 层实际输入](benchmarks/flash-next/perch-input-gate.jsonl) 分别切换 `disableInputReuse`，在 `flashGroupInput` 前后同步 HIP 流，每轮交替启动顺序，预热后各取九轮中位数。主批和尾批各 48 层全部更快。4096 行输入准备的中位数之和从 23.008 降到 18.143 毫秒，下降 21.14%。325 行尾批从 1.088 降到 0.823 毫秒，下降 24.37%。计时不含后续 Gate/Up 矩阵乘法。
+
+沿用 262144 窗口、WMMA、TiledKV、FP16 KV、FP16 路由初筛、FP32 Down，关闭 MTP。32694 词元按分离、融合、融合、分离运行，首词依次为 22.900、23.919、24.251、24.784 秒，均返回三个正确编号。融合版均值慢 1.02%，运行顺序上的波动大于按八个批次估计的 39 毫秒局部收益，尚未测出整模加速。

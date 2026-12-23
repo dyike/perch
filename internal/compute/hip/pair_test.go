@@ -363,10 +363,17 @@ func TestPairKernelInputGate(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Close()
-	if p.pairInputGate == 0 {
-		t.Fatal("missing pair_input_gate")
+	testInputGate(t, p, p.pairInputGate, 129, 2048)
+	for _, n := range []int{48, 96, 325, 1024, 2049, 4096} {
+		testInputGate(t, p, p.flashInputGate, n, 2560)
 	}
-	const n, cols = 129, 2048
+}
+
+func testInputGate(t *testing.T, p *Packed, fn uintptr, n, cols int) {
+	t.Helper()
+	if fn == 0 {
+		t.Fatalf("missing input gate for %d columns", cols)
+	}
 	w := compute.PackedMatrix{Kind: 0, Rows: 1, Cols: cols, Data: make([]byte, cols*4)}
 	for k := range cols {
 		binary.LittleEndian.PutUint32(w.Data[k*4:], math.Float32bits(float32(k%73-36)/37))
@@ -381,14 +388,23 @@ func TestPairKernelInputGate(t *testing.T) {
 	if err := p.writeInput(p.x, x); err != nil {
 		t.Fatal(err)
 	}
-	const words = n*cols/2 + n
-	scalar := p.y + n*cols*2
-	if err := p.decodeKernel(p.pairInput, n*16, p.x, p.y); err != nil {
-		t.Fatal(err)
+	words := n*cols/2 + n
+	scalar := p.y + uintptr(n*cols*2)
+	run := func(fused bool) {
+		if fused {
+			if err := p.decodeKernel(fn, uint32(n), p.x, p.y, p.cache[&w.Data[0]], scalar); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+		if err := p.dense(w, p.x, scalar, n, cols, 1); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.decodeKernel(p.pairInput, uint32(n*cols/128), p.x, p.y); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := p.dense(w, p.x, scalar, n, cols, 1); err != nil {
-		t.Fatal(err)
-	}
+	run(false)
 	want, got := make([]float32, words), make([]float32, words)
 	if err := p.readOutput(p.y, want); err != nil {
 		t.Fatal(err)
@@ -396,9 +412,7 @@ func TestPairKernelInputGate(t *testing.T) {
 	if err := p.writeInput(p.y, got); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.decodeKernel(p.pairInputGate, n, p.x, p.y, p.cache[&w.Data[0]], scalar); err != nil {
-		t.Fatal(err)
-	}
+	run(true)
 	if err := p.readOutput(p.y, got); err != nil {
 		t.Fatal(err)
 	}
@@ -407,6 +421,30 @@ func TestPairKernelInputGate(t *testing.T) {
 			t.Fatalf("word %d: got %08x want %08x", i, math.Float32bits(v), math.Float32bits(want[i]))
 		}
 	}
+	if cols != 2560 {
+		return
+	}
+	// Time both launches together and alternate the order on each round.
+	const repeats = 10
+	var times [2][]time.Duration
+	for round := range 16 {
+		for _, path := range []int{round % 2, 1 - round%2} {
+			start := time.Now()
+			for range repeats {
+				run(path == 1)
+			}
+			if err := p.check("sync", p.mapped.sync(p.stream)); err != nil {
+				t.Fatal(err)
+			}
+			if round > 0 {
+				times[path] = append(times[path], time.Since(start)/repeats)
+			}
+		}
+	}
+	for _, v := range times {
+		slices.Sort(v)
+	}
+	t.Logf("n=%d separate=%v fused=%v", n, times[0][7], times[1][7])
 }
 
 // Flash-Next down projection reads pairs of interleaved FP16 values.

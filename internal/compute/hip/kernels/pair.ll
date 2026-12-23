@@ -35,10 +35,20 @@ define amdgpu_kernel void @pair_input(ptr addrspace(1) %x, ptr addrspace(1) %hal
 ; In the same pass, accumulate the scalar shared gate in mm_f32 order,
 ; coalescing four 32-lane steps into a single 256-byte <4 x half> store.
 define amdgpu_kernel void @pair_input_gate(ptr addrspace(1) %x, ptr addrspace(1) %half, ptr addrspace(1) %w, ptr addrspace(1) %scalar) #0 {
+  call void @pair_input_gate_impl(ptr addrspace(1) %x, ptr addrspace(1) %half, ptr addrspace(1) %w, ptr addrspace(1) %scalar, i32 2048)
+  ret void
+}
+
+define amdgpu_kernel void @fn_input_gate(ptr addrspace(1) %x, ptr addrspace(1) %half, ptr addrspace(1) %w, ptr addrspace(1) %scalar) #0 {
+  call void @pair_input_gate_impl(ptr addrspace(1) %x, ptr addrspace(1) %half, ptr addrspace(1) %w, ptr addrspace(1) %scalar, i32 2560)
+  ret void
+}
+
+define internal void @pair_input_gate_impl(ptr addrspace(1) %x, ptr addrspace(1) %half, ptr addrspace(1) %w, ptr addrspace(1) %scalar, i32 %width) alwaysinline {
 entry:
   %t = call i32 @llvm.amdgcn.workgroup.id.x()
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
-  %offset = shl i32 %t, 11
+  %offset = mul i32 %t, %width
   %even = and i32 %lane, 1
   %odd = and i32 %lane, 2
   %shifted = shl i32 %even, 1
@@ -98,7 +108,7 @@ loop:
   %dp = getelementptr <4 x half>, ptr addrspace(1) %half, i32 %vecIdx
   store <4 x half> %out4, ptr addrspace(1) %dp, align 8
   %next = add i32 %k, 128
-  %more = icmp ult i32 %next, 2048
+  %more = icmp ult i32 %next, %width
   br i1 %more, label %loop, label %save, !llvm.loop !4
 save:
   call void @save_row(ptr addrspace(1) %scalar, i32 0, i32 1, i32 %t, i32 4096, i32 %lane, float %acc3)
