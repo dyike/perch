@@ -345,7 +345,13 @@ func (p *Packed) flashMixerPrefill(down, up uintptr, inject compute.PackedMatrix
 		if rows == wide && p.flashHCMix != 0 {
 			return p.kernelGrid(p.flashHCMix, width/16, uint32((n+31)/32), 32, panel, p.halfWorkspace, src, dst, uintptr(n))
 		}
-		return p.kernelGrid(p.tileMM[2], uint32(rows/16), tiles, 32, panel, p.halfWorkspace, y, uintptr(cols), stride, uintptr(rows), uintptr(cols), uintptr(n))
+		// The 320-row Down projection fits five groups of four waves.
+		// Adjacent waves read the same 64-token activation panel.
+		fn, groups, threads := p.tileMM[2], rows/16, 32
+		if rows == rank && p.group4 != 0 {
+			fn, groups, threads = p.group4, rows/64, 128
+		}
+		return p.kernelGrid(fn, uint32(groups), tiles, uint32(threads), panel, p.halfWorkspace, y, uintptr(cols), stride, uintptr(rows), uintptr(cols), uintptr(n))
 	}
 	if err := project(down, src, low, wide, rank); err != nil {
 		return err

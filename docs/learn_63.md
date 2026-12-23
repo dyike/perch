@@ -643,3 +643,9 @@ PERCH_FLASH_NEXT_SCALE=1 PERCH_FLASH_NEXT_32K=1 scripts/hip-go test -count=1 -ti
 ```
 
 上述逐头测试最大相对 L2 误差为 0.03047%。沿用前文 4656 词元跨批预测测试，普通解码 23.94 tok/s，单候选 35.29 tok/s，自适应预测 38.90 tok/s。两种预测均与普通解码的 256 个词元一致，强制接受和回滚通过。
+
+### Flash-Next 混合层降维投影复用输入
+
+[flashMixerPrefill](../internal/compute/hip/flash_next.go) 中 10240 → 320 的 Q8_0 降维投影复用 [wmma_group4](../internal/compute/hip/kernels/wmma.ll)。每组四个波前处理相邻的 64 个输出通道，共用同一块 64 词元的输入。320 个通道正好分成五组。缺少该内核时沿用单波前路径。
+
+沿用上一节设备和模型配置。第 0、2、3 层在 128、256、512、1024、2049、4096 行上分别切换两条路径，整层输出逐项一致。[整模交替测试](benchmarks/flash-next/perch-mixer-group4.jsonl)的 32694 词元检索按旧、新、新、旧依次用时 24.829、24.228、24.269、24.383 秒，两版均值从 24.606 降到 24.249 秒，下降 1.45%。四次均命中三个编号。4421 词元短题有启动波动，未用来估计收益。复测时在上节的长题测试中将 records 设为 2250，在降维分支临时关闭 `p.group4` 条件即可得到对照。
