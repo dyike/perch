@@ -525,41 +525,45 @@ func TestFlashNextBatch(t *testing.T) {
 		// Exercise both expert formats with a partial job and a full batch.
 		// Direct, panel and fused paths must agree exactly, including SwiGLU.
 		if i != 3 {
-			n := compute.FlashNextBatch
+			last := compute.FlashNextBatch
 			if i == 2 {
-				n = 2049
+				last = 2049
 			}
-			direct := make(vector, n*wide)
-			for j := range direct {
-				direct[j] = float32((j*71+j/23+(j>>5)*101)%503-251) / 128
-			}
-			panel := slices.Clone(direct)
-			paired := slices.Clone(direct)
-			gpu.WMMA = true
-			gpu.DisableFlashPair, gpu.DisableFlashPanel = true, true
-			if err := serial(0, direct); err != nil {
-				t.Fatal(err)
-			}
-			gpu.DisableFlashPanel = false
-			if err := batch(0, panel); err != nil {
-				t.Fatal(err)
-			}
-			if !slices.Equal(direct, panel) {
-				t.Fatalf("layer %d: packed expert input differs at n=%d", i, n)
-			}
-			gpu.DisableFlashPair = false
-			if err := batch(0, paired); err != nil {
-				t.Fatal(err)
-			}
-			if !slices.Equal(direct, paired) {
-				t.Fatalf("layer %d: fused expert output differs at n=%d", i, n)
+			for _, n := range []int{96, 128, 255, 325, last} {
+				direct := make(vector, n*wide)
+				for j := range direct {
+					direct[j] = float32((j*71+j/23+(j>>5)*101)%503-251) / 128
+				}
+				paired := slices.Clone(direct)
+				gpu.WMMA = true
+				gpu.DisableFlashPair, gpu.DisableFlashPanel = true, true
+				if err := serial(0, direct); err != nil {
+					t.Fatal(err)
+				}
+				gpu.DisableFlashPanel = false
+				if n >= 2048 {
+					panel := slices.Clone(paired)
+					if err := batch(0, panel); err != nil {
+						t.Fatal(err)
+					}
+					if !slices.Equal(direct, panel) {
+						t.Fatalf("layer %d: packed expert input differs at n=%d", i, n)
+					}
+				}
+				gpu.DisableFlashPair = false
+				if err := batch(0, paired); err != nil {
+					t.Fatal(err)
+				}
+				if !slices.Equal(direct, paired) {
+					t.Fatalf("layer %d: fused expert output differs at n=%d", i, n)
+				}
 			}
 		}
 		// Isolate the mixed-precision path under test. For attention,
 		// cover both the dense prefix and an incomplete final query group.
 		// Include both sides of the grouped-expert threshold, a typical
 		// 4421-token prompt's final batch, and the previous 512-row boundary.
-		lengths := []int{95, 96, 325, 511, 512, 513}
+		lengths := []int{47, 48, 64, 95, 96, 127, 128, 255, 256, 325, 511, 512, 513}
 		if i == 0 {
 			lengths = []int{compute.FlashNextBatch}
 		}

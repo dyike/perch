@@ -405,7 +405,7 @@ func (p *Packed) denseProjection(m compute.PackedMatrix, x, y uintptr, n, pitch,
 	out27 := m.Cols == gdnValues && rows == denseWidth && n >= 256
 	// Flash-Next Q/K/V and GDN share 2560-wide inputs. Pack weights
 	// transiently below the sparse list, without extra resident copies.
-	flashWide := n >= 256 && ((m.Cols == 2560 && (rows == 12288 || rows == 10240 || rows == 6144 || rows == 512)) || (m.Cols == 6144 && rows == 2560))
+	flashWide := n >= 128 && ((m.Cols == 2560 && (rows == 12288 || rows == 10240 || rows == 6144 || rows == 512)) || (m.Cols == 6144 && rows == 2560))
 	if m.Kind == 8 && pitch == m.Cols && (kv27 || out27 || flashWide) && p.WMMA && p.stream == 0 &&
 		p.packQ8 != 0 && p.wideQKV != 0 && p.packHalf != 0 && !p.DisableDensePanel &&
 		y%16 == 0 && (y < p.scratch || y >= p.scratch+scratchSize) {

@@ -351,12 +351,16 @@ func (p *Packed) flashBatchExperts(b *flashBlock, desc uintptr, n int, checking 
 			return err
 		}
 	}
-	// At 96 rows even the Q4_K/Q5_1 layers benefit from grouping.
-	// Keep short decode and verification on their original kernels.
-	if n >= 96 && p.WMMA && !p.DisableFlashGrouped &&
+	// Fusing Gate, Up and SwiGLU pays for grouping smaller prompts and
+	// tails. Older modules keep the original 96-row crossover.
+	pair := p.flashPair[e.Routed.Gate.Kind]
+	if p.DisableFlashPanel || p.DisableFlashPair {
+		pair = 0
+	}
+	if (n >= 96 || n >= 48 && pair != 0) && p.WMMA && !p.DisableFlashGrouped &&
 		p.flashJobs != 0 && p.flashClear != 0 && p.flashScatter != 0 && p.pairInput != 0 && p.swiglu != 0 &&
 		p.flashMM[e.Routed.Gate.Kind] != 0 && p.flashMM[e.Routed.Down.Kind] != 0 {
-		if err := p.flashGrouped(e, desc, table, gate, n); err != nil {
+		if err := p.flashGrouped(e, desc, table, gate, pair, n); err != nil {
 			return err
 		}
 		return p.launchPairMix(p.flashBatchMix, width/32, n, p.y, weights, p.x, scalar)
@@ -393,7 +397,7 @@ func (p *Packed) flashBatchExperts(b *flashBlock, desc uintptr, n int, checking 
 // A slot belongs to one of 512 routed experts or the shared expert. Each
 // expert normally has at most n inputs. The number of partially filled jobs is
 // bounded by the expert count, so no device-to-host count transfer is needed.
-func (p *Packed) flashGrouped(e compute.ExpertWeights, desc, table, gate uintptr, n int) error {
+func (p *Packed) flashGrouped(e compute.ExpertWeights, desc, table, gate, pair uintptr, n int) error {
 	const width, hidden, experts = 2560, 640, 513
 	const counters = 544 // 513 counts plus job total, rounded to a wave
 	// Allow even a non-finite router with duplicate IDs to fit in a row.
@@ -424,8 +428,8 @@ func (p *Packed) flashGrouped(e compute.ExpertWeights, desc, table, gate uintptr
 		return err
 	}
 	// Pair Gate and Up in one WMMA and store packed SwiGLU directly for Down.
-	if fn := p.flashPair[e.Routed.Gate.Kind]; n >= 2048 && !p.DisableFlashPanel && !p.DisableFlashPair && fn != 0 {
-		if err := p.kernelGrid(fn, hidden/64, uint32(tiles), 256, counts, jobs, slots, table, packed, up, pitch); err != nil {
+	if pair != 0 {
+		if err := p.kernelGrid(pair, hidden/64, uint32(tiles), 256, counts, jobs, slots, table, packed, up, pitch); err != nil {
 			return err
 		}
 		down := p.flashDown8
