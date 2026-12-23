@@ -413,6 +413,16 @@ func (p *Packed) flashGrouped(e compute.ExpertWeights, desc, table, gate uintptr
 	if err := p.decodeKernel(p.pairInput, uint32(n*width/128), p.x, packed); err != nil {
 		return err
 	}
+	// Pair Gate and Up in one WMMA and store packed SwiGLU directly for Down.
+	if fn := p.flashPair[e.Routed.Gate.Kind]; n >= 2048 && !p.DisableFlashPanel && !p.DisableFlashPair && fn != 0 {
+		if err := p.kernelGrid(fn, hidden/64, uint32(tiles), 256, counts, jobs, slots, table, packed, up, pitch); err != nil {
+			return err
+		}
+		if e.Routed.Down.Kind == 8 && p.flashDown8 != 0 {
+			return p.kernelGrid(p.flashDown8, width/128, uint32(tiles), 256, counts, jobs, slots, table, up, p.y, pitch)
+		}
+		return mm(p.flashMM[e.Routed.Down.Kind], 2, width, up, p.y)
+	}
 	// Gate and Up share the same input. At most 1217 jobs of 64 rows
 	// occupy less than 381 MiB of y before Down writes its output there.
 	gateFn, upFn, input := p.flashMM[e.Routed.Gate.Kind], p.flashMM[e.Routed.Up.Kind], packed

@@ -190,6 +190,8 @@ type Packed struct {
 	flashSwiGLUPack                       uintptr
 	flashMM, flashPanel                   [14]uintptr
 	flashPackJobs                         uintptr
+	flashPair                             [14]uintptr
+	flashDown8                            uintptr
 	flashOrder, flashOrderedGate          uintptr
 	flashOrderedDown                      uintptr
 	flashRotate, flashHead, flashBatchMix uintptr
@@ -207,6 +209,7 @@ type Packed struct {
 	denseWide, denseExpand                [24]uintptr
 	DisableDensePanel                     bool
 	DisableFlashPanel                     bool
+	DisableFlashPair                      bool
 	denseWMMA                             [3]uintptr
 	wmmaQ8, causalHeads                   uintptr
 	mmQ8Pair, mmQ6Pair                    uintptr
@@ -548,6 +551,7 @@ func OpenPacked(path string) (*Packed, error) {
 		"flash_next_sparse_tiled": &p.flashNextTiled, "flash_next_sparse": &p.flashNextSparse, "flash_next_sparse_f16": &p.flashNextSparse16,
 		"flash_next_indexed_heads_f16": &p.flashHeads16, "flash_next_indexed_split_f16": &p.flashSplit16,
 		"fn_clear": &p.flashClear, "fn_scatter": &p.flashScatter, "fn_jobs64": &p.flashJobs,
+		"fn_down_8": &p.flashDown8, "fn_pair_12": &p.flashPair[12], "fn_pair_13": &p.flashPair[13],
 		"fn_swiglu_pack": &p.flashSwiGLUPack,
 		"fn_pack_jobs":   &p.flashPackJobs,
 		"fn_panel_12":    &p.flashPanel[12], "fn_panel_13": &p.flashPanel[13],

@@ -523,7 +523,7 @@ func TestFlashNextBatch(t *testing.T) {
 		}
 		const wide = 4 * flashWidth
 		// Exercise both expert formats with a partial job and a full batch.
-		// Packing only rearranges FP16 operands, so no tolerance is needed.
+		// Direct, panel and fused paths must agree exactly, including SwiGLU.
 		if i != 3 {
 			n := compute.FlashNextBatch
 			if i == 2 {
@@ -534,8 +534,9 @@ func TestFlashNextBatch(t *testing.T) {
 				direct[j] = float32((j*71+j/23+(j>>5)*101)%503-251) / 128
 			}
 			panel := slices.Clone(direct)
+			paired := slices.Clone(direct)
 			gpu.WMMA = true
-			gpu.DisableFlashPanel = true
+			gpu.DisableFlashPair, gpu.DisableFlashPanel = true, true
 			if err := serial(0, direct); err != nil {
 				t.Fatal(err)
 			}
@@ -545,6 +546,13 @@ func TestFlashNextBatch(t *testing.T) {
 			}
 			if !slices.Equal(direct, panel) {
 				t.Fatalf("layer %d: packed expert input differs at n=%d", i, n)
+			}
+			gpu.DisableFlashPair = false
+			if err := batch(0, paired); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(direct, paired) {
+				t.Fatalf("layer %d: fused expert output differs at n=%d", i, n)
 			}
 		}
 		// Isolate the mixed-precision path under test. For attention,

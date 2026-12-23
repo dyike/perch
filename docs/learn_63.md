@@ -499,3 +499,35 @@ PERCH_FLASH_NEXT_SCALE=tail ./scripts/hip-go test -v -count=1 -timeout=15m ./int
 ```
 
 另将 `TestFlashNextPrediction` 长题的背景重复次数临时从 420 调至 400，输入 4436 词元，末批 340 行落在新路径内。单候选和自适应预测的前 256 个词元均与同配置普通解码相同，强制接受与回滚检查通过。这项测试比较预测与普通解码，未要求更换预填充精度前后的生成序列逐词相同。
+
+### Flash-Next 合并 Gate、Up 和 SwiGLU，分块计算 Down
+
+[flash_pair.hip](../internal/compute/hip/kernels/flash_pair.hip) 参考 Gufo 0.43.0（b4ffa663）中 `qwen4exp_engine/rocm/kernels_gemm.hip.cpp` 的 `RoutedPairF16Kernel` 和 `RoutedDownF16Kernel`，沿用 Perch 的路由表、激活计算顺序和 Down 的 FP32 输出。授权见 [Gufo MIT](../internal/model/qwen4/GUFO-LICENSE)。
+
+[flashGrouped](../internal/compute/hip/flash_next_trunk.go) 从 2048 行开始为 Q4_K、Q5_K 路由专家和 Q8_0 共享专家合并同一专家相邻的两个 64 行任务。256 个线程通过 LDS 复用最多 128 个词元的输入，一次 WMMA 同时计算 8 行 Gate 和对应的 8 行 Up。累加结果留在寄存器里，完成 SwiGLU 后直接按 Down 需要的列顺序写 FP16，省去两份 FP32 中间矩阵的写回和重读。任务是否成对按专家内偏移判断，2049 行等输入的专家起点并不一定对齐到 64。旧模块缺少新符号时沿用重排路径。
+
+Q8_0 Down 也按 128 词元分块，每个工作组计算 128 个输出通道，直接写回 FP32。Q5_1 Down 保留原路径。两处 LDS 复用都按 HIP 的工作组屏障执行，先 release，再同步，最后 acquire。仅用编译器屏障和 `s_barrier` 的试验版曾在重复对照时出现不一致。补齐内存屏障后，第 0、2、4 层各 120 次实权重运行均与该层首次结果逐项一致。正式的 `TestFlashNextBatch` 还分别用 4096、2049、4096 行比较直接分组、重排和融合三条路径。
+
+Radeon 8060S、Flash-Next UD-Q4_K_XL、262144 窗口、FP16 KV、WMMA、TiledKV，关闭 MTP，每题重置会话，不计加载。按旧、新、新、旧顺序在同一进程内切换融合路径。[原始记录](benchmarks/flash-next/perch-paired-gate.jsonl)保留全部轮次。以下八次均答对三个编号。
+
+| 输入词元 | 重排版首词（秒） | 融合版首词（秒） | [Gufo 0.43.0 存档](benchmarks/flash-next/gufo-0.43.0-off.jsonl)（秒） |
+|---:|---:|---:|---:|
+| 4421 | 6.807、5.273 | 4.738、4.496 | 2.551 |
+| 32694 | 36.887、38.862 | 29.680、32.579 | 18.256 |
+
+4421 词元首轮波动较大。32694 词元平均耗时从 37.874 降至 31.129 秒（降 17.8%），按平均耗时折算吞吐从 863 提至 1050 tok/s（增 21.7%）。融合版首词耗时为 Gufo 存档的 1.71 倍。
+
+同一进程再用融合路径测两道长题，各一次。旧版取[此前重排版存档](benchmarks/flash-next/perch-expert-panel.jsonl)，[Gufo 0.43.0](benchmarks/flash-next/gufo-0.43.0-long-off.jsonl) 同样取存档。长题的耗时差包含跨次波动。
+
+| 输入词元 | 旧版首词（秒） | 融合后首词（秒） | 输入 tok/s | Gufo 首词（秒） | Perch 编号命中 |
+|---:|---:|---:|---:|---:|---:|
+| 131004 | 142.340 | 119.961 | 1092.06 | 75.662 | 2/3 |
+| 262066 | 290.801 | 247.632 | 1058.29 | 158.506 | 3/3 |
+
+128K 中间答案仍为 `6009`，预期 `2858`，因此长题测试整体失败。Gufo 存档同一项返回 `6926`。复测用上节的模型目录和构建命令。创建会话前设置 `gpu.DisableFlashPair = true` 可单独退回上一版。要复现交替测试，在 `TestFlashNextLongKV` 中将 records 依次设为 320、320、320、320、2250、2250、2250、2250、8804、17070，只有第 1、4、5、8 次关闭融合。
+
+```bash
+PERCH_FLASH_NEXT_SCALE=1 PERCH_FLASH_NEXT_32K=1 ./scripts/hip-go test -v -count=1 -timeout=30m ./internal/model/qwen4 -run '^TestFlashNextLongKV$'
+```
+
+用 `PERCH_FLASH_NEXT_PREDICT=1 PERCH_FLASH_NEXT_PREDICT_LONG=1` 和上文的 MTP 权重运行 `TestFlashNextPrediction`。4656 词元跨批题普通解码 23.28 tok/s，单候选 35.58 tok/s，自适应预测 38.82 tok/s。两种预测的前 256 个词元均与普通解码相同，强制接受、回滚和窗口边界检查通过。
