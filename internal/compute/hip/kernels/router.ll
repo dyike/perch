@@ -270,8 +270,31 @@ define amdgpu_kernel void @bf16_block8(ptr addrspace(1) %w, ptr addrspace(1) %x,
 
 define internal void @block8x8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 %kind, i32 %width) alwaysinline {
 entry:
-  %rx = call i32 @llvm.amdgcn.workgroup.id.x()
-  %ty = call i32 @llvm.amdgcn.workgroup.id.y()
+  %gx = call i32 @llvm.amdgcn.workgroup.id.x()
+  %gy = call i32 @llvm.amdgcn.workgroup.id.y()
+  ; Flash-Next router: each group of 16 grid rows spans 128 tokens.
+  ; Traverse 16 token tiles per weight tile, then advance to the next
+  ; four weight tiles. Keep incomplete groups in their original order.
+  %fp32 = icmp eq i32 %kind, 0
+  %flash = icmp eq i32 %width, 2560
+  %router = icmp eq i32 %rows, 512
+  %large = icmp uge i32 %n, 1024
+  %group = and i32 %gy, -16
+  %end = add i32 %group, 16
+  %tiles = lshr i32 %n, 3
+  %full = icmp ule i32 %end, %tiles
+  %eligible = and i1 %fp32, %flash
+  %wide = and i1 %eligible, %router
+  %complete = and i1 %large, %full
+  %swap = and i1 %wide, %complete
+  %token = and i32 %gx, 15
+  %mappedY = or i32 %group, %token
+  %local = lshr i32 %gx, 4
+  %stripe = and i32 %gy, 15
+  %base = shl i32 %stripe, 2
+  %mappedX = or i32 %base, %local
+  %rx = select i1 %swap, i32 %mappedX, i32 %gx
+  %ty = select i1 %swap, i32 %mappedY, i32 %gy
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
   %last = sub i32 %n, 1
   %rb = mul i32 %rx, 8

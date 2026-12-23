@@ -710,3 +710,18 @@ PERCH_FLASH_NEXT_DIR="$HOME/gufo/models/flash-next/UD-Q4_K_XL" scripts/hip-go te
 沿用上文的 131004 词元检索题、FP16 KV、WMMA、TiledKV，关闭 MTP。在 [31 个完整批次](benchmarks/flash-next/perch-gdn-rows8-batches.jsonl)中预热三批，随后按四行、八行、八行、四行切换七组。仅计 `s.spans[1]`，每种布局各 14 批，均值从 2817.23 降到 2798.80 毫秒，下降 0.65%，七组中六组更快。相邻批次的内容和历史长度不同。复测可在 `TestFlashNextLongKV` 第 3 至 30 批按上述顺序切换，四行组在调度时跳过 `k.tripleRows8`。
 
 单独使用默认调度重跑 `TestFlashNextLongKV/8804`，131004 词元首词 98.018 秒，输入 1336.54 tok/s，解码 22.13 tok/s，命中全部三个编号。[Gufo 0.43.0 存档](benchmarks/flash-next/gufo-0.43.0-long-off.jsonl)首词 75.662 秒，命中两个。交替测试所在请求的首词为 92.930 秒，可见跨请求波动超过了这次改动的收益。
+
+### Flash-Next 路由投影的工作组顺序
+
+Gufo 0.43.0（`b4ffa663`）的 `UnquantizedF16Gemm` 在 1024 词元及以上提供 128×128 的半精度输入分块。Perch 的 [flash_router8](../internal/compute/hip/kernels/router.ll) 保留 2560 → 512 投影的 FP32 输入、权重和求和顺序，只重排 8×8 工作组。在每个完整的 128 词元分组中，让相邻 16 个工作组访问同一组权重。少于 1024 词元的批次和不足 128 词元的尾部保留原顺序。48 行 GDN 系数和 BF16 索引投影不参与重排。
+
+Radeon 8060S 上同一组随机输入和权重，连续执行五次后读回一个标量同步，取七轮单次耗时中位数。1024、1149、2048、4096 词元的路由投影分别从 711、794、1435、2883 微秒降至 586、705、1255、2572 微秒。UD-Q4_K_XL 第 0、2、4 层采用同一输入，交替预热后各测七次，4096 词元整层中位数从 64.068、66.151、65.305 毫秒降至 63.816、65.676、64.744 毫秒，输出逐项一致。
+
+复测可对照 `dadbc52` 的 `flash_router8`，保持工作组大小为 32，网格为 64 × ⌈词元数 / 8⌉。以下测试将路由结果与通用 FP32 投影逐项比较，覆盖短批、切换点、尾部和完整批次。
+
+```bash
+scripts/build-quant
+PERCH_TEST_MTP=1 scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestFlashNextProjections$'
+```
+
+整模对照使用 32768 窗口、FP16 KV、WMMA、TiledKV，关闭 MTP。4421 词元预热后，`TestFlashNextLongKV` 的 32694 词元题按旧、新、新、旧依次用时 22.843、22.887、22.972、23.257 秒，均答对三个编号。首词均值从 23.050 降到 22.929 秒，降幅 0.52%，两次新版均落在旧版的波动范围内。

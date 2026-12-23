@@ -142,7 +142,7 @@ func TestFlashNextProjections(t *testing.T) {
 	p.WMMA = true
 	for _, shape := range [][2]int{{48, 48}, {512, 1}} {
 		a, b := flashTestMatrix(t, p, rng, 0, shape[0], 2560), flashTestMatrix(t, p, rng, 0, shape[1], 2560)
-		for _, n := range []int{1, 2, 3, 4, 33, 257, 2048} {
+		for _, n := range []int{1, 2, 3, 4, 33, 257, 1024, 1149, 2048, compute.FlashNextBatch} {
 			ref := make([]float32, n*(a.Rows+b.Rows))
 			got := make([]float32, len(ref))
 			yb := p.y + uintptr(a.Rows*n*4)
