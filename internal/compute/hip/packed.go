@@ -159,7 +159,7 @@ type Packed struct {
 	HalfDown                              bool // 融合激活直接写半精度，交给矩阵指令处理 Down。
 	pairHalf, downHalf                    [2]uintptr
 	pairInput, pairInputGate              uintptr
-	flashInputGate                        uintptr
+	flashInputGate, flashActivatePack     uintptr
 	pairKernel                            [2]uintptr
 	packX8, packSwiGLU                    uintptr
 	routerBlock, router8, bf16Block8      uintptr
@@ -561,8 +561,8 @@ func OpenPacked(path string) (*Packed, error) {
 		"conv_norm27": &p.gdn27.conv, "gates27": &p.gdn27.gates, "delta27": &p.gdn27.delta, "head27": &p.gdn27.head,
 		"flash_next_sparse12_tiled": &p.flashNextTiled, "flash_next_sparse12": &p.flashNextSparse, "flash_next_sparse12_f16": &p.flashNextSparse16,
 		"flash_next_indexed_heads_f16": &p.flashHeads16, "flash_next_indexed_split_f16": &p.flashSplit16,
-		"fn_input_gate": &p.flashInputGate,
-		"fn_clear":      &p.flashClear, "fn_scatter": &p.flashScatter, "fn_jobs64": &p.flashJobs,
+		"fn_input_gate": &p.flashInputGate, "flash_activate_pack": &p.flashActivatePack,
+		"fn_clear": &p.flashClear, "fn_scatter": &p.flashScatter, "fn_jobs64": &p.flashJobs,
 		"fn_down_half_7": &p.flashDownHalf7, "fn_down_half_8": &p.flashDownHalf8, "fn_mix_half": &p.flashMixHalf,
 		"fn_down_7": &p.flashDown7, "fn_down_8": &p.flashDown8, "fn_pair_12": &p.flashPair[12], "fn_pair_13": &p.flashPair[13],
 		"fn_swiglu_pack": &p.flashSwiGLUPack,

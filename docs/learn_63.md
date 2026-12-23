@@ -818,3 +818,20 @@ PERCH_TEST_MTP=1 scripts/hip-go test -v -count=2 ./internal/compute/hip -run '^T
 在 4421 词元检索题上，对 [48 层实际输入](benchmarks/flash-next/perch-input-gate.jsonl) 分别切换 `disableInputReuse`，在 `flashGroupInput` 前后同步 HIP 流，每轮交替启动顺序，预热后各取九轮中位数。主批和尾批各 48 层全部更快。4096 行输入准备的中位数之和从 23.008 降到 18.143 毫秒，下降 21.14%。325 行尾批从 1.088 降到 0.823 毫秒，下降 24.37%。计时不含后续 Gate/Up 矩阵乘法。
 
 沿用 262144 窗口、WMMA、TiledKV、FP16 KV、FP16 路由初筛、FP32 Down，关闭 MTP。32694 词元按分离、融合、融合、分离运行，首词依次为 22.900、23.919、24.251、24.784 秒，均返回三个正确编号。融合版均值慢 1.02%，运行顺序上的波动大于按八个批次估计的 39 毫秒局部收益，尚未测出整模加速。
+
+### Flash-Next 长尾批的 GDN 与混合层打包
+
+长提示的最后一批经常接近 4096 行，却因不足整块退回独立打包。现在 `flash_next.go` 的 `clearFlashPanelTail` 只清零末尾未填满的 16 行面板及其到图块边界的填充区，再由融合内核覆盖有效行。对未对齐批次，`flash_next_trunk.go` 从 512 行起融合 HC 残差与打包，2048 行起可使用紧凑注入。`dense_gdn.go` 从 2048 行起直接打包 GDN 输出，QKV 卷积仍要求 128 行对齐。`kernels/wmma.ll` 的 `flash_activate_pack` 在写入 FP16 面板前保留原有 FP32 激活舍入。
+
+Radeon 8060S，Flash-Next UD-Q4_K_XL，262144 窗口，WMMA、TiledKV、FP16 KV、FP16 路由初筛与 FP32 复核、FP32 Down，关闭 MTP。先用 4421 词元预热，再对 32694 词元空前缀检索题按旧、新、新、旧交替运行。对照按 `ead78ce` 的条件限制 HC 和 GDN 输出打包分别为 64、128 行对齐，并分开执行激活和打包。
+
+[四轮原始数据](benchmarks/flash-next/perch-gdn-hc-tail.jsonl) 中，`span47_us` 记录每批后 47 层耗时，首词时间覆盖全部 48 层。4022 行尾批两组分别节省 252 和 255 毫秒，均值从 3459 降到 3205 毫秒，下降 7.34%。首词均值从 25.658 降到 25.186 秒，下降 1.84%，四轮三个编号均正确。前七个整批波动较大，尚不能确认整批提速。
+
+以下命令检查打包结果和递归状态，并按相同窗口跑短、长检索题。整模测试默认只记录每题的总耗时与输出，分批计时需在测试中围绕 `span(pos, res)` 单独采样。
+
+```bash
+scripts/build-quant
+export PERCH_FLASH_NEXT_DIR="$HOME/gufo/models/flash-next/UD-Q4_K_XL"
+PERCH_TEST_MTP=1 scripts/hip-go test -count=2 -v ./internal/compute/hip -run '^TestFlashNext(ActivatePack|Projections|GDNFusion|ResidualPack)$'
+PERCH_FLASH_NEXT_ROUTER_F16=1 PERCH_FLASH_NEXT_SCALE=1 PERCH_FLASH_NEXT_32K=1 scripts/hip-go test -timeout=30m -v -count=1 ./internal/model/qwen4 -run '^TestFlashNextLongKV$'
+```

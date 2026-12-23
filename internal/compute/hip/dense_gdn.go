@@ -236,10 +236,10 @@ func (g *DenseGDN) run(reset bool, n int) error {
 		return p.denseWith(m, p.x, dst, n, w.QKV.Cols, m.Rows, &packing)
 	}
 	k := &p.gdn27
-	full := w.QKV.Cols == 2560 && n >= 512 && n <= compute.FlashNextBatch && n%128 == 0 &&
+	wide := w.QKV.Cols == 2560 && n >= 512 && n <= compute.FlashNextBatch &&
 		p.WMMA && !p.DisableDensePanel && !p.mixed && p.Probe == 0 && p.stream == 0 &&
 		p.packHalf != 0 && p.packQ8 != 0 && p.wideQKV != 0 && g.snap == 0
-	fused := full && w.QKV.Kind == 8 && len(w.QKV.Data) >= gdnChannels*2560/32*34 && k.qkvConv != 0 && k.boundary != 0
+	fused := wide && n%128 == 0 && w.QKV.Kind == 8 && len(w.QKV.Data) >= gdnChannels*2560/32*34 && k.qkvConv != 0 && k.boundary != 0
 	if fused {
 		if err := g.flashQKV(n, out, qkv); err != nil {
 			return err
@@ -298,7 +298,11 @@ func (g *DenseGDN) run(reset bool, n int) error {
 		}
 	}
 	if w.QKV.Cols != denseWidth {
-		if full && w.Out.Kind == 8 && k.headPack != 0 {
+		// Only long partial batches amortize clearing the last output panel.
+		if wide && (n%128 == 0 || n >= 2048) && w.Out.Kind == 8 && k.headPack != 0 {
+			if err := p.clearFlashPanelTail(n, gdnValues, 128); err != nil {
+				return err
+			}
 			if err := p.decodeKernel(k.headPack, uint32(n*gdnHeads), out, gate, g.norm, p.halfWorkspace); err != nil {
 				return err
 			}

@@ -539,6 +539,17 @@ declare <16 x float> @llvm.exp2.v16f32(<16 x float>)
 ; Activate HC bottleneck (0.25 * z * sigmoid(0.25 * z)), pack directly into
 ; 16-token FP16 WMMA panels, and extract the 4 raw injection coefficients.
 define amdgpu_kernel void @hc_activate_pack(ptr addrspace(1) %src, ptr addrspace(1) %inject, ptr addrspace(1) %out, i32 %rows, i32 %n) #0 {
+  call void @hc_activate_pack_impl(ptr addrspace(1) %src, ptr addrspace(1) %inject, ptr addrspace(1) %out, i32 %rows, i32 %n, i32 256)
+  ret void
+}
+
+; Flash-Next has a separate injection projection and a 320-wide bottleneck.
+define amdgpu_kernel void @flash_activate_pack(ptr addrspace(1) %src, ptr addrspace(1) %out, i32 %n) #0 {
+  call void @hc_activate_pack_impl(ptr addrspace(1) %src, ptr addrspace(1) null, ptr addrspace(1) %out, i32 320, i32 %n, i32 320)
+  ret void
+}
+
+define internal void @hc_activate_pack_impl(ptr addrspace(1) %src, ptr addrspace(1) %inject, ptr addrspace(1) %out, i32 %rows, i32 %n, i32 %rank) alwaysinline {
 entry:
   %k = call i32 @llvm.amdgcn.workgroup.id.x()
   %b = call i32 @llvm.amdgcn.workgroup.id.y()
@@ -562,7 +573,15 @@ load:
   %den = fadd <16 x float> %e, splat (float 1.0)
   %sig = fdiv <16 x float> splat (float 1.0), %den
   %act = fmul <16 x float> %q, %sig
-  %v = fptrunc <16 x float> %act to <16 x half>
+  ; Match the FP32 rounding of flash_next_activate before FP16 packing.
+  %flash = icmp eq i32 %rank, 320
+  br i1 %flash, label %round, label %convert
+round:
+  %rounded = call <16 x float> asm sideeffect "", "=v,0"(<16 x float> %act)
+  br label %convert
+convert:
+  %value = phi <16 x float> [%act,%load],[%rounded,%round]
+  %v = fptrunc <16 x float> %value to <16 x half>
   %k0 = icmp eq i32 %k, 0
   %h0 = icmp eq i32 %half, 0
   %hasInj = icmp eq i32 %rows, 260
@@ -578,8 +597,8 @@ copy_inj:
   store <4 x float> %iv, ptr addrspace(1) %injDst, align 16
   br label %write
 write:
-  %a = phi <16 x half> [%v,%load],[%v,%copy_inj],[zeroinitializer,%entry]
-  %panel = shl i32 %b, 8
+  %a = phi <16 x half> [%v,%convert],[%v,%copy_inj],[zeroinitializer,%entry]
+  %panel = mul i32 %b, %rank
   %j = add i32 %panel, %col
   %index = add i32 %j, %l
   %dst = getelementptr <16 x half>, ptr addrspace(1) %out, i32 %index

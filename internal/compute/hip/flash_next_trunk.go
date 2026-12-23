@@ -172,9 +172,12 @@ func (p *Packed) FlashNextSpan(weights []compute.FlashNextBlock, angles []float3
 		var delta uintptr
 		mix := func(m compute.FlashNextMixer) error {
 			norm := p.cache[&m.Norm[0]]
-			// The fused writer does not pad the final 64-token Down tile.
-			if n%64 == 0 && p.flashResPack != 0 {
+			// Below 512 rows a separate pack is faster than clearing a partial tile.
+			if (n%64 == 0 || n >= 512) && p.flashResPack != 0 && p.packHalf != 0 {
 				if d, u := p.flashMixerPanels(m.Down, m.Up, normalized, n); d != 0 {
+					if err := p.clearFlashPanelTail(n, 10240, 64); err != nil {
+						return err
+					}
 					fn, src := p.flashResPack, normalized
 					var compact *flashCompactInput
 					if w := p.flashCompactInject(m.Inject, n); w != 0 {

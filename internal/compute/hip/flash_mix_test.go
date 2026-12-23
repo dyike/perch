@@ -204,34 +204,91 @@ func TestFlashNextProjections(t *testing.T) {
 			}
 		}
 	}
-	// Full tiles may retain just the four inverse RMS values. Compare
-	// both the HC output and the coefficients consumed by the next layer.
-	const n = 2048
+	// Compare compact and materialized HC inputs, including partial
+	// 16-row panels and the final group of four injection coefficients.
 	weight := flashTestMatrix(t, p, rng, 0, 1, wide)
-	c := flashCompactInput{rms: p.y, weight: p.cache[&weight.Data[0]], inject: p.flashCompactInject(inj, n)}
-	if c.inject == 0 || p.flashCompactInject(inj, n-64) != 0 || p.flashCompactInject(inj, n+1) != 0 {
-		t.Fatal("unexpected compact mixer selection")
+	if p.flashCompactInject(inj, 2047) != 0 {
+		t.Fatal("compact mixer selected below 2048 rows")
 	}
-	d, u := p.flashMixerPanels(down, up, p.y, n)
-	if d == 0 || u == 0 {
-		t.Fatal("missing mixer panels")
-	}
-	dst := p.y + n*wide*4
-	coeff := dst + n*2560*4
-	for _, delta := range []uintptr{0, p.x + n*wide*4} {
-		run := func(fn, src uintptr, compact *flashCompactInput) []float32 {
-			check(p.writeInput(p.x, x))
-			check(p.writeInput(coeff, x[:4*n]))
-			check(p.kernelGrid(fn, 4, n, 32, p.x, delta, coeff, c.weight, p.y, p.halfWorkspace))
-			check(p.flashMixerPrefill(d, u, inj, src, dst, coeff, n, true, compact))
-			out := make([]float32, n*2564)
-			check(p.readOutput(dst, out))
-			return out
+	for _, n := range []int{2048, 2049, 2111, 4022} {
+		c := flashCompactInput{rms: p.y, weight: p.cache[&weight.Data[0]], inject: p.flashCompactInject(inj, n)}
+		if c.inject == 0 {
+			t.Fatal("unexpected compact mixer selection")
 		}
-		want := run(p.flashResPack, p.y, nil)
-		got := run(p.flashResCompact, p.x, &c)
-		if !slices.Equal(want, got) {
-			t.Fatalf("compact mixer differs with delta=%t", delta != 0)
+		d, u := p.flashMixerPanels(down, up, p.y, n)
+		if d == 0 || u == 0 {
+			t.Fatal("missing mixer panels")
+		}
+		dst := p.y + uintptr(n*wide*4)
+		coeff := dst + uintptr(n*2560*4)
+		for _, delta := range []uintptr{0, p.x + uintptr(n*wide*4)} {
+			if delta != 0 && n*(wide+2560) > len(x) {
+				continue
+			}
+			run := func(fn, src uintptr, compact *flashCompactInput) []float32 {
+				check(p.writeInput(p.x, x))
+				check(p.writeInput(coeff, x[:4*n]))
+				check(p.clearFlashPanelTail(n, wide, 64))
+				check(p.kernelGrid(fn, 4, uint32(n), 32, p.x, delta, coeff, c.weight, p.y, p.halfWorkspace))
+				check(p.flashMixerPrefill(d, u, inj, src, dst, coeff, n, true, compact))
+				out := make([]float32, n*2564)
+				check(p.readOutput(dst, out))
+				return out
+			}
+			want := run(p.flashResPack, p.y, nil)
+			got := run(p.flashResCompact, p.x, &c)
+			if !slices.Equal(want, got) {
+				t.Fatalf("compact mixer differs n=%d delta=%t", n, delta != 0)
+			}
+		}
+	}
+}
+
+// Compare every packed FP16 bit, including signed zeros and tail padding.
+func TestFlashNextActivatePack(t *testing.T) {
+	if os.Getenv("PERCH_TEST_MTP") != "1" {
+		t.Skip("set PERCH_TEST_MTP=1")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if p.flashActivatePack == 0 {
+		t.Fatal("missing flash_activate_pack")
+	}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	const rank = 320
+	rng := rand.New(rand.NewPCG(320, 16))
+	for _, n := range []int{128, 129, 513, 2049, 4022, 4096} {
+		x := make([]float32, n*rank)
+		for i := range x {
+			x[i] = (rng.Float32() - 0.5) * 80
+		}
+		x[0] = math.Float32frombits(1 << 31)
+		panels := uint32((n + 63) / 64 * 4)
+		want := make([]float32, int(panels)*16*rank/2)
+		got := make([]float32, len(want))
+		for i := range got {
+			got[i] = -1
+		}
+		check(p.writeInput(p.x, x))
+		check(p.decodeKernel(p.flashNextAct, uint32(n*rank/32), p.x))
+		check(p.kernelGrid(p.packHalf, rank/32, panels, 32, p.x, p.y, rank, rank, uintptr(n)))
+		check(p.readOutput(p.y, want))
+		check(p.writeInput(p.x, x))
+		check(p.writeInput(p.y, got))
+		check(p.kernelGrid(p.flashActivatePack, rank/32, panels, 32, p.x, p.y, uintptr(n)))
+		check(p.readOutput(p.y, got))
+		for i, v := range got {
+			if math.Float32bits(v) != math.Float32bits(want[i]) {
+				t.Fatalf("n=%d packed word %d: %08x want %08x", n, i, math.Float32bits(v), math.Float32bits(want[i]))
+			}
 		}
 	}
 }
@@ -324,7 +381,7 @@ func TestFlashNextGDNFusion(t *testing.T) {
 	check(err)
 	fused, err := p.newGDN(weights, width)
 	check(err)
-	for step, n := range []int{512, 640, compute.FlashNextBatch, 513, 512, 1} {
+	for step, n := range []int{512, 640, compute.FlashNextBatch, 513, 2049, 4022, 4095, 512, 1} {
 		x := make([]float32, n*width)
 		for i := range x {
 			x[i] = rng.Float32()*2 - 1
