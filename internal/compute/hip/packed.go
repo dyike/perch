@@ -197,7 +197,8 @@ type Packed struct {
 	flashOrderedDown                      uintptr
 	flashRotate, flashHead, flashBatchMix uintptr
 	flashHeads, flashSplit, flashRes      uintptr
-	flashResPack                          uintptr
+	flashResPack, flashResCompact         uintptr
+	flashHCCompact, flashInjectCompact    uintptr
 	flashNextHC, flashNextAct             uintptr
 	flashMixDown, flashHCMix              uintptr
 	flashDualF32                          uintptr
@@ -563,6 +564,7 @@ func OpenPacked(path string) (*Packed, error) {
 		"flash_next_order": &p.flashOrder, "flash_ordered_gate": &p.flashOrderedGate, "flash_ordered_down_51": &p.flashOrderedDown,
 		"flash_next_rotate": &p.flashRotate, "flash_next_head": &p.flashHead, "flash_next_batch_mix": &p.flashBatchMix,
 		"flash_next_indexed_heads": &p.flashHeads, "flash_next_indexed_split": &p.flashSplit, "flash_next_residual": &p.flashRes,
+		"flash_next_residual_compact": &p.flashResCompact, "flash_hc_compact": &p.flashHCCompact, "flash_inject_compact": &p.flashInjectCompact,
 		"flash_next_residual_pack": &p.flashResPack,
 		"flash_next_hc":            &p.flashNextHC, "flash_next_activate": &p.flashNextAct,
 		"flash_hc_mix": &p.flashHCMix, "flash_mix_down": &p.flashMixDown,

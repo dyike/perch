@@ -558,11 +558,20 @@ done:
   ret void
 }
 
-; Full Flash-Next mixer tiles always normalize. Keep each lane's 20
-; residual vectors live across RMS reduction and write both the FP32
-; injection input and the FP16 Down panel. Decode and partial tiles use
-; flash_next_residual above to avoid register pressure and pad safely.
+; Full tiles always need a packed Down panel. When both other projections
+; can normalize in registers, save four inverse RMS values per token in
+; place of 10240 normalized FP32 values.
 define amdgpu_kernel void @flash_next_residual_pack(ptr addrspace(1) %resFN, ptr addrspace(1) %delta, ptr addrspace(1) %coeffFN, ptr addrspace(1) %weight, ptr addrspace(1) %out, ptr addrspace(1) %packed) #0 {
+  call void @flash_pack_body(ptr addrspace(1) %resFN, ptr addrspace(1) %delta, ptr addrspace(1) %coeffFN, ptr addrspace(1) %weight, ptr addrspace(1) %out, ptr addrspace(1) %packed, i1 false)
+  ret void
+}
+
+define amdgpu_kernel void @flash_next_residual_compact(ptr addrspace(1) %resFN, ptr addrspace(1) %delta, ptr addrspace(1) %coeffFN, ptr addrspace(1) %weight, ptr addrspace(1) %out, ptr addrspace(1) %packed) #0 {
+  call void @flash_pack_body(ptr addrspace(1) %resFN, ptr addrspace(1) %delta, ptr addrspace(1) %coeffFN, ptr addrspace(1) %weight, ptr addrspace(1) %out, ptr addrspace(1) %packed, i1 true)
+  ret void
+}
+
+define internal void @flash_pack_body(ptr addrspace(1) %resFN, ptr addrspace(1) %delta, ptr addrspace(1) %coeffFN, ptr addrspace(1) %weight, ptr addrspace(1) %out, ptr addrspace(1) %packed, i1 %compact) alwaysinline {
 entry:
   %cache = alloca [20 x <4 x float>], align 16, addrspace(5)
   %tokenFN = call i32 @llvm.amdgcn.workgroup.id.y()
@@ -621,9 +630,18 @@ finish:
   %inv = fdiv float 1.0, %root
   %inv0 = insertelement <4 x float> poison, float %inv, i32 0
   %scale = shufflevector <4 x float> %inv0, <4 x float> poison, <4 x i32> zeroinitializer
+  %firstLane = icmp eq i32 %lane, 0
+  %saveScale = and i1 %compact, %firstLane
+  br i1 %saveScale, label %saveRMS, label %write0
+saveRMS:
+  %rmsidx = add i32 %coeffOffFN, %h
+  %rmsptr = getelementptr float, ptr addrspace(1) %out, i32 %rmsidx
+  store float %inv, ptr addrspace(1) %rmsptr
+  br label %write0
+write0:
   br label %write
 write:
-  %rj = phi i32 [0,%finish],[%inc,%write]
+  %rj = phi i32 [0,%write0],[%inc,%pack]
   %offsetj = shl i32 %rj, 5
   %j = add i32 %lane, %offsetj
   %index = add i32 %row, %j
@@ -636,7 +654,11 @@ write:
   %w = load <4 x float>, ptr addrspace(1) %wp
   %norm = fmul <4 x float> %u, %scale
   %result = fmul <4 x float> %norm, %w
+  br i1 %compact, label %pack, label %materialize
+materialize:
   store <4 x float> %result, ptr addrspace(1) %dst
+  br label %pack
+pack:
   ; pack_half order: [token/16, column/16, token%16, column%16].
   %panel = lshr i32 %tokenFN, 4
   %base = mul i32 %panel, 40960

@@ -175,10 +175,16 @@ func (p *Packed) FlashNextSpan(weights []compute.FlashNextBlock, angles []float3
 			// The fused writer does not pad the final 64-token Down tile.
 			if n%64 == 0 && p.flashResPack != 0 {
 				if d, u := p.flashMixerPanels(m.Down, m.Up, normalized, n); d != 0 {
-					if err := p.kernelGrid(p.flashResPack, 4, uint32(n), 32, raw, delta, coeff, norm, normalized, p.halfWorkspace); err != nil {
+					fn, src := p.flashResPack, normalized
+					var compact *flashCompactInput
+					if w := p.flashCompactInject(m.Inject, n); w != 0 {
+						fn, src = p.flashResCompact, raw
+						compact = &flashCompactInput{rms: normalized, weight: norm, inject: w}
+					}
+					if err := p.kernelGrid(fn, 4, uint32(n), 32, raw, delta, coeff, norm, normalized, p.halfWorkspace); err != nil {
 						return err
 					}
-					return p.flashMixerPrefill(d, u, m.Inject, normalized, p.x, coeff, n, true)
+					return p.flashMixerPrefill(d, u, m.Inject, src, p.x, coeff, n, true, compact)
 				}
 			}
 			if err := p.kernelGrid(p.flashRes, 4, uint32(n), 32, raw, delta, coeff, norm, normalized); err != nil {

@@ -56,22 +56,48 @@ done:
 
 ; Router projection: share every input across adjacent experts and every
 ; weight across several tokens, keeping the exact FP32 lane reduction order.
+define amdgpu_kernel void @flash_inject_compact(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, ptr addrspace(1) nonnull %rms, ptr addrspace(1) %wt, i32 %n) #0 {
+  call void @block4x4(ptr addrspace(1) %rms, ptr addrspace(1) %wt, ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 40960, i32 4, i32 10240, i32 %n, i32 0, i32 10240)
+  ret void
+}
+
 define amdgpu_kernel void @flash_inject4(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
-  call void @block4x4(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 0, i32 10240)
+  call void @block4x4(ptr addrspace(1) null, ptr addrspace(1) null, ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 0, i32 10240)
   ret void
 }
 
 define amdgpu_kernel void @router_block(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
-  call void @block4x4(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 0, i32 2048)
+  call void @block4x4(ptr addrspace(1) null, ptr addrspace(1) null, ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 0, i32 2048)
   ret void
 }
 
 define amdgpu_kernel void @bf16_block(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
-  call void @block4x4(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 30, i32 2048)
+  call void @block4x4(ptr addrspace(1) null, ptr addrspace(1) null, ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 30, i32 2048)
   ret void
 }
 
-define internal void @block4x4(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 %kind, i32 %width) alwaysinline {
+; Rebuild the same two FP32 multiplications as flash_pack_body. All
+; ordinary router calls pass null and fold to a single input load.
+define internal float @router_input(ptr addrspace(1) %x, i32 %offset, i32 %col, ptr addrspace(1) %rms, ptr addrspace(1) %wt) alwaysinline {
+  %k = add i32 %offset, %col
+  %p = getelementptr float, ptr addrspace(1) %x, i32 %k
+  %raw = load float, ptr addrspace(1) %p
+  %compact = icmp ne ptr addrspace(1) %rms, null
+  br i1 %compact, label %rebuild, label %normal
+normal:
+  ret float %raw
+rebuild:
+  %row = udiv i32 %k, 2560
+  %sp = getelementptr float, ptr addrspace(1) %rms, i32 %row
+  %scale = load float, ptr addrspace(1) %sp
+  %wp = getelementptr float, ptr addrspace(1) %wt, i32 %col
+  %weight = load float, ptr addrspace(1) %wp
+  %scaled = fmul float %raw, %scale
+  %v = fmul float %scaled, %weight
+  ret float %v
+}
+
+define internal void @block4x4(ptr addrspace(1) %rms, ptr addrspace(1) %wt, ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 %kind, i32 %width) alwaysinline {
 entry:
   %rx = call i32 @llvm.amdgcn.workgroup.id.x()
   %ty = call i32 @llvm.amdgcn.workgroup.id.y()
@@ -118,30 +144,34 @@ loop:
   %a31 = phi float [0.0,%entry],[%v31,%loop]
   %a32 = phi float [0.0,%entry],[%v32,%loop]
   %a33 = phi float [0.0,%entry],[%v33,%loop]
+  %in0 = call float @router_input(ptr addrspace(1) %x, i32 %o0, i32 %col, ptr addrspace(1) %rms, ptr addrspace(1) %wt)
+  %in1 = call float @router_input(ptr addrspace(1) %x, i32 %o1, i32 %col, ptr addrspace(1) %rms, ptr addrspace(1) %wt)
+  %in2 = call float @router_input(ptr addrspace(1) %x, i32 %o2, i32 %col, ptr addrspace(1) %rms, ptr addrspace(1) %wt)
+  %in3 = call float @router_input(ptr addrspace(1) %x, i32 %o3, i32 %col, ptr addrspace(1) %rms, ptr addrspace(1) %wt)
   %base0 = getelementptr i8, ptr addrspace(1) %w, i32 %w0
   %f0 = call float @unpack(ptr addrspace(1) %base0, i32 %col, i32 %kind, i32 0)
-  %v00 = call float @mac(ptr addrspace(1) %x, i32 %o0, i32 %col, float %f0, float %a00)
-  %v01 = call float @mac(ptr addrspace(1) %x, i32 %o1, i32 %col, float %f0, float %a01)
-  %v02 = call float @mac(ptr addrspace(1) %x, i32 %o2, i32 %col, float %f0, float %a02)
-  %v03 = call float @mac(ptr addrspace(1) %x, i32 %o3, i32 %col, float %f0, float %a03)
+  %v00 = call float @llvm.fma.f32(float %in0, float %f0, float %a00)
+  %v01 = call float @llvm.fma.f32(float %in1, float %f0, float %a01)
+  %v02 = call float @llvm.fma.f32(float %in2, float %f0, float %a02)
+  %v03 = call float @llvm.fma.f32(float %in3, float %f0, float %a03)
   %base1 = getelementptr i8, ptr addrspace(1) %w, i32 %w1
   %f1 = call float @unpack(ptr addrspace(1) %base1, i32 %col, i32 %kind, i32 0)
-  %v10 = call float @mac(ptr addrspace(1) %x, i32 %o0, i32 %col, float %f1, float %a10)
-  %v11 = call float @mac(ptr addrspace(1) %x, i32 %o1, i32 %col, float %f1, float %a11)
-  %v12 = call float @mac(ptr addrspace(1) %x, i32 %o2, i32 %col, float %f1, float %a12)
-  %v13 = call float @mac(ptr addrspace(1) %x, i32 %o3, i32 %col, float %f1, float %a13)
+  %v10 = call float @llvm.fma.f32(float %in0, float %f1, float %a10)
+  %v11 = call float @llvm.fma.f32(float %in1, float %f1, float %a11)
+  %v12 = call float @llvm.fma.f32(float %in2, float %f1, float %a12)
+  %v13 = call float @llvm.fma.f32(float %in3, float %f1, float %a13)
   %base2 = getelementptr i8, ptr addrspace(1) %w, i32 %w2
   %f2 = call float @unpack(ptr addrspace(1) %base2, i32 %col, i32 %kind, i32 0)
-  %v20 = call float @mac(ptr addrspace(1) %x, i32 %o0, i32 %col, float %f2, float %a20)
-  %v21 = call float @mac(ptr addrspace(1) %x, i32 %o1, i32 %col, float %f2, float %a21)
-  %v22 = call float @mac(ptr addrspace(1) %x, i32 %o2, i32 %col, float %f2, float %a22)
-  %v23 = call float @mac(ptr addrspace(1) %x, i32 %o3, i32 %col, float %f2, float %a23)
+  %v20 = call float @llvm.fma.f32(float %in0, float %f2, float %a20)
+  %v21 = call float @llvm.fma.f32(float %in1, float %f2, float %a21)
+  %v22 = call float @llvm.fma.f32(float %in2, float %f2, float %a22)
+  %v23 = call float @llvm.fma.f32(float %in3, float %f2, float %a23)
   %base3 = getelementptr i8, ptr addrspace(1) %w, i32 %w3
   %f3 = call float @unpack(ptr addrspace(1) %base3, i32 %col, i32 %kind, i32 0)
-  %v30 = call float @mac(ptr addrspace(1) %x, i32 %o0, i32 %col, float %f3, float %a30)
-  %v31 = call float @mac(ptr addrspace(1) %x, i32 %o1, i32 %col, float %f3, float %a31)
-  %v32 = call float @mac(ptr addrspace(1) %x, i32 %o2, i32 %col, float %f3, float %a32)
-  %v33 = call float @mac(ptr addrspace(1) %x, i32 %o3, i32 %col, float %f3, float %a33)
+  %v30 = call float @llvm.fma.f32(float %in0, float %f3, float %a30)
+  %v31 = call float @llvm.fma.f32(float %in1, float %f3, float %a31)
+  %v32 = call float @llvm.fma.f32(float %in2, float %f3, float %a32)
+  %v33 = call float @llvm.fma.f32(float %in3, float %f3, float %a33)
   %next = add i32 %col, 32
   %more = icmp ult i32 %next, %width
   br i1 %more, label %loop, label %save, !llvm.loop !90

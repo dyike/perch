@@ -661,3 +661,20 @@ PERCH_FLASH_NEXT_SCALE=1 PERCH_FLASH_NEXT_32K=1 scripts/hip-go test -count=1 -ti
 新版 131004 和 262066 词元首词分别为 97.974 和 201.375 秒，输入吞吐为 1337.13 和 1301.38 tok/s。两题均命中三个编号，128K 中间编号为 `2858`。这些固定题的命中情况不能推断其他输入的准确率。
 
 重新构建正式模块并独立加载模型后，128K 复测首词 100.227 秒，仍返回 `1530,2858,9620`。两次耗时分布在上版单次结果 99.679 秒两侧，尚不能确定 128K 的提速幅度。4656 词元预测测试中，普通解码 23.80 tok/s，单候选 36.29 tok/s，自适应预测 40.67 tok/s。两种预测均与同版普通解码的前 256 个词元一致，强制接受与回滚检查通过。
+
+### Flash-Next 混合层按需还原 FP32 归一化输入
+
+[flashCompactInject](../internal/compute/hip/flash_next.go) 对至少 2048 行、能整分为 64 行且使用 FP32 注入权重的 WMMA 批次启用。每个词元保留四个 FP32 逆均方根，省下整份 10240 列归一化结果的写回。4096 词元时这部分写入从 160 MiB 降至 64 KiB，工作区预留大小不变。[残差内核](../internal/compute/hip/kernels/residual.ll)仍直接写出 Down 的 FP16 面板，[混合投影](../internal/compute/hip/kernels/wmma.ll)和[注入投影](../internal/compute/hip/kernels/router.ll)从 FP32 残差按原顺序乘逆均方根和归一化权重。短批次、未对齐的尾批、Q8 草稿层和缺少新内核的模块保留原路径。
+
+沿用前文的 Radeon 8060S、UD-Q4_K_XL、FP16 KV、WMMA、TiledKV，关闭 MTP。第 0、2、3、4 层实权重对照在 2048、3072、4096 行上逐项一致。4096 行交替预热后各七次，整层中位数分别从 66.141、68.778、80.146、68.149 毫秒降至 64.453、66.862、77.988、66.315 毫秒。
+
+[整模记录](benchmarks/flash-next/perch-compact-mixer.jsonl)中，4421 词元预热后，32694 词元按旧、新、新、旧运行，首词均值从 25.316 降至 24.782 秒，下降 2.11%。131004 和 262066 词元新版各一次，首词为 102.686 和 210.699 秒，均慢于上节存档。各题三个编号全部正确。
+
+另在同一条 131004 词元请求中计时 [31 个完整批次](benchmarks/flash-next/perch-compact-mixer-batches.jsonl)。前 3 批预热，随后按旧、新、新、旧切换七组，六组新版较快。只计第 1 至 47 层，每版各 14 批，均值从 3128.72 降到 3063.52 毫秒，下降 2.08%。相邻批次的词元和历史长度不同，不能把这个比例直接套用到整模首词。
+
+复测沿用前文的长题命令。让 `flashCompactInject` 返回 0 可强制旧路径。分批对照在 `TestFlashNextLongKV` 中仅计 `s.spans[1]` 的调用，在第 3 至 30 批（从 0 编号）执行上述顺序，调用后恢复默认。重新编译后运行以下测试，核对有无残差增量时的混合输出及注入系数。
+
+```bash
+scripts/build-quant
+PERCH_TEST_MTP=1 scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestFlashNextProjections$'
+```

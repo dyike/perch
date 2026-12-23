@@ -277,7 +277,7 @@ func (p *Packed) runFlashMixer(down, up, inject compute.PackedMatrix, src, dst, 
 	const width, wide, rank = 2560, 10240, 320
 	low := p.scratch
 	if d, u := p.flashMixerPanels(down, up, src, n); d != 0 {
-		return p.flashMixerPrefill(d, u, inject, src, dst, coeff, n, false)
+		return p.flashMixerPrefill(d, u, inject, src, dst, coeff, n, false, nil)
 	}
 	gate := low + uintptr(n*rank*4)
 	// Only target blocks have FP32 injection weights. The draft layer
@@ -325,10 +325,26 @@ func (p *Packed) flashDual(a, b compute.PackedMatrix, ya, yb uintptr, n int) (bo
 	return true, p.decodeKernel(p.flashDualF32, uint32(a.Rows+b.Rows), p.x, wa, wb, ya, yb, uintptr(a.Rows), uintptr(b.Rows), uintptr(n))
 }
 
+// Compact input keeps the residual at src. The HC and injection kernels
+// rebuild normalized values from the same inverse RMS and learned weights.
+type flashCompactInput struct {
+	rms, weight, inject uintptr
+}
+
+// Switch all three kernels together. Small batches and Q8 draft injection
+// retain the normalized matrix, as do modules missing either consumer.
+func (p *Packed) flashCompactInject(m compute.PackedMatrix, n int) uintptr {
+	if n < 2048 || n%64 != 0 || m.Kind != 0 || len(m.Data) != 4*10240*4 ||
+		p.flashResCompact == 0 || p.flashHCCompact == 0 || p.flashInjectCompact == 0 {
+		return 0
+	}
+	return p.cache[&m.Data[0]]
+}
+
 // flashMixerPrefill keeps the rank-320 intermediate in scratch. At 4096
 // tokens even the unfused gate fits below 165 MiB, leaving room for a
 // temporary Q8 panel at 192 MiB.
-func (p *Packed) flashMixerPrefill(down, up uintptr, inject compute.PackedMatrix, src, dst, coeff uintptr, n int, packedDown bool) error {
+func (p *Packed) flashMixerPrefill(down, up uintptr, inject compute.PackedMatrix, src, dst, coeff uintptr, n int, packedDown bool, compact *flashCompactInput) error {
 	const width, wide, rank = 2560, 10240, 320
 	low, panel := p.scratch, p.scratch+(192<<20)
 	tiles := uint32((n + 63) / 64)
@@ -341,6 +357,9 @@ func (p *Packed) flashMixerPrefill(down, up uintptr, inject compute.PackedMatrix
 			if err := p.kernelGrid(p.packHalf, uint32(cols/32), tiles*4, 32, x, p.halfWorkspace, uintptr(cols), uintptr(cols), uintptr(n)); err != nil {
 				return err
 			}
+		}
+		if rows == wide && compact != nil {
+			return p.kernelGrid(p.flashHCCompact, width/16, uint32((n+31)/32), 32, panel, p.halfWorkspace, src, dst, uintptr(n), compact.rms, compact.weight)
 		}
 		if rows == wide && p.flashHCMix != 0 {
 			return p.kernelGrid(p.flashHCMix, width/16, uint32((n+31)/32), 32, panel, p.halfWorkspace, src, dst, uintptr(n))
@@ -363,10 +382,13 @@ func (p *Packed) flashMixerPrefill(down, up uintptr, inject compute.PackedMatrix
 	if err := project(up, low, gate, rank, wide); err != nil {
 		return err
 	}
-	if p.flashHCMix == 0 {
+	if compact == nil && p.flashHCMix == 0 {
 		if err := p.kernelGrid(p.flashNextHC, width/32, uint32(n), 32, src, gate, dst); err != nil {
 			return err
 		}
+	}
+	if compact != nil {
+		return p.kernelGrid(p.flashInjectCompact, 1, uint32(n/4), 32, compact.inject, src, coeff, compact.rms, compact.weight, uintptr(n))
 	}
 	if inject.Rows != 0 {
 		return p.dense(inject, src, coeff, n, wide, 4)

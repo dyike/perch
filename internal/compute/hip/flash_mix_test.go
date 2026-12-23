@@ -204,6 +204,36 @@ func TestFlashNextProjections(t *testing.T) {
 			}
 		}
 	}
+	// Full tiles may retain just the four inverse RMS values. Compare
+	// both the HC output and the coefficients consumed by the next layer.
+	const n = 2048
+	weight := flashTestMatrix(t, p, rng, 0, 1, wide)
+	c := flashCompactInput{rms: p.y, weight: p.cache[&weight.Data[0]], inject: p.flashCompactInject(inj, n)}
+	if c.inject == 0 || p.flashCompactInject(inj, n-64) != 0 || p.flashCompactInject(inj, n+1) != 0 {
+		t.Fatal("unexpected compact mixer selection")
+	}
+	d, u := p.flashMixerPanels(down, up, p.y, n)
+	if d == 0 || u == 0 {
+		t.Fatal("missing mixer panels")
+	}
+	dst := p.y + n*wide*4
+	coeff := dst + n*2560*4
+	for _, delta := range []uintptr{0, p.x + n*wide*4} {
+		run := func(fn, src uintptr, compact *flashCompactInput) []float32 {
+			check(p.writeInput(p.x, x))
+			check(p.writeInput(coeff, x[:4*n]))
+			check(p.kernelGrid(fn, 4, n, 32, p.x, delta, coeff, c.weight, p.y, p.halfWorkspace))
+			check(p.flashMixerPrefill(d, u, inj, src, dst, coeff, n, true, compact))
+			out := make([]float32, n*2564)
+			check(p.readOutput(dst, out))
+			return out
+		}
+		want := run(p.flashResPack, p.y, nil)
+		got := run(p.flashResCompact, p.x, &c)
+		if !slices.Equal(want, got) {
+			t.Fatalf("compact mixer differs with delta=%t", delta != 0)
+		}
+	}
 }
 
 // Check both residual branches and every FP16 bit. Comparing only the final
