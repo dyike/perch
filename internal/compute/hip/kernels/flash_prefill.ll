@@ -1643,7 +1643,14 @@ entry:
   %rscaleI = getelementptr i32, ptr addrspace(3) @flash_sparse_lds, i32 7688
   %rowScale = bitcast ptr addrspace(3) %rscaleI to ptr addrspace(3)
 
-  %selected = call i32 @sparse_merge_lists(ptr addrspace(1) %selection, i32 %queryStart, i32 %past, i32 %n, i32 %tid, i32 %lane, i32 %wave)
+  ; Only groups starting at head 8 span four queries at ratio 12.
+  ; Keep unrelated lists out of the union and its K/V tile loop.
+  %four = icmp eq i32 %startHead, 8
+  %end3 = add i32 %queryStart, 3
+  %limit3 = call i32 @llvm.umin.i32(i32 %end3, i32 %n)
+  %limit12 = select i1 %four, i32 %n, i32 %limit3
+  %limit = select i1 %flashNext, i32 %limit12, i32 %n
+  %selected = call i32 @sparse_merge_lists(ptr addrspace(1) %selection, i32 %queryStart, i32 %past, i32 %limit, i32 %tid, i32 %lane, i32 %wave)
   %selPad = add i32 %selected, 3
   %numTiles = lshr i32 %selPad, 2
   %hasAny = icmp ugt i32 %numTiles, 0

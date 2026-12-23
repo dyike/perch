@@ -824,6 +824,32 @@ func TestFlashNextSparseHeads(t *testing.T) {
 				check(p.decodeKernel(p.mergeAttention, n*24, q, tmp, out))
 			}
 			check(p.readOutput(out, got))
+			if mode == "sparse" && end == 262144 {
+				// The first group per KV head covers 12 + 12 + 8 rows.
+				// Change only token 3's list, shifting the union by one
+				// block if it is accidentally included in that group.
+				fourth := list + 3*513*4
+				original := make([]float32, 513)
+				check(p.readOutput(fourth, original))
+				changed := slices.Clone(original)
+				changed[352] = math.Float32frombits(352)
+				check(p.writeInput(fourth, changed))
+				check(p.kernelThreads(p.flashNextSparse, p.flashNextGroups(n), 256, q, k, v, out, uintptr(past), n, selection))
+				after := make([]float32, 4*6144)
+				check(p.readOutput(out, after))
+				check(p.writeInput(fourth, original))
+				for kv := range 2 {
+					for row := range 32 {
+						off := (row/12*24 + kv*12 + row%12) * 256
+						if !slices.Equal(got[off:off+256], after[off:off+256]) {
+							t.Fatalf("fourth list affected KV head %d row %d", kv, row)
+						}
+					}
+				}
+				if slices.Equal(got[3*6144:4*6144], after[3*6144:]) {
+					t.Fatal("fourth list change had no effect on its own token")
+				}
+			}
 			var worst float64
 			for h := range 24 {
 				var d, norm float64
