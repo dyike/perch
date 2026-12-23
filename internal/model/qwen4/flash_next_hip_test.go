@@ -527,11 +527,12 @@ func TestFlashNextBatch(t *testing.T) {
 		// Exercise both expert formats with a partial job and a full batch.
 		// Direct, panel and fused paths must agree exactly, including SwiGLU.
 		if i != 3 {
-			last := compute.FlashNextBatch
+			sizes := []int{96, 128, 255, 325}
 			if i == 2 {
-				last = 2049
+				// Exercise Q5_K high bits with both a tail and a full batch.
+				sizes = append(sizes, 2049)
 			}
-			for _, n := range []int{96, 128, 255, 325, last} {
+			for _, n := range append(sizes, compute.FlashNextBatch) {
 				direct := make(vector, n*wide)
 				for j := range direct {
 					direct[j] = float32((j*71+j/23+(j>>5)*101)%503-251) / 128
@@ -559,7 +560,7 @@ func TestFlashNextBatch(t *testing.T) {
 				if !slices.Equal(direct, paired) {
 					t.Fatalf("layer %d: fused expert output differs at n=%d", i, n)
 				}
-				if n == 255 || n == last {
+				if n == 255 || n >= 2048 {
 					// Keep the exact comparison above. Only the optional Down
 					// store rounds each route to FP16 before the FP32 mix.
 					for j := range paired {

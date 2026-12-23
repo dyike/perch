@@ -764,3 +764,26 @@ PERCH_FLASH_NEXT_ROUTER_F16=1 PERCH_FLASH_NEXT_SCALE=1 scripts/hip-go test -coun
 ```
 
 [整模记录](benchmarks/flash-next/perch-router-refine.jsonl)使用 Radeon 8060S、UD-Q4_K_XL、262144 窗口、WMMA、FP16 KV 和 TiledKV，关闭 MTP。首条 4421 词元包含路由核对，不参与计时比较。32694 词元按关闭、开启、开启、关闭初筛的顺序切换 `gpu.FlashRouterFP16`，首词依次为 23.413、22.543、22.508、22.954 秒。均值从 23.183 降至 22.525 秒，缩短 2.84%。开启初筛跑 131004 和 262066 词元，首词分别为 92.032 和 187.464 秒，后者单独启动进程，复测时把上面的 `8804` 换成 `17070`。所有请求均命中三个编号。只有 32694 词元做了同进程开关对照。
+
+### Flash-Next 的 Gate 和 Up 共用片上内存，直接读取 Q5_K 高位
+
+[flash_pair.hip](../internal/compute/hip/kernels/flash_pair.hip) 的每个工作组只计算一个专家。将 LDS 数组从 `paired<Kind>` 移至 `gate_up::dispatch`，让 Q8_0 共享专家与 Q4_K 或 Q5_K 路由专家使用同一块空间。gfx1151 的 `fn_pair_12` 和 `fn_pair_13` 每个工作组的 LDS 分配从 33792 降至 16896 字节。Q5_K 的 32 个高位字节按列排列，每个线程只取自己处理的 16 列，直接提取第 `2*G+kb` 位作为第五位，省去先合并、跨半波交换、再展开的过程。Q5_K 的向量寄存器数从 180 降至 173。
+
+在 Radeon 8060S 上，用 `TestFlashNextBatch` 的固定输入和 UD-Q4_K_XL 实权重，对照 `b62325e` 与本版的两个 Gate/Up 内核。固定 `flashGrouped` 中的路由任务和打包输入，每轮交换两版启动顺序，在 `kernelGrid(pair, ...)` 前后同步 HIP 流，预热后取九轮中位数。下表单位为毫秒，依次为原版和新版。
+
+| 层及权重 | 512 词元 | 2049 词元 | 4096 词元 |
+|---|---:|---:|---:|
+| 0 · Q4_K | 2.253 → 2.220 | 5.119 → 5.017 | 9.151 → 9.017 |
+| 2 · Q5_K | 3.193 → 3.234 | 6.129 → 5.514 | 10.359 → 9.523 |
+| 4 · Q4_K | 2.761 → 2.758 | 5.545 → 5.366 | 9.824 → 9.649 |
+
+4096 词元时 Q5_K 耗时降低 8.1%，两个 Q4_K 层降低 1.5% 和 1.8%。512 词元时 Q5_K 未见加速。三个层在 48、255、512、2049 和 4096 词元上的整层输出与原版逐项一致。以下命令用独立的分组实现复核两种权重格式，Q5_K 覆盖尾批和完整批次。
+
+```bash
+scripts/build-quant
+PERCH_FLASH_NEXT_DIR="$HOME/gufo/models/flash-next/UD-Q4_K_XL" scripts/hip-go test -count=2 -v ./internal/model/qwen4 -run '^TestFlashNextBatch$'
+```
+
+在 4421 词元检索题上，对每层实际路由出的任务按同样方法[交替计时](benchmarks/flash-next/perch-gate-up.jsonl)。4096 词元批次的 48 层中有 47 层使用 Q4_K，只有第 2 层使用 Q5_K。全部 48 层的 Gate/Up 都更快，各层中位数之和从 469.191 降至 457.413 毫秒，降低 2.51%。325 词元尾批从 118.322 增至 118.795 毫秒，增加 0.40%。这是独立的内核计时，不包含 Down 和其他阶段。
+
+整模测试使用 262144 窗口、WMMA、TiledKV、FP16 KV、`-router-f16`、FP32 Down，关闭 MTP。4421 词元预热后，32694 词元按旧、新、新、旧运行，首词分别为 22.402、22.047、22.430、22.070 秒，全部命中三个编号。旧版均值 22.236 秒，新版 22.238 秒，未测出整模加速。

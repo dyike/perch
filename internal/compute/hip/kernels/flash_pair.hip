@@ -39,10 +39,6 @@ DEVICE void CodesToHalves(unsigned codes, Half2 magic, Half2 scale2,
   hi = __builtin_elementwise_fma(__builtin_bit_cast(Half2, p1) + magic, scale2,
                                  bias2);
 }
-DEVICE unsigned GatherBit(unsigned w, int s) {
-  // 0x01020408 moves byte b's bit to bit 24 + b.
-  return (((w >> s) & 0x01010101U) * 0x01020408U) >> 24U;
-}
 DEVICE unsigned SpreadHighBits(unsigned bits) {
   // 0x00204081 = 1 + 2^7 + 2^14 + 2^21: bit b of `bits` lands at 8b, every
   // cross term falls off the 0x01010101 mask.
@@ -57,26 +53,26 @@ DEVICE v16h q8Values(const unsigned char *p, _Float16 scale) {
   return __builtin_shufflevector(v, v, 0, 2, 1, 3, 4, 6, 5, 7, 8, 10, 9, 11, 12,
                                  14, 13, 15);
 }
+
+namespace gate_up {
+constexpr int BN = 128;
+constexpr int BK = 2; // K32 blocks per stage: one nibble group
+constexpr int kTokTiles = BN / 16;
+constexpr int kRows = 64; // output rows (gate/up pairs) per block
+constexpr int kActStride = BN + 1;
+constexpr int kActBytes = BK * 4 * kActStride * 16;
+constexpr int kPairStride = kRows + 2;
+constexpr int kEpilogueBytes = BN * kPairStride * 2;
+constexpr int kLdsBytes =
+    kActBytes > kEpilogueBytes ? kActBytes : kEpilogueBytes;
+
 template <int Kind>
 DEVICE void paired(int2 job, const int *slots, const unsigned char *w_gate,
                    const unsigned char *w_up, const _Float16 *x,
-                   _Float16 *out) {
+                   _Float16 *out, unsigned char *lds) {
   constexpr bool kQ5K = Kind == 13;
   constexpr int m = 640, k = 2560;
-  constexpr int BN = 128;
-  constexpr int BK = 2; // K32 blocks per stage: one nibble group
-  constexpr int kTokTiles = BN / 16;
-  constexpr int kRows = 64; // output rows (gate/up pairs) per block
-
   constexpr unsigned kBlockBytes = kQ5K ? 176 : 144;
-  constexpr int kActStride = BN + 1;
-  constexpr int kActBytes = BK * 4 * kActStride * 16;
-  constexpr int kPairStride = kRows + 2;
-  constexpr int kEpilogueBytes = BN * kPairStride * 2;
-  constexpr int kLdsBytes =
-      kActBytes > kEpilogueBytes ? kActBytes : kEpilogueBytes;
-  __attribute__((shared))
-  __attribute__((aligned(16))) unsigned char lds[kLdsBytes];
   auto *s_act = reinterpret_cast<uint4 *>(lds);
 
   const int bucket_begin = job.x, bucket_rows = job.y;
@@ -116,11 +112,11 @@ DEVICE void paired(int2 job, const int *slots, const unsigned char *w_gate,
   // loaded with its first stage's fetch and decoded at that stage's commit.
   uint4 raw_header;
   uint4 raw_codes[4]; ///< chunk f_c of groups 0-3
-  uint4 raw_qh[2];    ///< Q5_K: the 32 high-bit bytes
+  uint4 raw_qh;       ///< Q5_K: high bits for this lane's K16
   // The committed superblock: header, nibble-packed codes per group.
   uint4 header = uint4{};
   uint4 codes[4]{};
-  uint4 qh[2];
+  uint4 qh;
   uint4 a_data[kActFetch];
 #pragma unroll
   for (int i = 0; i < kActFetch; ++i)
@@ -132,10 +128,8 @@ DEVICE void paired(int2 job, const int *slots, const unsigned char *w_gate,
       const auto *chunks = reinterpret_cast<const uint4 *>(blk);
       constexpr int kCodeChunk = kQ5K ? 3 : 1;
       raw_header = chunks[0];
-      if constexpr (kQ5K) {
-        raw_qh[0] = chunks[1];
-        raw_qh[1] = chunks[2];
-      }
+      if constexpr (kQ5K)
+        raw_qh = chunks[1 + f_c];
 #pragma unroll
       for (int g = 0; g < 4; ++g)
         raw_codes[g] = chunks[kCodeChunk + (g * 2) + f_c];
@@ -148,10 +142,8 @@ DEVICE void paired(int2 job, const int *slots, const unsigned char *w_gate,
     }
   };
 
-  // The committed stage's (scale, bias) for K32 block kb of the group, and
-  // Q5_K's high-bit word.
+  // The committed stage's (scale, bias) for one K32 block.
   unsigned own_scale = 0; ///< block 2G + f_c
-  unsigned own_high = 0;  ///< Q5_K: block 2G + f_c
   const auto commit_stage = [&]<int G>() {
     if constexpr (Kind != 8) {
       if constexpr (G == 0) {
@@ -159,10 +151,8 @@ DEVICE void paired(int2 job, const int *slots, const unsigned char *w_gate,
 #pragma unroll
         for (int g = 0; g < 4; ++g)
           codes[g] = raw_codes[g];
-        if constexpr (kQ5K) {
-          qh[0] = raw_qh[0];
-          qh[1] = raw_qh[1];
-        }
+        if constexpr (kQ5K)
+          qh = raw_qh;
       }
       const int sb32 = (2 * G) + f_c;
       // The first four scale/min bytes live in y/z; the others' low nibbles
@@ -185,16 +175,6 @@ DEVICE void paired(int2 job, const int *slots, const unsigned char *w_gate,
       const float offset = float(dm.y) * static_cast<float>(mn);
       own_scale = __builtin_bit_cast(
           unsigned, (Half2{_Float16(scale), _Float16(-offset)}));
-      if constexpr (kQ5K) {
-        // Bit sb32 of the 32 high-bit bytes, packed as the Q5_1 word.
-        const unsigned q[8] = {qh[0].x, qh[0].y, qh[0].z, qh[0].w,
-                               qh[1].x, qh[1].y, qh[1].z, qh[1].w};
-        unsigned high = 0;
-#pragma unroll
-        for (int i = 0; i < 8; ++i)
-          high |= GatherBit(q[i], sb32) << (4 * i);
-        own_high = high;
-      }
     }
 #pragma unroll
     for (int i = 0; i < kActFetch; ++i)
@@ -211,7 +191,6 @@ DEVICE void paired(int2 job, const int *slots, const unsigned char *w_gate,
     const uint4 c = codes[G];
     const unsigned words[4] = {c.x, c.y, c.z, c.w};
     const unsigned peer_scale = SwapHalves(own_scale);
-    const unsigned peer_high = kQ5K ? SwapHalves(own_high) : 0U;
 #pragma unroll
     for (int kb = 0; kb < BK; ++kb) {
       v16h a_lo, a_hi;
@@ -225,14 +204,14 @@ DEVICE void paired(int2 job, const int *slots, const unsigned char *w_gate,
             __builtin_bit_cast(Half2, f_c == kb ? own_scale : peer_scale);
         const Half2 scale2 = sb.xx;
         const Half2 bias2 = sb.yy;
-        const unsigned high =
-            kQ5K ? ((f_c == kb ? own_high : peer_high) >> (16U * f_c)) : 0U;
         Half2 h[8];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
           unsigned nib = (words[i] >> (4U * kb)) & 0x0F0F0F0FU;
+          // Q5_K stores one high-bit byte per column. Extract this
+          // block's bit directly from the four matching columns.
           if constexpr (kQ5K)
-            nib |= SpreadHighBits((high >> (4 * i)) & 0xFU);
+            nib |= ((qh[i] >> (2 * G + kb)) & 0x01010101U) << 4U;
           CodesToHalves(nib, magic, scale2, bias2, h[2 * i], h[2 * i + 1]);
         }
         using v8u = __attribute__((__vector_size__(32))) unsigned;
@@ -334,22 +313,27 @@ DEVICE void dispatch(const int *counts, const int2 *jobs, const int *slots,
     return;
   const int leader = slots[job.x];
   const int idx = leader + 22 * (leader / 11);
+  // Shared and routed experts are mutually exclusive for a job. Allocate
+  // one LDS buffer here so the two paired specializations reuse it.
+  __attribute__((shared, aligned(16))) unsigned char lds[kLdsBytes];
   if (leader % 11 == 10)
-    paired<8>(job, slots, table[idx], table[idx + 11], x, out);
+    paired<8>(job, slots, table[idx], table[idx + 11], x, out, lds);
   else
-    paired<Kind>(job, slots, table[idx], table[idx + 11], x, out);
+    paired<Kind>(job, slots, table[idx], table[idx + 11], x, out, lds);
 }
+} // namespace gate_up
+
 extern "C" __attribute__((global, launch_bounds(256))) void
 fn_pair_12(const int *counts, const int2 *jobs, const int *slots,
            const unsigned char *const *table, const _Float16 *x, _Float16 *out,
            unsigned pitch) {
-  dispatch<12>(counts, jobs, slots, table, x, out, pitch);
+  gate_up::dispatch<12>(counts, jobs, slots, table, x, out, pitch);
 }
 extern "C" __attribute__((global, launch_bounds(256))) void
 fn_pair_13(const int *counts, const int2 *jobs, const int *slots,
            const unsigned char *const *table, const _Float16 *x, _Float16 *out,
            unsigned pitch) {
-  dispatch<13>(counts, jobs, slots, table, x, out, pitch);
+  gate_up::dispatch<13>(counts, jobs, slots, table, x, out, pitch);
 }
 
 // Q5_1 and Q8_0 Down. Each of eight waves computes 16 output rows. Use the same
