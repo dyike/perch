@@ -470,3 +470,84 @@ func TestFlashNextRouterRefine(t *testing.T) {
 		t.Fatal("shortlist was never used")
 	}
 }
+
+// Exercise every expert, including the fixed shared slot, with a partial
+// batch and a full batch. Routed slots can arrive in any order.
+func TestFlashNextScatter(t *testing.T) {
+	if os.Getenv("PERCH_TEST_MTP") != "1" {
+		t.Skip("set PERCH_TEST_MTP=1")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	const stride = 905216
+	for _, n := range []int{325, compute.FlashNextBatch} {
+		pitch := 10 * n
+		table := make([]float32, 66*n) // 33 uint64 addresses per token
+		expert := func(t, k int) int { return (13*t + 37*k) % 512 }
+		for token := range n {
+			for k := range 10 {
+				table[token*66+2*k] = math.Float32frombits(uint32(expert(token, k) * stride))
+			}
+		}
+		desc, slots := p.x+uintptr(len(table)*4), p.y+544*4
+		check(p.writeInput(p.x, table))
+		check(p.writeInput(desc, []float32{0, 0, math.Float32frombits(stride), 0}))
+		run := func() {
+			check(p.decodeKernel(p.flashClear, 544/32, p.y))
+			check(p.decodeKernel(p.flashScatter, uint32(n), p.x, desc, p.y, slots, uintptr(pitch)))
+		}
+		run()
+		counts := make([]float32, 513)
+		check(p.readOutput(p.y, counts))
+		seen := make([]bool, n*11)
+		for e, c := range counts {
+			size := int(math.Float32bits(c))
+			if size > pitch || e == 512 && size != n {
+				t.Fatalf("expert %d count %d", e, size)
+			}
+			if size == 0 {
+				continue
+			}
+			row := make([]float32, size)
+			check(p.readOutput(slots+uintptr(e*pitch*4), row))
+			for i, v := range row {
+				slot := int(math.Float32bits(v))
+				if slot >= len(seen) || seen[slot] {
+					t.Fatalf("expert %d invalid or duplicate slot %d", e, slot)
+				}
+				seen[slot] = true
+				if e == 512 {
+					if slot != 11*i+10 {
+						t.Fatalf("shared slot %d got %d", i, slot)
+					}
+				} else if slot%11 == 10 || expert(slot/11, slot%11) != e {
+					t.Fatalf("expert %d received slot %d", e, slot)
+				}
+			}
+		}
+		if i := slices.Index(seen, false); i >= 0 {
+			t.Fatalf("missing slot %d", i)
+		}
+		const reps = 200
+		var times [15]time.Duration
+		for i := range times {
+			start := time.Now()
+			for range reps {
+				run()
+			}
+			check(p.check("scatter sync", p.mapped.sync(p.stream)))
+			times[i] = time.Since(start) / reps
+		}
+		slices.Sort(times[:])
+		t.Logf("n=%d clear + scatter median %v", n, times[len(times)/2])
+	}
+}

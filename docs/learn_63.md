@@ -506,6 +506,8 @@ PERCH_FLASH_NEXT_SCALE=tail ./scripts/hip-go test -v -count=1 -timeout=15m ./int
 
 [flashGrouped](../internal/compute/hip/flash_next_trunk.go) 从 2048 行开始为 Q4_K、Q5_K 路由专家和 Q8_0 共享专家合并同一专家相邻的两个 64 行任务。256 个线程通过 LDS 复用最多 128 个词元的输入，一次 WMMA 同时计算 8 行 Gate 和对应的 8 行 Up。累加结果留在寄存器里，完成 SwiGLU 后直接按 Down 需要的列顺序写 FP16，省去两份 FP32 中间矩阵的写回和重读。任务是否成对按专家内偏移判断，2049 行等输入的专家起点并不一定对齐到 64。旧模块缺少新符号时沿用重排路径。
 
+[fn_scatter](../internal/compute/hip/kernels/flash_moe.ll) 将每个词元的第 11 个槽位直接写到共享专家对应的词元位置，由第一个词元写入总数。其余十个路由槽位仍按专家原子分配。8060S 上用 4096 个词元均匀分配路由，清零加分组按旧、新、新、旧测得 20.715、19.837、19.824、20.664 微秒，均值降低 4.15%。这只覆盖分组阶段。运行 `scripts/build-quant` 后用 `PERCH_TEST_MTP=1 scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestFlashNextScatter$'` 验证全部槽位并测量 15 轮中位数，每轮 200 次。
+
 Q8_0 Down 也按 128 词元分块，每个工作组计算 128 个输出通道，直接写回 FP32。Q5_1 Down 保留原路径。两处 LDS 复用都按 HIP 的工作组屏障执行，先 release，再同步，最后 acquire。仅用编译器屏障和 `s_barrier` 的试验版曾在重复对照时出现不一致。补齐内存屏障后，第 0、2、4 层各 120 次实权重运行均与该层首次结果逐项一致。正式的 `TestFlashNextBatch` 还分别用 4096、2049、4096 行比较直接分组、重排和融合三条路径。
 
 Radeon 8060S、Flash-Next UD-Q4_K_XL、262144 窗口、FP16 KV、WMMA、TiledKV，关闭 MTP，每题重置会话，不计加载。按旧、新、新、旧顺序在同一进程内切换融合路径。[原始记录](benchmarks/flash-next/perch-paired-gate.jsonl)保留全部轮次。以下八次均答对三个编号。

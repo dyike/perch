@@ -16,15 +16,31 @@ define amdgpu_kernel void @fn_scatter(ptr addrspace(1) %table, ptr addrspace(1) 
 put:
   %base = mul i32 %t, 11
   %slot = add i32 %base, %lane
+  ; Slot ten always belongs to expert 512. Give it a stable position
+  ; without serializing every token on the same atomic counter.
+  %shared = icmp eq i32 %lane, 10
+  br i1 %shared, label %fixed, label %routed
+fixed:
+  %start = mul i32 %n, 512
+  %pos = add i32 %start, %t
+  %out = getelementptr i32, ptr addrspace(1) %slots, i32 %pos
+  store i32 %slot, ptr addrspace(1) %out
+  %leader = icmp eq i32 %t, 0
+  br i1 %leader, label %count, label %done
+count:
+  ; The slot pitch allows ten routed choices per token.
+  %tokens = udiv i32 %n, 10
+  %last = getelementptr i32, ptr addrspace(1) %counts, i32 512
+  store i32 %tokens, ptr addrspace(1) %last
+  br label %done
+routed:
   %addr = call i64 @flash_slot_key(ptr addrspace(1) %table, i32 %slot)
   %first = load i64, ptr addrspace(1) %banks
   %sp = getelementptr i64, ptr addrspace(1) %banks, i32 1
   %stride = load i64, ptr addrspace(1) %sp
   %offset = sub i64 %addr, %first
   %index = udiv i64 %offset, %stride
-  %id = trunc i64 %index to i32
-  %shared = icmp eq i32 %lane, 10
-  %e = select i1 %shared, i32 512, i32 %id
+  %e = trunc i64 %index to i32
   %cp = getelementptr i32, ptr addrspace(1) %counts, i32 %e
   %rank = atomicrmw add ptr addrspace(1) %cp, i32 1 monotonic
   %row = mul i32 %e, %n
