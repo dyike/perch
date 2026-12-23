@@ -348,3 +348,60 @@ func TestFlashNextGDNFusion(t *testing.T) {
 		}
 	}
 }
+
+// Isolate the mixer from Down rounding. The same exactly representable
+// values in both layouts must produce the same FP32 results.
+func TestFlashNextHalfMix(t *testing.T) {
+	if os.Getenv("PERCH_FLASH_NEXT_DIR") == "" {
+		t.Skip("enable Flash Next HIP integration tests")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if p.flashMixHalf == 0 || p.flashBatchMix == 0 {
+		t.Fatal("rebuild quant.hsaco with Flash-Next expert mixers")
+	}
+	const n, width = 3, 2560
+	parts := make([]float32, n*11*width)
+	packed := make([]float32, len(parts)/2)
+	for i := range packed {
+		// Two consecutive halves belong to channels of the same parity.
+		c := (i/8)*16 + (i%4)*4 + (i%8)/4
+		var bits uint32
+		for j := range 2 {
+			m := uint32((2*i+j)*71+13) % 1024
+			parts[c+2*j] = 1 + float32(m)/1024
+			bits |= (0x3c00 + m) << (16 * j)
+		}
+		packed[i] = math.Float32frombits(bits)
+	}
+	weights := make([]float32, n*32)
+	for i := range weights {
+		weights[i] = float32(i+1) / 101
+	}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	gate := p.scratch + n*32*4
+	check(p.writeInput(p.scratch, weights))
+	check(p.writeInput(gate, []float32{-2, 0, 1.25}))
+	run := func(fn uintptr, groups uint32, x []float32) []float32 {
+		y := make([]float32, n*width)
+		check(p.writeInput(p.x, x))
+		check(p.launchPairMix(fn, groups, n, p.x, p.scratch, p.y, gate))
+		check(p.readOutput(p.y, y))
+		return y
+	}
+	want := run(p.flashBatchMix, width/32, parts)
+	got := run(p.flashMixHalf, width/(16*32), packed)
+	for i, v := range got {
+		if v != want[i] {
+			t.Fatalf("channel %d got %g want %g", i, v, want[i])
+		}
+	}
+}

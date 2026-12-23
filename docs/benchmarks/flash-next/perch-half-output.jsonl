@@ -1,0 +1,7 @@
+{"records": 320, "n": 4421, "half_output": false, "first_ms": 3330.103, "prefill_tok_s": 1327.59, "decode_tok_s": 24.21, "text": "1530,7344,8592", "expected": "1530,7344,8592"}
+{"records": 2250, "n": 32694, "half_output": false, "first_ms": 22716.048, "prefill_tok_s": 1439.25, "decode_tok_s": 24.04, "text": "1530,4249,2402", "expected": "1530,4249,2402"}
+{"records": 2250, "n": 32694, "half_output": true, "first_ms": 22002.281, "prefill_tok_s": 1485.94, "decode_tok_s": 24.27, "text": "1530,4249,2402", "expected": "1530,4249,2402"}
+{"records": 2250, "n": 32694, "half_output": true, "first_ms": 22085.356, "prefill_tok_s": 1480.35, "decode_tok_s": 24.37, "text": "1530,4249,2402", "expected": "1530,4249,2402"}
+{"records": 2250, "n": 32694, "half_output": false, "first_ms": 22682.965, "prefill_tok_s": 1441.35, "decode_tok_s": 24.51, "text": "1530,4249,2402", "expected": "1530,4249,2402"}
+{"records": 8804, "n": 131004, "half_output": true, "first_ms": 90568.008, "prefill_tok_s": 1446.47, "decode_tok_s": 22.31, "text": "1530,6009,9620", "expected": "1530,2858,9620"}
+{"records": 17070, "n": 262066, "half_output": true, "first_ms": 186144.911, "prefill_tok_s": 1407.86, "decode_tok_s": 22.91, "text": "1530,7219,8342", "expected": "1530,7219,8342"}

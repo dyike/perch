@@ -354,11 +354,11 @@ fn_pair_13(const int *counts, const int2 *jobs, const int *slots,
 
 // Q5_1 and Q8_0 Down. Each of eight waves computes 16 output rows. Use the same
 // pair of 64-token jobs as Gate/Up but read the packed activation by slot
-// and write FP32 directly, preserving the original reduction order.
-template <bool Q51>
+// and keep the WMMA accumulators in FP32 until the final store.
+template <bool Q51, class Output>
 DEVICE void down(const int *counts, const int2 *jobs, const int *slots,
                  const unsigned char *const *table, const _Float16 *x,
-                 float *out, unsigned pitch) {
+                 Output *out, unsigned pitch) {
   constexpr int BN = 128;
   const unsigned id = __builtin_amdgcn_workgroup_id_y();
   if (id >= unsigned(counts[513]))
@@ -454,10 +454,16 @@ DEVICE void down(const int *counts, const int2 *jobs, const int *slots,
 #pragma unroll
   for (int j = 0; j < BN / 16; j++)
     if (j * 16 + l < job.y) {
-      auto dst = out + slots[j * 16 + l] * 2560 + row0 + wave * 16 + h;
+      auto dst = out + slots[j * 16 + l] * 2560 + row0 + wave * 16;
+      if constexpr (sizeof(Output) == 2) {
+        // Keep the WMMA even/odd halves separate until after mixing.
+        using v8h = _Float16 __attribute__((ext_vector_type(8)));
+        reinterpret_cast<v8h *>(dst)[h] = __builtin_convertvector(acc[j], v8h);
+      } else {
 #pragma unroll
-      for (int i = 0; i < 8; i++)
-        dst[2 * i] = acc[j][i];
+        for (int i = 0; i < 8; i++)
+          dst[2 * i + h] = acc[j][i];
+      }
     }
 }
 extern "C" __attribute__((global, launch_bounds(256))) void
@@ -471,4 +477,38 @@ fn_down_8(const int *counts, const int2 *jobs, const int *slots,
           const unsigned char *const *table, const _Float16 *x, float *out,
           unsigned pitch) {
   down<false>(counts, jobs, slots, table, x, out, pitch);
+}
+extern "C" __attribute__((global, launch_bounds(256))) void
+fn_down_half_7(const int *counts, const int2 *jobs, const int *slots,
+          const unsigned char *const *table, const _Float16 *x, _Float16 *out,
+          unsigned pitch) {
+  down<true>(counts, jobs, slots, table, x, out, pitch);
+}
+extern "C" __attribute__((global, launch_bounds(256))) void
+fn_down_half_8(const int *counts, const int2 *jobs, const int *slots,
+          const unsigned char *const *table, const _Float16 *x, _Float16 *out,
+          unsigned pitch) {
+  down<false>(counts, jobs, slots, table, x, out, pitch);
+}
+
+// Ten routed slots followed by the shared expert. Restore channel order
+// once, after accumulating in the same FP32 order as flash_next_batch_mix.
+using v16f = float __attribute__((ext_vector_type(16)));
+extern "C" __attribute__((global, launch_bounds(32))) void
+fn_mix_half(const v16h *parts, const float *weights, v16f *out,
+            const float *gate) {
+  constexpr int groups = 2560 / 16;
+  const int t = __builtin_amdgcn_workgroup_id_y();
+  const int c = __builtin_amdgcn_workgroup_id_x() * 32 +
+                __builtin_amdgcn_workitem_id_x();
+  parts += t * 11 * groups + c;
+  v16f sum = {};
+#pragma unroll
+  for (int j = 0; j < 10; j++)
+    sum += __builtin_convertvector(parts[j * groups], v16f) * weights[t * 32 + j];
+  const float sig =
+      1.0f / (1.0f + __builtin_elementwise_exp2(-1.4426950408889634f * gate[t]));
+  sum += __builtin_convertvector(parts[10 * groups], v16f) * sig;
+  out[t * groups + c] = __builtin_shufflevector(
+      sum, sum, 0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15);
 }

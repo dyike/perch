@@ -374,10 +374,20 @@ func (p *Packed) flashBatchExperts(b *flashBlock, desc uintptr, n int, checking 
 	if (n >= 96 || n >= 48 && pair != 0) && p.WMMA && !p.DisableFlashGrouped &&
 		p.flashJobs != 0 && p.flashClear != 0 && p.flashScatter != 0 && p.pairInput != 0 && p.swiglu != 0 &&
 		p.flashMM[e.Routed.Gate.Kind] != 0 && p.flashMM[e.Routed.Down.Kind] != 0 {
-		if err := p.flashGrouped(e, desc, table, gate, pair, n); err != nil {
+		// The half writer and mixer share a packed even/odd layout. Only
+		// select them together when the paired projection will run.
+		down, half := p.flashDown8, p.flashDownHalf8
+		if e.Routed.Down.Kind == 7 {
+			down, half = p.flashDown7, p.flashDownHalf7
+		}
+		mix, groups := p.flashBatchMix, uint32(width/32)
+		if p.HalfOutput && !checking && pair != 0 && half != 0 && p.flashMixHalf != 0 {
+			down, mix, groups = half, p.flashMixHalf, width/(32*16)
+		}
+		if err := p.flashGrouped(e, desc, table, gate, pair, down, n); err != nil {
 			return err
 		}
-		return p.launchPairMix(p.flashBatchMix, width/32, n, p.y, weights, p.x, scalar)
+		return p.launchPairMix(mix, groups, n, p.y, weights, p.x, scalar)
 	}
 	// Adjacent wavefronts on the same expert reuse weight cache lines.
 	// Keep each slot's original destination and final accumulation order.
@@ -411,7 +421,7 @@ func (p *Packed) flashBatchExperts(b *flashBlock, desc uintptr, n int, checking 
 // A slot belongs to one of 512 routed experts or the shared expert. Each
 // expert normally has at most n inputs. The number of partially filled jobs is
 // bounded by the expert count, so no device-to-host count transfer is needed.
-func (p *Packed) flashGrouped(e compute.ExpertWeights, desc, table, gate, pair uintptr, n int) error {
+func (p *Packed) flashGrouped(e compute.ExpertWeights, desc, table, gate, pair, down uintptr, n int) error {
 	const width, hidden, experts = 2560, 640, 513
 	const counters = 544 // 513 counts plus job total, rounded to a wave
 	// Allow even a non-finite router with duplicate IDs to fit in a row.
@@ -445,10 +455,6 @@ func (p *Packed) flashGrouped(e compute.ExpertWeights, desc, table, gate, pair u
 	if pair != 0 {
 		if err := p.kernelGrid(pair, hidden/64, uint32(tiles), 256, counts, jobs, slots, table, packed, up, pitch); err != nil {
 			return err
-		}
-		down := p.flashDown8
-		if e.Routed.Down.Kind == 7 {
-			down = p.flashDown7
 		}
 		if down != 0 {
 			return p.kernelGrid(down, width/128, uint32(tiles), 256, counts, jobs, slots, table, up, p.y, pitch)

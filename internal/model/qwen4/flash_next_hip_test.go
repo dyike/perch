@@ -221,6 +221,7 @@ func TestFlashNextLongKV(t *testing.T) {
 		t.Fatal(err)
 	}
 	gpu.WMMA, gpu.TiledKV = true, true
+	gpu.HalfOutput = os.Getenv("PERCH_FLASH_NEXT_HALF_OUTPUT") == "1"
 	start := time.Now()
 	s, err := w.NewSessionWithContext(gpu, capacity)
 	if err != nil {
@@ -556,6 +557,23 @@ func TestFlashNextBatch(t *testing.T) {
 				}
 				if !slices.Equal(direct, paired) {
 					t.Fatalf("layer %d: fused expert output differs at n=%d", i, n)
+				}
+				if n == 255 || n == last {
+					// Keep the exact comparison above. Only the optional Down
+					// store rounds each route to FP16 before the FP32 mix.
+					for j := range paired {
+						paired[j] = float32((j*71+j/23+(j>>5)*101)%503-251) / 128
+					}
+					gpu.HalfOutput = true
+					if err := batch(0, paired); err != nil {
+						t.Fatal(err)
+					}
+					gpu.HalfOutput = false
+					worst := flashWorstRowError(direct, paired, wide)
+					t.Logf("FP16 Down layer=%d n=%d worst relative L2 %.6g", i, n, worst)
+					if !(worst > 0 && worst < 0.0001) {
+						t.Fatalf("layer %d: missing or inaccurate FP16 Down at n=%d", i, n)
+					}
 				}
 			}
 		}

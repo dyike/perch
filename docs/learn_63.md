@@ -725,3 +725,23 @@ PERCH_TEST_MTP=1 scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^T
 ```
 
 整模对照使用 32768 窗口、FP16 KV、WMMA、TiledKV，关闭 MTP。4421 词元预热后，`TestFlashNextLongKV` 的 32694 词元题按旧、新、新、旧依次用时 22.843、22.887、22.972、23.257 秒，均答对三个编号。首词均值从 23.050 降到 22.929 秒，降幅 0.52%，两次新版均落在旧版的波动范围内。
+
+### Flash-Next 专家 Down 的可选 FP16 输出
+
+`perch run flash-next -half-output` 需要启用混合精度。默认仍把每条路由的 Down 结果写成 FP32。开启后，[Down 内核](../internal/compute/hip/kernels/flash_pair.hip)在 WMMA 的 FP32 累加完成后转为 FP16，每 16 个通道先写偶数列，再写奇数列。`fn_mix_half` 读回十个路由专家和一个共享专家的结果，按原顺序用 FP32 加权求和，最后一次性恢复通道顺序。4096 词元每层的中间矩阵从 440 MiB 减为 220 MiB，预留工作区不变。[调度](../internal/compute/hip/flash_next_trunk.go)仅在成对计算 Gate 和 Up 且半精度写入和合并内核均可用时切换。验证和逐词解码保持原路径。
+
+在 Radeon 8060S 上，第 0、2、4 层的 UD-Q4_K_XL 权重覆盖 Q5_1 和 Q8_0 两种 Down，255 词元和各层长批次（4096、2049、4096）的最大逐行相对 L2 误差为 2.63×10⁻⁶。FP16 舍入可能改变生成结果。
+
+沿用 262144 窗口、FP16 KV、WMMA、TiledKV，关闭 MTP。同进程预热 4421 词元，再按 FP32、FP16、FP16、FP32 顺序运行 32694 词元检索题。首词分别为 22.716、22.002、22.085、22.683 秒，均值从 22.700 降至 22.044 秒，缩短 2.89%。四次均答对三个编号。
+
+[整模记录](benchmarks/flash-next/perch-half-output.jsonl)还包括两条长题。FP16 输出在 131004 词元时首词 90.568 秒，返回 `1530,6009,9620`，中间编号应为 `2858`，因此长题测试整体失败。262066 词元首词 186.145 秒，三个编号全部正确。另起进程复核 131004 词元，关闭半精度输出时首词 92.500 秒，三个编号全部正确。只把共享专家输出改回 FP32 仍答错中间编号，未采用。对长文本检索优先使用默认的 FP32 输出。
+
+复测时用 `PERCH_FLASH_NEXT_HALF_OUTPUT=1` 开启半精度输出，去掉它可对照默认路径。32K 交替计时在 `TestFlashNextLongKV` 中先运行 320 条记录预热，再对 2250 条记录按上面的顺序切换 `gpu.HalfOutput`，每次调用 `checkFlashNextLookup` 重置会话。
+
+```bash
+scripts/build-quant
+export PERCH_FLASH_NEXT_DIR="$HOME/gufo/models/flash-next/UD-Q4_K_XL"
+scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestFlashNextHalfMix$'
+scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestFlashNextBatch$'
+PERCH_FLASH_NEXT_HALF_OUTPUT=1 PERCH_FLASH_NEXT_SCALE=1 scripts/hip-go test -count=1 -timeout 30m -v ./internal/model/qwen4 -run '^TestFlashNextLongKV$'
+```

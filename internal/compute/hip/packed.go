@@ -193,6 +193,8 @@ type Packed struct {
 	flashPackJobs                         uintptr
 	flashPair                             [14]uintptr
 	flashDown7, flashDown8                uintptr
+	flashDownHalf7, flashDownHalf8        uintptr
+	flashMixHalf                          uintptr
 	flashOrder, flashOrderedGate          uintptr
 	flashOrderedDown                      uintptr
 	flashRotate, flashHead, flashBatchMix uintptr
@@ -556,6 +558,7 @@ func OpenPacked(path string) (*Packed, error) {
 		"flash_next_sparse12_tiled": &p.flashNextTiled, "flash_next_sparse12": &p.flashNextSparse, "flash_next_sparse12_f16": &p.flashNextSparse16,
 		"flash_next_indexed_heads_f16": &p.flashHeads16, "flash_next_indexed_split_f16": &p.flashSplit16,
 		"fn_clear": &p.flashClear, "fn_scatter": &p.flashScatter, "fn_jobs64": &p.flashJobs,
+		"fn_down_half_7": &p.flashDownHalf7, "fn_down_half_8": &p.flashDownHalf8, "fn_mix_half": &p.flashMixHalf,
 		"fn_down_7": &p.flashDown7, "fn_down_8": &p.flashDown8, "fn_pair_12": &p.flashPair[12], "fn_pair_13": &p.flashPair[13],
 		"fn_swiglu_pack": &p.flashSwiGLUPack,
 		"fn_pack_jobs":   &p.flashPackJobs,
