@@ -475,3 +475,27 @@ PERCH_FLASH_NEXT_PREDICT=1 PERCH_FLASH_NEXT_PREDICT_LONG=1 ./scripts/hip-go test
 | 262066 | 338.295 | 290.801 | 901.19 | 14.0% | 1.83 倍 |
 
 用同一条 4656 词元跨批题验证最终路径，普通解码 23.65 tok/s、单候选 33.81 tok/s、自适应预测 38.87 tok/s。两种预测的前 256 个词元均与普通解码一致，强制接受和回滚验证通过。新增路径只在预填充大批次生效。
+
+### Flash-Next 短批次的专家分组门槛
+
+[flashBatchExperts](../internal/compute/hip/flash_next_trunk.go)在 WMMA 开启时从 96 行起按专家分组，原门槛为 512 行。任务仍为每组最多 64 行，输入重排仍从 2048 行开始。4421 词元按 4096 和 325 分批，只有后 325 行改变了执行路径。对 32K、128K、256K 存档中尾批超过 512 行的题目，调度保持不变。
+
+在 Radeon 8060S 上使用 Flash-Next UD-Q4_K_XL，32768 窗口，FP16 KV、TiledKV、WMMA，关闭 MTP。测试版在同一进程内交替切换分组门槛，每次重置会话，不计模型加载。[18 次原始记录](benchmarks/flash-next/perch-tail.jsonl)保留第一轮，均答对开头、中间、末尾三处编号。速度按输入长度除以首词中位时间计算。
+
+| 输入词元 | 每版次数 | 原首词中位数 | 新首词中位数 | 耗时降幅 | 新输入 tok/s |
+|---:|---:|---:|---:|---:|---:|
+| 428 | 4 | 1919.73 ms | 722.63 ms | 62.4% | 592.28 |
+| 4421 | 5 | 5525.99 ms | 4675.63 ms | 15.4% | 945.54 |
+
+4421 词元同题的 Gufo 0.43.0 存档为 2551.49 ms，Perch 首词仍需其 1.83 倍。分组内核将输入转为 FP16，保留 FP32 累加。第 2、4 层的实权重在 96、325、511 行对比分组与原路径，最大逐行相对 L2 误差为 6.32 × 10⁻⁶ 以内。95 行仍与原路径一致。
+
+[实权重测试](../internal/model/qwen4/flash_next_hip_test.go)可用下列命令复测。`tail` 模式使用相同的 32768 窗口。对照版仅需将 `flashBatchExperts` 分组门槛从 96 改回 512，保留其余设置。
+
+```bash
+export PERCH_FLASH_NEXT_DIR="$HOME/gufo/models/flash-next/UD-Q4_K_XL"
+./scripts/build-quant
+./scripts/hip-go test -v -count=1 ./internal/model/qwen4 -run '^TestFlashNextBatch$'
+PERCH_FLASH_NEXT_SCALE=tail ./scripts/hip-go test -v -count=1 -timeout=15m ./internal/model/qwen4 -run '^TestFlashNextLongKV$'
+```
+
+另将 `TestFlashNextPrediction` 长题的背景重复次数临时从 420 调至 400，输入 4436 词元，末批 340 行落在新路径内。单候选和自适应预测的前 256 个词元均与同配置普通解码相同，强制接受与回滚检查通过。这项测试比较预测与普通解码，未要求更换预填充精度前后的生成序列逐词相同。

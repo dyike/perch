@@ -194,8 +194,19 @@ func checkFlashNextExperts(t *testing.T, e compute.ExpertWeights, router compute
 // Exercise independent cold prompts at the model limit. Keep the dense
 // regression test separate because its reference retains FP32 KV.
 func TestFlashNextLongKV(t *testing.T) {
-	if os.Getenv("PERCH_FLASH_NEXT_SCALE") != "1" {
-		t.Skip("set PERCH_FLASH_NEXT_SCALE=1 for 128K and 256K")
+	capacity := compute.FlashNextContext
+	counts := []int{8804, 17070}
+	switch os.Getenv("PERCH_FLASH_NEXT_SCALE") {
+	case "1":
+		// Allow the short lookup cases to use the same FP16 KV allocation.
+		if os.Getenv("PERCH_FLASH_NEXT_32K") == "1" {
+			counts = append([]int{320, 2250}, counts...)
+		}
+	case "tail":
+		// One short batch and one full batch followed by a short tail.
+		capacity, counts = 32768, []int{30, 320}
+	default:
+		t.Skip("set PERCH_FLASH_NEXT_SCALE=1 for 128K and 256K or tail for short batches")
 	}
 	w := openTestFlashNext(t)
 	gpu, err := hip.OpenPacked("../../../build/quant.hsaco")
@@ -211,7 +222,7 @@ func TestFlashNextLongKV(t *testing.T) {
 	}
 	gpu.WMMA, gpu.TiledKV = true, true
 	start := time.Now()
-	s, err := w.NewSessionWithContext(gpu, compute.FlashNextContext)
+	s, err := w.NewSessionWithContext(gpu, capacity)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,11 +240,6 @@ func TestFlashNextLongKV(t *testing.T) {
 			t.Logf("prefilled %d tokens in %v", end, time.Since(start))
 		}
 		return err
-	}
-	counts := []int{8804, 17070}
-	// Allow the short lookup cases to use the same FP16 KV allocation.
-	if os.Getenv("PERCH_FLASH_NEXT_32K") == "1" {
-		counts = append([]int{320, 2250}, counts...)
 	}
 	for _, records := range counts {
 		t.Run(strconv.Itoa(records), func(t *testing.T) { checkFlashNextLookup(t, w, s, records) })
@@ -543,7 +549,9 @@ func TestFlashNextBatch(t *testing.T) {
 		}
 		// Isolate the mixed-precision path under test. For attention,
 		// cover both the dense prefix and an incomplete final query group.
-		lengths := []int{513}
+		// Include both sides of the grouped-expert threshold, a typical
+		// 4421-token prompt's final batch, and the previous 512-row boundary.
+		lengths := []int{95, 96, 325, 511, 512, 513}
 		if i == 0 {
 			lengths = []int{compute.FlashNextBatch}
 		}

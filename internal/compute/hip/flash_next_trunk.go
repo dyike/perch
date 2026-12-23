@@ -341,7 +341,9 @@ func (p *Packed) flashBatchExperts(b *flashBlock, desc uintptr, n int, checking 
 			return err
 		}
 	}
-	if n >= 512 && p.WMMA && !p.DisableFlashGrouped &&
+	// At 96 rows even the Q4_K/Q5_1 layers benefit from grouping.
+	// Keep short decode and verification on their original kernels.
+	if n >= 96 && p.WMMA && !p.DisableFlashGrouped &&
 		p.flashJobs != 0 && p.flashClear != 0 && p.flashScatter != 0 && p.pairInput != 0 && p.swiglu != 0 &&
 		p.flashMM[e.Routed.Gate.Kind] != 0 && p.flashMM[e.Routed.Down.Kind] != 0 {
 		if err := p.flashGrouped(e, desc, table, gate, n); err != nil {
