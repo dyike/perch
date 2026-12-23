@@ -26,6 +26,7 @@ func runFlashNext(args []string) (err error) {
 	prompt := flags.String("prompt", "", "single user message, thinking disabled")
 	file := flags.String("prompt-file", "", "read a single user message from a text file")
 	mixed := flags.Bool("mixed-precision", true, "use FP16 WMMA for prefill projections and grouped experts (may change predictions)")
+	router := flags.Bool("router-f16", false, "screen experts in FP16 and rescore candidates in FP32 (requires mixed precision, may change routing)")
 	halfOutput := flags.Bool("half-output", false, "store grouped expert outputs in FP16 before mixing (requires mixed precision, may reduce long-context retrieval accuracy)")
 	halfKV := flags.Bool("kv-f16", false, "store attention keys and values in FP16 (may change generated tokens)")
 	mtp := flags.Bool("mtp", false, "experimental shared Q8 prediction")
@@ -35,7 +36,10 @@ func runFlashNext(args []string) (err error) {
 		return err
 	}
 	if flags.NArg() != 0 || (*prompt == "") == (*file == "") || *limit < 1 {
-		return errors.New("usage: perch run flash-next (-prompt TEXT | -prompt-file PATH) [-tokens N] [-dir DIR] [-mixed-precision=false] [-half-output] [-kv-f16] [-mtp [-mtp-model PATH]]")
+		return errors.New("usage: perch run flash-next (-prompt TEXT | -prompt-file PATH) [-tokens N] [-dir DIR] [-mixed-precision=false] [-router-f16] [-half-output] [-kv-f16] [-mtp [-mtp-model PATH]]")
+	}
+	if *router && !*mixed {
+		return errors.New("-router-f16 requires -mixed-precision")
 	}
 	if *halfOutput && !*mixed {
 		return errors.New("-half-output requires -mixed-precision")
@@ -80,6 +84,7 @@ func runFlashNext(args []string) (err error) {
 	}
 	defer func() { err = errors.Join(err, gpu.Close()) }()
 	gpu.WMMA = *mixed
+	gpu.FlashRouterFP16 = *router
 	gpu.HalfOutput = *halfOutput
 	if *halfKV {
 		gpu.TiledKV = true

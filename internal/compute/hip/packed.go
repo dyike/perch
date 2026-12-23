@@ -204,6 +204,9 @@ type Packed struct {
 	flashNextHC, flashNextAct             uintptr
 	flashMixDown, flashHCMix              uintptr
 	flashDualF32                          uintptr
+	FlashRouterFP16                       bool
+	flashRouterPanel, flashShortlist      uintptr
+	flashRouterRefine                     uintptr
 	flashInject4, flashRouter8            uintptr
 	flashIndex8                           uintptr
 	flashNextRoute                        uintptr
@@ -571,8 +574,9 @@ func OpenPacked(path string) (*Packed, error) {
 		"flash_next_residual_pack": &p.flashResPack,
 		"flash_next_hc":            &p.flashNextHC, "flash_next_activate": &p.flashNextAct,
 		"flash_hc_mix": &p.flashHCMix, "flash_mix_down": &p.flashMixDown,
-		"flash_dual_f32": &p.flashDualF32,
-		"flash_index8":   &p.flashIndex8, "flash_inject4": &p.flashInject4, "flash_router8": &p.flashRouter8,
+		"flash_dual_f32":     &p.flashDualF32,
+		"flash_router_panel": &p.flashRouterPanel, "flash_shortlist": &p.flashShortlist, "fn_router_refine": &p.flashRouterRefine,
+		"flash_index8": &p.flashIndex8, "flash_inject4": &p.flashInject4, "flash_router8": &p.flashRouter8,
 		"flash_next_route":   &p.flashNextRoute,
 		"flash_next_gate_12": &p.flashNextGate[0], "flash_next_gate_13": &p.flashNextGate[1], "flash_next_down_51": &p.flashNextDown51,
 		"flash_next_gate_up": &p.flashNextGateUp, "flash_next_down": &p.flashNextDown, "mix_flash_next": &p.flashNextMix,

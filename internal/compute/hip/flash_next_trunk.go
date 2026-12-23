@@ -339,6 +339,38 @@ func (p *Packed) flashAttention(b *flashBlock, pos, n int, rope uintptr) error {
 	return p.dense(a.Out, out, p.x, n, 6144, 2560)
 }
 
+// The temporary panels are dead before expert grouping reuses halfWorkspace.
+// Screening in FP16 may miss a true winner even after FP32 refinement.
+func (p *Packed) flashRouterScores(router compute.PackedMatrix, scores uintptr, n int) error {
+	const width, rows = 2560, 512
+	if !p.FlashRouterFP16 || n < 512 || !p.WMMA || p.DisableDensePanel ||
+		p.packHalf == 0 || p.flashRouterPanel == 0 || p.flashShortlist == 0 || p.flashRouterRefine == 0 ||
+		router.Kind != 0 || router.Rows != rows || router.Cols != width || len(router.Data) != rows*width*4 {
+		return p.dense(router, p.x, scores, n, width, rows)
+	}
+	w := p.cache[&router.Data[0]]
+	if w == 0 {
+		return p.dense(router, p.x, scores, n, width, rows)
+	}
+	pw := p.halfWorkspace
+	px := pw + rows*width*2
+	tiles := uint32((n + 63) / 64)
+	if err := p.kernelGrid(p.packHalf, width/32, rows/16, 32, w, pw, width, width, rows); err != nil {
+		return err
+	}
+	if err := p.kernelGrid(p.packHalf, width/32, 4*tiles, 32, p.x, px, width, width, uintptr(n)); err != nil {
+		return err
+	}
+	if err := p.kernelGrid(p.flashRouterPanel, rows/16, tiles, 32, pw, px, scores, uintptr(n)); err != nil {
+		return err
+	}
+	// Reuse the weight panel for 16 expert IDs per token.
+	if err := p.decodeKernel(p.flashShortlist, uint32(n), scores, pw); err != nil {
+		return err
+	}
+	return p.decodeKernel(p.flashRouterRefine, uint32(n), w, p.x, pw, scores)
+}
+
 // Each position has a separate set of ten expert IDs and one shared slot.
 // Reuse the score buffer for the gated activations after selecting routes.
 func (p *Packed) flashBatchExperts(b *flashBlock, desc uintptr, n int, checking bool) error {
@@ -353,7 +385,7 @@ func (p *Packed) flashBatchExperts(b *flashBlock, desc uintptr, n int, checking 
 		return err
 	}
 	if !dual {
-		if err := p.dense(b.w.Router, p.x, gate, n, width, 512); err != nil {
+		if err := p.flashRouterScores(b.w.Router, gate, n); err != nil {
 			return err
 		}
 	}

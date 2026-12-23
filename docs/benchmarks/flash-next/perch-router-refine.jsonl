@@ -1,0 +1,7 @@
+{"records": 320, "n": 4421, "router_f16": false, "audit": true, "first_ms": 4148.707, "prefill_tok_s": 1065.63, "decode_tok_s": 23.73, "text": "1530,7344,8592", "expected": "1530,7344,8592"}
+{"records": 2250, "n": 32694, "router_f16": false, "audit": false, "first_ms": 23412.745, "prefill_tok_s": 1396.42, "decode_tok_s": 23.93, "text": "1530,4249,2402", "expected": "1530,4249,2402"}
+{"records": 2250, "n": 32694, "router_f16": true, "audit": false, "first_ms": 22542.977, "prefill_tok_s": 1450.3, "decode_tok_s": 24.08, "text": "1530,4249,2402", "expected": "1530,4249,2402"}
+{"records": 2250, "n": 32694, "router_f16": true, "audit": false, "first_ms": 22507.996, "prefill_tok_s": 1452.55, "decode_tok_s": 24.32, "text": "1530,4249,2402", "expected": "1530,4249,2402"}
+{"records": 2250, "n": 32694, "router_f16": false, "audit": false, "first_ms": 22954.042, "prefill_tok_s": 1424.32, "decode_tok_s": 24.23, "text": "1530,4249,2402", "expected": "1530,4249,2402"}
+{"records": 8804, "n": 131004, "router_f16": true, "audit": false, "first_ms": 92032.443, "prefill_tok_s": 1423.45, "decode_tok_s": 22.18, "text": "1530,2858,9620", "expected": "1530,2858,9620"}
+{"records": 17070, "n": 262066, "router_f16": true, "audit": false, "first_ms": 187464.297, "prefill_tok_s": 1397.95, "decode_tok_s": 22.82, "text": "1530,7219,8342", "expected": "1530,7219,8342"}

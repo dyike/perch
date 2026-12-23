@@ -512,3 +512,44 @@ fn_mix_half(const v16h *parts, const float *weights, v16f *out,
   out[t * groups + c] = __builtin_shufflevector(
       sum, sum, 0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15);
 }
+
+// Recompute the shortlist with flash_router8's FP32 FMA and reduction
+// order. One wave reuses the token across all 16 candidate dot products.
+extern "C" __attribute__((global, launch_bounds(32))) void
+fn_router_refine(const float *weights, const float *input, const int *ids,
+                 float *scores) {
+  const int t = __builtin_amdgcn_workgroup_id_x();
+  const int lane = __builtin_amdgcn_workitem_id_x();
+  ids += t * 16;
+  input += t * 2560;
+  const bool full = ids[0] < 0;
+  for (int base = 0; base < (full ? 512 : 16); base += 16) {
+    int chosen[16];
+#pragma unroll
+    for (int i = 0; i < 16; i++)
+      chosen[i] = full ? base + i : ids[i];
+    float acc[16] = {};
+#pragma unroll 2
+    for (int k = lane; k < 2560; k += 32) {
+      const float x = input[k];
+#pragma unroll
+      for (int i = 0; i < 16; i++)
+        acc[i] = __builtin_fmaf(weights[chosen[i] * 2560 + k], x, acc[i]);
+    }
+    float score = 0;
+#pragma unroll
+    for (int i = 0; i < 16; i++) {
+      float sum = acc[i];
+#pragma unroll
+      for (int mask = 16; mask; mask >>= 1) {
+        int peer = __builtin_amdgcn_ds_bpermute((lane ^ mask) * 4,
+                                               __builtin_bit_cast(int, sum));
+        sum += __builtin_bit_cast(float, peer);
+      }
+      if (lane == i)
+        score = sum;
+    }
+    if (lane < 16)
+      scores[t * 512 + chosen[lane]] = score;
+  }
+}

@@ -450,16 +450,8 @@ save:
 ; One wave selects ten of 512 logits. Lane r keeps the r-th winner.
 ; Contiguous groups and first-set-bit tie breaking favor smaller IDs.
 declare float @llvm.vector.reduce.fmax.v16f32(<16 x float>)
-define amdgpu_kernel void @flash_next_route(ptr addrspace(1) %scoresFN, ptr addrspace(1) %banks, ptr addrspace(1) %tableFN, ptr addrspace(1) %coeffFN) #0 {
+define internal {i32, float, float} @flash_rank(ptr addrspace(1) %scores, i32 %lane, i32 %count) alwaysinline {
 entry:
-  %tokenFN = call i32 @llvm.amdgcn.workgroup.id.x()
-  %scoresOffFN = mul i32 %tokenFN, 512
-  %scores = getelementptr float, ptr addrspace(1) %scoresFN, i32 %scoresOffFN
-  %tableOffFN = mul i32 %tokenFN, 33
-  %table = getelementptr i64, ptr addrspace(1) %tableFN, i32 %tableOffFN
-  %coeffOffFN = mul i32 %tokenFN, 32
-  %coeff = getelementptr float, ptr addrspace(1) %coeffFN, i32 %coeffOffFN
-  %lane = call i32 @llvm.amdgcn.workitem.id.x()
   %src = getelementptr <16 x float>, ptr addrspace(1) %scores, i32 %lane
   %raw = load <16 x float>, ptr addrspace(1) %src, align 16
   ; Keep NaN logits from generating an out-of-range address.
@@ -502,8 +494,78 @@ rank:
   %updated = insertelement <16 x float> %v, float 0xFFF0000000000000, i32 %j
   %remaining = select i1 %take, <16 x float> %updated, <16 x float> %v
   %next = add i32 %r, 1
-  %more = icmp ult i32 %next, 10
+  %more = icmp ult i32 %next, %count
   br i1 %more, label %rank, label %normalize, !llvm.loop !725
+normalize:
+  %res0 = insertvalue {i32, float, float} poison, i32 %expert, 0
+  %res1 = insertvalue {i32, float, float} %res0, float %logit, 1
+  %res2 = insertvalue {i32, float, float} %res1, float %maximum, 2
+  ret {i32, float, float} %res2
+}
+
+; Retain six extra candidates around the top-ten boundary. Clear the
+; approximate scores so only recomputed FP32 scores reach normalization.
+define amdgpu_kernel void @flash_shortlist(ptr addrspace(1) %scores, ptr addrspace(1) %ids) #0 {
+  %t = call i32 @llvm.amdgcn.workgroup.id.x()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %base = mul i32 %t, 512
+  %row = getelementptr float, ptr addrspace(1) %scores, i32 %base
+  %rank = call {i32, float, float} @flash_rank(ptr addrspace(1) %row, i32 %lane, i32 16)
+  %expert = extractvalue {i32, float, float} %rank, 0
+  %ptr = getelementptr <16 x float>, ptr addrspace(1) %row, i32 %lane
+  ; A negative ID requests a full FP32 row. Also take that path if
+  ; rounding put the 16th candidate within 1/512 of the peak scale
+  ; of the tenth score. This is a heuristic, not an error bound.
+  %raw = load <16 x float>, ptr addrspace(1) %ptr, align 16
+  %check = fsub <16 x float> %raw, %raw
+  %invalid = fcmp uno <16 x float> %check, %check
+  %bits = bitcast <16 x i1> %invalid to i16
+  %bad = icmp ne i16 %bits, 0
+  %mask = call i32 @llvm.amdgcn.ballot.i32(i1 %bad)
+  %finite = icmp eq i32 %mask, 0
+  %peak = extractvalue {i32, float, float} %rank, 2
+  %logit = extractvalue {i32, float, float} %rank, 1
+  %word = bitcast float %logit to i32
+  %a = call i32 @llvm.amdgcn.readlane(i32 %word, i32 9)
+  %b = call i32 @llvm.amdgcn.readlane(i32 %word, i32 15)
+  %tenth = bitcast i32 %a to float
+  %last = bitcast i32 %b to float
+  %gap = fsub float %tenth, %last
+  %abs = call float @llvm.fabs.f32(float %peak)
+  %margin = fmul float %abs, 0.001953125
+  %clear = fcmp ogt float %gap, %margin
+  %ok = and i1 %clear, %finite
+  %id = select i1 %ok, i32 %expert, i32 -1
+  %neg = insertelement <16 x float> poison, float 0xFFF0000000000000, i32 0
+  %floor = shufflevector <16 x float> %neg, <16 x float> poison, <16 x i32> zeroinitializer
+  store <16 x float> %floor, ptr addrspace(1) %ptr, align 16
+  %active = icmp ult i32 %lane, 16
+  br i1 %active, label %write, label %done
+write:
+  %start = mul i32 %t, 16
+  %slot = add i32 %start, %lane
+  %dst = getelementptr i32, ptr addrspace(1) %ids, i32 %slot
+  store i32 %id, ptr addrspace(1) %dst
+  br label %done
+done:
+  ret void
+}
+
+define amdgpu_kernel void @flash_next_route(ptr addrspace(1) %scoresFN, ptr addrspace(1) %banks, ptr addrspace(1) %tableFN, ptr addrspace(1) %coeffFN) #0 {
+entry:
+  %tokenFN = call i32 @llvm.amdgcn.workgroup.id.x()
+  %scoresOffFN = mul i32 %tokenFN, 512
+  %scores = getelementptr float, ptr addrspace(1) %scoresFN, i32 %scoresOffFN
+  %tableOffFN = mul i32 %tokenFN, 33
+  %table = getelementptr i64, ptr addrspace(1) %tableFN, i32 %tableOffFN
+  %coeffOffFN = mul i32 %tokenFN, 32
+  %coeff = getelementptr float, ptr addrspace(1) %coeffFN, i32 %coeffOffFN
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %rank = call {i32, float, float} @flash_rank(ptr addrspace(1) %scores, i32 %lane, i32 10)
+  %expert = extractvalue {i32, float, float} %rank, 0
+  %logit = extractvalue {i32, float, float} %rank, 1
+  %maximum = extractvalue {i32, float, float} %rank, 2
+  br label %normalize
 normalize:
   %active = icmp ult i32 %lane, 10
   %delta = fsub float %logit, %maximum

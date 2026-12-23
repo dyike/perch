@@ -745,3 +745,22 @@ scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestFlashNextHalfM
 scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestFlashNextBatch$'
 PERCH_FLASH_NEXT_HALF_OUTPUT=1 PERCH_FLASH_NEXT_SCALE=1 scripts/hip-go test -count=1 -timeout 30m -v ./internal/model/qwen4 -run '^TestFlashNextLongKV$'
 ```
+
+### Flash-Next 用 FP16 初筛路由专家，再以 FP32 复核
+
+`perch run flash-next -router-f16` 在混合精度下为至少 512 词元的批次开启[路由初筛](../internal/compute/hip/flash_next_trunk.go)。默认仍用 FP32 计算全部 512 个分数。初筛和 `-half-output` 相互独立，本节测量均保留专家 Down 的 FP32 输出。
+
+[WMMA 投影](../internal/compute/hip/kernels/wmma.ll)复用原来 2048 列路由器的两个 FP32 累加器链，改用 2560 列分块。[候选选择](../internal/compute/hip/kernels/router.ll)保留前 16 名，并把初筛分数全部置为负无穷。[复核内核](../internal/compute/hip/kernels/flash_pair.hip)用原始权重和输入按原 FP32 乘加及归约顺序重算候选分数，随后仍由 `flash_next_route` 取前十并归一化。初筛出现非有限值，或第十名与第十六名的分差不超过最高分绝对值的 1/512 时，该词元改算全部 512 个分数。这个阈值不能保证所有输入都选出原来的专家。
+
+在 Radeon 8060S 上，使用 UD-Q4_K_XL 第 0、2、4 层和 `TestFlashNextBatch` 的固定输入，每层 4096 词元。直接采用 FP16 投影时，分别有 8、6、17 个词元选出的专家集合改变。加入复核后，这三层的专家顺序和权重均与原版一致。每轮交替执行两种投影，各连续执行三次后同步，预热后取七轮单次耗时中位数，含打包和复核，不含最后的归一化。三层分别从 2.403、2.405、2.396 毫秒降到 1.386、1.372、1.373 毫秒。
+
+在 4421 词元检索题的首个完整批次中，对 48 层的 `flashRouterScores` 分别关闭和开启初筛，再执行 `flash_next_route`，逐词元核对路由地址表和权重，196608 次比较全部一致。下面的测试还覆盖 513 词元的尾块、并列分数与 FP16 溢出。
+
+```bash
+scripts/build-quant
+export PERCH_FLASH_NEXT_DIR="$HOME/gufo/models/flash-next/UD-Q4_K_XL"
+PERCH_TEST_MTP=1 scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^Test(NarrowProjections|FlashNextProjections|FlashNextRouterRefine)$'
+PERCH_FLASH_NEXT_ROUTER_F16=1 PERCH_FLASH_NEXT_SCALE=1 scripts/hip-go test -count=1 -timeout 30m -v ./internal/model/qwen4 -run '^TestFlashNextLongKV$/^8804$'
+```
+
+[整模记录](benchmarks/flash-next/perch-router-refine.jsonl)使用 Radeon 8060S、UD-Q4_K_XL、262144 窗口、WMMA、FP16 KV 和 TiledKV，关闭 MTP。首条 4421 词元包含路由核对，不参与计时比较。32694 词元按关闭、开启、开启、关闭初筛的顺序切换 `gpu.FlashRouterFP16`，首词依次为 23.413、22.543、22.508、22.954 秒。均值从 23.183 降至 22.525 秒，缩短 2.84%。开启初筛跑 131004 和 262066 词元，首词分别为 92.032 和 187.464 秒，后者单独启动进程，复测时把上面的 `8804` 换成 `17070`。所有请求均命中三个编号。只有 32694 词元做了同进程开关对照。

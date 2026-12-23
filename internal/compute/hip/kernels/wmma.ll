@@ -1504,6 +1504,16 @@ declare <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.bf16.v8f32.v16i16(<16 x i16>,
 ; F16 router: accumulate the low and high K16 halves independently as
 ; Gufo's unquantized projection does. Join the two FP32 chains once.
 define amdgpu_kernel void @project_router(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @router_panel(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 2048, i32 %rows, i32 %n)
+  ret void
+}
+
+define amdgpu_kernel void @flash_router_panel(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %n) #0 {
+  call void @router_panel(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 2560, i32 512, i32 %n)
+  ret void
+}
+
+define internal void @router_panel(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %rows, i32 %n) alwaysinline {
 entry:
   %m = call i32 @llvm.amdgcn.workgroup.id.x()
   %b = call i32 @llvm.amdgcn.workgroup.id.y()
@@ -1513,8 +1523,9 @@ entry:
   %mb = shl i32 %m, 4
   %tb = shl i32 %b, 6
   %token = add i32 %tb, %lane
-  %panel = shl i32 %m, 11
-  %xi = shl i32 %b, 13
+  %panel = mul i32 %m, %cols
+  %step = shl i32 %cols, 2
+  %xi = mul i32 %b, %step
   %wi = add i32 %panel, %lane
   %ti = add i32 %xi, %lane
   %wp = getelementptr <16 x half>, ptr addrspace(1) %w, i32 %wi
@@ -1541,26 +1552,26 @@ loop:
   %hi0 = load <16 x half>, ptr addrspace(1) %q0, align 16
   %a0 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %w0, <16 x half> %lo0, <8 x float> %s0)
   %z0 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %w1, <16 x half> %hi0, <8 x float> %h0)
-  %p1 = getelementptr <16 x half>, ptr addrspace(1) %xk, i32 2048
+  %p1 = getelementptr <16 x half>, ptr addrspace(1) %xk, i32 %cols
   %q1 = getelementptr <16 x half>, ptr addrspace(1) %p1, i32 16
   %lo1 = load <16 x half>, ptr addrspace(1) %p1, align 16
   %hi1 = load <16 x half>, ptr addrspace(1) %q1, align 16
   %a1 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %w0, <16 x half> %lo1, <8 x float> %s1)
   %z1 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %w1, <16 x half> %hi1, <8 x float> %h1)
-  %p2 = getelementptr <16 x half>, ptr addrspace(1) %xk, i32 4096
+  %p2 = getelementptr <16 x half>, ptr addrspace(1) %p1, i32 %cols
   %q2 = getelementptr <16 x half>, ptr addrspace(1) %p2, i32 16
   %lo2 = load <16 x half>, ptr addrspace(1) %p2, align 16
   %hi2 = load <16 x half>, ptr addrspace(1) %q2, align 16
   %a2 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %w0, <16 x half> %lo2, <8 x float> %s2)
   %z2 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %w1, <16 x half> %hi2, <8 x float> %h2)
-  %p3 = getelementptr <16 x half>, ptr addrspace(1) %xk, i32 6144
+  %p3 = getelementptr <16 x half>, ptr addrspace(1) %p2, i32 %cols
   %q3 = getelementptr <16 x half>, ptr addrspace(1) %p3, i32 16
   %lo3 = load <16 x half>, ptr addrspace(1) %p3, align 16
   %hi3 = load <16 x half>, ptr addrspace(1) %q3, align 16
   %a3 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %w0, <16 x half> %lo3, <8 x float> %s3)
   %z3 = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %w1, <16 x half> %hi3, <8 x float> %h3)
   %next = add i32 %k, 32
-  %more = icmp ult i32 %next, 2048
+  %more = icmp ult i32 %next, %cols
   br i1 %more, label %loop, label %save, !llvm.loop !4
 save:
   %out0 = fadd <8 x float> %a0, %z0

@@ -222,6 +222,7 @@ func TestFlashNextLongKV(t *testing.T) {
 	}
 	gpu.WMMA, gpu.TiledKV = true, true
 	gpu.HalfOutput = os.Getenv("PERCH_FLASH_NEXT_HALF_OUTPUT") == "1"
+	gpu.FlashRouterFP16 = os.Getenv("PERCH_FLASH_NEXT_ROUTER_F16") == "1"
 	start := time.Now()
 	s, err := w.NewSessionWithContext(gpu, capacity)
 	if err != nil {

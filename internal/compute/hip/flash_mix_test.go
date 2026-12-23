@@ -405,3 +405,68 @@ func TestFlashNextHalfMix(t *testing.T) {
 		}
 	}
 }
+
+// Include a partial 64-token tile, an all-tied row and an FP16 overflow.
+func TestFlashNextRouterRefine(t *testing.T) {
+	if os.Getenv("PERCH_FLASH_NEXT_DIR") == "" {
+		t.Skip("enable Flash Next HIP integration tests")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	const n, width, rows = 513, 2560, 512
+	rng := rand.New(rand.NewPCG(512, 16))
+	router := flashTestMatrix(t, p, rng, 0, rows, width)
+	x := make([]float32, n*width)
+	for i := width; i < len(x); i++ {
+		x[i] = rng.Float32()*2 - 1
+	}
+	x[width] = 70000
+	check(p.writeInput(p.x, x))
+	p.WMMA = true
+	run := func(screen bool) []float32 {
+		p.FlashRouterFP16 = screen
+		check(p.flashRouterScores(router, p.y, n))
+		y := make([]float32, n*rows)
+		check(p.readOutput(p.y, y))
+		return y
+	}
+	ref, got := run(false), run(true)
+	screened := 0
+	for token := range n {
+		want := ref[token*rows : (token+1)*rows]
+		tile := got[token*rows : (token+1)*rows]
+		top := slices.Clone(want)
+		slices.Sort(top)
+		cutoff := top[rows-10]
+		kept := 0
+		for i, v := range tile {
+			if math.IsInf(float64(v), -1) {
+				if want[i] >= cutoff {
+					t.Fatalf("token %d omitted expert %d in the top ten", token, i)
+				}
+				continue
+			}
+			if v != want[i] {
+				t.Fatalf("token %d expert %d got %g want %g", token, i, v, want[i])
+			}
+			kept++
+		}
+		if kept == 16 && token >= 2 {
+			screened++
+		} else if kept != rows {
+			t.Fatalf("token %d retained %d experts", token, kept)
+		}
+	}
+	if screened == 0 {
+		t.Fatal("shortlist was never used")
+	}
+}
