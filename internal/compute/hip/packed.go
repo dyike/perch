@@ -196,6 +196,7 @@ type Packed struct {
 	flashOrderedDown                      uintptr
 	flashRotate, flashHead, flashBatchMix uintptr
 	flashHeads, flashSplit, flashRes      uintptr
+	flashResPack                          uintptr
 	flashNextHC, flashNextAct             uintptr
 	flashMixDown, flashHCMix              uintptr
 	flashDualF32                          uintptr
@@ -547,7 +548,8 @@ func OpenPacked(path string) (*Packed, error) {
 	for name, fn := range map[string]*uintptr{
 		"gdn_q8_4_4":    &p.gdn27.q8,
 		"verify_conv27": &p.gdn27.verifyConv, "verify_delta27": &p.gdn27.verifyDelta,
-		"conv_norm27": &p.gdn27.conv, "gates27": &p.gdn27.gates, "delta27": &p.gdn27.delta, "head27": &p.gdn27.head,
+		"delta27_three": &p.gdn27.triple,
+		"conv_norm27":   &p.gdn27.conv, "gates27": &p.gdn27.gates, "delta27": &p.gdn27.delta, "head27": &p.gdn27.head,
 		"flash_next_sparse_tiled": &p.flashNextTiled, "flash_next_sparse": &p.flashNextSparse, "flash_next_sparse_f16": &p.flashNextSparse16,
 		"flash_next_indexed_heads_f16": &p.flashHeads16, "flash_next_indexed_split_f16": &p.flashSplit16,
 		"fn_clear": &p.flashClear, "fn_scatter": &p.flashScatter, "fn_jobs64": &p.flashJobs,
@@ -559,7 +561,8 @@ func OpenPacked(path string) (*Packed, error) {
 		"flash_next_order": &p.flashOrder, "flash_ordered_gate": &p.flashOrderedGate, "flash_ordered_down_51": &p.flashOrderedDown,
 		"flash_next_rotate": &p.flashRotate, "flash_next_head": &p.flashHead, "flash_next_batch_mix": &p.flashBatchMix,
 		"flash_next_indexed_heads": &p.flashHeads, "flash_next_indexed_split": &p.flashSplit, "flash_next_residual": &p.flashRes,
-		"flash_next_hc": &p.flashNextHC, "flash_next_activate": &p.flashNextAct,
+		"flash_next_residual_pack": &p.flashResPack,
+		"flash_next_hc":            &p.flashNextHC, "flash_next_activate": &p.flashNextAct,
 		"flash_hc_mix": &p.flashHCMix, "flash_mix_down": &p.flashMixDown,
 		"flash_dual_f32": &p.flashDualF32,
 		"flash_index8":   &p.flashIndex8, "flash_inject4": &p.flashInject4, "flash_router8": &p.flashRouter8,

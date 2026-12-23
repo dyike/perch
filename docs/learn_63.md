@@ -531,3 +531,28 @@ PERCH_FLASH_NEXT_SCALE=1 PERCH_FLASH_NEXT_32K=1 ./scripts/hip-go test -v -count=
 ```
 
 用 `PERCH_FLASH_NEXT_PREDICT=1 PERCH_FLASH_NEXT_PREDICT_LONG=1` 和上文的 MTP 权重运行 `TestFlashNextPrediction`。4656 词元跨批题普通解码 23.28 tok/s，单候选 35.58 tok/s，自适应预测 38.82 tok/s。两种预测的前 256 个词元均与普通解码相同，强制接受、回滚和窗口边界检查通过。
+
+### Flash-Next 复用 GDN 输入与混合层归一化结果
+
+[delta27_three](../internal/compute/hip/kernels/gdn27.ll) 让一个波前同时更新第 h、h+16、h+32 个值头的对应状态行，三组只读取一次 Q、K。每组仍调用 `delta_step_row` 做 FP32 更新。[DenseGDN.run](../internal/compute/hip/dense_gdn.go) 在非验证批次达到 256 行时启用，Flash-Next 和 27B 共用。验证批次保留原有状态快照逻辑。
+
+[flash_next_residual_pack](../internal/compute/hip/kernels/residual.ll) 在归一化过程中保留每个线程的 20 组残差向量，写出 FP32 的同时生成混合层 Down 需要的 FP16 输入。每个 4096 行批次每次调用少读一遍 160 MiB 的归一化矩阵。转换前显式保留 FP32 舍入步骤，防止结果与独立打包时相差一个 FP16 末位。[调用处](../internal/compute/hip/flash_next_trunk.go) 只对能整分为 64 行的 WMMA 混合层批次启用，尾批继续由原内核补零。
+
+沿用上一节的设备、模型和长窗口设置。在同一进程按旧、新、新、旧顺序分别运行 4421 和 32694 词元题。只切换上述两项，保留专家融合。八次都答对三个编号。[原始记录](benchmarks/flash-next/perch-mixer-gdn.jsonl)包括加载后的首次请求。
+
+| 输入词元 | 旧版首词（秒） | 新版首词（秒） | [Gufo 存档](benchmarks/flash-next/gufo-0.43.0-off.jsonl)（秒） |
+|---:|---:|---:|---:|
+| 4421 | 5.204、4.198 | 3.878、3.754 | 2.551 |
+| 32694 | 27.734、27.203 | 26.260、26.204 | 18.256 |
+
+32694 词元的平均首词耗时从 27.469 降至 26.232 秒（降 4.5%），吞吐从 1190 提至 1246 tok/s（增 4.7%）。本轮旧版也快于上节存档，不能把跨次耗时差全部归给这两项优化。
+
+同进程再分别测一次长题。131004 词元首词 108.542 秒，1206.94 tok/s。262066 词元首词 222.854 秒，1175.95 tok/s。分别为 [Gufo 0.43.0 存档](benchmarks/flash-next/gufo-0.43.0-long-off.jsonl)的 1.43 和 1.41 倍。128K 中间仍把 `2858` 答成 `6009`，长题测试整体失败。256K 命中全部三个编号。
+
+复测沿用上节构建和长题命令。对照版在 `OpenPacked` 加载可选内核后将 `p.gdn27.triple` 和 `p.flashResPack` 置零。下列测试无需加载模型权重，使用上文的 `PERCH_FLASH_NEXT_DIR` 环境变量启用。前者连续处理两批 513 行，对比第二批输出和最终状态。后者逐位比较有无增量时的残差、归一化和 FP16 输入布局。
+
+```bash
+./scripts/hip-go test -v -count=1 ./internal/compute/hip -run '^Test(Delta27Three|FlashNextResidualPack)$'
+```
+
+另用 27B UD-Q4_K_XL 第 0 层在 `TestDense27GDN` 中开启 WMMA，每次重置状态，交替切换 `p.gdn27.triple`，每版预热一次再测七次 `Forward`。256、513、4096 行的输出和状态逐项相同，4096 行中位耗时从 41.729 降到 40.499 毫秒。Flash-Next 按上节的 4656 词元长题复测，普通解码 23.47 tok/s，单候选 35.75 tok/s，自适应预测 38.85 tok/s。两种预测的前 256 个词元均与普通解码一致。

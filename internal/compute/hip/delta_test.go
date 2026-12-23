@@ -190,3 +190,56 @@ func TestGDNFMA(t *testing.T) {
 		}
 	}
 }
+
+// Compare all three banks, including the saved state after a continuation.
+func TestDelta27Three(t *testing.T) {
+	if os.Getenv("PERCH_FLASH_NEXT_DIR") == "" && os.Getenv("PERCH_QWEN38_GGUF") == "" {
+		t.Skip("enable HIP integration tests")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if p.gdn27.triple == 0 {
+		t.Fatal("rebuild quant.hsaco with delta27_three")
+	}
+	const n = 513
+	x := make([]float32, n*gdnChannels)
+	params := make([]float32, n*gdnHeads*2)
+	for i := range x {
+		x[i] = float32(i%97-48) / 512
+	}
+	for i := range params {
+		params[i] = float32(64+i%61) / 128
+	}
+	coeff := p.x + uintptr(len(x)*4)
+	if err := p.writeInput(p.x, x); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.writeInput(coeff, params); err != nil {
+		t.Fatal(err)
+	}
+	run := func(fn uintptr, waves uint32) []float32 {
+		y := make([]float32, n*gdnValues+gdnMatrix)
+		for _, reset := range []uintptr{1, 0} {
+			if err := p.decodeKernel(fn, waves, p.scratch, p.x, p.y, reset, coeff, n); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := p.readOutput(p.y, y[:n*gdnValues]); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.readOutput(p.scratch, y[n*gdnValues:]); err != nil {
+			t.Fatal(err)
+		}
+		return y
+	}
+	want := run(p.gdn27.delta, gdnValues/4)
+	got := run(p.gdn27.triple, gdnValues/12)
+	for i, v := range got {
+		if math.Float32bits(v) != math.Float32bits(want[i]) {
+			t.Fatalf("output/state[%d] = %g, want %g", i, v, want[i])
+		}
+	}
+}

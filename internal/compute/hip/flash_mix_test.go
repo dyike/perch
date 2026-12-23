@@ -205,3 +205,56 @@ func TestFlashNextProjections(t *testing.T) {
 		}
 	}
 }
+
+// Check both residual branches and every FP16 bit. Comparing only the final
+// mixer output can hide isolated one-ULP changes in the packed panel.
+func TestFlashNextResidualPack(t *testing.T) {
+	if os.Getenv("PERCH_FLASH_NEXT_DIR") == "" {
+		t.Skip("enable Flash Next HIP integration tests")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if p.flashResPack == 0 {
+		t.Fatal("rebuild quant.hsaco with flash_next_residual_pack")
+	}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	const n, width = 128, 10240
+	const size = n * width
+	rng := rand.New(rand.NewPCG(128, 2560))
+	input := make([]float32, size+size/4+4*n+width)
+	for i := range input {
+		input[i] = rng.Float32()*2 - 1
+	}
+	coeff := p.x + 5*size
+	weight := coeff + 4*n*4
+	for _, delta := range []uintptr{0, p.x + 4*size} {
+		run := func(fused bool) []float32 {
+			check(p.writeInput(p.x, input))
+			if fused {
+				check(p.kernelGrid(p.flashResPack, 4, n, 32, p.x, delta, coeff, weight, p.y, p.halfWorkspace))
+			} else {
+				check(p.kernelGrid(p.flashRes, 4, n, 32, p.x, delta, coeff, weight, p.y))
+				check(p.kernelGrid(p.packHalf, width/32, n/16, 32, p.y, p.halfWorkspace, width, width, n))
+			}
+			result := make([]float32, size*2+size/2)
+			check(p.readOutput(p.x, result[:size]))
+			check(p.readOutput(p.y, result[size:2*size]))
+			check(p.readOutput(p.halfWorkspace, result[2*size:]))
+			return result
+		}
+		want, got := run(false), run(true)
+		for i, v := range got {
+			if math.Float32bits(v) != math.Float32bits(want[i]) {
+				t.Fatalf("delta=%t residual/norm/panel word %d: %08x want %08x", delta != 0, i, math.Float32bits(v), math.Float32bits(want[i]))
+			}
+		}
+	}
+}

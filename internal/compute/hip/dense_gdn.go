@@ -19,6 +19,7 @@ const (
 
 type denseGDNKernels struct {
 	verifyConv, verifyDelta, q8        uintptr
+	triple                             uintptr
 	conv, gates, delta, head, rms, add uintptr
 }
 
@@ -240,7 +241,11 @@ func (g *DenseGDN) run(reset bool, n int) error {
 		if err := p.decodeKernel(k.conv, gdnChannels/128, qkv, g.conv, g.state+4*gdnMatrix, clear, uintptr(n)); err != nil {
 			return err
 		}
-		if err := p.decodeKernel(k.delta, gdnValues/4, g.state, qkv, out, clear, coeff, uintptr(n)); err != nil {
+		fn, waves := k.delta, uint32(gdnValues/4)
+		if n >= 256 && k.triple != 0 {
+			fn, waves = k.triple, waves/3
+		}
+		if err := p.decodeKernel(fn, waves, g.state, qkv, out, clear, coeff, uintptr(n)); err != nil {
 			return err
 		}
 	}

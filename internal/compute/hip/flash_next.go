@@ -260,15 +260,24 @@ func (p *Packed) FlashNextMix(down, up, inject compute.PackedMatrix, x, y []floa
 	return p.readOutput(p.y, y)
 }
 
-func (p *Packed) runFlashMixer(down, up, inject compute.PackedMatrix, src, dst, coeff uintptr, n int) error {
+func (p *Packed) flashMixerPanels(down, up compute.PackedMatrix, src uintptr, n int) (uintptr, uintptr) {
 	const width, wide, rank = 2560, 10240, 320
-	low := p.scratch
+
 	if n >= 128 && n <= compute.FlashNextBatch && p.WMMA && !p.DisableDensePanel && p.stream == 0 && src%16 == 0 &&
 		down.Kind == 8 && up.Kind == 8 && len(down.Data) == rank*wide/32*34 && len(up.Data) == rank*wide/32*34 {
 		d, u := p.cache[&down.Data[0]], p.cache[&up.Data[0]]
 		if d != 0 && u != 0 {
-			return p.flashMixerPrefill(d, u, inject, src, dst, coeff, n)
+			return d, u
 		}
+	}
+	return 0, 0
+}
+
+func (p *Packed) runFlashMixer(down, up, inject compute.PackedMatrix, src, dst, coeff uintptr, n int) error {
+	const width, wide, rank = 2560, 10240, 320
+	low := p.scratch
+	if d, u := p.flashMixerPanels(down, up, src, n); d != 0 {
+		return p.flashMixerPrefill(d, u, inject, src, dst, coeff, n, false)
 	}
 	gate := low + uintptr(n*rank*4)
 	// Only target blocks have FP32 injection weights. The draft layer
@@ -319,7 +328,7 @@ func (p *Packed) flashDual(a, b compute.PackedMatrix, ya, yb uintptr, n int) (bo
 // flashMixerPrefill keeps the rank-320 intermediate in scratch. At 4096
 // tokens even the unfused gate fits below 165 MiB, leaving room for a
 // temporary Q8 panel at 192 MiB.
-func (p *Packed) flashMixerPrefill(down, up uintptr, inject compute.PackedMatrix, src, dst, coeff uintptr, n int) error {
+func (p *Packed) flashMixerPrefill(down, up uintptr, inject compute.PackedMatrix, src, dst, coeff uintptr, n int, packedDown bool) error {
 	const width, wide, rank = 2560, 10240, 320
 	low, panel := p.scratch, p.scratch+(192<<20)
 	tiles := uint32((n + 63) / 64)
@@ -328,8 +337,10 @@ func (p *Packed) flashMixerPrefill(down, up uintptr, inject compute.PackedMatrix
 		if err := p.kernelGrid(p.packQ8, uint32(cols/32), uint32(rows/16), 32, w, panel, stride, uintptr(rows)); err != nil {
 			return err
 		}
-		if err := p.kernelGrid(p.packHalf, uint32(cols/32), tiles*4, 32, x, p.halfWorkspace, uintptr(cols), uintptr(cols), uintptr(n)); err != nil {
-			return err
+		if rows != rank || !packedDown {
+			if err := p.kernelGrid(p.packHalf, uint32(cols/32), tiles*4, 32, x, p.halfWorkspace, uintptr(cols), uintptr(cols), uintptr(n)); err != nil {
+				return err
+			}
 		}
 		if rows == wide && p.flashHCMix != 0 {
 			return p.kernelGrid(p.flashHCMix, width/16, uint32((n+31)/32), 32, panel, p.halfWorkspace, src, dst, uintptr(n))

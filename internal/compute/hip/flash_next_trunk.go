@@ -171,7 +171,17 @@ func (p *Packed) FlashNextSpan(weights []compute.FlashNextBlock, angles []float3
 		normalized := coeff + uintptr(n*16)
 		var delta uintptr
 		mix := func(m compute.FlashNextMixer) error {
-			if err := p.kernelGrid(p.flashRes, 4, uint32(n), 32, raw, delta, coeff, p.cache[&m.Norm[0]], normalized); err != nil {
+			norm := p.cache[&m.Norm[0]]
+			// The fused writer does not pad the final 64-token Down tile.
+			if n%64 == 0 && p.flashResPack != 0 {
+				if d, u := p.flashMixerPanels(m.Down, m.Up, normalized, n); d != 0 {
+					if err := p.kernelGrid(p.flashResPack, 4, uint32(n), 32, raw, delta, coeff, norm, normalized, p.halfWorkspace); err != nil {
+						return err
+					}
+					return p.flashMixerPrefill(d, u, m.Inject, normalized, p.x, coeff, n, true)
+				}
+			}
+			if err := p.kernelGrid(p.flashRes, 4, uint32(n), 32, raw, delta, coeff, norm, normalized); err != nil {
 				return err
 			}
 			// The delta in x is still read by all four normalization waves.
