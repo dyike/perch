@@ -302,7 +302,7 @@ func TestFlashNextGDNFusion(t *testing.T) {
 	defer p.Close()
 	p.WMMA = true
 	k := p.gdn27
-	if k.qkvConv == 0 || k.boundary == 0 || k.headPack == 0 {
+	if k.qkvConv == 0 || k.boundary == 0 || k.headPack == 0 || k.tripleRows8 == 0 {
 		t.Fatal("rebuild quant.hsaco with Flash Next GDN kernels")
 	}
 	check := func(e error) {
@@ -324,7 +324,7 @@ func TestFlashNextGDNFusion(t *testing.T) {
 	check(err)
 	fused, err := p.newGDN(weights, width)
 	check(err)
-	for step, n := range []int{512, 640, 513, 512, 1} {
+	for step, n := range []int{512, 640, compute.FlashNextBatch, 513, 512, 1} {
 		x := make([]float32, n*width)
 		for i := range x {
 			x[i] = rng.Float32()*2 - 1
@@ -337,7 +337,7 @@ func TestFlashNextGDNFusion(t *testing.T) {
 			check(p.readOutput(g.state, v[len(x):]))
 			return v
 		}
-		p.gdn27.qkvConv, p.gdn27.headPack = 0, 0
+		p.gdn27.qkvConv, p.gdn27.headPack, p.gdn27.tripleRows8 = 0, 0, 0
 		want := run(ref)
 		p.gdn27 = k
 		got := run(fused)

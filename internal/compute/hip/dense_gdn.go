@@ -22,7 +22,7 @@ const (
 type denseGDNKernels struct {
 	qkvConv, boundary, headPack        uintptr
 	verifyConv, verifyDelta, q8        uintptr
-	triple                             uintptr
+	triple, tripleRows8                uintptr
 	conv, gates, delta, head, rms, add uintptr
 }
 
@@ -287,7 +287,10 @@ func (g *DenseGDN) run(reset bool, n int) error {
 			return err
 		}
 		fn, waves := k.delta, uint32(gdnValues/4)
-		if n >= 256 && k.triple != 0 {
+		// Eight rows per wave amortize Q/K loads on long prefills.
+		if n >= 3072 && k.tripleRows8 != 0 {
+			fn, waves = k.tripleRows8, waves/6
+		} else if n >= 256 && k.triple != 0 {
 			fn, waves = k.triple, waves/3
 		}
 		if err := p.decodeKernel(fn, waves, g.state, qkv, out, clear, coeff, uintptr(n)); err != nil {
