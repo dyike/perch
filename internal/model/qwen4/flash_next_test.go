@@ -1,6 +1,8 @@
 package qwen4
 
 import (
+	"encoding/binary"
+	"math"
 	"os"
 	"slices"
 	"testing"
@@ -105,5 +107,41 @@ func TestFlashNextRestorePLE(t *testing.T) {
 				t.Fatalf("verify %d keep %d: wrong history or prev %v", n, keep, q.prev)
 			}
 		}
+	}
+}
+
+func TestFlashNextPLEInput(t *testing.T) {
+	const rows, cols = 127, flashWidth / 16
+	emb := &tensor{kind: f32, rows: rows, cols: cols, stride: cols * 4, data: make([]byte, rows*cols*4)}
+	for i := range rows {
+		binary.LittleEndian.PutUint32(emb.data[i*emb.stride:], math.Float32bits(float32(i+1)))
+	}
+	m := &Model{tensors: map[string]*tensor{"per_layer_token_embd.weight": emb}, mult: []uint64{17, 23, 47}, mod: make([]uint64, 16), offset: make([]uint64, 16)}
+	for h := range m.mod {
+		m.mod[h] = rows
+	}
+	q := &session{Model: m, prev: [2]uint64{7, 19}}
+	for _, n := range []int{128, 257, 1025} {
+		ids := make([]int, n)
+		for j := range ids {
+			ids[j] = j + 11
+		}
+		// Place EOS on both sides of worker boundaries, including a
+		// consecutive pair, and carry history into the next batch.
+		for w := 2; w <= 8; w++ {
+			if n/w >= 64 {
+				ids[n/w-1], ids[n/w] = 248044, 248044
+			}
+		}
+		ids[n-2] = 248044
+		want, got := make(vector, n*flashWidth), make(vector, n*flashWidth)
+		end := q.gatherPLE(ids, want, nil, q.prev)
+		if prev := q.flashPLEInput(ids, got); prev != end || !slices.Equal(got, want) {
+			t.Fatalf("n=%d history=%v want %v or lookup mismatch", n, prev, end)
+		}
+		if end != [2]uint64{uint64(ids[n-1]), 248044} {
+			t.Fatal("bad EOS history")
+		}
+		q.prev = end
 	}
 }

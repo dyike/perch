@@ -3,8 +3,10 @@ package qwen4
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/dyike/perch/internal/compute"
 )
@@ -236,10 +238,48 @@ func (s *FlashNextSession) Next(reset bool, ids []int) (int, error) {
 	return first, err
 }
 
+// Flash-Next PLE lookups are independent of the first transformer layer.
+// Each worker starts with the same two IDs it would see in a serial scan.
+func (q *session) flashPLEInput(ids []int, dst vector) [2]uint64 {
+	workers := min(8, runtime.GOMAXPROCS(0), len(ids)/64)
+	if workers < 2 {
+		return q.gatherPLE(ids, dst, nil, q.prev)
+	}
+	var wg sync.WaitGroup
+	var last [2]uint64
+	for i := range workers {
+		lo, hi := i*len(ids)/workers, (i+1)*len(ids)/workers
+		prev := q.prev
+		if lo != 0 {
+			prev = pleNext(pleNext(prev, ids[lo-2]), ids[lo-1])
+		}
+		wg.Go(func() {
+			end := q.gatherPLE(ids[lo:hi], dst[lo*flashWidth:hi*flashWidth], nil, prev)
+			if hi == len(ids) {
+				last = end
+			}
+		})
+	}
+	wg.Wait()
+	return last
+}
+
 func (s *FlashNextSession) step(ids []int) vector {
 	q := s.seq
 	const wide = streams * flashWidth
-	res := make(vector, len(ids)*wide)
+	var res vector
+	if len(ids) >= 64 && s.spans[0] != nil {
+		if device, ok := s.gpu.(interface{ FlashNextResidual(int) ([]float32, error) }); ok {
+			res, q.err = device.FlashNextResidual(len(ids))
+			if q.err != nil {
+				return nil
+			}
+		}
+	}
+	borrowed := res != nil
+	if !borrowed {
+		res = make(vector, len(ids)*wide)
+	}
 	table := q.tensors["token_embd.weight"]
 	for t, id := range ids {
 		row := res[t*wide : (t+1)*wide]
@@ -249,12 +289,33 @@ func (s *FlashNextSession) step(ids []int) vector {
 		}
 	}
 	if s.spans[0] != nil {
-		if q.err = s.spans[0](q.pos, res); q.err != nil {
-			return nil
+		if len(ids) >= 128 && q.peers == nil && !q.recording {
+			x := batchBuffer(&q.buffers.ple, len(ids)*flashWidth)
+			var prev [2]uint64
+			var wg sync.WaitGroup
+			wg.Go(func() { prev = q.flashPLEInput(ids, x) })
+			q.err = s.spans[0](q.pos, res)
+			wg.Wait()
+			if q.err != nil {
+				return nil
+			}
+			q.prev = prev
+			q.applyPLE(ids, res, nil, flashWidth, x, nil)
+		} else {
+			if q.err = s.spans[0](q.pos, res); q.err != nil {
+				return nil
+			}
+			q.pleWidth(ids, res, nil, flashWidth)
 		}
-		q.pleWidth(ids, res, nil, flashWidth)
 		if q.err == nil {
 			q.err = s.spans[1](q.pos, res)
+			// Draft projections reuse the workspace before all target
+			// hidden rows have been consumed, even across prompt tiles.
+			if borrowed && s.draft != nil && q.err == nil {
+				hidden := batchBuffer(&q.buffers.embedding, len(res))
+				copy(hidden, res)
+				return hidden
+			}
 		}
 		return res
 	}

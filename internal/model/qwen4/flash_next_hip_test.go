@@ -782,7 +782,7 @@ func TestFlashNextPLE(t *testing.T) {
 	}
 	model := &Model{gpu: p, tensors: m.tensors, mult: m.mult, mod: m.mod, offset: m.offset}
 	ref, fast := &session{Model: model}, &session{Model: model}
-	for _, n := range []int{17, compute.FlashNextBatch, 1, 128} {
+	for _, n := range []int{17, 63, 64, 129, compute.FlashNextBatch, 1, 128} {
 		ids := make([]int, n)
 		for i := range ids {
 			ids[i] = 100 + i%150
@@ -798,6 +798,14 @@ func TestFlashNextPLE(t *testing.T) {
 		ref.pleWidth(ids, x, nil, flashWidth)
 		host := time.Since(start)
 		p.HostPLE = false
+		buf, err := p.FlashNextResidual(n)
+		if err != nil || (buf != nil) != (n >= 64) {
+			t.Fatalf("n=%d mapped residual length=%d err=%v", n, len(buf), err)
+		}
+		if buf != nil {
+			copy(buf, y)
+			y = buf
+		}
 		start = time.Now()
 		fast.pleWidth(ids, y, nil, flashWidth)
 		device := time.Since(start)

@@ -49,6 +49,11 @@ func (p *Packed) PLE(w compute.PLEBatch, x, res, history []float32) (bool, error
 	// so the 4096-row normalized output fits in the 512 MiB workspace.
 	if width == 2560 {
 		past = values + uintptr(4*len(x))
+		// Match the two Flash-Next spans. At 64 rows and above the
+		// embedding and seven weight vectors fit entirely below this offset.
+		if n >= 64 {
+			residual = p.x + uintptr(4*len(res))
+		}
 	}
 	norm := past + uintptr(4*len(history))
 	if p.step.recording {

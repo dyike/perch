@@ -220,9 +220,6 @@ func (s *session) ple(ids []int, res vector, state *compute.ResidualBatch) {
 }
 
 func (s *session) pleWidth(ids []int, res vector, state *compute.ResidualBatch, width int) {
-	wide := streams * width
-	const prefix = "blk.1.ple_"
-	const eos = 248044
 	x := batchBuffer(&s.buffers.ple, len(ids)*width)
 	var packed []byte
 	if !s.recording {
@@ -230,34 +227,53 @@ func (s *session) pleWidth(ids []int, res vector, state *compute.ResidualBatch, 
 		if state != nil && len(s.buffers.tokensIQ4) > 0 && emb.kind == iq4 && emb.stride == 72 && emb.cols == 128 {
 			packed = packedBuffer(&s.buffers.pleIQ4, len(ids)*16*72)
 		}
-		dst := x
-		for j, id := range ids {
-			if s.peers != nil {
-				s.prev = s.peers[j].prev
-			}
-			hash := uint64(id) * s.mult[0]
-			for i, t := range s.prev {
-				hash ^= t * s.mult[i+1]
-				for h := i * 8; h < (i+1)*8; h++ {
-					row := hash%s.mod[h] + s.offset[h]
-					offset := int(row) * emb.stride
-					if packed != nil {
-						copy(packed[(j*16+h)*72:], emb.data[offset:offset+72])
-					} else {
-						unpack(emb.kind, emb.data[offset:offset+emb.stride], dst[:emb.cols])
-					}
-					dst = dst[emb.cols:]
+		s.prev = s.gatherPLE(ids, x, packed, s.prev)
+	}
+	s.applyPLE(ids, res, state, width, x, packed)
+}
+
+func pleNext(prev [2]uint64, id int) [2]uint64 {
+	const eos = 248044
+	if id == eos {
+		return [2]uint64{eos, eos}
+	}
+	return [2]uint64{uint64(id), prev[0]}
+}
+
+// gatherPLE reads only the token table and the two preceding IDs for a
+// single sequence. Batched decode instead advances each peer separately.
+func (s *session) gatherPLE(ids []int, x vector, packed []byte, prev [2]uint64) [2]uint64 {
+	emb := s.tensors["per_layer_token_embd.weight"]
+	dst := x
+	for j, id := range ids {
+		if s.peers != nil {
+			prev = s.peers[j].prev
+		}
+		hash := uint64(id) * s.mult[0]
+		for i, t := range prev {
+			hash ^= t * s.mult[i+1]
+			for h := i * 8; h < (i+1)*8; h++ {
+				row := hash%s.mod[h] + s.offset[h]
+				offset := int(row) * emb.stride
+				if packed != nil {
+					copy(packed[(j*16+h)*72:], emb.data[offset:offset+72])
+				} else {
+					unpack(emb.kind, emb.data[offset:offset+emb.stride], dst[:emb.cols])
 				}
-			}
-			s.prev = [2]uint64{uint64(id), s.prev[0]}
-			if id == eos {
-				s.prev[1] = eos
-			}
-			if s.peers != nil {
-				s.peers[j].prev = s.prev
+				dst = dst[emb.cols:]
 			}
 		}
+		prev = pleNext(prev, id)
+		if s.peers != nil {
+			s.peers[j].prev = prev
+		}
 	}
+	return prev
+}
+
+func (s *session) applyPLE(ids []int, res vector, state *compute.ResidualBatch, width int, x vector, packed []byte) {
+	wide := streams * width
+	const prefix = "blk.1.ple_"
 	if (len(ids) > 8 || state != nil) && s.err == nil {
 		if s.pleHistory == nil {
 			s.pleHistory = make(vector, 9*wide)

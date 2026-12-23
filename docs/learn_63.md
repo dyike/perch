@@ -678,3 +678,20 @@ PERCH_FLASH_NEXT_SCALE=1 PERCH_FLASH_NEXT_32K=1 scripts/hip-go test -count=1 -ti
 scripts/build-quant
 PERCH_TEST_MTP=1 scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestFlashNextProjections$'
 ```
+
+### Flash-Next 首层与 PLE 共用映射残差
+
+[FlashNextResidual](../internal/compute/hip/mapped.go) 等上次 GPU 操作完成后，把映射工作区中首层残差对应的切片交给 [FlashNextSession.step](../internal/model/qwen4/flash_next_session.go)。启用映射、WMMA 和设备 PLE 时，至少 64 个词元的输入直接写进该切片。[PLE](../internal/compute/hip/ple.go) 和后续 47 层继续使用相同地址。4096 行时每份残差占 160 MiB，省去三段各一次输入和输出复制，保留原有同步。MTP 还需保留目标层输出，在草稿计算复用工作区前另存隐藏行。
+
+从 128 行开始，CPU 在首层 GPU 计算期间并行查 PLE 表。每个工作线程从分界前两个词元恢复哈希历史，遇到 EOS 时按[串行规则](../internal/model/qwen4/model.go)重置。最后一段的历史只在首层成功后提交。竞态测试覆盖跨批次、连续 EOS 和非整分切片，设备测试覆盖 63、64、129 和 4096 行。
+
+[七次整模记录及各批微秒计时](benchmarks/flash-next/perch-mapped-ple.jsonl)沿用上节设备和模型配置。4421 词元预热后，32694 词元按旧、新、新、旧依次为 25.609、24.838、23.675、24.225 秒，均值从 24.917 降到 24.256 秒，下降 2.65%。两版各有 14 个完整批次。从词嵌入开始到首层和 PLE 完成的时间（每批 `embed + firstple`）中位数从 141.51 降到 87.05 毫秒。后续 47 层仍需约 2.8 秒，整模单次结果有重叠。新版 131004、262066 词元各跑一次，首词分别为 98.483、199.846 秒。七次均命中三个编号。
+
+复测使用前文长题命令。旧路径在 `step` 中禁用映射切片和并行查表，并在 `PLE` 中沿用原残差偏移。每批在分配残差前、调用首层前、调用后续 47 层前和返回后取时间差。单独检查历史和设备输出可运行以下命令。
+
+```bash
+GOMAXPROCS=8 go test -race -count=1 ./internal/model/qwen4 -run '^TestFlashNextPLEInput$'
+PERCH_FLASH_NEXT_DIR="$HOME/gufo/models/flash-next/UD-Q4_K_XL" scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestFlashNextPLE$'
+```
+
+将 `TestFlashNextPrediction` 长题的重复次数从 420 调到 820，得到 9056 词元，跨两个完整批次和一个尾批。普通解码 23.65 tok/s，单候选 35.19 tok/s，自适应预测 38.12 tok/s。两种预测均与普通解码的前 256 个词元一致，强制接受和回滚通过。
