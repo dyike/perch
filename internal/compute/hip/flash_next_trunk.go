@@ -303,12 +303,15 @@ func (p *Packed) flashAttention(b *flashBlock, pos, n int, rope uintptr) error {
 		return err
 	}
 	if b.bank.half {
-		// A reset overwrites the prefix. A short or partial append needs
+		// A reset overwrites the prefix. A short append needs
 		// the preceding tiles back in row order before attention.
 		if pos == 0 {
 			b.bank.tiledRows = 0
 		}
-		tiled := p.WMMA && !p.DisableLongAttention && p.TiledKV && p.flashNextTiled != 0 && p.transposeKV != 0 && n >= 1024 && list != 0 && (pos+n)%4 == 0
+		tileEnd := (pos + n + 3) &^ 3
+		tiled := p.WMMA && !p.DisableLongAttention && p.TiledKV && p.flashNextTiled != 0 && p.transposeKV != 0 &&
+			n >= 1024 && list != 0 && pos >= b.bank.tiledRows && tileEnd <= b.bank.rows &&
+			(tileEnd == pos+n || p.packHalf != 0)
 		if !tiled {
 			if err := p.restoreKV(&b.bank); err != nil {
 				return err
@@ -318,7 +321,7 @@ func (p *Packed) flashAttention(b *flashBlock, pos, n int, rope uintptr) error {
 			return err
 		}
 		if tiled {
-			if err := p.tileKV(&b.bank, pos+n); err != nil {
+			if err := p.flashTileKV(&b.bank, pos+n, tileEnd); err != nil {
 				return err
 			}
 			sparse = p.flashNextTiled
@@ -339,7 +342,29 @@ func (p *Packed) flashAttention(b *flashBlock, pos, n int, rope uintptr) error {
 	} else if err := p.decodeKernel(single, heads, q, keys, values, out, uintptr(pos), list); err != nil {
 		return err
 	}
+	if b.bank.tiledRows > pos+n {
+		// End a partial batch in row order as before. Deferring the full
+		// transpose until the next token stalls the first decode step.
+		if err := p.restoreKV(&b.bank); err != nil {
+			return err
+		}
+	}
 	return p.dense(a.Out, out, p.x, n, 6144, 2560)
+}
+
+// Match the zero loads of the row kernel for masked positions. One
+// 16x32 half panel clears one 512-element KV row. Keep the true length
+// for attention and only round up the physical transpose range.
+func (p *Packed) flashTileKV(bank *attentionBank, end, tileEnd int) error {
+	if pad := tileEnd - end; pad != 0 {
+		dst := bank.ptr + uintptr(end)*1024
+		for _, plane := range [...]uintptr{dst, dst + bank.planeBytes()} {
+			if err := p.kernelGrid(p.packHalf, 1, uint32(pad), 32, p.x, plane, 32, 32, 0); err != nil {
+				return err
+			}
+		}
+	}
+	return p.tileKV(bank, tileEnd)
 }
 
 // The temporary panels are dead before expert grouping reuses halfWorkspace.

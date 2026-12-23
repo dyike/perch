@@ -835,3 +835,14 @@ export PERCH_FLASH_NEXT_DIR="$HOME/gufo/models/flash-next/UD-Q4_K_XL"
 PERCH_TEST_MTP=1 scripts/hip-go test -count=2 -v ./internal/compute/hip -run '^TestFlashNext(ActivatePack|Projections|GDNFusion|ResidualPack)$'
 PERCH_FLASH_NEXT_ROUTER_F16=1 PERCH_FLASH_NEXT_SCALE=1 PERCH_FLASH_NEXT_32K=1 scripts/hip-go test -timeout=30m -v -count=1 ./internal/model/qwen4 -run '^TestFlashNextLongKV$'
 ```
+
+### Flash-Next 尾批不足四行的 KV 块
+
+262066 词元检索题的末批有 4018 行，最后一个四行块只写入两行。原路径在计算注意力前把整个前缀转回行布局。`flash_next_trunk.go` 的 `flashTileKV` 现在把物理转置范围向上取整到四行，查询长度不变。分块的 V 加载器会读整个块，缺失位置要与行布局一样补零。空间不足时仍用行布局。尾块不完整时在本批结束前恢复行布局，避免把转置开销留给第一步解码。
+
+沿用上节配置，在 [256K 末批的 12 个注意力层](benchmarks/flash-next/perch-partial-kv.jsonl) 上，用相同的 Q、K、V、选块列表和独立的输出缓冲区交替运行两条路径。每次从已分块的 258048 行前缀开始，计入 FP16 存储、布局转换、稀疏注意力与恢复行布局，前后同步 HIP 流。对照实验的分块路径先恢复末块再恢复前缀，正式实现合并为一次恢复。预热一次后各取五轮中位数，逐层相加从 371.634 降到 339.591 毫秒，下降 8.62%，11 层更快。12 层输出逐项相等。该差值只覆盖末批的上述步骤，不能外推到整个 256K 请求。
+
+```bash
+PERCH_TEST_CONTEXT=1 PERCH_INDEX_BENCH=1 scripts/hip-go test -count=2 -v ./internal/compute/hip -run '^Test(SparseKVLayout|FlashNextSparseHeads)$'
+PERCH_FLASH_NEXT_ROUTER_F16=1 PERCH_FLASH_NEXT_SCALE=1 scripts/hip-go test -timeout=30m -v -count=1 ./internal/model/qwen4 -run '^TestFlashNextLongKV$/^17070$'
+```

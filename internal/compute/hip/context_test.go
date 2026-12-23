@@ -763,7 +763,7 @@ func TestFlashNextSparseHeads(t *testing.T) {
 		check(p.writeInput(ptr, x))
 	}
 	fill(q, n*12288)
-	for _, end := range []int{512, 2113, 262144} {
+	for _, end := range []int{512, 2113, 2114, 2115, 262142, 262144} {
 		past := end - n
 		var selection uintptr
 		for _, base := range []uintptr{k, v} {
@@ -801,20 +801,20 @@ func TestFlashNextSparseHeads(t *testing.T) {
 		if end > 2048 {
 			convert(end-2048, 2048)
 		}
-		for _, mode := range []string{"sparse", "sparse16", "heads16", "split16", "tiled16"} {
-			if mode == "tiled16" && end%4 != 0 {
-				continue
-			}
+		var raw []float32
+		for _, mode := range []string{"sparse", "sparse16", "heads16", "split16", "tiled16", "restored"} {
 			clear(got)
 			check(p.writeInput(out, got))
 			switch mode {
 			case "sparse":
 				check(p.kernelThreads(p.flashNextSparse, p.flashNextGroups(n), 256, q, k, v, out, uintptr(past), n, selection))
 			case "tiled16":
-				check(p.kernelThreads(p.transposeKV, uint32(end/4), 256, hk, hv, 0))
+				bank := attentionBank{ptr: hk, rows: 262144, half: true}
+				check(p.tileKV(&bank, past&^3))
+				check(p.flashTileKV(&bank, end, (end+3)&^3))
 				check(p.kernelThreads(p.flashNextTiled, p.flashNextGroups(n), 256, q, hk, hv, out, uintptr(past), n, selection))
-				check(p.kernelThreads(p.transposeKV, uint32(end/4), 256, hk, hv, 1))
-			case "sparse16":
+				check(p.restoreKV(&bank))
+			case "sparse16", "restored":
 				check(p.kernelThreads(p.flashNextSparse16, p.flashNextGroups(n), 256, q, hk, hv, out, uintptr(past), n, selection))
 			case "heads16":
 				check(p.decodeKernel(p.flashHeads16, n*24, q, hk, hv, out, uintptr(past), selection))
@@ -824,6 +824,12 @@ func TestFlashNextSparseHeads(t *testing.T) {
 				check(p.decodeKernel(p.mergeAttention, n*24, q, tmp, out))
 			}
 			check(p.readOutput(out, got))
+			if mode == "sparse16" {
+				raw = slices.Clone(got)
+			}
+			if (mode == "tiled16" || mode == "restored") && !slices.Equal(raw, got) {
+				t.Errorf("end=%d mode=%s differs from raw FP16 attention", end, mode)
+			}
 			if mode == "sparse" && end == 262144 {
 				// The first group per KV head covers 12 + 12 + 8 rows.
 				// Change only token 3's list, shifting the union by one
