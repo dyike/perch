@@ -1,5 +1,6 @@
 // Adapted from Gufo v0.43.0 (b4ffa663), qwen4exp_engine/rocm/
-// kernels_gemm.hip.cpp (RoutedPairF16Kernel, RoutedDownF16Kernel)
+// kernels_gemm.hip.cpp (RoutedPairF16Kernel, RoutedDownF16Kernel),
+// kernels.hip.cpp (HcCombineMoeF16Kernel)
 // and kernels_common.hip.hpp.
 // Copyright (c) 2026 gufo contributors. MIT, see
 // ../../../model/qwen4/GUFO-LICENSE.
@@ -350,7 +351,7 @@ fn_pair_13(const int *counts, const int2 *jobs, const int *slots,
 // Q5_1 and Q8_0 Down. Each of eight waves computes 16 output rows. Use the same
 // pair of 64-token jobs as Gate/Up but read the packed activation by slot
 // and keep the WMMA accumulators in FP32 until the final store.
-template <bool Q51, class Output>
+template <bool Q51, class Output, bool Mixed = false>
 DEVICE void execDown(const int2 job, const int *slots,
                      const unsigned char *const *table, const _Float16 *x,
                      Output *out, int leader, unsigned char *buf) {
@@ -438,7 +439,17 @@ DEVICE void execDown(const int2 job, const int *slots,
 #pragma unroll
   for (int j = 0; j < BN / 16; j++)
     if (j * 16 + l < job.y) {
-      auto dst = out + slots[j * 16 + l] * 2560 + row0 + wave * 16;
+      const int slot = slots[j * 16 + l];
+      // In the mixed layout the shared FP32 row occupies two FP16 slots.
+      const int offset = row0 + wave * 16;
+      auto dst = out + (Mixed ? slot + slot / 11 : slot) * 2560 + offset;
+      if constexpr (Mixed && !Q51) {
+        if (leader % 11 == 10) {
+          auto shared = reinterpret_cast<float *>(dst - offset) + offset;
+          reinterpret_cast<v8f *>(shared)[h] = acc[j];
+          continue;
+        }
+      }
       if constexpr (sizeof(Output) == 2) {
         // Keep the WMMA even/odd halves separate until after mixing.
         using v8h = _Float16 __attribute__((ext_vector_type(8)));
@@ -451,7 +462,7 @@ DEVICE void execDown(const int2 job, const int *slots,
     }
 }
 
-template <bool Q51, class Output>
+template <bool Q51, class Output, bool Mixed = false>
 DEVICE void down(const int *counts, const int2 *jobs, const int *slots,
                  const unsigned char *const *table, const _Float16 *x,
                  Output *out, unsigned pitch) {
@@ -469,9 +480,9 @@ DEVICE void down(const int *counts, const int2 *jobs, const int *slots,
   // Shared slots always use Q8_0. Specialize the entire K loop so
   // both the block stride and the decoder are fixed before the first load.
   if (Q51 && leader % 11 != 10)
-    execDown<true>(job, slots, table, x, out, leader, buf);
+    execDown<true, Output, Mixed>(job, slots, table, x, out, leader, buf);
   else
-    execDown<false>(job, slots, table, x, out, leader, buf);
+    execDown<false, Output, Mixed>(job, slots, table, x, out, leader, buf);
 }
 
 extern "C" __attribute__((global, launch_bounds(256))) void
@@ -559,5 +570,184 @@ fn_router_refine(const float *weights, const float *input, const int *ids,
     }
     if (lane < 16)
       scores[t * 512 + chosen[lane]] = score;
+  }
+}
+
+// Flash-Next mixed Down: ten routed FP16 rows and one FP32 shared row.
+// Keep both in WMMA even/odd order until the combine pass.
+extern "C" __attribute__((global, launch_bounds(256))) void
+fn_down_mixed_7(const int *counts, const int2 *jobs, const int *slots,
+                const unsigned char *const *table, const _Float16 *x,
+                _Float16 *out, unsigned pitch) {
+  down<true, _Float16, true>(counts, jobs, slots, table, x, out, pitch);
+}
+extern "C" __attribute__((global, launch_bounds(256))) void
+fn_down_mixed_8(const int *counts, const int2 *jobs, const int *slots,
+                const unsigned char *const *table, const _Float16 *x,
+                _Float16 *out, unsigned pitch) {
+  down<false, _Float16, true>(counts, jobs, slots, table, x, out, pitch);
+}
+
+using f4 = float __attribute__((ext_vector_type(4)));
+using h4 = _Float16 __attribute__((ext_vector_type(4)));
+DEVICE float flashSigmoid(float x) {
+  return 1.0f / (1.0f + __builtin_elementwise_exp2(-1.4426950408889634f * x));
+}
+
+// One block combines a token and updates all four residual streams.
+// The final layer of a span needs only the residual, not another HC panel.
+extern "C" __attribute__((global, launch_bounds(256))) void
+fn_combine_moe(const h4 *parts, const float *weights, const float *gate,
+               f4 *res, const float *inject, const f4 *gamma, float *rms,
+               h4 *packed) {
+  constexpr int width = 640; // float4 per stream
+  const int t = __builtin_amdgcn_workgroup_id_x();
+  const int tid = __builtin_amdgcn_workitem_id_x();
+  const int lane = tid % 32;
+  parts += t * 12 * width;
+  res += t * 4 * width;
+  const float g = flashSigmoid(gate[t]);
+  float gain[4], ss[4] = {};
+  f4 v[4][3];
+#pragma unroll
+  for (int s = 0; s < 4; ++s)
+    gain[s] = 2.0f * flashSigmoid(inject[4 * t + s] * 0.25f);
+#pragma unroll
+  for (int c = 0; c < 3; ++c) {
+    const int i = c * 256 + tid;
+    if (i >= width)
+      continue;
+    f4 prior[4];
+#pragma unroll
+    for (int s = 0; s < 4; ++s)
+      prior[s] = res[s * width + i];
+    // WMMA stores eight even channels followed by eight odd ones.
+    using f2 = float __attribute__((ext_vector_type(2)));
+    const int src = (i & ~3) * 2 + (i & 3);
+    f2 even = {}, odd = {};
+#pragma unroll
+    for (int k = 0; k < 10; ++k) {
+      const float w = weights[32 * t + k];
+      const auto p = reinterpret_cast<const Half2 *>(parts + k * width) + src;
+      even = __builtin_elementwise_fma(__builtin_convertvector(p[0], f2), (f2)w,
+                                       even);
+      odd = __builtin_elementwise_fma(__builtin_convertvector(p[4], f2), (f2)w,
+                                      odd);
+    }
+    const auto sh = reinterpret_cast<const f2 *>(parts + 10 * width) + src;
+    even += g * sh[0];
+    odd += g * sh[4];
+    const f4 b = __builtin_shufflevector(even, odd, 0, 2, 1, 3);
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      const f4 r = prior[s] + b * gain[s];
+      res[s * width + i] = r;
+      v[s][c] = r;
+      // Gufo's fixed FP32 square accumulation order for each stream.
+      if (s == 3) {
+        ss[s] = __builtin_fmaf(r.w, r.w, ss[s]);
+        ss[s] = __builtin_fmaf(r.y, r.y, ss[s]);
+        ss[s] = __builtin_fmaf(r.z, r.z, ss[s]);
+        ss[s] = __builtin_fmaf(r.x, r.x, ss[s]);
+      } else {
+        if (s == 0 && c == 0)
+          ss[s] = __builtin_fmaf(r.x, r.x, r.y * r.y);
+        else {
+          ss[s] = __builtin_fmaf(r.x, r.x, ss[s]);
+          ss[s] = __builtin_fmaf(r.y, r.y, ss[s]);
+        }
+        ss[s] = __builtin_fmaf(r.z, r.z, ss[s]);
+        ss[s] = __builtin_fmaf(r.w, r.w, ss[s]);
+      }
+    }
+  }
+  if (!gamma)
+    return;
+  __attribute__((shared)) float partial[4][8];
+#pragma unroll
+  for (int s = 0; s < 4; ++s) {
+#pragma unroll
+    for (int mask = 16; mask; mask >>= 1) {
+      int peer = __builtin_amdgcn_ds_bpermute((lane ^ mask) * 4,
+                                              __builtin_bit_cast(int, ss[s]));
+      ss[s] += __builtin_bit_cast(float, peer);
+    }
+    if (!lane)
+      partial[s][tid / 32] = ss[s];
+  }
+  syncBlock();
+#pragma unroll
+  for (int s = 0; s < 4; ++s) {
+    float sum = 0;
+#pragma unroll
+    for (int q = 0; q < 8; ++q)
+      sum += partial[s][q];
+    const float scale = __builtin_amdgcn_rsqf(sum / 2560.0f + 1e-6f);
+    if (!tid)
+      rms[t * 4 + s] = scale;
+#pragma unroll
+    for (int c = 0; c < 3; ++c) {
+      const int i = c * 256 + tid;
+      if (i >= width)
+        continue;
+      const int j = s * width + i;
+      const f4 norm = (v[s][c] * scale) * gamma[j];
+      const int dst = (t / 16) * 40960 + (j & ~3) * 16 + (t % 16) * 4 + (j & 3);
+      packed[dst] = __builtin_convertvector(norm, h4);
+    }
+  }
+}
+
+// Match flash_next_batch_mix + flash_next_residual_compact exactly.
+// Four waves first share one FP32 expert reduction in LDS. Each wave then
+// owns one residual stream, preserving the old 20-step dot product order.
+extern "C" __attribute__((global, launch_bounds(128))) void
+fn_combine_exact(const f4 *parts, const float *weights, const float *gate,
+                 f4 *res, const float *inject, const f4 *gamma, float *rms,
+                 h4 *packed) {
+  constexpr int width = 640;
+  const int t = __builtin_amdgcn_workgroup_id_x();
+  const int tid = __builtin_amdgcn_workitem_id_x();
+  const int lane = tid % 32, s = tid / 32;
+  parts += t * 11 * width;
+  res += t * 4 * width;
+  const float g = flashSigmoid(gate[t]);
+  const float gain = 2.0f * flashSigmoid(inject[4 * t + s] * 0.25f);
+  __attribute__((shared)) f4 mix[width];
+#pragma unroll
+  for (int i = tid; i < width; i += 128) {
+    f4 b = {};
+#pragma unroll
+    for (int k = 0; k < 10; ++k)
+      b += parts[k * width + i] * weights[t * 32 + k];
+    mix[i] = b + parts[10 * width + i] * g;
+  }
+  syncBlock();
+  f4 sums = {}, v[20];
+#pragma unroll
+  for (int c = 0; c < 20; ++c) {
+    const int i = c * 32 + lane, j = s * width + i;
+    f4 r = res[j] + mix[i] * gain;
+    res[j] = r;
+    v[c] = r;
+    sums = __builtin_elementwise_fma(r, r, sums);
+  }
+  float sum = sums.x + sums.y + sums.z + sums.w;
+#pragma unroll
+  for (int mask = 16; mask; mask >>= 1) {
+    int peer = __builtin_amdgcn_ds_bpermute((lane ^ mask) * 4,
+                                            __builtin_bit_cast(int, sum));
+    sum += __builtin_bit_cast(float, peer);
+  }
+  const float scale = 1.0f / __builtin_sqrtf(sum / 2560.0f + 1e-6f);
+  if (!lane)
+    rms[t * 4 + s] = scale;
+#pragma unroll
+  for (int c = 0; c < 20; ++c) {
+    const int j = s * width + c * 32 + lane;
+    f4 norm = (v[c] * scale) * gamma[j];
+    asm volatile("" : "+v"(norm));
+    const int dst = (t / 16) * 40960 + (j & ~3) * 16 + (t % 16) * 4 + (j & 3);
+    packed[dst] = __builtin_convertvector(norm, h4);
   }
 }

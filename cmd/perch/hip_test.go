@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 )
 
@@ -72,6 +73,15 @@ func TestPrefillSettings(t *testing.T) {
 		args := append([]string{modelName, "-config=none", "-print-config"}, tc.args...)
 		if err := runQwen4("run", args); (err == nil) != tc.valid {
 			t.Errorf("%v: %v", tc.args, err)
+		}
+	}
+}
+
+func TestFlashNextGufoConflicts(t *testing.T) {
+	for _, arg := range []string{"-mixed-precision=false", "-half-output"} {
+		err := runFlashNext([]string{"-gufo-prefill", arg, "-prompt", "test", "-dir", t.TempDir()})
+		if err == nil || !strings.Contains(err.Error(), "-gufo-prefill") {
+			t.Errorf("combining -gufo-prefill and %s returned %v", arg, err)
 		}
 	}
 }

@@ -854,3 +854,24 @@ PERCH_FLASH_NEXT_ROUTER_F16=1 PERCH_FLASH_NEXT_SCALE=1 PERCH_FLASH_NEXT_32K=1 sc
 PERCH_TEST_CONTEXT=1 PERCH_INDEX_BENCH=1 scripts/hip-go test -count=2 -v ./internal/compute/hip -run '^Test(SparseKVLayout|FlashNextSparseHeads)$'
 PERCH_FLASH_NEXT_ROUTER_F16=1 PERCH_FLASH_NEXT_SCALE=1 scripts/hip-go test -timeout=30m -v -count=1 ./internal/model/qwen4 -run '^TestFlashNextLongKV$/^17070$'
 ```
+
+### Flash-Next 的专家混合与下一层 HC 残差融合
+
+Gufo 0.43.0（`b4ffa663`）在 `qwen4exp_engine/rocm/executor_layers.cpp` 延后专家加权求和，由 `kernels.hip.cpp` 的 `HcCombineMoeF16Kernel` 处理下一层残差。Perch 在 [flash_next_trunk.go](../internal/compute/hip/flash_next_trunk.go) 保留 Down 输出、路由权重和共享门分数，直到下一次 HC 更新。两种实现都在 [flash_pair.hip](../internal/compute/hip/kernels/flash_pair.hip)，沿用 Perch 的 WMMA 面板与归一化乘法顺序。
+
+- 默认路径保留全部 FP32 输出。至少 2048 行且下一层使用紧凑 HC 时，`fn_combine_exact` 用 128 个线程把专家混合结果存入 10 KiB LDS，再由四个波各处理一路残差。保持原有的乘加舍入点和每线程 20 步平方和顺序。`TestFlashNextCombineExact` 逐位核对残差、逆 RMS 和 FP16 面板。
+- `perch run flash-next -gufo-prefill` 对至少 96 行且使用配对投影的批次，按 Gufo 的精度分配保存十路 FP16 路由输出和一路 FP32 共享输出。每词元占 61440 字节，原 FP32 为 112640 字节。`fn_combine_moe` 用 256 个线程加权、恢复通道顺序并更新四路残差。没有紧凑 HC 时只更新残差。该选项与 `-half-output` 互斥，后者也会舍入共享专家。单词元解码和 MTP 验证不走这两种融合。
+
+在 Radeon 8060S 上取 UD-Q4_K_XL 的第 0、2、4、16、24、46 层，每层固定 4096 行的路由、权重和 SwiGLU 输出，轮转执行原版、混合精度和 FP32 融合版。同步 HIP 流，预热一次再各取 13 次中位数。Down、专家混合、残差和归一化打包的六层中位数之和从 64.718 ms 降到 50.926 ms（混合精度，缩短 21.31%）和 62.329 ms（FP32，缩短 3.69%）。该计时不包含 Gate/Up。
+
+[整模记录](benchmarks/flash-next/perch-gufo-prefill.jsonl) 使用 262144 窗口、WMMA、TiledKV、FP16 KV、FP16 路由初筛与 FP32 复核，关闭 MTP。每次清空前缀，首词从 `s.Next(true, ids)` 开始计时，不含模型加载。先用 4421 词元预热，再以 32694 词元按原版、混合、混合、原版交替。两次均值从 21.937 秒降到 21.194 秒，缩短 3.38%，全部命中。单独的长度测试中，混合版 131004 词元返回 `1530,7009,9620`，中间应为 `2858`。[Gufo 存档](benchmarks/flash-next/gufo-0.43.0-long-off.jsonl) 同题返回 `6926` 作为中间编号。两者 262066 词元都命中三个编号。长题每档只有一个样本。
+
+第二组同进程对照（`fp32_abba`）保持 FP32 Down，只交替关闭、开启、开启、关闭融合。32694 词元首词分别为 21.410、21.266、21.305、21.493 秒，均值缩短 0.77%，四次答案一致。两组对照各只有两次计时，基线不同，不宜跨组相减。FP32 融合版的 131004 词元首词为 89.475 秒，三个编号全对。复测默认版时去掉下面的 `PERCH_FLASH_NEXT_GUFO=1`。复现原版时在 `flashBatchExperts` 的 FP32 分支把 `deferMix` 设成 `false`，保持 `SetFlashNextGufo(false)`，其余配置不变。
+
+```bash
+scripts/build-quant
+export PERCH_FLASH_NEXT_DIR="$HOME/gufo/models/flash-next/UD-Q4_K_XL"
+scripts/hip-go test -count=1 ./internal/compute/hip -run '^TestFlashNextCombine(Exact|Moe)$'
+scripts/hip-go test -count=1 ./internal/model/qwen4 -run '^TestFlashNextBatch$'
+PERCH_FLASH_NEXT_GUFO=1 PERCH_FLASH_NEXT_ROUTER_F16=1 PERCH_FLASH_NEXT_SCALE=1 PERCH_FLASH_NEXT_32K=1 scripts/hip-go test -timeout=30m -count=1 -v ./internal/model/qwen4 -run '^TestFlashNextLongKV$'
+```

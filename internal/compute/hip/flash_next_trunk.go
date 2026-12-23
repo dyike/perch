@@ -8,6 +8,27 @@ import (
 	"github.com/dyike/perch/internal/compute"
 )
 
+// SetFlashNextGufo selects FP16 storage for routed projections while
+// keeping the shared expert in FP32 until the next residual update.
+func (p *Packed) SetFlashNextGufo(enabled bool) error {
+	if !enabled {
+		p.flashGufo = false
+		return nil
+	}
+	if !p.WMMA || p.HalfOutput {
+		return errors.New("Flash-Next Gufo prefill requires mixed precision and conflicts with half output")
+	}
+	if p.flashDownMixed7 == 0 || p.flashDownMixed8 == 0 || p.flashCombineMoe == 0 {
+		return errors.New("missing Flash-Next Gufo kernels, run scripts/build-quant")
+	}
+	p.flashGufo = true
+	return nil
+}
+
+// The grouped projections in y and these scratch buffers remain live
+// until the next mixer or the final residual update.
+type flashExpertMix struct{ weights, scalar uintptr }
+
 type flashBlock struct {
 	w          compute.FlashNextBlock
 	g          *DenseGDN
@@ -170,25 +191,58 @@ func (p *Packed) FlashNextSpan(weights []compute.FlashNextBlock, angles []float3
 		}
 		normalized := coeff + uintptr(n*16)
 		var delta uintptr
+		var pending flashExpertMix
+		combine := func(norm uintptr) error {
+			parts := pending
+			pending = flashExpertMix{}
+			fn, threads := p.flashCombineMoe, uint32(256)
+			if !p.flashGufo {
+				if norm == 0 {
+					// FP32 without a compact consumer uses the original mixer.
+					return p.launchPairMix(p.flashBatchMix, 2560/32, n, p.y, parts.weights, p.x, parts.scalar)
+				}
+				fn, threads = p.flashCombineExact, 128
+			}
+			delta = 0
+			return p.kernelGrid(fn, uint32(n), 1, threads, p.y, parts.weights, parts.scalar, raw, coeff, norm, normalized, p.halfWorkspace)
+		}
 		mix := func(m compute.FlashNextMixer) error {
 			norm := p.cache[&m.Norm[0]]
+			var d, u uintptr
+			var compact *flashCompactInput
 			// Below 512 rows a separate pack is faster than clearing a partial tile.
 			if (n%64 == 0 || n >= 512) && p.flashResPack != 0 && p.packHalf != 0 {
-				if d, u := p.flashMixerPanels(m.Down, m.Up, normalized, n); d != 0 {
+				d, u = p.flashMixerPanels(m.Down, m.Up, normalized, n)
+				if d != 0 {
 					if err := p.clearFlashPanelTail(n, 10240, 64); err != nil {
 						return err
 					}
-					fn, src := p.flashResPack, normalized
-					var compact *flashCompactInput
 					if w := p.flashCompactInject(m.Inject, n); w != 0 {
-						fn, src = p.flashResCompact, raw
 						compact = &flashCompactInput{rms: normalized, weight: norm, inject: w}
 					}
-					if err := p.kernelGrid(fn, 4, uint32(n), 32, raw, delta, coeff, norm, normalized, p.halfWorkspace); err != nil {
+				}
+			}
+			if pending.weights != 0 {
+				if compact != nil {
+					if err := combine(norm); err != nil {
 						return err
 					}
-					return p.flashMixerPrefill(d, u, m.Inject, src, p.x, coeff, n, true, compact)
+					return p.flashMixerPrefill(d, u, m.Inject, raw, p.x, coeff, n, true, compact)
 				}
+				// The noncompact mixer still needs a full normalized FP32 tensor.
+				if err := combine(0); err != nil {
+					return err
+				}
+			}
+			if d != 0 {
+				fn, src := p.flashResPack, normalized
+				if compact != nil {
+					fn, src = p.flashResCompact, raw
+				}
+				if err := p.kernelGrid(fn, 4, uint32(n), 32, raw, delta, coeff, norm, normalized, p.halfWorkspace); err != nil {
+					return err
+				}
+				return p.flashMixerPrefill(d, u, m.Inject, src, p.x, coeff, n, true, compact)
 			}
 			if err := p.kernelGrid(p.flashRes, 4, uint32(n), 32, raw, delta, coeff, norm, normalized); err != nil {
 				return err
@@ -239,14 +293,21 @@ func (p *Packed) FlashNextSpan(weights []compute.FlashNextBlock, angles []float3
 				}
 				delta = p.y + 10*2560*4
 			} else {
-				if err := p.flashBatchExperts(b, desc, n, checking); err != nil {
+				if err := p.flashBatchExperts(b, desc, n, checking, &pending); err != nil {
 					return err
 				}
 				delta = p.x
 			}
 		}
-		if err := p.kernelGrid(p.flashRes, 4, uint32(n), 32, raw, delta, coeff, 0, 0); err != nil {
-			return err
+		if pending.weights != 0 {
+			if err := combine(0); err != nil {
+				return err
+			}
+		}
+		if delta != 0 {
+			if err := p.kernelGrid(p.flashRes, 4, uint32(n), 32, raw, delta, coeff, 0, 0); err != nil {
+				return err
+			}
 		}
 		if err := p.readOutput(raw, res); err != nil {
 			return err
@@ -401,7 +462,7 @@ func (p *Packed) flashRouterScores(router compute.PackedMatrix, scores uintptr, 
 
 // Each position has a separate set of ten expert IDs and one shared slot.
 // Reuse the score buffer for the gated activations after selecting routes.
-func (p *Packed) flashBatchExperts(b *flashBlock, desc uintptr, n int, checking bool) error {
+func (p *Packed) flashBatchExperts(b *flashBlock, desc uintptr, n int, checking bool, pending *flashExpertMix) error {
 	const width, hidden, slots = 2560, 640, 11
 	e := b.w.Experts
 	gate := p.scratch
@@ -431,16 +492,33 @@ func (p *Packed) flashBatchExperts(b *flashBlock, desc uintptr, n int, checking 
 		p.flashMM[e.Routed.Gate.Kind] != 0 && p.flashMM[e.Routed.Down.Kind] != 0 {
 		// The half writer and mixer share a packed even/odd layout. Only
 		// select them together when the paired projection will run.
-		down, half := p.flashDown8, p.flashDownHalf8
+		down, half, mixed := p.flashDown8, p.flashDownHalf8, p.flashDownMixed8
 		if e.Routed.Down.Kind == 7 {
-			down, half = p.flashDown7, p.flashDownHalf7
+			down, half, mixed = p.flashDown7, p.flashDownHalf7, p.flashDownMixed7
 		}
 		mix, groups := p.flashBatchMix, uint32(width/32)
-		if p.HalfOutput && !checking && pair != 0 && half != 0 && p.flashMixHalf != 0 {
-			down, mix, groups = half, p.flashMixHalf, width/(32*16)
+		deferMix := false
+		if !checking && pair != 0 {
+			switch {
+			case p.HalfOutput:
+				if half != 0 && p.flashMixHalf != 0 {
+					down, mix, groups = half, p.flashMixHalf, width/(32*16)
+				}
+			case p.flashGufo:
+				if n >= 96 {
+					down, deferMix = mixed, true
+				}
+			default:
+				// Only a compact HC consumer benefits from deferring FP32.
+				deferMix = n >= 2048 && p.flashCombineExact != 0 && down != 0
+			}
 		}
 		if err := p.flashGrouped(e, desc, table, gate, scalar, pair, down, n); err != nil {
 			return err
+		}
+		if deferMix {
+			*pending = flashExpertMix{weights, scalar}
+			return nil
 		}
 		return p.launchPairMix(mix, groups, n, p.y, weights, p.x, scalar)
 	}

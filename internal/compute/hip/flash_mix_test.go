@@ -615,3 +615,160 @@ func TestFlashNextScatter(t *testing.T) {
 		t.Logf("n=%d clear + scatter median %v", n, times[len(times)/2])
 	}
 }
+
+// Check both the final residual-only pass and a compact HC panel crossing
+// the 16-row boundary. Shared values deliberately fall between FP16 values.
+func TestFlashNextCombineMoe(t *testing.T) {
+	if os.Getenv("PERCH_FLASH_NEXT_DIR") == "" {
+		t.Skip("enable Flash Next HIP integration tests")
+	}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	check(err)
+	defer p.Close()
+	p.WMMA = true
+	check(p.SetFlashNextGufo(true))
+	const n, h = 17, 2560
+	parts := make([]float32, n*6*h)
+	weights := make([]float32, n*32)
+	gates := make([]float32, n)
+	inject := make([]float32, n*4)
+	gamma := make([]float32, 4*h)
+	raw := make([]float32, n*4*h)
+	want := make([]float64, len(raw))
+	for i := range gamma {
+		gamma[i] = 1 + float32(i%29)/32
+	}
+	for i := range inject {
+		inject[i] = float32(i%11 - 5)
+	}
+	for r := range n {
+		gates[r] = float32(r%7 - 3)
+		for k := range 10 {
+			weights[r*32+k] = float32(k+r+1) / 128
+		}
+		for j := range h {
+			idx := j/16*16 + j%2*8 + j%16/2
+			shared := float32(1.00031 + float64(j%19)/32)
+			parts[(6*r+5)*h+idx] = shared
+			sum := float64(shared) / (1 + math.Exp(-float64(gates[r])))
+			for k := range 10 {
+				m := uint32((r*79 + k*107 + j*23) % 1024)
+				a := (6*r*h + k*h/2) + idx/2
+				parts[a] = math.Float32frombits(math.Float32bits(parts[a]) | ((0x3c00 + m) << (16 * (idx % 2))))
+				sum += float64(weights[r*32+k]) * (1 + float64(m)/1024)
+			}
+			for s := range 4 {
+				i := (r*4+s)*h + j
+				raw[i] = float32(i%17) / 16
+				want[i] = float64(raw[i]) + 2*sum/(1+math.Exp(-float64(inject[4*r+s])/4))
+			}
+		}
+	}
+	w, g, c, y, rms := p.scratch, p.scratch+4096, p.scratch+8192, p.scratch+12288, p.scratch+65536
+	check(p.writeInput(w, weights))
+	check(p.writeInput(g, gates))
+	check(p.writeInput(c, inject))
+	check(p.writeInput(y, gamma))
+	check(p.writeInput(p.y, parts))
+	for _, norm := range []uintptr{0, y} {
+		check(p.writeInput(p.x, raw))
+		check(p.kernelGrid(p.flashCombineMoe, n, 1, 256, p.y, w, g, p.x, c, norm, rms, p.halfWorkspace))
+		got := make([]float32, len(raw))
+		check(p.readOutput(p.x, got))
+		for i, v := range got {
+			if !(math.Abs(float64(v)-want[i]) < 3e-6) {
+				t.Fatalf("norm=%x residual[%d]=%g want %g", norm, i, v, want[i])
+			}
+		}
+	}
+	scales := make([]float32, n*4)
+	panel := make([]float32, 32*4*h/2)
+	check(p.readOutput(rms, scales))
+	check(p.readOutput(p.halfWorkspace, panel))
+	for row, v := range scales {
+		var ss float64
+		for _, x := range want[row*h : (row+1)*h] {
+			ss += x * x
+		}
+		scale := 1 / math.Sqrt(ss/h+1e-6)
+		if !(math.Abs(float64(v)-scale) < 1e-6) {
+			t.Fatalf("rms[%d]=%g want %g", row, v, scale)
+		}
+		for j := range h {
+			r, k := row/4, row%4*h+j
+			dst := r/16*16*4*h + k/16*256 + r%16*16 + k%16
+			bits := uint16(math.Float32bits(panel[dst/2]) >> (16 * (dst % 2)))
+			// All reference values here are positive normal numbers.
+			x := math.Float32frombits((uint32(bits) << 13) + (112 << 23))
+			expected := want[row*h+j] * scale * float64(gamma[k])
+			if !(math.Abs(float64(x)-expected) < expected*0.0005) {
+				t.Fatalf("panel[%d]=%g want %g", dst, x, expected)
+			}
+		}
+	}
+}
+
+// The FP32 variant must preserve all rounding boundaries, including the
+// normalized panel and the inverse RMS used by the compact HC mixer.
+func TestFlashNextCombineExact(t *testing.T) {
+	if os.Getenv("PERCH_FLASH_NEXT_DIR") == "" {
+		t.Skip("enable Flash Next HIP integration tests")
+	}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	check(err)
+	defer p.Close()
+	if p.flashCombineExact == 0 {
+		t.Fatal("rebuild quant.hsaco with Flash-Next FP32 combine")
+	}
+	const n, h = 32, 2560
+	rng := rand.New(rand.NewPCG(10, 4))
+	random := func(size int) []float32 {
+		v := make([]float32, size)
+		for i := range v {
+			v[i] = rng.Float32()*4 - 2
+		}
+		return v
+	}
+	w, g, c, y, rms := p.scratch, p.scratch+4096, p.scratch+8192, p.scratch+12288, p.scratch+65536
+	check(p.writeInput(w, random(n*32)))
+	check(p.writeInput(g, random(n)))
+	check(p.writeInput(c, random(n*4)))
+	check(p.writeInput(y, random(4*h)))
+	check(p.writeInput(p.y, random(n*11*h)))
+	raw := random(n * 4 * h)
+	delta := p.x + uintptr(len(raw)*4)
+	run := func(fused bool) []float32 {
+		check(p.writeInput(p.x, raw))
+		check(p.writeInput(rms, make([]float32, n*4)))
+		check(p.writeInput(p.halfWorkspace, make([]float32, len(raw)/2)))
+		if fused {
+			check(p.kernelGrid(p.flashCombineExact, n, 1, 128, p.y, w, g, p.x, c, y, rms, p.halfWorkspace))
+		} else {
+			check(p.launchPairMix(p.flashBatchMix, h/32, n, p.y, w, delta, g))
+			check(p.kernelGrid(p.flashResCompact, 4, n, 32, p.x, delta, c, y, rms, p.halfWorkspace))
+		}
+		out := make([]float32, len(raw)*3/2+n*4)
+		check(p.readOutput(p.x, out[:len(raw)]))
+		check(p.readOutput(rms, out[len(raw):len(raw)+n*4]))
+		check(p.readOutput(p.halfWorkspace, out[len(raw)+n*4:]))
+		return out
+	}
+	want, got := run(false), run(true)
+	for i, v := range got {
+		if math.Float32bits(v) != math.Float32bits(want[i]) {
+			t.Fatalf("FP32 combine[%d] got %08x want %08x", i, math.Float32bits(v), math.Float32bits(want[i]))
+		}
+	}
+}

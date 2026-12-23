@@ -111,6 +111,7 @@ type Packed struct {
 	GufoPrefill                                        bool // 128 个专家槽共用一组权重。
 	halfDown                                           [2]uintptr
 	mixHalf                                            uintptr
+	flashGufo                                          bool
 	HalfOutput                                         bool
 	devicePair, deviceDown, gate128                    [2]uintptr
 	w8a8Partial                                        uintptr
@@ -194,6 +195,8 @@ type Packed struct {
 	flashPackJobs                         uintptr
 	flashPair                             [14]uintptr
 	flashDown7, flashDown8                uintptr
+	flashDownMixed7, flashDownMixed8      uintptr
+	flashCombineMoe, flashCombineExact    uintptr
 	flashDownHalf7, flashDownHalf8        uintptr
 	flashMixHalf                          uintptr
 	flashOrder, flashOrderedGate          uintptr
@@ -563,7 +566,9 @@ func OpenPacked(path string) (*Packed, error) {
 		"flash_next_indexed_heads_f16": &p.flashHeads16, "flash_next_indexed_split_f16": &p.flashSplit16,
 		"fn_input_gate": &p.flashInputGate, "flash_activate_pack": &p.flashActivatePack,
 		"fn_clear": &p.flashClear, "fn_scatter": &p.flashScatter, "fn_jobs64": &p.flashJobs,
-		"fn_down_half_7": &p.flashDownHalf7, "fn_down_half_8": &p.flashDownHalf8, "fn_mix_half": &p.flashMixHalf,
+		"fn_down_mixed_7": &p.flashDownMixed7, "fn_down_mixed_8": &p.flashDownMixed8, "fn_combine_moe": &p.flashCombineMoe,
+		"fn_combine_exact": &p.flashCombineExact,
+		"fn_down_half_7":   &p.flashDownHalf7, "fn_down_half_8": &p.flashDownHalf8, "fn_mix_half": &p.flashMixHalf,
 		"fn_down_7": &p.flashDown7, "fn_down_8": &p.flashDown8, "fn_pair_12": &p.flashPair[12], "fn_pair_13": &p.flashPair[13],
 		"fn_swiglu_pack": &p.flashSwiGLUPack,
 		"fn_pack_jobs":   &p.flashPackJobs,
