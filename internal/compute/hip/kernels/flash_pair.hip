@@ -44,14 +44,24 @@ DEVICE unsigned SpreadHighBits(unsigned bits) {
   // cross term falls off the 0x01010101 mask.
   return ((bits * 0x00204081U) & 0x01010101U) << 4U;
 }
-// Q8_0 weights. Match pair_input's 0,2,1,3 permutation.
+// Flipping the sign bit maps each signed Q8 code to q + 128. The high
+// byte 0x64 adds 1024 exactly, so subtract 1152 before applying the scale.
+// Match the 0,2,1,3 lane order of the packed SwiGLU input.
 DEVICE v16h q8Values(const unsigned char *p, _Float16 scale) {
-  using Bytes = signed char __attribute__((ext_vector_type(16)));
-  Bytes q;
-  __builtin_memcpy(&q, p, 16);
-  v16h v = __builtin_convertvector(q, v16h) * scale;
-  return __builtin_shufflevector(v, v, 0, 2, 1, 3, 4, 6, 5, 7, 8, 10, 9, 11, 12,
-                                 14, 13, 15);
+  uint4 bytes;
+  __builtin_memcpy(&bytes, p, 16);
+  Half2 v[8];
+#pragma unroll
+  for (int i = 0; i < 4; i++) {
+    unsigned codes = bytes[i] ^ 0x80808080U;
+    unsigned p0 = __builtin_amdgcn_perm(codes, kHalfMagic, 0x01060004U);
+    unsigned p1 = __builtin_amdgcn_perm(codes, kHalfMagic, 0x03070105U);
+    v[2 * i] = (__builtin_bit_cast(Half2, p0) - Half2{1152, 1152}) * scale;
+    v[2 * i + 1] = (__builtin_bit_cast(Half2, p1) - Half2{1152, 1152}) * scale;
+  }
+  v16h result;
+  __builtin_memcpy(&result, v, 32);
+  return result;
 }
 
 namespace gate_up {
@@ -68,8 +78,8 @@ constexpr int kLdsBytes =
 
 template <int Kind>
 DEVICE void paired(int2 job, const int *slots, const unsigned char *w_gate,
-                   const unsigned char *w_up, const _Float16 *x,
-                   _Float16 *out, unsigned char *lds) {
+                   const unsigned char *w_up, const _Float16 *x, _Float16 *out,
+                   unsigned char *lds) {
   constexpr bool kQ5K = Kind == 13;
   constexpr int m = 640, k = 2560;
   constexpr unsigned kBlockBytes = kQ5K ? 176 : 144;
@@ -142,8 +152,9 @@ DEVICE void paired(int2 job, const int *slots, const unsigned char *w_gate,
     }
   };
 
-  // The committed stage's (scale, bias) for one K32 block.
-  unsigned own_scale = 0; ///< block 2G + f_c
+  // Decode both K32 scale/bias pairs locally. Unrolling makes all
+  // header shifts constant and avoids a cross-lane scale exchange.
+  Half2 factors[BK];
   const auto commit_stage = [&]<int G>() {
     if constexpr (Kind != 8) {
       if constexpr (G == 0) {
@@ -154,27 +165,31 @@ DEVICE void paired(int2 job, const int *slots, const unsigned char *w_gate,
         if constexpr (kQ5K)
           qh = raw_qh;
       }
-      const int sb32 = (2 * G) + f_c;
-      // The first four scale/min bytes live in y/z; the others' low nibbles
-      // share w, their high two bits reuse those y/z bytes.
-      const unsigned shift = 8U * (static_cast<unsigned>(sb32) & 3U);
-      const unsigned scale_byte = header.y >> shift;
-      const unsigned min_byte = header.z >> shift;
-      unsigned sc;
-      unsigned mn;
-      if (sb32 < 4) {
-        sc = scale_byte & 0x3FU;
-        mn = min_byte & 0x3FU;
-      } else {
-        const unsigned packed = header.w >> shift;
-        sc = (packed & 0x0FU) | ((scale_byte & 0xC0U) >> 2U);
-        mn = ((packed >> 4U) & 0x0FU) | ((min_byte & 0xC0U) >> 2U);
+#pragma unroll
+      for (int b = 0; b < BK; ++b) {
+        const int sb32 = (2 * G) + b;
+        // The first four scale/min bytes live in y/z; the others' low nibbles
+        // share w, their high two bits reuse those y/z bytes.
+        const unsigned shift = 8U * (static_cast<unsigned>(sb32) & 3U);
+        const unsigned scale_byte = header.y >> shift;
+        const unsigned min_byte = header.z >> shift;
+        unsigned sc;
+        unsigned mn;
+        if (sb32 < 4) {
+          sc = scale_byte & 0x3FU;
+          mn = min_byte & 0x3FU;
+        } else {
+          const unsigned packed = header.w >> shift;
+          sc = (packed & 0x0FU) | ((scale_byte & 0xC0U) >> 2U);
+          mn = ((packed >> 4U) & 0x0FU) | ((min_byte & 0xC0U) >> 2U);
+        }
+        const Half2 dm = __builtin_bit_cast(Half2, header.x);
+        // Both six-bit integers are exact in the FP16 range [1024,1087].
+        const Half2 ints =
+            __builtin_bit_cast(Half2, 0x64006400U | sc | (mn << 16)) -
+            Half2{1024, 1024};
+        factors[b] = ints * Half2{dm.x, -dm.y};
       }
-      const Half2 dm = __builtin_bit_cast(Half2, header.x);
-      const float scale = float(dm.x) * static_cast<float>(sc);
-      const float offset = float(dm.y) * static_cast<float>(mn);
-      own_scale = __builtin_bit_cast(
-          unsigned, (Half2{_Float16(scale), _Float16(-offset)}));
     }
 #pragma unroll
     for (int i = 0; i < kActFetch; ++i)
@@ -190,20 +205,16 @@ DEVICE void paired(int2 job, const int *slots, const unsigned char *w_gate,
   const auto compute_stage = [&]<int G>(int block) {
     const uint4 c = codes[G];
     const unsigned words[4] = {c.x, c.y, c.z, c.w};
-    const unsigned peer_scale = SwapHalves(own_scale);
 #pragma unroll
     for (int kb = 0; kb < BK; ++kb) {
       v16h a_lo, a_hi;
       if constexpr (Kind == 8) {
         const auto p = w_row + (8 * block + 2 * G + kb) * 34;
         const auto d = *reinterpret_cast<const _Float16 *>(p);
-        a_lo = q8Values(p + 2, d);
-        a_hi = q8Values(p + 18, d);
+        a_lo = q8Values(p + 2 + 16 * f_c, d);
       } else {
-        const Half2 sb =
-            __builtin_bit_cast(Half2, f_c == kb ? own_scale : peer_scale);
-        const Half2 scale2 = sb.xx;
-        const Half2 bias2 = sb.yy;
+        const Half2 scale2 = factors[kb].xx;
+        const Half2 bias2 = factors[kb].yy;
         Half2 h[8];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -214,16 +225,16 @@ DEVICE void paired(int2 job, const int *slots, const unsigned char *w_gate,
             nib |= ((qh[i] >> (2 * G + kb)) & 0x01010101U) << 4U;
           CodesToHalves(nib, magic, scale2, bias2, h[2 * i], h[2 * i + 1]);
         }
-        using v8u = __attribute__((__vector_size__(32))) unsigned;
-        v8u own;
-        __builtin_memcpy(&own, &h[0], 32);
-        v8u peer;
-#pragma unroll
-        for (int i = 0; i < 8; ++i)
-          peer[i] = SwapHalves(own[i]);
-        a_lo = __builtin_bit_cast(v16h, own);
-        a_hi = __builtin_bit_cast(v16h, peer);
+        __builtin_memcpy(&a_lo, h, 32);
       }
+      // Each lane decodes only the K16 half used by its first WMMA.
+      // Exchange halves within the wave for the second WMMA.
+      using v8u = unsigned __attribute__((ext_vector_type(8)));
+      v8u peer;
+#pragma unroll
+      for (int i = 0; i < 8; ++i)
+        peer[i] = SwapHalves(__builtin_bit_cast(v8u, a_lo)[i]);
+      a_hi = __builtin_bit_cast(v16h, peer);
 #pragma unroll
       for (int j = 0; j < kTokTiles; ++j) {
         // One token tile's LDS fragments live at a time (a compiler
@@ -336,26 +347,6 @@ fn_pair_13(const int *counts, const int2 *jobs, const int *slots,
   gate_up::dispatch<13>(counts, jobs, slots, table, x, out, pitch);
 }
 
-// Flipping the sign bit maps each signed Q8 code to q + 128. The high
-// byte 0x64 adds 1024 exactly, so subtract 1152 before applying the scale.
-// Match the 0,2,1,3 lane order of the packed SwiGLU input.
-DEVICE v16h downQ8(const unsigned char *p, _Float16 scale) {
-  uint4 bytes;
-  __builtin_memcpy(&bytes, p, 16);
-  Half2 v[8];
-#pragma unroll
-  for (int i = 0; i < 4; i++) {
-    unsigned codes = bytes[i] ^ 0x80808080U;
-    unsigned p0 = __builtin_amdgcn_perm(codes, kHalfMagic, 0x01060004U);
-    unsigned p1 = __builtin_amdgcn_perm(codes, kHalfMagic, 0x03070105U);
-    v[2 * i] = (__builtin_bit_cast(Half2, p0) - Half2{1152, 1152}) * scale;
-    v[2 * i + 1] = (__builtin_bit_cast(Half2, p1) - Half2{1152, 1152}) * scale;
-  }
-  v16h result;
-  __builtin_memcpy(&result, v, 32);
-  return result;
-}
-
 // Q5_1 and Q8_0 Down. Each of eight waves computes 16 output rows. Use the same
 // pair of 64-token jobs as Gate/Up but read the packed activation by slot
 // and keep the WMMA accumulators in FP32 until the final store.
@@ -413,7 +404,7 @@ DEVICE void execDown(const int2 job, const int *slots,
         __builtin_memcpy(&own[b], v, 32);
       } else {
         own[b] =
-            downQ8(p + 2 + 16 * half, *reinterpret_cast<const _Float16 *>(p));
+            q8Values(p + 2 + 16 * half, *reinterpret_cast<const _Float16 *>(p));
       }
     }
 #pragma unroll
