@@ -529,7 +529,13 @@ define internal %deltaRow4 @delta_step_row4(
 
 define amdgpu_kernel void @delta27_three_rows8(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) noalias %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens) #0 {
 entry:
-  %wave = call i32 @llvm.amdgcn.workgroup.id.x()
+  ; Interleave heads 0..7 with 8..15. The grid has 16 heads and
+  ; 16 waves per head, so rotating the low bit preserves all 256 tiles.
+  %id = call i32 @llvm.amdgcn.workgroup.id.x()
+  %high = lshr i32 %id, 1
+  %low = and i32 %id, 1
+  %shift = shl i32 %low, 7
+  %wave = or i32 %high, %shift
   %tid = call i32 @llvm.amdgcn.workitem.id.x()
   %rbA = shl i32 %wave, 3
   %head = lshr i32 %wave, 4
@@ -741,15 +747,19 @@ steps:
   %nC_6 = extractvalue %deltaRow4 %stepC, 6
   %nC_7 = extractvalue %deltaRow4 %stepC, 7
   %scC = extractvalue %deltaRow4 %stepC, 8
-  %leader = icmp eq i32 %lane, 0
-  br i1 %leader, label %write, label %advance
+  ; Both XOR reductions broadcast the dot to all four lanes.
+  ; Write the three value banks with a single masked store.
+  %writer = icmp ult i32 %lane, 3
+  br i1 %writer, label %write, label %advance
 write:
-  %dstA = getelementptr float, ptr addrspace(1) %y, i32 %rA
-  %dstB = getelementptr float, ptr addrspace(1) %dstA, i32 2048
-  %dstC = getelementptr float, ptr addrspace(1) %dstA, i32 4096
-  store float %scA, ptr addrspace(1) %dstA, align 4
-  store float %scB, ptr addrspace(1) %dstB, align 4
-  store float %scC, ptr addrspace(1) %dstC, align 4
+  %rowoff = shl i32 %lane, 11
+  %dstRow = add i32 %rowoff, %rA
+  %dst = getelementptr float, ptr addrspace(1) %y, i32 %dstRow
+  %isA = icmp eq i32 %lane, 0
+  %isB = icmp eq i32 %lane, 1
+  %bc = select i1 %isB, float %scB, float %scC
+  %score = select i1 %isA, float %scA, float %bc
+  store float %score, ptr addrspace(1) %dst, align 4
   br label %advance
 
 advance:

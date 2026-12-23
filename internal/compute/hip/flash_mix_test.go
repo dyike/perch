@@ -375,13 +375,20 @@ func TestFlashNextGDNFusion(t *testing.T) {
 		QKV: matrix(8, gdnChannels, width), Gate: matrix(8, gdnValues, width), Out: matrix(8, width, gdnValues),
 		Alpha: matrix(0, gdnHeads, width), Beta: matrix(0, gdnHeads, width),
 		Conv: matrix(0, gdnChannels, 4).Data, Norm: matrix(0, 1, 128).Data,
-		A: matrix(0, 1, gdnHeads).Data, DT: matrix(0, 1, gdnHeads).Data,
+		A: make([]byte, 4*gdnHeads), DT: matrix(0, 1, gdnHeads).Data,
+	}
+	// gates27 computes exp(A * softplus(x)). Positive random A would
+	// amplify the state across batches until even the reference overflows.
+	for h := range gdnHeads {
+		binary.LittleEndian.PutUint32(weights.A[4*h:], math.Float32bits(-rng.Float32()/128))
 	}
 	ref, err := p.newGDN(weights, width)
 	check(err)
 	fused, err := p.newGDN(weights, width)
 	check(err)
-	for step, n := range []int{512, 640, compute.FlashNextBatch, 513, 2049, 4022, 4095, 512, 1} {
+	// Cross the four/eight-row dispatch boundary in both directions
+	// without resetting the recurrent state or convolution history.
+	for step, n := range []int{512, 640, compute.FlashNextBatch, 513, 2049, 3072, 3071, 4022, 4095, 512, 1} {
 		x := make([]float32, n*width)
 		for i := range x {
 			x[i] = rng.Float32()*2 - 1
