@@ -1455,7 +1455,7 @@ done:
   ret void
 }
 
-define internal {float, float} @sparse_softmax(ptr addrspace(3) %slds, ptr addrspace(3) %plds, ptr addrspace(3) %rowScale, <4 x i32> %entries, i32 %tid, i32 %queryStart, i32 %past, i32 %n, i32 %history, float %runMax, float %runSum) alwaysinline {
+define internal {float, float} @sparse_softmax(ptr addrspace(3) %slds, ptr addrspace(3) %plds, ptr addrspace(3) %rowScale, <4 x i32> %entries, i32 %tid, i32 %queryStart, i32 %past, i32 %n, i32 %history, float %runMax, float %runSum, i32 %startHead, i32 %ratio) alwaysinline {
 entry:
   %rg = lshr i32 %tid, 2
   %active = icmp ult i32 %rg, 32
@@ -1468,7 +1468,8 @@ work:
   %seg = and i32 %tid, 3
   %rb = lshr i32 %rg, 4
   %r16 = and i32 %rg, 15
-  %qLocal = lshr i32 %rg, 3
+  %flatRow = add i32 %rg, %startHead
+  %qLocal = udiv i32 %flatRow, %ratio
   %qIdx = add i32 %queryStart, %qLocal
   %liveRow = icmp ult i32 %qIdx, %n
   %pos = add i32 %past, %qIdx
@@ -1602,14 +1603,10 @@ load:
 
 define internal void @flash_sparse_impl(ptr addrspace(1) %q, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, i32 %n, ptr addrspace(1) %selection, i1 %halfKV, i1 %tiled, i1 %flashNext) alwaysinline {
 entry:
-  ; Flash-Next has 12 Q heads per KV head. Two groups cover heads
-  ; 0..7 and 4..11, with the second group storing only heads 8..11.
-  %id = call i32 @llvm.amdgcn.workgroup.id.x()
-  %pass = and i32 %id, 1
-  %halfGroup = lshr i32 %id, 1
-  %wg = select i1 %flashNext, i32 %halfGroup, i32 %id
-  %highGroup = icmp ne i32 %pass, 0
-  %second = and i1 %flashNext, %highGroup
+  ; Pack 32 consecutive (token, head) rows per KV head. At ratio 12
+  ; groups start at head 0, 8, 4 in turn and span at most four tokens.
+  %wg = call i32 @llvm.amdgcn.workgroup.id.x()
+  %ratio = select i1 %flashNext, i32 12, i32 8
   %queryPitch = select i1 %flashNext, i64 12288, i64 8192
   %outPitch = select i1 %flashNext, i64 6144, i64 4096
   %tid = call i32 @llvm.amdgcn.workitem.id.x()
@@ -1619,19 +1616,19 @@ entry:
   %halfId = lshr i32 %lane, 4
   %kvRaw = and i32 %wg, 1
   %qgrpRaw = lshr i32 %wg, 1
-  %qgroups0 = add i32 %n, 3
-  %qgroups = lshr i32 %qgroups0, 2
+  %totalRows = mul i32 %n, %ratio
+  %ceilRows = add i32 %totalRows, 31
+  %qgroups = lshr i32 %ceilRows, 5
   %isKv1 = icmp uge i32 %wg, %qgroups
   %kvTiled = zext i1 %isKv1 to i32
   %qgrpTiled1 = sub i32 %wg, %qgroups
   %qgrpTiled = select i1 %isKv1, i32 %qgrpTiled1, i32 %wg
   %kv = select i1 %tiled, i32 %kvTiled, i32 %kvRaw
   %qgrp = select i1 %tiled, i32 %qgrpTiled, i32 %qgrpRaw
-  %queryStart = shl i32 %qgrp, 2
-  %ratio = select i1 %flashNext, i32 12, i32 8
-  %headBase = mul i32 %kv, %ratio
-  %subBase = select i1 %second, i32 4, i32 0
-  %firstHead = add i32 %headBase, %subBase
+  %firstRow = shl i32 %qgrp, 5
+  %queryStart = udiv i32 %firstRow, %ratio
+  %startHead = urem i32 %firstRow, %ratio
+  %firstHead = mul i32 %kv, %ratio
   %kvOff = shl i32 %kv, 8
   %history = add i32 %past, %n
   %union = getelementptr i32, ptr addrspace(3) @flash_sparse_lds, i32 0
@@ -1660,9 +1657,10 @@ load_q:
   %skh = lshr i32 %wave, 1
   %srb16 = shl i32 %srb, 4
   %qrg = add i32 %srb16, %sub
-  %qqLoc = lshr i32 %qrg, 3
+  %qqRow = add i32 %qrg, %startHead
+  %qqLoc = udiv i32 %qqRow, %ratio
   %qqIdx = add i32 %queryStart, %qqLoc
-  %qHeadLoc = and i32 %qrg, 7
+  %qHeadLoc = urem i32 %qqRow, %ratio
   %qHead = add i32 %firstHead, %qHeadLoc
   %qLive0 = icmp ult i32 %qqIdx, %n
   %qLive = and i1 %isScoreWave, %qLive0
@@ -1726,7 +1724,7 @@ pre_sync1:
   call void @sparse_sync()
   call void @sparse_scores(ptr addrspace(3) %klds, ptr addrspace(3) %slds, i32 %wave, i32 %sub, i32 %halfId, <16 x half> %qf0, <16 x half> %qf1, <16 x half> %qf2, <16 x half> %qf3, <16 x half> %qf4, <16 x half> %qf5, <16 x half> %qf6, <16 x half> %qf7)
   call void @sparse_sync()
-  %sm0 = call {float, float} @sparse_softmax(ptr addrspace(3) %slds, ptr addrspace(3) %plds, ptr addrspace(3) %rowScale, <4 x i32> %curEntries, i32 %tid, i32 %queryStart, i32 %past, i32 %n, i32 %history, float 0xC7EFFFFFE0000000, float 0.0)
+  %sm0 = call {float, float} @sparse_softmax(ptr addrspace(3) %slds, ptr addrspace(3) %plds, ptr addrspace(3) %rowScale, <4 x i32> %curEntries, i32 %tid, i32 %queryStart, i32 %past, i32 %n, i32 %history, float 0xC7EFFFFFE0000000, float 0.0, i32 %startHead, i32 %ratio)
   %rmax0 = extractvalue {float, float} %sm0, 0
   %rsum0 = extractvalue {float, float} %sm0, 1
   br i1 %gt1, label %pre_stage_k1, label %pre_sync2
@@ -1823,7 +1821,7 @@ phase_a_pv:
   br i1 %hasNext, label %phase_b, label %epilogue
 
 phase_b:
-  %smNext = call {float, float} @sparse_softmax(ptr addrspace(3) %slds, ptr addrspace(3) %plds, ptr addrspace(3) %rowScale, <4 x i32> %nextE, i32 %tid, i32 %queryStart, i32 %past, i32 %n, i32 %history, float %rmax, float %rsum)
+  %smNext = call {float, float} @sparse_softmax(ptr addrspace(3) %slds, ptr addrspace(3) %plds, ptr addrspace(3) %rowScale, <4 x i32> %nextE, i32 %tid, i32 %queryStart, i32 %past, i32 %n, i32 %history, float %rmax, float %rsum, i32 %startHead, i32 %ratio)
   %nrmax = extractvalue {float, float} %smNext, 0
   %nrsum = extractvalue {float, float} %smNext, 1
   call void @sparse_stage_v(i1 %tiled, ptr addrspace(3) %vlds, i32 %tid, <8 x half> %vr0, <8 x half> %vr1)
@@ -1887,15 +1885,12 @@ epi_i:
   %ei2 = shl i32 %ei, 1
   %er16 = add i32 %ei2, %halfId
   %erg = add i32 %erb16, %er16
-  %eqLoc = lshr i32 %erg, 3
+  %eqRow = add i32 %erg, %startHead
+  %eqLoc = udiv i32 %eqRow, %ratio
   %eqIdx = add i32 %queryStart, %eqLoc
   %eqLive = icmp ult i32 %eqIdx, %n
-  %ehLoc = and i32 %erg, 7
-  %overlap = icmp ult i32 %ehLoc, 4
-  %duplicate = and i1 %second, %overlap
-  %skip = xor i1 %eqLive, true
-  %discard = or i1 %skip, %duplicate
-  br i1 %discard, label %epi_i_next, label %epi_store
+  %ehLoc = urem i32 %eqRow, %ratio
+  br i1 %eqLive, label %epi_store, label %epi_i_next
 epi_store:
   %eHead = add i32 %firstHead, %ehLoc
   %edp = getelementptr float, ptr addrspace(3) %rowScale, i32 %erg
@@ -1947,17 +1942,17 @@ done:
   ret void
 }
 
-define amdgpu_kernel void @flash_next_sparse(ptr addrspace(1) %q, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, i32 %n, ptr addrspace(1) %selection) #93 {
+define amdgpu_kernel void @flash_next_sparse12(ptr addrspace(1) %q, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, i32 %n, ptr addrspace(1) %selection) #93 {
   call void @flash_sparse_impl(ptr addrspace(1) %q, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, i32 %n, ptr addrspace(1) %selection, i1 false, i1 false, i1 true)
   ret void
 }
 
-define amdgpu_kernel void @flash_next_sparse_f16(ptr addrspace(1) %q, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, i32 %n, ptr addrspace(1) %selection) #94 {
+define amdgpu_kernel void @flash_next_sparse12_f16(ptr addrspace(1) %q, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, i32 %n, ptr addrspace(1) %selection) #94 {
   call void @flash_sparse_impl(ptr addrspace(1) %q, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, i32 %n, ptr addrspace(1) %selection, i1 true, i1 false, i1 true)
   ret void
 }
 
-define amdgpu_kernel void @flash_next_sparse_tiled(ptr addrspace(1) %q, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, i32 %n, ptr addrspace(1) %selection) #94 {
+define amdgpu_kernel void @flash_next_sparse12_tiled(ptr addrspace(1) %q, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, i32 %n, ptr addrspace(1) %selection) #94 {
   call void @flash_sparse_impl(ptr addrspace(1) %q, ptr addrspace(1) %keys, ptr addrspace(1) %values, ptr addrspace(1) %out, i32 %past, i32 %n, ptr addrspace(1) %selection, i1 true, i1 true, i1 true)
   ret void
 }

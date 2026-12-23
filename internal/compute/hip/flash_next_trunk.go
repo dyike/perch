@@ -250,6 +250,14 @@ func (p *Packed) FlashNextSpan(weights []compute.FlashNextBlock, angles []float3
 	}, nil
 }
 
+// Each of two KV heads serves 12 query heads per token, 32 rows per group.
+func (p *Packed) flashNextGroups(n int) uint32 {
+	if p.flashNextLegacyGrid {
+		return uint32((n + 3) / 4 * 4)
+	}
+	return uint32(2 * ((n*12 + 31) / 32))
+}
+
 func (p *Packed) flashAttention(b *flashBlock, pos, n int, rope uintptr) error {
 	a := b.w.Attention
 	var list uintptr
@@ -309,7 +317,7 @@ func (p *Packed) flashAttention(b *flashBlock, pos, n int, rope uintptr) error {
 	}
 	heads := uint32(24 * n)
 	if p.WMMA && !p.DisableLongAttention && sparse != 0 && n >= 64 && pos+n >= 256 {
-		if err := p.kernelThreads(sparse, uint32((n+3)/4*4), 256, q, keys, values, out, uintptr(pos), uintptr(n), list); err != nil {
+		if err := p.kernelThreads(sparse, p.flashNextGroups(n), 256, q, keys, values, out, uintptr(pos), uintptr(n), list); err != nil {
 			return err
 		}
 	} else if pos >= 64 && n <= 16 {

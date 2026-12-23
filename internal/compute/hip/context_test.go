@@ -744,7 +744,7 @@ func TestFlashNextSparseHeads(t *testing.T) {
 	}
 	check(err)
 	defer p.Close()
-	if p.flashNextSparse == 0 || p.flashHeads == 0 || p.flashNextSparse16 == 0 || p.flashNextTiled == 0 || p.flashHeads16 == 0 || p.flashSplit16 == 0 || p.storeKV16 == 0 {
+	if p.flashNextLegacyGrid || p.flashNextSparse == 0 || p.flashHeads == 0 || p.flashNextSparse16 == 0 || p.flashNextTiled == 0 || p.flashHeads16 == 0 || p.flashSplit16 == 0 || p.storeKV16 == 0 {
 		t.Fatal("rebuild Flash-Next kernels")
 	}
 	const n = 129
@@ -778,7 +778,9 @@ func TestFlashNextSparseHeads(t *testing.T) {
 				blocks := (past + i + 1) / 4
 				for j := range 512 {
 					b := j
-					if j >= 256 {
+					// Vary the split per token so adjacent rows have distinct
+					// masks even within the same four-token KV block.
+					if j >= 256+(i%4)*32 {
 						b = blocks - 512 + j
 					}
 					ids[i*513+j] = math.Float32frombits(uint32(b))
@@ -807,13 +809,13 @@ func TestFlashNextSparseHeads(t *testing.T) {
 			check(p.writeInput(out, got))
 			switch mode {
 			case "sparse":
-				check(p.kernelThreads(p.flashNextSparse, (n+3)/4*4, 256, q, k, v, out, uintptr(past), n, selection))
+				check(p.kernelThreads(p.flashNextSparse, p.flashNextGroups(n), 256, q, k, v, out, uintptr(past), n, selection))
 			case "tiled16":
 				check(p.kernelThreads(p.transposeKV, uint32(end/4), 256, hk, hv, 0))
-				check(p.kernelThreads(p.flashNextTiled, (n+3)/4*4, 256, q, hk, hv, out, uintptr(past), n, selection))
+				check(p.kernelThreads(p.flashNextTiled, p.flashNextGroups(n), 256, q, hk, hv, out, uintptr(past), n, selection))
 				check(p.kernelThreads(p.transposeKV, uint32(end/4), 256, hk, hv, 1))
 			case "sparse16":
-				check(p.kernelThreads(p.flashNextSparse16, (n+3)/4*4, 256, q, hk, hv, out, uintptr(past), n, selection))
+				check(p.kernelThreads(p.flashNextSparse16, p.flashNextGroups(n), 256, q, hk, hv, out, uintptr(past), n, selection))
 			case "heads16":
 				check(p.decodeKernel(p.flashHeads16, n*24, q, hk, hv, out, uintptr(past), selection))
 			case "split16":

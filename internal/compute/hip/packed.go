@@ -183,6 +183,7 @@ type Packed struct {
 	denseMVK                              [3]uintptr
 	flashNextGateUp, flashNextDown        uintptr
 	flashNextGate                         [2]uintptr
+	flashNextLegacyGrid                   bool
 	flashNextSparse                       uintptr
 	flashNextSparse16, flashNextTiled     uintptr
 	flashHeads16, flashSplit16            uintptr
@@ -551,7 +552,7 @@ func OpenPacked(path string) (*Packed, error) {
 		"wmma_qkv_conv27": &p.gdn27.qkvConv, "conv_boundary27": &p.gdn27.boundary, "flash_next_head_pack": &p.gdn27.headPack,
 		"delta27_three": &p.gdn27.triple,
 		"conv_norm27":   &p.gdn27.conv, "gates27": &p.gdn27.gates, "delta27": &p.gdn27.delta, "head27": &p.gdn27.head,
-		"flash_next_sparse_tiled": &p.flashNextTiled, "flash_next_sparse": &p.flashNextSparse, "flash_next_sparse_f16": &p.flashNextSparse16,
+		"flash_next_sparse12_tiled": &p.flashNextTiled, "flash_next_sparse12": &p.flashNextSparse, "flash_next_sparse12_f16": &p.flashNextSparse16,
 		"flash_next_indexed_heads_f16": &p.flashHeads16, "flash_next_indexed_split_f16": &p.flashSplit16,
 		"fn_clear": &p.flashClear, "fn_scatter": &p.flashScatter, "fn_jobs64": &p.flashJobs,
 		"fn_down_7": &p.flashDown7, "fn_down_8": &p.flashDown8, "fn_pair_12": &p.flashPair[12], "fn_pair_13": &p.flashPair[13],
@@ -584,6 +585,18 @@ func OpenPacked(path string) (*Packed, error) {
 	} {
 		if getFunction(fn, p.mod, name) != 0 {
 			*fn = 0
+		}
+	}
+	// Older modules launch two overlapping eight-head groups per KV head.
+	// Never launch those kernels with the smaller packed grid.
+	if p.flashNextSparse == 0 && p.flashNextSparse16 == 0 && p.flashNextTiled == 0 {
+		p.flashNextLegacyGrid = true
+		for name, fn := range map[string]*uintptr{
+			"flash_next_sparse": &p.flashNextSparse, "flash_next_sparse_f16": &p.flashNextSparse16, "flash_next_sparse_tiled": &p.flashNextTiled,
+		} {
+			if getFunction(fn, p.mod, name) != 0 {
+				*fn = 0
+			}
 		}
 	}
 	for _, kind := range []int{11, 12, 13, 14, 20, 23} {

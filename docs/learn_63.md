@@ -619,3 +619,27 @@ PERCH_FLASH_NEXT_SCALE=tail ./scripts/hip-go test -v -count=1 -timeout=15m ./int
 | 255 | 613.05 | 344.00 | 43.9% |
 
 4656 词元跨批题普通解码 23.65 tok/s，单候选 35.77 tok/s，自适应预测 38.53 tok/s。两种预测的前 256 个词元均与普通解码一致，强制接受和回滚检查通过。
+
+### Flash-Next 稀疏注意力按 32 行排满查询头
+
+[flash_sparse_impl](../internal/compute/hip/kernels/flash_prefill.ll) 原来为每个 KV 头分别计算查询头 0 至 7 和 4 至 11，后一组丢弃 4 至 7 的结果。现在按词元、头号展平，每组处理连续 32 行。起始头号循环为 0、8、4，最多跨四个词元，仍可复用四份稀疏列表。读 Q、softmax 选掩码和写回都按相同的行号映射。[flashNextGroups](../internal/compute/hip/flash_next_trunk.go) 在 4096 行时从 4096 组降到 3072 组。新内核使用独立符号，旧模块沿用原网格。
+
+Radeon 8060S、Flash-Next UD-Q4_K_XL、FP16 KV、WMMA、TiledKV、关闭 MTP，窗口 262144。每题重置会话，计时到首词。[十次请求](benchmarks/flash-next/perch-packed-heads.jsonl)中，4421 和 32694 词元按旧、新、新、旧运行，短题首次加载后的首词耗时偏高，不据此估计收益。32K 两版各两次取均值。128K 和 256K 新版各一次，旧版取[前次存档](benchmarks/flash-next/perch-conv-head-down.jsonl)，属于跨次比较。
+
+| 输入词元 | 旧版首词（秒） | 新版首词（秒） | 耗时降幅 | 新版命中 |
+|---:|---:|---:|---:|---:|
+| 32694 | 25.055 | 24.287 | 3.07% | 3/3 |
+| 131004 | 103.592 | 99.679 | 3.78% | 2/3 |
+| 262066 | 212.847 | 205.193 | 3.60% | 3/3 |
+
+128K 中间编号仍返回 `6009`，预期 `2858`，因此该子测试失败。分组变化会改变稀疏块并集与浮点归约顺序。用 [TestFlashNextSparseHeads](../internal/compute/hip/context_test.go) 给相邻词元设置不同选块，对照逐头 FP32 参考，覆盖 512、2113、262144 位置及未满 32 行的尾组。
+
+复测沿用上文模型目录。交替测试时把 `56bc63b` 的旧内核改名后与新版一起编译，同时切换内核和网格。下列命令直接复测新版。
+
+```bash
+scripts/build-quant
+PERCH_TEST_CONTEXT=1 scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestFlashNextSparseHeads$'
+PERCH_FLASH_NEXT_SCALE=1 PERCH_FLASH_NEXT_32K=1 scripts/hip-go test -count=1 -timeout=30m -v ./internal/model/qwen4 -run '^TestFlashNextLongKV$'
+```
+
+上述逐头测试最大相对 L2 误差为 0.03047%。沿用前文 4656 词元跨批预测测试，普通解码 23.94 tok/s，单候选 35.29 tok/s，自适应预测 38.90 tok/s。两种预测均与普通解码的 256 个词元一致，强制接受和回滚通过。
