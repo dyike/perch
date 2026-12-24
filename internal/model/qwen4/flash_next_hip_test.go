@@ -196,17 +196,21 @@ func checkFlashNextExperts(t *testing.T, e compute.ExpertWeights, router compute
 func TestFlashNextLongKV(t *testing.T) {
 	capacity := compute.FlashNextContext
 	counts := []int{8804, 17070}
-	switch os.Getenv("PERCH_FLASH_NEXT_SCALE") {
+	scale := os.Getenv("PERCH_FLASH_NEXT_SCALE")
+	switch scale {
 	case "1":
 		// Allow the short lookup cases to use the same FP16 KV allocation.
 		if os.Getenv("PERCH_FLASH_NEXT_32K") == "1" {
 			counts = append([]int{320, 2250}, counts...)
 		}
+	case "history":
+		// Warm up, compare full and KV-only in ABBA order, then check 128K.
+		counts = []int{320, 2250, 2250, 2250, 2250, 8804}
 	case "tail":
 		// One short batch and one full batch followed by a short tail.
 		capacity, counts = 32768, []int{30, 320}
 	default:
-		t.Skip("set PERCH_FLASH_NEXT_SCALE=1 for 128K and 256K or tail for short batches")
+		t.Skip("set PERCH_FLASH_NEXT_SCALE=1 for 128K and 256K or tail for short batches, history for KV-only A/B")
 	}
 	w := openTestFlashNext(t)
 	gpu, err := hip.OpenPacked("../../../build/quant.hsaco")
@@ -237,7 +241,11 @@ func TestFlashNextLongKV(t *testing.T) {
 	// Report only completed batches. The span already synchronizes to
 	// expose its output, so this does not add a device barrier.
 	span := s.spans[1]
+	forceFull := false
 	s.spans[1] = func(pos int, res []float32) error {
+		if forceFull {
+			s.verify[1].KVOnly = false
+		}
 		if pos == 0 {
 			start = time.Now()
 		}
@@ -248,8 +256,17 @@ func TestFlashNextLongKV(t *testing.T) {
 		}
 		return err
 	}
-	for _, records := range counts {
-		t.Run(strconv.Itoa(records), func(t *testing.T) { checkFlashNextLookup(t, w, s, records) })
+	for i, records := range counts {
+		name := strconv.Itoa(records)
+		if scale == "history" {
+			forceFull = i == 1 || i == 4
+			if forceFull {
+				name += "/full"
+			} else {
+				name += "/kv"
+			}
+		}
+		t.Run(name, func(t *testing.T) { checkFlashNextLookup(t, w, s, records) })
 	}
 }
 
@@ -974,5 +991,99 @@ func TestFlashNextPrediction(t *testing.T) {
 	if _, err := s.StepMTP(); err == nil {
 		t.Fatal("prediction past context")
 	}
+}
 
+// A history-only call discards the residual, but the following tile and
+// decode must see exactly the keys, values and index of a complete call.
+func TestFlashNextHistoryOnly(t *testing.T) {
+	w := openTestFlashNext(t)
+	const tile = compute.FlashNextBatch
+	const capacity = 2*tile + 256
+	angles := ropeTable(capacity)[:capacity*64]
+	block := flashBlockWeights(w.file, 47)
+	block.Index = w.file.attentionIndexWeights("blk.47.", angles)
+	var data [][]byte
+	for name, m := range w.file.tensors {
+		if strings.HasPrefix(name, "blk.47.") {
+			data = append(data, m.data)
+		}
+	}
+	for _, half := range []bool{false, true} {
+		t.Run(fmt.Sprintf("half=%t", half), func(t *testing.T) {
+			gpu, err := hip.OpenPacked("../../../build/quant.hsaco")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer gpu.Close()
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			check(gpu.SetMapped(true))
+			if half {
+				check(gpu.EnableHalfKV())
+			}
+			gpu.WMMA, gpu.TiledKV = true, true
+			check(gpu.PreparePackedBatch(data))
+			var mode compute.FlashNextVerify
+			full, err := gpu.NewFlashNextSpan([]compute.FlashNextBlock{block}, angles)
+			check(err)
+			history, err := gpu.FlashNextSpan([]compute.FlashNextBlock{block}, angles, &mode)
+			check(err)
+			const wide = 4 * flashWidth
+			x := make(vector, tile*wide)
+			for j := range x {
+				x[j] = float32((j*71+j/23+(j>>5)*101)%503-251) / 128
+			}
+			buf := make(vector, 129*wide)
+			var times [2][]time.Duration
+			var ref vector
+			for r := range 6 {
+				for _, path := range []int{r % 2, 1 - r%2} {
+					run := full
+					if path == 1 {
+						run = history
+					}
+					pos := 0
+					for _, n := range []int{tile, tile, 129, 1} {
+						var in vector
+						if n == tile {
+							in, err = gpu.FlashNextResidual(n)
+							check(err)
+							if in == nil {
+								t.Fatal("missing mapped residual")
+							}
+						} else {
+							in = buf[:n*wide]
+						}
+						copy(in, x)
+						mode.KVOnly = path == 1 && n == tile
+						start := time.Now()
+						check(run(pos, in))
+						elapsed := time.Since(start)
+						if n == tile && pos > 0 && r > 0 {
+							times[path] = append(times[path], elapsed)
+						}
+						if n < tile {
+							if r == 0 && path == 0 {
+								ref = append(ref, in...)
+							} else {
+								offset := (pos - 2*tile) * wide
+								if !slices.Equal(ref[offset:offset+len(in)], in) {
+									t.Fatalf("history mismatch at %d (path %d)", pos, path)
+								}
+							}
+						}
+						pos += n
+					}
+				}
+			}
+			for _, v := range times {
+				slices.Sort(v)
+			}
+			t.Logf("second tile full=%v KV-only=%v", times[0][2], times[1][2])
+		})
+	}
 }

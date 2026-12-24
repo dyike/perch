@@ -91,7 +91,7 @@ func (p *Packed) FlashNextSpan(weights []compute.FlashNextBlock, angles []float3
 		return nil, errors.New("invalid Flash-Next span")
 	}
 	draft := len(weights) == 1 && weights[0].Experts.Routed.Gate.Kind == 8 && weights[0].Attention != nil
-	if draft && (verify != nil || p.flashNextGateUp == 0) {
+	if draft && p.flashNextGateUp == 0 {
 		return nil, errors.New("invalid Flash-Next predictor")
 	}
 	layers := make([]flashBlock, len(weights))
@@ -170,7 +170,7 @@ func (p *Packed) FlashNextSpan(weights []compute.FlashNextBlock, angles []float3
 	}
 	next := 0
 	verified := 0
-	if verify != nil {
+	if verify != nil && !draft {
 		verify.Rewind = func(keep int) error {
 			if keep < 1 || keep >= verified || p.mod == 0 {
 				return errors.New("no Flash-Next verification to rewind")
@@ -199,7 +199,8 @@ func (p *Packed) FlashNextSpan(weights []compute.FlashNextBlock, angles []float3
 			return errors.New("invalid Flash-Next span input or history")
 		}
 		checking := verify != nil && verify.Active
-		if checking && (n < 2 || n > compute.FlashNextVerifyRows || p.gdn27.verifyConv == 0 || p.gdn27.verifyDelta == 0) {
+		historyOnly := verify != nil && verify.KVOnly && p.flashKeys != 0 && layers[len(layers)-1].g == nil
+		if checking && (draft || verify.KVOnly || n < 2 || n > compute.FlashNextVerifyRows || p.gdn27.verifyConv == 0 || p.gdn27.verifyDelta == 0) {
 			return errors.New("invalid Flash-Next verification batch")
 		}
 		if checking && n > 4 && p.gdn27.verifyConv8 == 0 {
@@ -300,8 +301,20 @@ func (p *Packed) FlashNextSpan(weights []compute.FlashNextBlock, angles []float3
 				if err != nil {
 					return err
 				}
-			} else if err := p.flashAttention(b, pos, n, rope); err != nil {
-				return err
+			} else {
+				last := historyOnly && i == len(layers)-1
+				if err := p.flashAttention(b, pos, n, rope, last); err != nil {
+					return err
+				}
+				if last {
+					// The next tile consumes KV and index keys, never this
+					// layer's queries, attention output or expert residual.
+					if err := p.finishMapped(); err != nil {
+						return err
+					}
+					next = end
+					return nil
+				}
 			}
 			delta = p.x
 			if draft && n > 1 {
@@ -358,13 +371,13 @@ func (p *Packed) flashNextGroups(n int) uint32 {
 	return uint32(2 * ((n*12 + 31) / 32))
 }
 
-func (p *Packed) flashAttention(b *flashBlock, pos, n int, rope uintptr) error {
+func (p *Packed) flashAttention(b *flashBlock, pos, n int, rope uintptr, kvOnly bool) error {
 	a := b.w.Attention
 	var list uintptr
 	angles := rope + uintptr(pos*64*4)
 	if b.bank.rows > compute.QwenDenseContext {
 		var err error
-		list, err = p.indexBlocksWidth(&b.bank, compute.AttentionBatch{Index: b.w.Index, Past: pos}, n, false, angles, p.x, 2560)
+		list, err = p.indexBlocksWidth(&b.bank, compute.AttentionBatch{Index: b.w.Index, Past: pos}, n, kvOnly, angles, p.x, 2560)
 		if err != nil {
 			return err
 		}
@@ -381,16 +394,23 @@ func (p *Packed) flashAttention(b *flashBlock, pos, n int, rope uintptr) error {
 		single, split, sparse = p.flashHeads16, p.flashSplit16, p.flashNextSparse16
 	}
 	var packing densePacking
-	for _, proj := range [...]struct {
+	for i, proj := range [...]struct {
 		m   compute.PackedMatrix
 		dst uintptr
 	}{{a.Q, q}, {a.K, k}, {a.V, v}} {
+		if kvOnly && i == 0 {
+			continue
+		}
 		if err := p.denseWith(proj.m, p.x, proj.dst, n, 2560, proj.m.Rows, &packing); err != nil {
 			return err
 		}
 	}
 
-	if err := p.kernelGrid(p.flashRotate, 26, uint32(n), 32, q, k, b.norm, angles); err != nil {
+	if kvOnly {
+		if err := p.kernelGrid(p.flashKeys, 2, uint32(n), 32, k, b.norm, angles); err != nil {
+			return err
+		}
+	} else if err := p.kernelGrid(p.flashRotate, 26, uint32(n), 32, q, k, b.norm, angles); err != nil {
 		return err
 	}
 	if b.bank.half {
@@ -417,6 +437,9 @@ func (p *Packed) flashAttention(b *flashBlock, pos, n int, rope uintptr) error {
 			}
 			sparse = p.flashNextTiled
 		}
+	}
+	if kvOnly {
+		return nil
 	}
 	heads := uint32(24 * n)
 	if p.WMMA && !p.DisableLongAttention && sparse != 0 && n >= 64 && pos+n >= 256 {

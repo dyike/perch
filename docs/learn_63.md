@@ -971,3 +971,22 @@ PERCH_TEST_MTP=1 PERCH_WIDE_DENSE=1 scripts/hip-go test -count=2 -v ./internal/c
 PERCH_TEST_MTP=1 scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestFlashNextVerifyMixer$'
 PERCH_FLASH_NEXT_PREDICT=1 scripts/hip-go test -count=1 -v -timeout=15m ./internal/model/qwen4 -run '^TestFlashNextPrediction$'
 ```
+
+### Flash-Next 长提示中间批次只更新末层历史
+
+[FlashNextSession.Next](../internal/model/qwen4/flash_next_session.go) 逐批消耗提示，最后一批的最后一行才送入输出头。关闭 MTP 时，中间批次第 47 层的注意力输出和专家输出都不会被后续批次读取。开启 MTP 时，预测层的移位输入需要每一行主干隐藏状态，因此主干照常计算，只在[预测层](../internal/model/qwen4/flash_next_mtp.go)不产生候选的中间批次启用相同处理。单批提示、最后一批和候选验证保留完整路径。
+
+[HIP 主干](../internal/compute/hip/flash_next_trunk.go) 只在执行段以注意力层结束且请求仅写历史时提前返回。输入混合仍会消费上一层待归并的专家输出。索引器保留键投影、池化及解码布局，省掉查询和选块。注意力保留 K、V 投影，[flash_next_keys](../internal/compute/hip/kernels/attention.ll) 复用两头的归一化和旋转，按原精度写入 KV。下一次正常注意力按需转换 KV 布局。缺少新内核时继续执行完整路径。
+
+[实测数据](benchmarks/flash-next/perch-history-only.jsonl)来自 Radeon 8060S 上的 UD-Q4_K_XL。第 47 层用两份独立缓存各写入两个 4096 行批次，随后比较 129 行尾批和单词元解码，输出全部相等。预热后五次交替计时，第二批的中位数在 FP32 KV 下从 84.25 ms 降到 6.49 ms，在 FP16 KV 下从 70.79 ms 降到 6.54 ms。这个收益每个中间批次只发生一次。另用 4656 词元跨批提示测试 MTP，深度 1、3、5、7 和自适应均与普通解码的 256 词元一致。
+
+复测使用前文的主干及 MTP 权重路径。整模测试使用 262144 窗口，空前缀，FP16 KV，FP16 路由初筛及 FP32 复核，FP32 Down，关闭 MTP。4421 词元预热后按完整、仅写历史、仅写历史、完整的顺序执行 32694 词元检索，最后测试 131004 词元。
+
+```bash
+scripts/build-quant
+scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestFlashNextHistoryOnly$'
+PERCH_FLASH_NEXT_SCALE=history PERCH_FLASH_NEXT_ROUTER_F16=1 scripts/hip-go test -count=1 -v -timeout=15m ./internal/model/qwen4 -run '^TestFlashNextLongKV$'
+PERCH_FLASH_NEXT_PREDICT=1 PERCH_FLASH_NEXT_PREDICT_LONG=1 scripts/hip-go test -count=1 -v -timeout=15m ./internal/model/qwen4 -run '^TestFlashNextPrediction$'
+```
+
+两次独立启动的 32K 首词均值分别从 21.755 降到 21.553 秒、从 22.498 降到 21.503 秒。合计每种路径各四个样本，均值从 22.127 降到 21.528 秒，缩短 2.71%，中位数缩短 2.37%。两组降幅分别为 0.93% 和 4.42%，存在明显波动。第一组用临时测试切换同一个执行段，第二组使用上述 `history` 入口，测试名过滤为 `^TestFlashNextLongKV$/^(320|2250)$`。第一组的优化版 128K 单次首词 86.941 秒，1506.81 tok/s，没有同进程旧版对照。所有请求均找回三个编号。

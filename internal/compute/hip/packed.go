@@ -201,6 +201,7 @@ type Packed struct {
 	flashMixHalf                          uintptr
 	flashOrder, flashOrderedGate          uintptr
 	flashOrderedDown                      uintptr
+	flashKeys                             uintptr
 	flashRotate, flashHead, flashBatchMix uintptr
 	flashHeads, flashSplit, flashRes      uintptr
 	flashResPack, flashResCompact         uintptr
@@ -575,7 +576,7 @@ func OpenPacked(path string) (*Packed, error) {
 		"fn_panel_12":    &p.flashPanel[12], "fn_panel_13": &p.flashPanel[13],
 		"fn_mm_7": &p.flashMM[7], "fn_mm_8": &p.flashMM[8], "fn_mm_12": &p.flashMM[12], "fn_mm_13": &p.flashMM[13],
 		"flash_next_order": &p.flashOrder, "flash_ordered_gate": &p.flashOrderedGate, "flash_ordered_down_51": &p.flashOrderedDown,
-		"flash_next_rotate": &p.flashRotate, "flash_next_head": &p.flashHead, "flash_next_batch_mix": &p.flashBatchMix,
+		"flash_next_keys": &p.flashKeys, "flash_next_rotate": &p.flashRotate, "flash_next_head": &p.flashHead, "flash_next_batch_mix": &p.flashBatchMix,
 		"flash_next_indexed_heads": &p.flashHeads, "flash_next_indexed_split": &p.flashSplit, "flash_next_residual": &p.flashRes,
 		"flash_next_residual_compact": &p.flashResCompact, "flash_hc_compact": &p.flashHCCompact, "flash_inject_compact": &p.flashInjectCompact,
 		"flash_next_residual_pack": &p.flashResPack,

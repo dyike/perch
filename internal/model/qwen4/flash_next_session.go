@@ -207,7 +207,10 @@ func (s *FlashNextSession) Next(reset bool, ids []int) (int, error) {
 		if s.spans[0] != nil && !q.SerialPrefill {
 			n = min(len(ids), compute.FlashNextBatch)
 		}
+		// MTP needs every target hidden row for shifted draft embeddings.
+		s.verify[1].KVOnly = n < len(ids) && s.draft == nil
 		res = s.step(ids[:n])
+		s.verify[1].KVOnly = false
 		if q.err != nil {
 			return 0, q.err
 		}

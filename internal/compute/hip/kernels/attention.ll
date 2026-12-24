@@ -586,3 +586,9 @@ define amdgpu_kernel void @flash_next_rotate(ptr addrspace(1) %q, ptr addrspace(
   call void @rotate_heads_impl(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %w, ptr addrspace(1) %angles, i32 24, i32 12288, i32 512)
   ret void
 }
+
+; Flash-Next retains two 256-wide K heads on history-only prompt tiles.
+define amdgpu_kernel void @flash_next_keys(ptr addrspace(1) %k, ptr addrspace(1) %w, ptr addrspace(1) %angles) #0 {
+  call void @rotate_heads_impl(ptr addrspace(1) null, ptr addrspace(1) %k, ptr addrspace(1) %w, ptr addrspace(1) %angles, i32 0, i32 0, i32 512)
+  ret void
+}

@@ -186,6 +186,9 @@ const FlashNextVerifyRows = 8
 // FlashNextVerify checkpoints a target batch. On rejection the
 // caller retains the accepted prefix and rewinds the recurrent state.
 type FlashNextVerify struct {
+	// KVOnly discards the final attention output on intermediate prompt
+	// tiles. All persistent history must still advance. Exclusive with Active.
+	KVOnly bool
 	Active bool
 	Rewind func(keep int) error
 }

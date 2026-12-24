@@ -89,11 +89,11 @@ func (s *FlashNextSession) EnableMTP(w *FlashNextMTP) error {
 	if capacity > compute.QwenDenseContext {
 		block.Index = m.attentionIndexWeights("blk.48.", angles)
 	}
-	run, err := device.FlashNextSpan([]compute.FlashNextBlock{block}, angles, nil)
+	seq := &FlashNextSession{gpu: s.gpu, seq: &session{Model: &Model{gpu: s.gpu, tensors: m.tensors}}}
+	run, err := device.FlashNextSpan([]compute.FlashNextBlock{block}, angles, &seq.verify[0])
 	if err != nil {
 		return err
 	}
-	seq := &FlashNextSession{gpu: s.gpu, seq: &session{Model: &Model{gpu: s.gpu, tensors: m.tensors}}}
 	seq.spans[0] = run
 	s.draft = &flashPredictor{
 		w: w, layer: seq, device: device, depth: 3,
@@ -136,7 +136,10 @@ func (s *FlashNextSession) forecast(kvOnly bool) (int, error) {
 		if q.err != nil {
 			return 0, q.err
 		}
-		if err := d.layer.spans[0](d.pos, res); err != nil {
+		d.layer.verify[0].KVOnly = kvOnly || start+count < n
+		err := d.layer.spans[0](d.pos, res)
+		d.layer.verify[0].KVOnly = false
+		if err != nil {
 			return 0, err
 		}
 		d.pos += count
