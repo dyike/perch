@@ -39,16 +39,16 @@ define internal float @dot128_8(<4 x float> %a0, <4 x float> %a1, <4 x float> %a
 }
 
 define amdgpu_kernel void @delta8(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens) #0 {
-  call void @delta_body(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens, i1 false, i32 32, i32 12288, ptr addrspace(1) null)
+  call void @delta_body(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens, i1 false, i32 32, i32 12288, ptr addrspace(1) null, ptr addrspace(1) %state)
   ret void
 }
 
 define amdgpu_kernel void @delta8_fma(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens) #0 {
-  call void @delta_body(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens, i1 true, i32 32, i32 12288, ptr addrspace(1) null)
+  call void @delta_body(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens, i1 true, i32 32, i32 12288, ptr addrspace(1) null, ptr addrspace(1) %state)
   ret void
 }
 
-define internal void @delta_body(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens, i1 %fused, i32 %heads, i32 %pitch, ptr addrspace(1) %snap) alwaysinline {
+define internal void @delta_body(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens, i1 %fused, i32 %heads, i32 %pitch, ptr addrspace(1) %snap, ptr addrspace(1) %dest) alwaysinline {
 entry:
   %wave = call i32 @llvm.amdgcn.workgroup.id.x()
   %tid = call i32 @llvm.amdgcn.workitem.id.x()
@@ -195,10 +195,14 @@ advance:
   %more = icmp ult i32 %next, %tokens
   br i1 %more, label %steps, label %done, !llvm.loop !9680
 done:
-  store <4 x float> %new0, ptr addrspace(1) %sp0
-  store <4 x float> %new1, ptr addrspace(1) %sp1
-  store <4 x float> %new2, ptr addrspace(1) %sp2
-  store <4 x float> %new3, ptr addrspace(1) %sp3
+  %dst0 = getelementptr <4 x float>, ptr addrspace(1) %dest, i32 %col0
+  store <4 x float> %new0, ptr addrspace(1) %dst0
+  %dst1 = getelementptr <4 x float>, ptr addrspace(1) %dest, i32 %col1
+  store <4 x float> %new1, ptr addrspace(1) %dst1
+  %dst2 = getelementptr <4 x float>, ptr addrspace(1) %dest, i32 %col2
+  store <4 x float> %new2, ptr addrspace(1) %dst2
+  %dst3 = getelementptr <4 x float>, ptr addrspace(1) %dest, i32 %col3
+  store <4 x float> %new3, ptr addrspace(1) %dst3
   ret void
 }
 

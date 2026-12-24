@@ -30,40 +30,52 @@ func (p *Packed) SetFlashNextGufo(enabled bool) error {
 type flashExpertMix struct{ weights, scalar uintptr }
 
 type flashBlock struct {
-	w               compute.FlashNextBlock
-	g               *DenseGDN
-	bank            attentionBank
-	checkpoint      uintptr
-	checkpointIndex int
-	checkpointSlots int
-	norm            uintptr
+	w      compute.FlashNextBlock
+	g      *DenseGDN
+	bank   attentionBank
+	replay flashReplay
+	norm   uintptr
 }
 
-// Keep the three-slot footprint until the first wide verification.
-// No previous snapshot is live when a new verification starts.
-func (p *Packed) ensureFlashCheckpoints(b *flashBlock, n int) error {
-	if n-1 <= b.checkpointSlots {
+// Run verification into a second matrix. If the target rejects a suffix,
+// replay just the accepted prefix from the intact pre-batch matrix using
+// the exact normalized QKV and gate coefficients that produced its output.
+type flashReplay struct {
+	prior, qkv, coeff, reset uintptr
+	history                  [compute.FlashNextVerifyRows - 1]uintptr
+}
+
+func (p *Packed) prepareFlashReplay(r *flashReplay) error {
+	if r.prior != 0 {
 		return nil
 	}
-	slots := 3
-	if n > 4 {
-		slots = compute.FlashNextVerifyRows - 1
-	}
+	const rows = compute.FlashNextVerifyRows
+	const size = 4 * (gdnMatrix + (rows-1)*gdnHistory + rows*(gdnChannels+2*gdnHeads))
 	var addr uintptr
-	if err := p.check("allocate Flash-Next checkpoints", p.malloc(&addr, uintptr(slots)*denseStateBytes)); err != nil {
+	if err := p.check("allocate Flash-Next replay", p.malloc(&addr, size)); err != nil {
 		return err
 	}
-	if b.checkpoint == 0 {
-		b.checkpointIndex = len(p.denseStates)
-		p.denseStates = append(p.denseStates, addr)
-	} else {
-		if err := p.check("free Flash-Next checkpoints", p.free(b.checkpoint)); err != nil {
-			p.denseStates = append(p.denseStates, addr)
-			return err
-		}
-		p.denseStates[b.checkpointIndex] = addr
+	p.denseStates = append(p.denseStates, addr)
+	r.prior = addr
+	addr += 4 * gdnMatrix
+	for i := range r.history {
+		r.history[i] = addr
+		addr += 4 * gdnHistory
 	}
-	b.checkpoint, b.checkpointSlots = addr, slots
+	r.qkv = addr
+	r.coeff = addr + rows*4*gdnChannels
+	return nil
+}
+
+// Keep the raw convolution window by swapping slots. Only the recurrence
+// needs replay. Its output rows are discarded, so use device scratch.
+func (r *flashReplay) rewind(g *DenseGDN, keep int) error {
+	p := g.p
+	if err := p.decodeKernel(p.gdn27.delta, gdnValues/4, r.prior, r.qkv, p.scratch, r.reset, r.coeff, uintptr(keep)); err != nil {
+		return err
+	}
+	g.state, r.prior = r.prior, g.state
+	g.history, r.history[keep-1] = r.history[keep-1], g.history
 	return nil
 }
 
@@ -178,8 +190,7 @@ func (p *Packed) FlashNextSpan(weights []compute.FlashNextBlock, angles []float3
 			for i := range layers {
 				b := &layers[i]
 				if b.g != nil {
-					checkpoint := b.checkpoint + uintptr(keep-1)*denseStateBytes
-					if err := p.check("rewind Flash-Next GDN", p.copyGPU(b.g.state, checkpoint, denseStateBytes)); err != nil {
+					if err := b.replay.rewind(b.g, keep); err != nil {
 						return err
 					}
 				}
@@ -200,11 +211,11 @@ func (p *Packed) FlashNextSpan(weights []compute.FlashNextBlock, angles []float3
 		}
 		checking := verify != nil && verify.Active
 		historyOnly := verify != nil && verify.KVOnly && p.flashKeys != 0 && layers[len(layers)-1].g == nil
-		if checking && (draft || verify.KVOnly || n < 2 || n > compute.FlashNextVerifyRows || p.gdn27.verifyConv == 0 || p.gdn27.verifyDelta == 0) {
+		if checking && (draft || verify.KVOnly || n < 2 || n > compute.FlashNextVerifyRows || p.gdn27.verifyConv == 0) {
 			return errors.New("invalid Flash-Next verification batch")
 		}
-		if checking && n > 4 && p.gdn27.verifyConv8 == 0 {
-			return errors.New("missing Flash-Next wide verification kernel, run scripts/build-quant")
+		if checking && (p.gdn27.deltaTo == 0 || n > 4 && p.gdn27.verifyConv8 == 0) {
+			return errors.New("missing Flash-Next verification kernel, run scripts/build-quant")
 		}
 		verified = 0
 		end := pos + n
@@ -291,13 +302,13 @@ func (p *Packed) FlashNextSpan(weights []compute.FlashNextBlock, angles []float3
 			}
 			if b.g != nil {
 				if checking {
-					if err := p.ensureFlashCheckpoints(b, n); err != nil {
+					if err := p.prepareFlashReplay(&b.replay); err != nil {
 						return err
 					}
-					b.g.snap = b.checkpoint
+					b.g.replay = &b.replay
 				}
 				err := b.g.run(pos == 0, n)
-				b.g.snap = 0
+				b.g.replay = nil
 				if err != nil {
 					return err
 				}

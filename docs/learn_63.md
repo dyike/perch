@@ -995,7 +995,7 @@ PERCH_TEST_MTP=1 PERCH_WIDE_DENSE=1 scripts/hip-go test -count=2 -v ./internal/c
 
 [预测器](../internal/model/qwen4/flash_next_mtp.go)支持 `-mtp -mtp-depth 1` 到 `7`，数字限制每轮候选数，置信度阈值仍为 0.90。默认上限为 3。传入 `-mtp-depth 0` 时从 3 开始，连续两轮达到上限且全部接受才增加 2，最多 7。置信度提前结束且全部接受时打断连胜，遇到拒绝或新请求恢复到 3。该策略只用接受历史，尚未实现 Gufo 的分深度成本估算。
 
-[主干](../internal/compute/hip/flash_next_trunk.go)验证一行已确认输入和最多七个候选。[卷积内核](../internal/compute/hip/kernels/gdn27.ll)与递推共享检查点布局，主状态保存最后一行。首次超过四行时，每个 GDN 从三个槽扩到七个，36 层增加约 449 MiB，后续复用。拒绝时恢复对应前缀的递推和卷积状态、PLE 历史及前两枚词元，重写被拒绝位置的 KV。输出端把全部验证行的 `output_hc` 合并到一次 [FlashNextMix](../internal/compute/hip/flash_next.go)，主干始终用完整词表确认。
+[主干](../internal/compute/hip/flash_next_trunk.go)验证一行已确认输入和最多七个候选。[卷积内核](../internal/compute/hip/kernels/gdn27.ll)原先与递推共享检查点布局，主状态保存最后一行。旧版首次超过四行时，每个 GDN 从三个槽扩到七个，36 层增加约 449 MiB。下文的重放方案已移除这次扩容。拒绝时恢复对应前缀的递推和卷积状态、PLE 历史及前两枚词元，重写被拒绝位置的 KV。输出端把全部验证行的 `output_hc` 合并到一次 [FlashNextMix](../internal/compute/hip/flash_next.go)，主干始终用完整词表确认。
 
 同一矩阵题的 Perch 普通解码和 Gufo 存档从第 57 个字符开始分歧，不能把两者轮数差距全归因于预测策略。临时在同一进程中复测 Gufo 单会话使用的 0.75 阈值和 7 候选上限，验证 95 轮，两次 39.33、40.54 tok/s。前后两次默认配置验证 110 轮，41.34、43.03 tok/s。减少验证次数仍需抵消更宽批次和额外预测的成本。
 
@@ -1059,6 +1059,36 @@ PERCH_FLASH_NEXT_PREDICT=1 scripts/hip-go test -count=1 -v -timeout=15m ./intern
 第一组按对照、实验、对照、实验、实验、对照执行，取三次中位数。第二组按实验、对照、对照、实验执行，取两次均值。代码题每轮少读的草稿权重不足以抵消额外主干验证，补近期词后仍慢 5.4%。保留原词表策略。后续比较草稿压缩时应同时检查代码题的验证轮数和完整解码耗时。
 
 [原草稿前缀的代码题深度对照](benchmarks/flash-next/perch-mtp-code-depth.jsonl)按 3、0、7、0、3、7、7、3、0 交替执行。三次中位数依次为 55.36、52.58、52.83 tok/s。深度 7 把 73 轮降为 52 轮，单轮均耗时从 63.1 ms 增至 92.8 ms。按 52 轮计，若要超过深度 3，每轮需低于 88.6 ms。这里用 255 除以解码速度再除以轮数，末轮多出的输出不计入吞吐。可把代码题赋给上文的 `PERCH_FLASH_NEXT_PREDICT_PROMPT`，在 `TestFlashNextPrediction` 中将窗口设为 4096 并按上述顺序替换深度列表复测。
+
+#### Flash-Next 验证时保留起点，拒绝后重放递推
+
+[主干](../internal/compute/hip/flash_next_trunk.go)对每个 GDN 保留验证前的 FP32 矩阵。[flash_delta_to](../internal/compute/hip/kernels/gdn27.ll)沿用 [delta_body](../internal/compute/hip/kernels/delta.ll) 的运算顺序，把最后一行的状态写到另一块矩阵。全部接受时直接沿用结果。发生拒绝时，[GDN](../internal/compute/hip/dense_gdn.go) 已经保留卷积归一化后的 QKV 和门控系数，重放保留行的递推即可，无需重做投影、路由和专家计算。卷积窗口直接与相应的历史槽交换地址。两块矩阵和各个窗口可以独立轮换，释放仍按原始分配地址处理。
+
+下表为 36 层验证额外分配量，按 FP32 元素数计算，不含主状态、KV 或分配器开销。旧版每个槽有 786432 个矩阵元素和 30720 个卷积历史元素。新版每层有一块备用矩阵、七份卷积窗口和八行各 10336 个元素的重放输入。首次验证后不再随深度扩容。
+
+| 最大验证宽度 | 原快照 | 重放 | 节省 |
+|---|---:|---:|---:|
+| 2～4 行 | 336.66 MiB | 148.89 MiB | 187.77 MiB |
+| 5～8 行 | 785.53 MiB | 148.89 MiB | 636.64 MiB |
+
+每次八行验证省去 36 × 7 份矩阵快照写入，共 756 MiB 逻辑写入。拒绝时要重新读取起点矩阵并更新状态。实际带宽收益取决于拒绝频率和保留长度。
+
+[同进程对照](benchmarks/flash-next/perch-gdn-replay.jsonl)使用 Radeon 8060S、UD-Q4_K_XL、共享 Q8_0 MTP、4096 窗口和 FP32 KV。矩阵题和 Python 代码题各自重置并预填充，逐词校验 256 个输出。计时为首词之后的 255 个词元。测试版在重置时切换旧快照与重放，顺序为旧 3、新 3、旧 7、新 7，再反向执行，重放产生的废弃输出临时写入 `p.y`，提交版改用 `p.scratch`。
+
+| 任务和深度 | 快照两轮 tok/s | 重放两轮 tok/s | 主干验证次数 |
+|---|---:|---:|---:|
+| 矩阵 3 | 41.44 / 42.64 | 41.60 / 43.69 | 110 |
+| 矩阵 7 | 28.20 / 41.31 | 38.32 / 42.32 | 102 |
+| 代码 3 | 54.21 / 55.19 | 56.62 / 56.70 | 73 |
+| 代码 7 | 52.12 / 52.20 | 54.75 / 54.40 | 52 |
+
+矩阵题深度 7 的旧版第一轮包含首次扩容，单次低值不能用于估算稳态收益。代码题两次均值在深度 3 和 7 分别提升 3.6% 和 4.6%。这两题仍以深度 3 较快。
+
+重新执行 `scripts/build-quant`。运行上文整模预测测试，另用下列命令检查连续批次在全部 35 种宽度及保留长度组合下的输出、矩阵和卷积窗口。参考路径保存每个前缀，矩阵和窗口按 FP32 位模式逐项比较。
+
+```bash
+PERCH_TEST_MTP=1 scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestFlashNextGDNReplay$'
+```
 
 ### Flash-Next 长提示中间批次只更新末层历史
 

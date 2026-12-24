@@ -1,7 +1,7 @@
 ; Qwen3.8-27B has three banks of 16 value heads, with separate gate and
 ; QKV projections. Keep each 128x128 state resident across the batch.
 define amdgpu_kernel void @delta27(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens) #0 {
-  call void @delta_body(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens, i1 true, i32 48, i32 10240, ptr addrspace(1) null)
+  call void @delta_body(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens, i1 true, i32 48, i32 10240, ptr addrspace(1) null, ptr addrspace(1) %state)
   ret void
 }
 
@@ -166,8 +166,14 @@ define amdgpu_kernel void @add27(ptr addrspace(1) %x, ptr addrspace(1) %res) #0 
   ret void
 }
 
+; Keep the input matrix intact until Flash-Next accepts the batch.
+define amdgpu_kernel void @flash_delta_to(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens, ptr addrspace(1) %dest) #0 {
+  call void @delta_body(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens, i1 true, i32 48, i32 10240, ptr addrspace(1) null, ptr addrspace(1) %dest)
+  ret void
+}
+
 define amdgpu_kernel void @verify_delta27(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens, ptr addrspace(1) %snap) #0 {
-  call void @delta_body(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens, i1 true, i32 48, i32 10240, ptr addrspace(1) %snap)
+  call void @delta_body(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens, i1 true, i32 48, i32 10240, ptr addrspace(1) %snap, ptr addrspace(1) %state)
   ret void
 }
 

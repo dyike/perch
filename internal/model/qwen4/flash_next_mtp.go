@@ -31,7 +31,7 @@ type flashPredictor struct {
 
 // SetMTPDepth sets the candidate limit after EnableMTP. Zero selects
 // adaptive depth. Only grow after two saturated, fully accepted rounds,
-// so an isolated easy token cannot trigger a wide checkpoint allocation.
+// so an isolated easy token does not trigger a wider verification batch.
 func (s *FlashNextSession) SetMTPDepth(depth int) error {
 	d := s.draft
 	if d == nil || depth < 0 || depth >= compute.FlashNextVerifyRows {

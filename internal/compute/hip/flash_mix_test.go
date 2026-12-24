@@ -430,6 +430,89 @@ func TestFlashNextResidualPack(t *testing.T) {
 	}
 }
 
+func flashTestGDNWeights(t *testing.T, p *Packed, rng *rand.Rand) compute.DenseGDNWeights {
+	t.Helper()
+	const width = 2560
+	matrix := func(kind, rows, cols int) compute.PackedMatrix { return flashTestMatrix(t, p, rng, kind, rows, cols) }
+	weights := compute.DenseGDNWeights{
+		QKV: matrix(8, gdnChannels, width), Gate: matrix(8, gdnValues, width), Out: matrix(8, width, gdnValues),
+		Alpha: matrix(0, gdnHeads, width), Beta: matrix(0, gdnHeads, width),
+		Conv: matrix(0, gdnChannels, 4).Data, Norm: matrix(0, 1, 128).Data,
+		A: make([]byte, 4*gdnHeads), DT: matrix(0, 1, gdnHeads).Data,
+	}
+	// gates27 computes exp(A * softplus(x)). Positive random A would
+	// amplify the state across batches until even the reference overflows.
+	for h := range gdnHeads {
+		binary.LittleEndian.PutUint32(weights.A[4*h:], math.Float32bits(-rng.Float32()/128))
+	}
+	return weights
+}
+
+// Compare consecutive partial and full accepts against the original
+// per-prefix matrices, including a rewind on the very first (reset) batch.
+func TestFlashNextGDNReplay(t *testing.T) {
+	if os.Getenv("PERCH_TEST_MTP") != "1" {
+		t.Skip("set PERCH_TEST_MTP=1")
+	}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	check(err)
+	defer p.Close()
+	if p.gdn27.deltaTo == 0 {
+		t.Fatal("run scripts/build-quant")
+	}
+	const width = 2560
+	rng := rand.New(rand.NewPCG(48, 128))
+	w := flashTestGDNWeights(t, p, rng)
+	base, err := p.newGDN(w, width)
+	check(err)
+	g, err := p.newGDN(w, width)
+	check(err)
+	var r flashReplay
+	check(p.prepareFlashReplay(&r))
+	check(p.check("allocate reference", p.malloc(&base.snap, (compute.FlashNextVerifyRows-1)*denseStateBytes)))
+	p.denseStates = append(p.denseStates, base.snap)
+	got, want := make([]float32, gdnMatrix+gdnHistory), make([]float32, gdnMatrix+gdnHistory)
+	reset := true
+	for n := compute.FlashNextVerifyRows; n >= 2; n-- {
+		for keep := 1; keep <= n; keep++ {
+			x := make([]float32, width*n)
+			for i := range x {
+				x[i] = rng.Float32()*2 - 1
+			}
+			check(p.writeInput(p.x, x))
+			check(base.run(reset, n))
+			check(p.readOutput(p.x, want[:len(x)]))
+			check(p.writeInput(p.x, x))
+			g.replay = &r
+			check(g.run(reset, n))
+			g.replay = nil
+			check(p.readOutput(p.x, got[:len(x)]))
+			if !slices.Equal(got[:len(x)], want[:len(x)]) {
+				t.Fatalf("output mismatch width=%d keep=%d", n, keep)
+			}
+			if keep < n {
+				check(p.check("restore reference", p.copyGPU(base.state, base.snap+uintptr(keep-1)*denseStateBytes, denseStateBytes)))
+				check(r.rewind(g, keep))
+			}
+			check(p.readOutput(base.state, want))
+			check(p.readOutput(g.state, got[:gdnMatrix]))
+			check(p.readOutput(g.history, got[gdnMatrix:]))
+			for i, v := range got {
+				if math.Float32bits(v) != math.Float32bits(want[i]) || math.IsNaN(float64(v)) {
+					t.Fatalf("width=%d keep=%d state[%d]=%g want %g", n, keep, i, v, want[i])
+				}
+			}
+			reset = false
+		}
+	}
+}
+
 // Compare whole and partial tiles in one stream, including the three
 // history rows used by the next convolution and the transition to decode.
 func TestFlashNextGDNFusion(t *testing.T) {
@@ -454,18 +537,7 @@ func TestFlashNextGDNFusion(t *testing.T) {
 	}
 	rng := rand.New(rand.NewPCG(48, 128))
 	const width = 2560
-	matrix := func(kind, rows, cols int) compute.PackedMatrix { return flashTestMatrix(t, p, rng, kind, rows, cols) }
-	weights := compute.DenseGDNWeights{
-		QKV: matrix(8, gdnChannels, width), Gate: matrix(8, gdnValues, width), Out: matrix(8, width, gdnValues),
-		Alpha: matrix(0, gdnHeads, width), Beta: matrix(0, gdnHeads, width),
-		Conv: matrix(0, gdnChannels, 4).Data, Norm: matrix(0, 1, 128).Data,
-		A: make([]byte, 4*gdnHeads), DT: matrix(0, 1, gdnHeads).Data,
-	}
-	// gates27 computes exp(A * softplus(x)). Positive random A would
-	// amplify the state across batches until even the reference overflows.
-	for h := range gdnHeads {
-		binary.LittleEndian.PutUint32(weights.A[4*h:], math.Float32bits(-rng.Float32()/128))
-	}
+	weights := flashTestGDNWeights(t, p, rng)
 	ref, err := p.newGDN(weights, width)
 	check(err)
 	fused, err := p.newGDN(weights, width)

@@ -20,16 +20,18 @@ const (
 )
 
 type denseGDNKernels struct {
-	input, qkvConv, boundary, headPack       uintptr
-	verifyConv, verifyConv8, verifyDelta, q8 uintptr
-	triple, tripleRows8                      uintptr
-	conv, gates, delta, head, rms, add       uintptr
+	input, qkvConv, boundary, headPack                uintptr
+	verifyConv, verifyConv8, verifyDelta, deltaTo, q8 uintptr
+	triple, tripleRows8                               uintptr
+	conv, gates, delta, head, rms, add                uintptr
 }
 
 // DenseGDN owns the recurrent state of one layer and one sequence. The
 // Packed backend releases it on Close. Calls sharing a backend must be serialized.
 type DenseGDN struct {
 	snap                     uintptr
+	history                  uintptr
+	replay                   *flashReplay
 	p                        *Packed
 	w                        compute.DenseGDNWeights
 	state, conv, norm, a, dt uintptr
@@ -99,6 +101,7 @@ func (p *Packed) newGDN(w compute.DenseGDNWeights, width int) (*DenseGDN, error)
 		return nil, err
 	}
 	p.denseStates = append(p.denseStates, g.state)
+	g.history = g.state + 4*gdnMatrix
 	return g, nil
 }
 
@@ -258,6 +261,9 @@ func (g *DenseGDN) run(reset bool, n int) error {
 	beta := alpha + uintptr(n*gdnHeads*4)
 	coeff := beta + uintptr(n*gdnHeads*4)
 	out := coeff + uintptr(n*2*gdnHeads*4)
+	if g.replay != nil {
+		qkv, coeff = g.replay.qkv, g.replay.coeff
+	}
 	var packing densePacking
 	project := func(m compute.PackedMatrix, dst uintptr) error {
 		return p.denseWith(m, p.x, dst, n, w.QKV.Cols, m.Rows, &packing)
@@ -306,27 +312,36 @@ func (g *DenseGDN) run(reset bool, n int) error {
 	if err := p.decodeKernel(k.gates, uint32((n*gdnHeads+31)/32), alpha, beta, g.a, g.dt, coeff, uintptr(n)); err != nil {
 		return err
 	}
-	if g.snap != 0 {
-		hist := g.snap + 4*gdnMatrix
+	if g.snap != 0 || g.replay != nil {
 		fn := k.verifyConv
-		args := [12]uintptr{qkv, g.conv, g.state + 4*gdnMatrix, clear, uintptr(n)}
+		args := [12]uintptr{qkv, g.conv, g.history, clear, uintptr(n)}
 		slots := 3
 		if n > 4 {
 			fn, slots = k.verifyConv8, compute.FlashNextVerifyRows-1
 		}
-		for i := range slots {
-			args[5+i] = hist + uintptr(i)*denseStateBytes
+		if g.replay != nil {
+			copy(args[5:], g.replay.history[:slots])
+		} else {
+			for i := range slots {
+				args[5+i] = g.snap + 4*gdnMatrix + uintptr(i)*denseStateBytes
+			}
 		}
 		if err := p.decodeKernel(fn, gdnChannels/128, args[:5+slots]...); err != nil {
 			return err
 		}
-		if err := p.decodeKernel(k.verifyDelta, gdnValues/4, g.state, qkv, out, clear, coeff, uintptr(n), g.snap); err != nil {
+		if r := g.replay; r != nil {
+			if err := p.decodeKernel(k.deltaTo, gdnValues/4, g.state, qkv, out, clear, coeff, uintptr(n), r.prior); err != nil {
+				return err
+			}
+			g.state, r.prior = r.prior, g.state
+			r.reset = clear
+		} else if err := p.decodeKernel(k.verifyDelta, gdnValues/4, g.state, qkv, out, clear, coeff, uintptr(n), g.snap); err != nil {
 			return err
 		}
 	} else {
 		if fused {
 			full := n / 128 * 128
-			history := g.state + 4*gdnMatrix
+			history := g.history
 			if err := p.kernelGrid(k.boundary, gdnChannels/128, uint32(full/128), 32, out, g.conv, history, clear, uintptr(full), qkv); err != nil {
 				return err
 			}
@@ -338,7 +353,7 @@ func (g *DenseGDN) run(reset bool, n int) error {
 					return err
 				}
 			}
-		} else if err := p.decodeKernel(k.conv, gdnChannels/128, qkv, g.conv, g.state+4*gdnMatrix, clear, uintptr(n)); err != nil {
+		} else if err := p.decodeKernel(k.conv, gdnChannels/128, qkv, g.conv, g.history, clear, uintptr(n)); err != nil {
 			return err
 		}
 		fn, waves := k.delta, uint32(gdnValues/4)
@@ -384,5 +399,5 @@ func (g *DenseGDN) ReadState(matrix, history []float32) error {
 	if err := p.check("read dense GDN matrix", p.download(&matrix[0], g.state, 4*gdnMatrix, deviceToHost)); err != nil {
 		return err
 	}
-	return p.check("read dense GDN convolution", p.download(&history[0], g.state+4*gdnMatrix, 4*gdnHistory, deviceToHost))
+	return p.check("read dense GDN convolution", p.download(&history[0], g.history, 4*gdnHistory, deviceToHost))
 }
