@@ -177,6 +177,12 @@ define amdgpu_kernel void @verify_conv27(ptr addrspace(1) %inputs, ptr addrspace
   ret void
 }
 
+; Flash-Next can verify seven drafts plus one confirmed token.
+define amdgpu_kernel void @verify_conv27_8(ptr addrspace(1) %inputs, ptr addrspace(1) %w, ptr addrspace(1) %history, i32 %reset, i32 %tokens, ptr addrspace(1) %first, ptr addrspace(1) %second, ptr addrspace(1) %third, ptr addrspace(1) %fourth, ptr addrspace(1) %fifth, ptr addrspace(1) %sixth, ptr addrspace(1) %seventh) #0 {
+  call void @conv_norm_impl(ptr addrspace(1) %inputs, ptr addrspace(1) %w, ptr addrspace(1) %history, i32 %reset, i32 %tokens, ptr addrspace(1) %first, ptr addrspace(1) %second, ptr addrspace(1) %third, ptr addrspace(1) %fourth, ptr addrspace(1) %fifth, ptr addrspace(1) %sixth, ptr addrspace(1) %seventh, i32 2560, i32 2560)
+  ret void
+}
+
 ; Process 4 GDN coefficients across 4 positions with the original FP32 reduction.
 define amdgpu_kernel void @gdn_q8_4_4(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
 entry:

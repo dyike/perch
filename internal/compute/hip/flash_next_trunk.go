@@ -30,11 +30,41 @@ func (p *Packed) SetFlashNextGufo(enabled bool) error {
 type flashExpertMix struct{ weights, scalar uintptr }
 
 type flashBlock struct {
-	w          compute.FlashNextBlock
-	g          *DenseGDN
-	bank       attentionBank
-	checkpoint uintptr
-	norm       uintptr
+	w               compute.FlashNextBlock
+	g               *DenseGDN
+	bank            attentionBank
+	checkpoint      uintptr
+	checkpointIndex int
+	checkpointSlots int
+	norm            uintptr
+}
+
+// Keep the three-slot footprint until the first wide verification.
+// No previous snapshot is live when a new verification starts.
+func (p *Packed) ensureFlashCheckpoints(b *flashBlock, n int) error {
+	if n-1 <= b.checkpointSlots {
+		return nil
+	}
+	slots := 3
+	if n > 4 {
+		slots = compute.FlashNextVerifyRows - 1
+	}
+	var addr uintptr
+	if err := p.check("allocate Flash-Next checkpoints", p.malloc(&addr, uintptr(slots)*denseStateBytes)); err != nil {
+		return err
+	}
+	if b.checkpoint == 0 {
+		b.checkpointIndex = len(p.denseStates)
+		p.denseStates = append(p.denseStates, addr)
+	} else {
+		if err := p.check("free Flash-Next checkpoints", p.free(b.checkpoint)); err != nil {
+			p.denseStates = append(p.denseStates, addr)
+			return err
+		}
+		p.denseStates[b.checkpointIndex] = addr
+	}
+	b.checkpoint, b.checkpointSlots = addr, slots
+	return nil
 }
 
 // NewFlashNextSpan keeps the residual, GDN states and KV on the GPU.
@@ -163,14 +193,17 @@ func (p *Packed) FlashNextSpan(weights []compute.FlashNextBlock, angles []float3
 	return func(pos int, res []float32) error {
 		n := len(res) / 10240
 		// Only the predictor may replay speculative rows. Its first row
-		// used the confirmed hidden state, so at most two need replacing.
-		replay := draft && pos < next && next-pos <= 2
+		// used the confirmed hidden state, so only later drafts need replacing.
+		replay := draft && pos < next && next-pos <= compute.FlashNextVerifyRows-2
 		if p.mod == 0 || pos < 0 || pos > capacity-n || pos != 0 && pos != next && !replay || n < 1 || n > compute.FlashNextBatch || len(res) != n*10240 {
 			return errors.New("invalid Flash-Next span input or history")
 		}
 		checking := verify != nil && verify.Active
-		if checking && (n < 2 || n > 4 || p.gdn27.verifyConv == 0 || p.gdn27.verifyDelta == 0) {
+		if checking && (n < 2 || n > compute.FlashNextVerifyRows || p.gdn27.verifyConv == 0 || p.gdn27.verifyDelta == 0) {
 			return errors.New("invalid Flash-Next verification batch")
+		}
+		if checking && n > 4 && p.gdn27.verifyConv8 == 0 {
+			return errors.New("missing Flash-Next wide verification kernel, run scripts/build-quant")
 		}
 		verified = 0
 		end := pos + n
@@ -257,11 +290,8 @@ func (p *Packed) FlashNextSpan(weights []compute.FlashNextBlock, angles []float3
 			}
 			if b.g != nil {
 				if checking {
-					if b.checkpoint == 0 {
-						if err := p.check("allocate Flash-Next checkpoints", p.malloc(&b.checkpoint, 3*denseStateBytes)); err != nil {
-							return err
-						}
-						p.denseStates = append(p.denseStates, b.checkpoint)
+					if err := p.ensureFlashCheckpoints(b, n); err != nil {
+						return err
 					}
 					b.g.snap = b.checkpoint
 				}

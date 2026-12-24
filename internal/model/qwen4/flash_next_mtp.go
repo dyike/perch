@@ -23,6 +23,49 @@ type flashPredictor struct {
 	confidence float32
 	proposed   int
 	depth      int
+	adaptive   bool
+	full       bool
+}
+
+// SetMTPDepth sets the candidate limit after EnableMTP. Zero selects
+// adaptive depth. Only grow after two saturated, fully accepted rounds,
+// so an isolated easy token cannot trigger a wide checkpoint allocation.
+func (s *FlashNextSession) SetMTPDepth(depth int) error {
+	d := s.draft
+	if d == nil || depth < 0 || depth >= compute.FlashNextVerifyRows {
+		return errors.New("Flash-Next MTP requires an active predictor and depth 0..7")
+	}
+	d.adaptive = depth == 0
+	d.depth = depth
+	d.resetDepth()
+	return nil
+}
+
+func (d *flashPredictor) resetDepth() {
+	d.full = false
+	if d.adaptive {
+		d.depth = 3
+	}
+}
+
+func (d *flashPredictor) observe(accepted int) {
+	if !d.adaptive {
+		return
+	}
+	if accepted != d.proposed {
+		d.resetDepth()
+		return
+	}
+	if accepted != d.depth {
+		d.full = false
+		return
+	}
+	if d.full {
+		d.depth = min(d.depth+2, compute.FlashNextVerifyRows-1)
+		d.full = false
+	} else {
+		d.full = true
+	}
 }
 
 // EnableMTP attaches the shared-head predictor before a fresh prompt.
@@ -115,7 +158,7 @@ func (s *FlashNextSession) forecast(kvOnly bool) (int, error) {
 	return id, err
 }
 
-// StepMTP returns up to four target-confirmed predictions. If the draft
+// StepMTP returns up to eight target-confirmed predictions. If the draft
 // misses, discard its KV row and restore all 36 GDNs plus the PLE history.
 func (s *FlashNextSession) StepMTP() ([]int, error) {
 	d, q := s.draft, s.seq
@@ -154,7 +197,11 @@ func (s *FlashNextSession) StepMTP() ([]int, error) {
 	// Discard speculative predictor KV. Replay the confirmed hidden rows
 	// from the target on the next call.
 	d.pos = q.pos
-	return s.verifyPrediction(chain...)
+	ids, err := s.verifyPrediction(chain...)
+	if err == nil {
+		d.observe(len(ids) - 1)
+	}
+	return ids, err
 }
 
 func (s *FlashNextSession) verifyPrediction(chain ...int) ([]int, error) {
@@ -174,13 +221,9 @@ func (s *FlashNextSession) verifyPrediction(chain ...int) ([]int, error) {
 	if q.err != nil {
 		return nil, q.err
 	}
-	rows := make(vector, 0, n*flashWidth)
-	for i := range n {
-		x, _ := s.mix("output_hc", res[i*wide:(i+1)*wide])
-		if q.err != nil {
-			return nil, q.err
-		}
-		rows = append(rows, x...)
+	rows, _ := s.mix("output_hc", res)
+	if q.err != nil {
+		return nil, q.err
 	}
 	ids, err := d.device.GreedyBatch(q.matrix("output"), rows)
 	if err != nil {

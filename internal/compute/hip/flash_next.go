@@ -243,18 +243,20 @@ func (p *Packed) PreparePackedBatch(banks [][]byte) (err error) {
 }
 
 // FlashNextMix returns the 2560-wide mixed input followed by four optional
-// injection logits. Keep the 320-wide bottleneck and all gates on device.
+// injection logits. Verification heads without injection can mix all
+// confirmed and speculative rows in one device round trip.
 func (p *Packed) FlashNextMix(down, up, inject compute.PackedMatrix, x, y []float32) error {
 	const width, wide, rank = 2560, 10240, 320
-	if p.mod == 0 || p.flashNextHC == 0 || p.flashNextAct == 0 || len(x) != wide ||
+	n := len(x) / wide
+	if p.mod == 0 || p.flashNextHC == 0 || p.flashNextAct == 0 || n < 1 || n > compute.FlashNextVerifyRows || len(x) != n*wide ||
 		down.Cols != wide || down.Rows != rank || down.Kind != 8 || up.Cols != rank || up.Rows != wide || up.Kind != 8 ||
-		(inject.Rows != 0 && (inject.Cols != wide || inject.Rows != 4 || inject.Kind != 0)) || len(y) != width+inject.Rows {
+		(inject.Rows != 0 && (n != 1 || inject.Cols != wide || inject.Rows != 4 || inject.Kind != 0)) || len(y) != n*width+inject.Rows {
 		return errors.New("invalid Flash-Next mixer or missing kernels")
 	}
 	if err := p.writeInput(p.x, x); err != nil {
 		return err
 	}
-	if err := p.runFlashMixer(down, up, inject, p.x, p.y, p.y+width*4, 1); err != nil {
+	if err := p.runFlashMixer(down, up, inject, p.x, p.y, p.y+uintptr(n*width*4), n); err != nil {
 		return err
 	}
 	return p.readOutput(p.y, y)

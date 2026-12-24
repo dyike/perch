@@ -180,6 +180,9 @@ type FlashNextBlock struct {
 // FlashNextBatch bounds the working set of one causal prefill tile.
 const FlashNextBatch = 4096
 
+// FlashNextVerifyRows includes one confirmed token and up to seven drafts.
+const FlashNextVerifyRows = 8
+
 // FlashNextVerify checkpoints a target batch. On rejection the
 // caller retains the accepted prefix and rewinds the recurrent state.
 type FlashNextVerify struct {

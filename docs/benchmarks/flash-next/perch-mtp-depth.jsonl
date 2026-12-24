@@ -1,0 +1,24 @@
+{"task": "matrix", "prompt": 36, "generated": 256, "mode": "AR", "decode": 24.59}
+{"task": "matrix", "prompt": 36, "generated": 256, "mode": "MTP", "serial_head": true, "depth": 3, "decode": 41.84, "accepted": 146, "drafts": 199, "calls": 110}
+{"task": "matrix", "prompt": 36, "generated": 256, "mode": "MTP", "serial_head": false, "depth": 3, "decode": 43.02, "accepted": 146, "drafts": 199, "calls": 110}
+{"task": "matrix", "prompt": 36, "generated": 256, "mode": "MTP", "serial_head": false, "depth": 0, "decode": 42.85, "accepted": 146, "drafts": 201, "calls": 110}
+{"task": "matrix", "prompt": 36, "generated": 256, "mode": "MTP", "serial_head": false, "depth": 7, "decode": 41.62, "accepted": 155, "drafts": 231, "calls": 102}
+{"task": "matrix", "prompt": 36, "generated": 256, "mode": "MTP", "serial_head": false, "depth": 0, "decode": 42.83, "accepted": 146, "drafts": 201, "calls": 110}
+{"task": "matrix", "prompt": 36, "generated": 256, "mode": "MTP", "serial_head": false, "depth": 3, "decode": 42.98, "accepted": 146, "drafts": 199, "calls": 110}
+{"task": "matrix", "prompt": 36, "generated": 256, "mode": "MTP", "serial_head": true, "depth": 3, "decode": 42.95, "accepted": 146, "drafts": 199, "calls": 110}
+{"task": "count", "prompt": 36, "generated": 256, "mode": "AR", "decode": 25.21}
+{"task": "count", "prompt": 36, "generated": 256, "mode": "MTP", "serial_head": true, "depth": 3, "decode": 59.7, "accepted": 192, "drafts": 192, "calls": 64}
+{"task": "count", "prompt": 36, "generated": 256, "mode": "MTP", "serial_head": false, "depth": 3, "decode": 59.98, "accepted": 192, "drafts": 192, "calls": 64}
+{"task": "count", "prompt": 36, "generated": 256, "mode": "MTP", "serial_head": false, "depth": 0, "decode": 69.32, "accepted": 223, "drafts": 223, "calls": 34}
+{"task": "count", "prompt": 36, "generated": 256, "mode": "MTP", "serial_head": false, "depth": 7, "decode": 70.12, "accepted": 223, "drafts": 224, "calls": 32}
+{"task": "count", "prompt": 36, "generated": 256, "mode": "MTP", "serial_head": false, "depth": 0, "decode": 69.37, "accepted": 223, "drafts": 223, "calls": 34}
+{"task": "count", "prompt": 36, "generated": 256, "mode": "MTP", "serial_head": false, "depth": 3, "decode": 59.8, "accepted": 192, "drafts": 192, "calls": 64}
+{"task": "count", "prompt": 36, "generated": 256, "mode": "MTP", "serial_head": true, "depth": 3, "decode": 59.79, "accepted": 192, "drafts": 192, "calls": 64}
+{"task": "story", "prompt": 29, "generated": 256, "mode": "AR", "decode": 24.99}
+{"task": "story", "prompt": 29, "generated": 256, "mode": "MTP", "serial_head": true, "depth": 3, "decode": 36.99, "accepted": 130, "drafts": 216, "calls": 127}
+{"task": "story", "prompt": 29, "generated": 256, "mode": "MTP", "serial_head": false, "depth": 3, "decode": 38.3, "accepted": 130, "drafts": 216, "calls": 127}
+{"task": "story", "prompt": 29, "generated": 256, "mode": "MTP", "serial_head": false, "depth": 0, "decode": 37.69, "accepted": 130, "drafts": 218, "calls": 127}
+{"task": "story", "prompt": 29, "generated": 256, "mode": "MTP", "serial_head": false, "depth": 7, "decode": 36.65, "accepted": 132, "drafts": 238, "calls": 125}
+{"task": "story", "prompt": 29, "generated": 256, "mode": "MTP", "serial_head": false, "depth": 0, "decode": 38.19, "accepted": 130, "drafts": 218, "calls": 127}
+{"task": "story", "prompt": 29, "generated": 256, "mode": "MTP", "serial_head": false, "depth": 3, "decode": 38.36, "accepted": 130, "drafts": 216, "calls": 127}
+{"task": "story", "prompt": 29, "generated": 256, "mode": "MTP", "serial_head": true, "depth": 3, "decode": 38.19, "accepted": 130, "drafts": 216, "calls": 127}

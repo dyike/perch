@@ -875,6 +875,9 @@ func TestFlashNextPrediction(t *testing.T) {
 		t.Fatal(err)
 	}
 	message := "请简述矩阵乘法的分块为何能提高缓存命中率，附上分块的伪代码，详细解释各个变量的含义。"
+	if text := os.Getenv("PERCH_FLASH_NEXT_PREDICT_PROMPT"); text != "" {
+		message = text
+	}
 	long := os.Getenv("PERCH_FLASH_NEXT_PREDICT_LONG") == "1"
 	if long {
 		message = strings.Repeat("矩阵乘法的分块有助于提高缓存命中率。\n", 420) + message
@@ -918,7 +921,7 @@ func TestFlashNextPrediction(t *testing.T) {
 	}
 	// Force every possible accepted prefix and continue without a reset.
 	i := 1
-	for width := 2; width <= 4; width++ {
+	for width := 2; width <= compute.FlashNextVerifyRows; width++ {
 		for count := 1; count <= width; count++ {
 			chain := slices.Clone(ref[i-1 : i-1+width])
 			if count < width {
@@ -932,8 +935,10 @@ func TestFlashNextPrediction(t *testing.T) {
 		}
 	}
 	t.Log("forced acceptance and rollback passed")
-	for _, depth := range []int{1, 3} {
-		s.draft.depth = depth
+	for _, depth := range []int{1, 3, 5, 7, 0} {
+		if err := s.SetMTPDepth(depth); err != nil {
+			t.Fatal(err)
+		}
 		first, err = s.Next(true, prompt)
 		if err != nil || first != ref[0] {
 			t.Fatalf("reset=%d want %d err=%v", first, ref[0], err)
@@ -941,8 +946,9 @@ func TestFlashNextPrediction(t *testing.T) {
 		start = time.Now()
 		calls, accepted, proposed := 0, 0, 0
 		for i := 1; i < n; {
+			limit := s.draft.depth
 			ids, err := s.StepMTP()
-			if err != nil || len(ids) < 1 || len(ids) > 4 {
+			if err != nil || len(ids) < 1 || len(ids) > limit+1 {
 				t.Fatalf("step %d: %v %v", i, ids, err)
 			}
 			calls++

@@ -6,6 +6,8 @@ import (
 	"os"
 	"slices"
 	"testing"
+
+	"github.com/dyike/perch/internal/compute"
 )
 
 func TestQ51(t *testing.T) {
@@ -93,13 +95,13 @@ func TestFlashNextRejectsInvalidInput(t *testing.T) {
 
 func TestFlashNextRestorePLE(t *testing.T) {
 	const wide = 4 * flashWidth
-	rows := make(vector, 13*wide)
+	rows := make(vector, (9+compute.FlashNextVerifyRows)*wide)
 	for i := range rows {
 		rows[i] = float32(i)
 	}
-	tokens := []int{23, 248044, 47, 51}
-	want := [][2]uint64{{23, 17}, {248044, 248044}, {47, 248044}}
-	for n := 2; n <= 4; n++ {
+	tokens := []int{23, 248044, 47, 51, 52, 248044, 54}
+	want := [][2]uint64{{23, 17}, {248044, 248044}, {47, 248044}, {51, 47}, {52, 51}, {248044, 248044}, {54, 248044}}
+	for n := 2; n <= compute.FlashNextVerifyRows; n++ {
 		for keep := 1; keep < n; keep++ {
 			q := session{pleHistory: slices.Clone(rows[n*wide : (n+9)*wide])}
 			q.restoreFlashPLE(rows[wide:n*wide], [2]uint64{17, 13}, tokens[:keep])
@@ -143,5 +145,44 @@ func TestFlashNextPLEInput(t *testing.T) {
 			t.Fatal("bad EOS history")
 		}
 		q.prev = end
+	}
+}
+
+func TestFlashNextMTPDepth(t *testing.T) {
+	var s FlashNextSession
+	if s.SetMTPDepth(3) == nil {
+		t.Fatal("depth without predictor")
+	}
+	d := new(flashPredictor)
+	s.draft = d
+	if s.SetMTPDepth(0) != nil || s.SetMTPDepth(-1) == nil || s.SetMTPDepth(8) == nil {
+		t.Fatal("invalid depth validation")
+	}
+	for i, tc := range []struct{ proposed, accepted, want int }{
+		{3, 3, 3}, {2, 2, 3}, // confidence stop breaks a streak
+		{3, 3, 3}, {3, 3, 5}, {5, 5, 5}, {5, 5, 7}, {7, 7, 7}, {7, 7, 7},
+		{6, 5, 3}, // the first rejected draft returns to the narrow path
+		{3, 3, 3}, {3, 3, 5},
+	} {
+		d.proposed = tc.proposed
+		d.observe(tc.accepted)
+		if d.depth != tc.want {
+			t.Fatalf("round %d: depth=%d want %d", i, d.depth, tc.want)
+		}
+	}
+	d.resetDepth()
+	if d.depth != 3 || d.full {
+		t.Fatal("new prompt inherited depth")
+	}
+	for depth := 1; depth <= 7; depth++ {
+		if err := s.SetMTPDepth(depth); err != nil {
+			t.Fatal(err)
+		}
+		d.proposed = depth
+		d.observe(0)
+		d.resetDepth()
+		if d.depth != depth {
+			t.Fatalf("manual limit changed to %d", d.depth)
+		}
 	}
 }

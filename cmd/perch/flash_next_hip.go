@@ -31,13 +31,23 @@ func runFlashNext(args []string) (err error) {
 	halfOutput := flags.Bool("half-output", false, "store grouped expert outputs in FP16 before mixing (requires mixed precision, may reduce long-context retrieval accuracy)")
 	halfKV := flags.Bool("kv-f16", false, "store attention keys and values in FP16 (may change generated tokens)")
 	mtp := flags.Bool("mtp", false, "experimental shared Q8 prediction")
+	depth := flags.Int("mtp-depth", 3, "MTP draft limit (1-7, 0 for adaptive depth)")
 	mtpPath := flags.String("mtp-model", os.Getenv("PERCH_FLASH_NEXT_MTP"), "path to shared Flash-Next MTP GGUF")
 	limit := flags.Int("tokens", 128, "maximum generated tokens")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if flags.NArg() != 0 || (*prompt == "") == (*file == "") || *limit < 1 {
-		return errors.New("usage: perch run flash-next (-prompt TEXT | -prompt-file PATH) [-tokens N] [-dir DIR] [-mixed-precision=false] [-router-f16] [-half-output | -gufo-prefill] [-kv-f16] [-mtp [-mtp-model PATH]]")
+		return errors.New("usage: perch run flash-next (-prompt TEXT | -prompt-file PATH) [-tokens N] [-dir DIR] [-mixed-precision=false] [-router-f16] [-half-output | -gufo-prefill] [-kv-f16] [-mtp [-mtp-model PATH] [-mtp-depth 0..7]]")
+	}
+	var depthSet bool
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "mtp-depth" {
+			depthSet = true
+		}
+	})
+	if *depth < 0 || *depth >= compute.FlashNextVerifyRows || !*mtp && depthSet {
+		return errors.New("-mtp-depth requires -mtp and a value from 0 to 7")
 	}
 	if *router && !*mixed {
 		return errors.New("-router-f16 requires -mixed-precision")
@@ -110,6 +120,9 @@ func runFlashNext(args []string) (err error) {
 	}
 	if predictor != nil {
 		if err := s.EnableMTP(predictor); err != nil {
+			return err
+		}
+		if err := s.SetMTPDepth(*depth); err != nil {
 			return err
 		}
 	}

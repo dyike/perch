@@ -20,10 +20,10 @@ const (
 )
 
 type denseGDNKernels struct {
-	qkvConv, boundary, headPack        uintptr
-	verifyConv, verifyDelta, q8        uintptr
-	triple, tripleRows8                uintptr
-	conv, gates, delta, head, rms, add uintptr
+	qkvConv, boundary, headPack              uintptr
+	verifyConv, verifyConv8, verifyDelta, q8 uintptr
+	triple, tripleRows8                      uintptr
+	conv, gates, delta, head, rms, add       uintptr
 }
 
 // DenseGDN owns the recurrent state of one layer and one sequence. The
@@ -272,7 +272,16 @@ func (g *DenseGDN) run(reset bool, n int) error {
 	}
 	if g.snap != 0 {
 		hist := g.snap + 4*gdnMatrix
-		if err := p.decodeKernel(k.verifyConv, gdnChannels/128, qkv, g.conv, g.state+4*gdnMatrix, clear, uintptr(n), hist, hist+denseStateBytes, hist+2*denseStateBytes); err != nil {
+		fn := k.verifyConv
+		args := [12]uintptr{qkv, g.conv, g.state + 4*gdnMatrix, clear, uintptr(n)}
+		slots := 3
+		if n > 4 {
+			fn, slots = k.verifyConv8, compute.FlashNextVerifyRows-1
+		}
+		for i := range slots {
+			args[5+i] = hist + uintptr(i)*denseStateBytes
+		}
+		if err := p.decodeKernel(fn, gdnChannels/128, args[:5+slots]...); err != nil {
 			return err
 		}
 		if err := p.decodeKernel(k.verifyDelta, gdnValues/4, g.state, qkv, out, clear, coeff, uintptr(n), g.snap); err != nil {

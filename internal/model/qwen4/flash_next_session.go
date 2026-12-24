@@ -156,11 +156,12 @@ func (s *FlashNextSession) mix(name string, res vector) (vector, vector) {
 	if name != "output_hc" && name != "blk.48.nextn.hc_head" {
 		inject = q.matrix(name + "_inject")
 	}
-	out := make(vector, flashWidth+inject.Rows)
+	size := len(res) / 4
+	out := make(vector, size+inject.Rows)
 	if q.err == nil {
 		q.err = s.gpu.FlashNextMix(q.matrix(name+"_down"), q.matrix(name+"_up"), inject, x, out)
 	}
-	return out[:flashWidth], out[flashWidth:]
+	return out[:size], out[size:]
 }
 
 // Next consumes a nonempty prompt or continuation.
@@ -197,6 +198,7 @@ func (s *FlashNextSession) Next(reset bool, ids []int) (int, error) {
 		s.draft.ids = nil
 		if reset {
 			s.draft.pos = 0
+			s.draft.resetDepth()
 		}
 	}
 	var res vector

@@ -557,8 +557,8 @@ func OpenPacked(path string) (*Packed, error) {
 		}
 	}
 	for name, fn := range map[string]*uintptr{
-		"gdn_q8_4_4":    &p.gdn27.q8,
-		"verify_conv27": &p.gdn27.verifyConv, "verify_delta27": &p.gdn27.verifyDelta,
+		"gdn_q8_4_4":      &p.gdn27.q8,
+		"verify_conv27_8": &p.gdn27.verifyConv8, "verify_conv27": &p.gdn27.verifyConv, "verify_delta27": &p.gdn27.verifyDelta,
 		"wmma_qkv_conv27": &p.gdn27.qkvConv, "conv_boundary27": &p.gdn27.boundary, "flash_next_head_pack": &p.gdn27.headPack,
 		"delta27_three": &p.gdn27.triple, "delta27_three_rows8": &p.gdn27.tripleRows8,
 		"conv_norm27": &p.gdn27.conv, "gates27": &p.gdn27.gates, "delta27": &p.gdn27.delta, "head27": &p.gdn27.head,
@@ -2146,7 +2146,7 @@ func (p *Packed) argmaxBatch(rows, batch uint32, result uintptr) error {
 // GreedyBatch 对所有验证行共用一次词表读取，最后只取回每行胜出的 ID。
 func (p *Packed) GreedyBatch(w compute.PackedMatrix, x []float32) ([]int, error) {
 	width := w.Cols
-	if width != 2048 && !(width == 2560 && w.Kind == 8 && len(x) <= 4*width) {
+	if width != 2048 && !(width == 2560 && w.Kind == 8 && len(x) <= compute.FlashNextVerifyRows*width) {
 		return nil, errors.New("invalid verification head width")
 	}
 	n := len(x) / width

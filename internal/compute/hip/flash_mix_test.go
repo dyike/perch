@@ -840,3 +840,67 @@ func TestFlashNextCombineExact(t *testing.T) {
 		}
 	}
 }
+
+// The verification head has no injection. Batching must preserve every
+// row, including those that are discarded when a draft misses.
+func TestFlashNextVerifyMixer(t *testing.T) {
+	if os.Getenv("PERCH_TEST_MTP") != "1" {
+		t.Skip("set PERCH_TEST_MTP=1")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	rng := rand.New(rand.NewPCG(81, 5))
+	down := flashTestMatrix(t, p, rng, 8, 320, 10240)
+	up := flashTestMatrix(t, p, rng, 8, 10240, 320)
+	const rows = compute.FlashNextVerifyRows
+	x := make([]float32, rows*10240)
+	for i := range x {
+		x[i] = rng.Float32()*2 - 1
+	}
+	mix := func(in, out []float32) {
+		if err := p.FlashNextMix(down, up, compute.PackedMatrix{}, in, out); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ref := make([]float32, rows*2560)
+	for i := range rows {
+		mix(x[i*10240:(i+1)*10240], ref[i*2560:(i+1)*2560])
+	}
+	for n := 2; n <= rows; n++ {
+		out := make([]float32, n*2560)
+		mix(x[:n*10240], out)
+		for i, v := range out {
+			if math.Float32bits(v) != math.Float32bits(ref[i]) {
+				t.Fatalf("n=%d index=%d got %v want %v", n, i, v, ref[i])
+			}
+		}
+		if n != 2 && n != 4 && n != 8 {
+			continue
+		}
+		var samples [2][]time.Duration
+		for round := range 10 {
+			for _, path := range []int{round % 2, 1 - round%2} {
+				start := time.Now()
+				for range 16 {
+					if path == 0 {
+						for j := range n {
+							mix(x[j*10240:(j+1)*10240], out[j*2560:(j+1)*2560])
+						}
+					} else {
+						mix(x[:n*10240], out)
+					}
+				}
+				if round > 0 {
+					samples[path] = append(samples[path], time.Since(start)/16)
+				}
+			}
+		}
+		for _, v := range samples {
+			slices.Sort(v)
+		}
+		t.Logf("n=%d serial=%v batch=%v", n, samples[0][4], samples[1][4])
+	}
+}

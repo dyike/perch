@@ -85,3 +85,12 @@ func TestFlashNextGufoConflicts(t *testing.T) {
 		}
 	}
 }
+
+func TestFlashNextMTPDepth(t *testing.T) {
+	for _, args := range [][]string{{"-mtp-depth=3"}, {"-mtp-depth=0"}, {"-mtp", "-mtp-depth=-1"}, {"-mtp", "-mtp-depth=8"}} {
+		err := runFlashNext(append([]string{"-prompt", "test", "-dir", t.TempDir()}, args...))
+		if err == nil || !strings.Contains(err.Error(), "-mtp-depth") {
+			t.Errorf("%v returned %v", args, err)
+		}
+	}
+}
