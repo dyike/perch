@@ -285,6 +285,12 @@ func TestVerifyQ8(t *testing.T) {
 	}
 	defer p.Close()
 	fast, tiles, small := p.verifyQ8, p.verifyQ8Tiles, p.verifyQ8Small8
+	flash := p.flashQ8
+	for _, funcs := range flash {
+		if slices.Contains(funcs[:], uintptr(0)) {
+			t.Fatal("rebuild Flash-Next Q8 kernels")
+		}
+	}
 	if tiles == 0 || small == 0 || slices.Contains(fast[:], uintptr(0)) {
 		t.Fatal("rebuild Q8 kernels")
 	}
@@ -295,7 +301,8 @@ func TestVerifyQ8(t *testing.T) {
 		}
 	}
 	rng := rand.New(rand.NewPCG(22, 71))
-	for _, s := range [][3]int{{12288, 2048, 2048}, {8192, 2048, 2048}, {2048, 4096, 4096}, {8192, 256, 260}, {260, 8192, 8192}} {
+	for _, s := range [][3]int{{12288, 2048, 2048}, {8192, 2048, 2048}, {2048, 4096, 4096}, {8192, 256, 260}, {260, 8192, 8192},
+		{10240, 2560, 2560}, {2560, 6144, 6144}, {2048, 2560, 2564}, {2048, 6144, 6148}} {
 		rows, cols, pitch := s[0], s[1], s[2]
 		data := make([]byte, rows*cols/32*34)
 		for i := range data {
@@ -312,13 +319,23 @@ func TestVerifyQ8(t *testing.T) {
 		}
 		check(p.writeInput(p.x, x))
 		for _, n := range []int{2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 32, 64} {
+			fixed := cols == 2560 || cols == 6144
+			if fixed && n > 8 {
+				break
+			}
 			p.verifyRows = uint32(n)
 			var want []float32
 			for run := 0; run <= 5; run++ {
 				for _, path := range []int{run % 2, 1 - run%2} {
 					p.verifyQ8, p.verifyQ8Tiles, p.verifyQ8Small8 = [7]uintptr{}, 0, 0
-					if path == 1 {
+					if fixed || path == 1 {
 						p.verifyQ8, p.verifyQ8Tiles, p.verifyQ8Small8 = fast, tiles, small
+					}
+					// Compare the specialized shapes directly against the original
+					// Q8 vector kernels, including the padded-pitch fallback.
+					p.flashQ8 = [2][7]uintptr{}
+					if path == 1 {
+						p.flashQ8 = flash
 					}
 					project := func() { check(p.dense(m, p.x, p.y, n, pitch, rows)) }
 					if run == 0 {

@@ -56,6 +56,7 @@ type Packed struct {
 	narrowProjections                                                bool
 	narrow                                                           matrixTiles
 	verifyQ8                                                         [7]uintptr
+	flashQ8                                                          [2][7]uintptr
 	verifyQ81, verifyQ8Tiles, verifyQ8Small8                         uintptr
 	mvBF16, verifyBF168, verifyF328                                  uintptr
 	headQ64, headQ68, denseHead4                                     uintptr
@@ -355,6 +356,11 @@ func OpenPacked(path string) (*Packed, error) {
 	for i := range p.verifyQ8 {
 		if getFunction(&p.verifyQ8[i], p.mod, fmt.Sprintf("verify_q8_%d", i+2)) != 0 {
 			p.verifyQ8[i] = 0
+		}
+		for j, cols := range [...]int{2560, 6144} {
+			if getFunction(&p.flashQ8[j][i], p.mod, fmt.Sprintf("flash_q8_%d_%d", cols, i+2)) != 0 {
+				p.flashQ8[j][i] = 0
+			}
 		}
 	}
 	for name, fn := range map[string]*uintptr{

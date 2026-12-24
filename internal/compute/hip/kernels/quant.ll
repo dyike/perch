@@ -2082,6 +2082,79 @@ define amdgpu_kernel void @verify_q8_8(ptr addrspace(1) %w, ptr addrspace(1) %x,
   call void @verify_vec4_rows8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 8, i32 8)
   ret void
 }
+; Contiguous Flash-Next GDN and attention projections. Constant pitch
+; and loop bounds let the compiler schedule loads across Q8 blocks.
+; Keep the standard dense launch ABI and the same per-lane FMA order.
+define amdgpu_kernel void @flash_q8_2560_2(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @verify_q8_rows(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 2560, i32 2720, i32 %rows, i32 2560, i32 2, i32 2)
+  ret void
+}
+
+define amdgpu_kernel void @flash_q8_2560_3(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @verify_q8_rows(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 2560, i32 2720, i32 %rows, i32 2560, i32 3, i32 3)
+  ret void
+}
+
+define amdgpu_kernel void @flash_q8_2560_4(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @verify_q8_rows(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 2560, i32 2720, i32 %rows, i32 2560, i32 4, i32 4)
+  ret void
+}
+
+define amdgpu_kernel void @flash_q8_2560_5(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @verify_vec4_rows8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 2560, i32 2720, i32 %rows, i32 2560, i32 %n, i32 5, i32 8)
+  ret void
+}
+
+define amdgpu_kernel void @flash_q8_2560_6(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @verify_vec4_rows8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 2560, i32 2720, i32 %rows, i32 2560, i32 %n, i32 6, i32 8)
+  ret void
+}
+
+define amdgpu_kernel void @flash_q8_2560_7(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @verify_vec4_rows8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 2560, i32 2720, i32 %rows, i32 2560, i32 %n, i32 7, i32 8)
+  ret void
+}
+
+define amdgpu_kernel void @flash_q8_2560_8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @verify_vec4_rows8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 2560, i32 2720, i32 %rows, i32 2560, i32 %n, i32 8, i32 8)
+  ret void
+}
+
+define amdgpu_kernel void @flash_q8_6144_2(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @verify_q8_rows(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 6144, i32 6528, i32 %rows, i32 6144, i32 2, i32 2)
+  ret void
+}
+
+define amdgpu_kernel void @flash_q8_6144_3(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @verify_q8_rows(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 6144, i32 6528, i32 %rows, i32 6144, i32 3, i32 3)
+  ret void
+}
+
+define amdgpu_kernel void @flash_q8_6144_4(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @verify_q8_rows(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 6144, i32 6528, i32 %rows, i32 6144, i32 4, i32 4)
+  ret void
+}
+
+define amdgpu_kernel void @flash_q8_6144_5(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @verify_vec4_rows8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 6144, i32 6528, i32 %rows, i32 6144, i32 %n, i32 5, i32 8)
+  ret void
+}
+
+define amdgpu_kernel void @flash_q8_6144_6(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @verify_vec4_rows8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 6144, i32 6528, i32 %rows, i32 6144, i32 %n, i32 6, i32 8)
+  ret void
+}
+
+define amdgpu_kernel void @flash_q8_6144_7(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @verify_vec4_rows8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 6144, i32 6528, i32 %rows, i32 6144, i32 %n, i32 7, i32 8)
+  ret void
+}
+
+define amdgpu_kernel void @flash_q8_6144_8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
+  call void @verify_vec4_rows8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 6144, i32 6528, i32 %rows, i32 6144, i32 %n, i32 8, i32 8)
+  ret void
+}
+
 define amdgpu_kernel void @verify_q8_tiles(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n) #0 {
   call void @verify_vec4_rows8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 0, i32 8)
   ret void

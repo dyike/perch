@@ -337,7 +337,20 @@ func (p *Packed) denseProjection(m compute.PackedMatrix, x, y uintptr, n, pitch,
 			fn, gx = p.gdn27.q8, rows/4
 		} else if rows >= 2048 && rows%4 == 0 && pitch%4 == 0 && x%16 == 0 {
 			if (p.verifyRows == uint32(n) || p.verifyRows == 0) && n <= 8 {
-				if fast := p.verifyQ8[n-2]; fast != 0 {
+				fast := p.verifyQ8[n-2]
+				if fast != 0 && pitch == m.Cols {
+					switch m.Cols {
+					case 2560:
+						if f := p.flashQ8[0][n-2]; f != 0 {
+							fast = f
+						}
+					case 6144:
+						if f := p.flashQ8[1][n-2]; f != 0 {
+							fast = f
+						}
+					}
+				}
+				if fast != 0 {
 					fn, gx, gy = fast, rows/4, 1
 				}
 			} else if p.verifyRows == uint32(n) && n >= 9 && p.verifyQ8Tiles != 0 {

@@ -1158,6 +1158,36 @@ PERCH_FLASH_NEXT_PREDICT=1 scripts/hip-go test -count=1 -v -timeout=15m ./intern
 PERCH_TEST_MTP=1 scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestFlashNextGDNReplay$'
 ```
 
+#### Flash-Next 短批 Q8 投影固定输入宽度
+
+[调度](../internal/compute/hip/prefill.go)对 2～8 行、输入连续的 2560 和 6144 列 Q8_0 投影选择[专用入口](../internal/compute/hip/kernels/quant.ll)。每个波前仍处理四个输出行，权重行分别为 2720 和 6528 字节。编译时固定输入步长和循环次数，沿用通用内核的加载、FP32 累加与归约顺序。无需重排权重。带填充的输入或缺少专用入口的旧模块继续使用原内核。
+
+在 `TestFlashNextBatch` 中用不同输入，单块验证路径交替切换通用与专用入口，预热后各取 15 次中位数。下表包括混合投影、GDN 或注意力和专家层，单位为微秒。2～8 行整块输出与原版逐项相同。
+
+| 块号 | 4 行原版 → 新版 | 8 行原版 → 新版 |
+|---|---:|---:|
+| 1 | 1180 → 1148 | 1991 → 1780 |
+| 3 | 1117 → 1098 | 1908 → 1733 |
+| 5 | 1179 → 1142 | 2008 → 1802 |
+| 16 | 1109 → 1077 | 1956 → 1739 |
+
+[整模逐轮记录](benchmarks/flash-next/perch-mtp-q8-width.jsonl)沿用上节的 Radeon 8060S、UD-Q4_K_XL、共享 Q8_0 MTP、FP32 KV 和 4096 窗口。每题在同一进程用深度 7 分别预热两版，随后按记录的顺序交替运行。每次重置并预填充，核对全部 256 个词元，取首词后 255 个词元的三次吞吐中位数。
+
+| 任务 | 深度 | 原版 tok/s | 新版 tok/s | 变化 | 主干验证轮数 |
+|---|---:|---:|---:|---:|---:|
+| 矩阵 | 3 | 44.69 | 45.02 | +0.74% | 110 |
+| 矩阵 | 7 | 43.41 | 44.85 | +3.32% | 102 |
+| Python | 3 | 57.84 | 59.32 | +2.56% | 73 |
+| Python | 7 | 56.73 | 61.72 | +8.80% | 52 |
+
+相同任务与深度的验证轮数、候选数、接受数均未变化。Python 深度 7 每轮平均验证 5.92 行，按吞吐折算每轮由 86.4 ms 降至 79.5 ms，已快于深度 3 的整段解码。矩阵深度 7 平均只有 3.29 行，深度 3 仍略快。
+
+复测时在 `dfafe1c` 和本版分别执行 `scripts/build-quant`，沿用前文的 `TestFlashNextPrediction` 两题，将窗口设为 4096，比较深度 3 和 7。下列测试直接对照原向量内核，覆盖连续和带填充的输入。
+
+```bash
+PERCH_VERIFY_Q8=1 scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestVerifyQ8$'
+```
+
 ### Flash-Next 长提示中间批次只更新末层历史
 
 [FlashNextSession.Next](../internal/model/qwen4/flash_next_session.go) 逐批消耗提示，最后一批的最后一行才送入输出头。关闭 MTP 时，中间批次第 47 层的注意力输出和专家输出都不会被后续批次读取。开启 MTP 时，预测层的移位输入需要每一行主干隐藏状态，因此主干照常计算，只在[预测层](../internal/model/qwen4/flash_next_mtp.go)不产生候选的中间批次启用相同处理。单批提示、最后一批和候选验证保留完整路径。
