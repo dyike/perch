@@ -273,7 +273,7 @@ func (p *Packed) selectIndexBlocks(q, pooled, decodeKeys uintptr, past, n int) (
 	rows := indexScoreBytes / (stride * 4)
 	// 保证满批能两两共用同一键。即便分数区只能容纳奇数行也不拆散查询对。
 	tiled := stride > 4096 && p.indexTiled != 0 && !p.DisableLongIndex && !p.DisableIndexTiles
-	// 查询和键每层只打包一次。8K 及以上上下文启用 WMMA 筛选，每批限制至多 2048 行以匹配 54 MiB 候选表。
+	// 查询和键每层只打包一次。8K 及以上上下文启用 WMMA 筛选，每批最多 2048 行以匹配候选表。
 	screen := p.screenScore != 0 && p.maskClear != 0 && !p.DisableLongIndex && !p.DisableIndexScreen && stride >= 2048 && n >= 256
 	if screen {
 		// 将 64 MiB 分数区用于高位编码。精确复核复用投影临时区的前 128 MiB。
@@ -357,7 +357,9 @@ func (p *Packed) tiledIndexScores(q, pooled, scores uintptr, stride, past, count
 }
 
 // 复用索引查询向量之前的 128 MiB 工作区。按半精度存放 262144 个键和
-// 4096 个四头查询。掩码最多 4 MiB，候选表最多 2048 行，每行 4128 个 32 位字。
+// 4096 个四头查询。候选表最多 2048 行，每行 4128 个 32 位字，结束于 106.25 MiB。
+// index_repair16 和 index_collect 在候选掩码后 40 MiB 处读写复核掩码，
+// 两张掩码各占至多 4 MiB，分别落在 [69,73) 和 [109,113) MiB。
 const (
 	screenQOffset     = 64 << 20
 	screenMaxOffset   = screenQOffset + maxTokens*512*2
@@ -414,7 +416,7 @@ func (p *Packed) screenedScores(q, pooled, scores uintptr, stride, past, offset,
 	return p.check("repair index scores", status)
 }
 
-// 每 32 个分数用一个掩码。按原位置压缩，分数完全相同时仍选较早的块。
+// 每 32 个分数用两个掩码区分直接入选和精确复核。按原位置压缩，同分优先选较早的块。
 func (p *Packed) selectScreen(scores, list uintptr, stride, past, count int) error {
 	masks, compact := p.scratch+screenMaskOffset, p.scratch+screenListOffset
 	if err := p.kernelThreads(p.screenCollect, uint32(count), 256, scores, masks, compact, uintptr(stride)); err != nil {

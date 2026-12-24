@@ -90,6 +90,36 @@ func TestIndexScreen(t *testing.T) {
 			}
 		}
 	}
+	// 整个 4096 行批次，包含打包与分批选块。每个长度先核对所有行，再计时。
+	ref, got := make([]float32, n*513), make([]float32, n*513)
+	for _, end := range []int{32768, 65536, 126976, 262144, 1048576} {
+		p.DisableIndexScreen = true
+		addr, err := p.selectIndexBlocks(q, k, 0, end-n, n)
+		check(err)
+		check(p.readOutput(addr, ref))
+		clear(got)
+		check(p.writeInput(addr, got))
+		p.DisableIndexScreen = false
+		var times []time.Duration
+		for run := range 12 {
+			start := time.Now()
+			addr, err := p.selectIndexBlocks(q, k, 0, end-n, n)
+			check(err)
+			check(p.check("sync", p.mapped.sync(0)))
+			if run > 0 {
+				times = append(times, time.Since(start))
+				continue
+			}
+			check(p.readOutput(addr, got))
+			for i, v := range ref {
+				if got[i] != v {
+					t.Fatalf("batch mismatch end=%d row=%d column=%d", end, i/513, i%513)
+				}
+			}
+		}
+		slices.Sort(times)
+		t.Logf("selectIndexBlocks end=%d rows=%d median=%v", end, n, times[len(times)/2])
+	}
 }
 
 // 强制候选表溢出、近似同分、键不满足 FP16 前提、跨分数区和不足八行的尾批。
@@ -145,7 +175,7 @@ func checkScreenEdges(t *testing.T, p *Packed, past, n int) {
 			v[26] = 70000
 		}
 	}
-	for _, test := range []string{"random", "ties", "unrounded", "partial-overflow", "band", "saturated"} {
+	for _, test := range []string{"random", "ties", "unrounded", "partial-overflow", "mixed", "band", "tiny", "saturated"} {
 		if test == "ties" {
 			for i := 0; i < len(k)/128; i++ {
 				copy(k[i*128:], k[(i%8)*128:(i%8+1)*128])
@@ -162,7 +192,19 @@ func checkScreenEdges(t *testing.T, p *Packed, past, n int) {
 			for i := range n {
 				q[i*512] = 1
 			}
-		} else if test == "band" || test == "saturated" {
+		} else if test == "mixed" {
+			// 511 个直接入选，两个同编码分数竞争末位。后一个键精确分数更高。
+			// 此时只有 513 个候选，必须走紧凑表且不能读取直接入选处的旧分数。
+			clear(q)
+			clear(k)
+			for i := range n {
+				q[i*512] = 1
+			}
+			k[0], k[128] = 1, 1+1.0/1024
+			for i := 800; i < 800+511; i++ {
+				k[i*128] = 2
+			}
+		} else if test == "band" || test == "tiny" || test == "saturated" {
 			// 511 个确定命中，最后一名由大批同分键竞争。高分键放在后面，
 			// 检查溢出回退、按位置打破同分以及直方图末桶饱和。
 			clear(k)
@@ -171,7 +213,10 @@ func checkScreenEdges(t *testing.T, p *Packed, past, n int) {
 				q[i*512] = 1
 			}
 			scale := float32(1)
-			if test == "saturated" {
+			if test == "tiny" {
+				// 第一个桶下界必须为零，不能剪掉小于 2^-4 的非零分数。
+				scale = 1.0 / 64
+			} else if test == "saturated" {
 				scale = 8192
 				for i := range n {
 					q[i*512] = 16
@@ -189,10 +234,13 @@ func checkScreenEdges(t *testing.T, p *Packed, past, n int) {
 		var ref []float32
 		for _, old := range []bool{true, false} {
 			p.DisableIndexScreen = old
-			if !old && test == "partial-overflow" {
+			if !old && (test == "partial-overflow" || test == "mixed" || test == "band") {
 				stale := make([]float32, indexScoreBytes/2)
-				for i := range stale {
-					stale[i] = 100
+				// 确定入选位置若被误读为零会落选，淘汰位置若未清零会错误入选。
+				if test == "partial-overflow" {
+					for i := range stale {
+						stale[i] = 100
+					}
 				}
 				check(p.writeInput(p.halfWorkspace, stale))
 			}

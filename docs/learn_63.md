@@ -923,7 +923,9 @@ PERCH_TEST_MTP=1 PERCH_WIDE_DENSE=1 scripts/hip-go test -count=2 -v ./internal/c
 | 事件区间外 | 34.7 | 34.0 |
 | 单批 step | 2801.5 | 2901.2 |
 
-`step` 是会话墙钟时间，差额含嵌入、PLE、提交与同步等。HC 计入 `combine` 和 `final`，避免重复统计。解码还需加上单独计时的 `output`。两段均值相差 99.7 ms，其中索引增加 100.6 ms，其余阶段互有抵消。长上下文应在 `context.go` 的 `indexBlocksWidth` 和 `selectIndexBlocks` 内细分打分、复核和选块开销，核对选块序列。现有采样无法进一步归因到某个内核。
+`step` 是会话墙钟时间，差额含嵌入、PLE、提交与同步等。HC 计入 `combine` 和 `final`，避免重复统计。解码还需加上单独计时的 `output`。两段均值相差 99.7 ms，其中索引增加 100.6 ms，其余阶段互有抵消。后续用[同一组查询和池化键回放选块](learn_66.md)，减少确定入选块的 FP32 读写。接近 128K 时，四个采样层的选块耗时中位数之和下降 12.0%。
+
+[整模复测](benchmarks/flash-next/perch-index-masks.jsonl)沿用上述窗口和精度，去掉分段事件。加载一次模型，先用 4421 词元预热，再对 131004 词元的独立冷提示依次使用 `cc807cc` 和新版的四个初筛、复核及收集内核。首词从 86.019 降至 85.641 秒，单次差 0.44%，不足以判断稳定收益。新版 262066 词元首词 176.639 秒，1483.63 tok/s，无同进程旧版对照。三次均答对三个编号。设置 `PERCH_FLASH_NEXT_DIR` 指向 UD-Q4_K_XL 权重后，用 `PERCH_FLASH_NEXT_ROUTER_F16=1 PERCH_FLASH_NEXT_SCALE=1 scripts/hip-go test -timeout=20m -count=1 -v ./internal/model/qwen4 -run '^TestFlashNextLongKV$'` 可测当前版本的两个长度，默认不包含预热和跨版本切换。
 
 按[无插桩 Perch](benchmarks/flash-next/perch-wide-q8.jsonl) 与 [Gufo 0.43.0 存档](benchmarks/flash-next/gufo-0.43.0-long-off.jsonl) 的 128K 首词 87.848 和 75.662 秒估算，每批需省约 381 ms。两者分别为会话内部和服务客户端计时，窗口不同，Gufo 该次中间编号错误，只作量级参考。前段 Gate/Up 平均 443.8 ms，即使耗时下降一成，整批也只省约 1.6%。可同时考察以下两处。
 
