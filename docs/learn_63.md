@@ -666,7 +666,7 @@ PERCH_FLASH_NEXT_SCALE=1 PERCH_FLASH_NEXT_32K=1 scripts/hip-go test -count=1 -ti
 
 ### Flash-Next 混合层按需还原 FP32 归一化输入
 
-[flashCompactInject](../internal/compute/hip/flash_next.go) 对至少 2048 行、能整分为 64 行且使用 FP32 注入权重的 WMMA 批次启用。每个词元保留四个 FP32 逆均方根，省下整份 10240 列归一化结果的写回。4096 词元时这部分写入从 160 MiB 降至 64 KiB，工作区预留大小不变。[残差内核](../internal/compute/hip/kernels/residual.ll)仍直接写出 Down 的 FP16 面板，[混合投影](../internal/compute/hip/kernels/wmma.ll)和[注入投影](../internal/compute/hip/kernels/router.ll)从 FP32 残差按原顺序乘逆均方根和归一化权重。短批次、未对齐的尾批、Q8 草稿层和缺少新内核的模块保留原路径。
+[flashCompactInject](../internal/compute/hip/flash_next.go) 对至少 2048 行且使用 FP32 注入权重的 WMMA 批次启用，未对齐的尾批先清理面板填充区。每个词元保留四个 FP32 逆均方根，省下整份 10240 列归一化结果的写回。4096 词元时这部分写入从 160 MiB 降至 64 KiB，工作区预留大小不变。[残差内核](../internal/compute/hip/kernels/residual.ll)仍直接写出 Down 的 FP16 面板，[混合投影](../internal/compute/hip/kernels/wmma.ll)和[注入投影](../internal/compute/hip/kernels/router.ll)从 FP32 残差按原顺序乘逆均方根和归一化权重。短批次、Q8 注入权重和缺少紧凑内核的模块保留原路径。
 
 沿用前文的 Radeon 8060S、UD-Q4_K_XL、FP16 KV、WMMA、TiledKV，关闭 MTP。第 0、2、3、4 层实权重对照在 2048、3072、4096 行上逐项一致。4096 行交替预热后各七次，整层中位数分别从 66.141、68.778、80.146、68.149 毫秒降至 64.453、66.862、77.988、66.315 毫秒。
 
@@ -679,6 +679,26 @@ PERCH_FLASH_NEXT_SCALE=1 PERCH_FLASH_NEXT_32K=1 scripts/hip-go test -count=1 -ti
 ```bash
 scripts/build-quant
 PERCH_TEST_MTP=1 scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestFlashNextProjections$'
+```
+
+#### HC 上投影与注入共用网格
+
+[`flash_hc_inject`](../internal/compute/hip/kernels/router.ll) 把读取同一批 FP32 残差的两个投影放在同一个网格内。每 32 个词元安排 168 个单波工作组。前 160 组各处理 16 个通道的上投影和四路混合，后 8 组各计算 4 个词元的注入系数。两者只共享只读输入，输出地址互不重叠，沿用 `hc_body` 和 `block4x4_at` 的计算顺序。这样缩短了同一片残差两次读取的间隔，未测量实际缓存命中率。旧模块没有该入口时仍分两次启动。上面的 `TestFlashNextProjections` 逐位比较两条紧凑路径与完整 FP32 输入路径，并检查未对齐尾批是否越界写入。
+
+[内核和整模计时](benchmarks/flash-next/perch-hc-inject.jsonl)使用 Radeon 8060S、UD-Q4_K_XL。在 `TestFlashNextBatch` 取第 0、2、4、16、24、46 层的输入和 FFN 混合器，复用同一组残差、逆均方根和已打包的激活与权重。交替启动分开与合并版本，各预热一次后测 15 次，计时前后同步 HIP 流。只计上投影、混合和注入，排除打包和下投影。12 次调用的中位数相加得到下表。
+
+| 批次行数 | 分开启动 ms | 共用网格 ms | 耗时降幅 |
+|---:|---:|---:|---:|
+| 2048 | 15.429 | 10.905 | 29.32% |
+| 4022 | 31.016 | 20.827 | 32.85% |
+| 4096 | 31.369 | 21.054 | 32.88% |
+
+整模用 `TestFlashNextLongKV`、262144 窗口、FP16 KV、FP32 Down、WMMA、TiledKV、FP16 路由初筛和 FP32 复核，关闭 MTP。加载一次，先以 4421 词元预热，然后对 32694 词元按分开、合并、合并、分开各跑一次，每次清空前缀。分开时临时置零 `p.flashHCInject`，其余设置保持不变。首词依次为 22.425、20.900、20.520、20.994 秒，均值从 21.709 降到 20.710 秒，缩短 4.60%。四次都找回三个编号。每版只有两次，旧版两次相差 1.43 秒，超过均值差，仍需更多样本才能确定稳定幅度。同进程随后单跑新版 131004 词元，首词 84.471 秒，1550.88 tok/s，三个编号全对。该长度没有同进程旧版对照。
+
+设置 `PERCH_FLASH_NEXT_DIR` 指向 UD-Q4_K_XL 权重后，用以下命令复测当前版本的三个长度。默认每种长度只跑一次。
+
+```bash
+PERCH_FLASH_NEXT_ROUTER_F16=1 PERCH_FLASH_NEXT_SCALE=1 PERCH_FLASH_NEXT_32K=1 scripts/hip-go test -timeout=15m -count=1 -v ./internal/model/qwen4 -run '^TestFlashNextLongKV$/^(320|2250|8804)$'
 ```
 
 ### Flash-Next 首层与 PLE 共用映射残差

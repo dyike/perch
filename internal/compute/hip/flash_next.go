@@ -362,6 +362,7 @@ func (p *Packed) flashCompactInject(m compute.PackedMatrix, n int) uintptr {
 func (p *Packed) flashMixerPrefill(down, up uintptr, inject compute.PackedMatrix, src, dst, coeff uintptr, n int, packedDown bool, compact *flashCompactInput) error {
 	const width, wide, rank = 2560, 10240, 320
 	low, panel := p.scratch, p.scratch+(192<<20)
+	joined := compact != nil && p.flashHCInject != 0
 	tiles := uint32((n + 63) / 64)
 	project := func(w, x, y uintptr, cols, rows int, packed bool) error {
 		stride := uintptr(cols / 32 * 34)
@@ -374,6 +375,12 @@ func (p *Packed) flashMixerPrefill(down, up uintptr, inject compute.PackedMatrix
 			}
 		}
 		if rows == wide && compact != nil {
+			if joined {
+				// One 32-token tile shares its residual across 160 mixing
+				// waves and eight independent four-token injection waves.
+				return p.kernelGrid(p.flashHCInject, width/16+32/4, uint32((n+31)/32), 32,
+					panel, p.halfWorkspace, src, dst, uintptr(n), compact.rms, compact.weight, compact.inject, coeff)
+			}
 			return p.kernelGrid(p.flashHCCompact, width/16, uint32((n+31)/32), 32, panel, p.halfWorkspace, src, dst, uintptr(n), compact.rms, compact.weight)
 		}
 		if rows == wide && p.flashHCMix != 0 {
@@ -405,6 +412,9 @@ func (p *Packed) flashMixerPrefill(down, up uintptr, inject compute.PackedMatrix
 		if err := p.kernelGrid(p.flashNextHC, width/32, uint32(n), 32, src, gate, dst); err != nil {
 			return err
 		}
+	}
+	if joined {
+		return nil
 	}
 	if compact != nil {
 		return p.kernelGrid(p.flashInjectCompact, 1, uint32((n+3)/4), 32, compact.inject, src, coeff, compact.rms, compact.weight, uintptr(n))

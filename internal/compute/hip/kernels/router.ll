@@ -97,10 +97,42 @@ rebuild:
   ret float %v
 }
 
+; Schedule both consumers of each 32-token residual tile together.
+; Waves 0..159 mix 16 channels each. Waves 160..167 each project four
+; tokens onto the four injection coefficients. Outputs are disjoint.
+define amdgpu_kernel void @flash_hc_inject(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %norm, ptr addrspace(1) %mixed, i32 %n, ptr addrspace(1) nonnull %rms, ptr addrspace(1) %wt, ptr addrspace(1) %inj, ptr addrspace(1) %coeff) #0 {
+entry:
+  %m = call i32 @llvm.amdgcn.workgroup.id.x()
+  %b = call i32 @llvm.amdgcn.workgroup.id.y()
+  %main = icmp ult i32 %m, 160
+  br i1 %main, label %up, label %inject
+up:
+  call void @hc_body(i32 2560, i32 320, i1 false, ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %norm, ptr addrspace(1) %rms, ptr addrspace(1) %wt, ptr addrspace(1) %mixed, i32 %n)
+  br label %done
+inject:
+  %lane = sub i32 %m, 160
+  %base = shl i32 %b, 3
+  %ty = add i32 %base, %lane
+  %row = shl i32 %ty, 2
+  %ok = icmp ult i32 %row, %n
+  br i1 %ok, label %compute, label %done
+compute:
+  call void @block4x4_at(i32 0, i32 %ty, ptr addrspace(1) %rms, ptr addrspace(1) %wt, ptr addrspace(1) %inj, ptr addrspace(1) %norm, ptr addrspace(1) %coeff, i32 40960, i32 4, i32 10240, i32 %n, i32 0, i32 10240)
+  br label %done
+done:
+  ret void
+}
+
 define internal void @block4x4(ptr addrspace(1) %rms, ptr addrspace(1) %wt, ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 %kind, i32 %width) alwaysinline {
 entry:
   %rx = call i32 @llvm.amdgcn.workgroup.id.x()
   %ty = call i32 @llvm.amdgcn.workgroup.id.y()
+  call void @block4x4_at(i32 %rx, i32 %ty, ptr addrspace(1) %rms, ptr addrspace(1) %wt, ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 %kind, i32 %width)
+  ret void
+}
+
+define internal void @block4x4_at(i32 %rx, i32 %ty, ptr addrspace(1) %rms, ptr addrspace(1) %wt, ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 %kind, i32 %width) alwaysinline {
+entry:
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
   %last = sub i32 %n, 1
   %rb = mul i32 %rx, 4

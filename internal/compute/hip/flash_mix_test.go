@@ -278,7 +278,11 @@ func TestFlashNextProjections(t *testing.T) {
 	if p.flashCompactInject(inj, 2047) != 0 {
 		t.Fatal("compact mixer selected below 2048 rows")
 	}
-	for _, n := range []int{2048, 2049, 2111, 4022} {
+	joined := p.flashHCInject
+	if joined == 0 {
+		t.Fatal("rebuild Flash-Next HC injection kernel")
+	}
+	for _, n := range []int{2048, 2049, 2111, 4022, compute.FlashNextBatch} {
 		c := flashCompactInput{rms: p.y, weight: p.cache[&weight.Data[0]], inject: p.flashCompactInject(inj, n)}
 		if c.inject == 0 {
 			t.Fatal("unexpected compact mixer selection")
@@ -295,18 +299,30 @@ func TestFlashNextProjections(t *testing.T) {
 			}
 			run := func(fn, src uintptr, compact *flashCompactInput) []float32 {
 				check(p.writeInput(p.x, x))
+				// Catch injection writes from inactive waves on a partial tile.
+				const guard = 32 * 4
+				out := make([]float32, n*2564+guard)
+				copy(out[n*2564:], x[:guard])
+				check(p.writeInput(dst, out))
 				check(p.writeInput(coeff, x[:4*n]))
 				check(p.clearFlashPanelTail(n, wide, 64))
 				check(p.kernelGrid(fn, 4, uint32(n), 32, p.x, delta, coeff, c.weight, p.y, p.halfWorkspace))
 				check(p.flashMixerPrefill(d, u, inj, src, dst, coeff, n, true, compact))
-				out := make([]float32, n*2564)
 				check(p.readOutput(dst, out))
-				return out
+				if !slices.Equal(out[n*2564:], x[:guard]) {
+					t.Fatalf("injection wrote past row %d", n)
+				}
+				return out[:n*2564]
 			}
 			want := run(p.flashResPack, p.y, nil)
-			got := run(p.flashResCompact, p.x, &c)
-			if !slices.Equal(want, got) {
-				t.Fatalf("compact mixer differs n=%d delta=%t", n, delta != 0)
+			for _, kernel := range []uintptr{0, joined} {
+				p.flashHCInject = kernel
+				got := run(p.flashResCompact, p.x, &c)
+				for i, v := range want {
+					if math.Float32bits(v) != math.Float32bits(got[i]) {
+						t.Fatalf("compact mixer differs n=%d delta=%t joined=%t index=%d", n, delta != 0, kernel != 0, i)
+					}
+				}
 			}
 		}
 	}
