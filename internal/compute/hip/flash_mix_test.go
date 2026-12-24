@@ -114,6 +114,74 @@ func flashTestMatrix(t *testing.T, p *Packed, rng *rand.Rand, kind, rows, cols i
 	return compute.PackedMatrix{Kind: kind, Rows: rows, Cols: cols, Data: data}
 }
 
+// One-hot inputs expose each signed byte independently of the WMMA
+// reduction. Sweep all 256 codes in every byte position, including a
+// partial final token tile and the last K32 block.
+func TestFlashNextWideQ8Codes(t *testing.T) {
+	if os.Getenv("PERCH_TEST_MTP") != "1" {
+		t.Skip("set PERCH_TEST_MTP=1")
+	}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	check(err)
+	defer p.Close()
+	if p.wideQKV == 0 || p.packQ8 == 0 || p.packHalf == 0 {
+		t.Fatal("rebuild quant.hsaco with wide Q8 kernels")
+	}
+	p.WMMA = true
+	const n, rows, cols = 129, 512, 2560
+	data := make([]byte, rows*cols/32*34)
+	for r := range rows {
+		for b := range cols / 32 {
+			off := (r*(cols/32) + b) * 34
+			binary.LittleEndian.PutUint16(data[off:], 0x3c00) // FP16 scale 1
+			for i := range 32 {
+				data[off+2+i] = byte(r + 37*b + 13*i)
+			}
+		}
+	}
+	check(p.PreparePacked(data))
+	w := compute.PackedMatrix{Kind: 8, Rows: rows, Cols: cols, Data: data}
+	x := make([]float32, n*cols)
+	for i := range n {
+		x[i*cols+cols-n+i] = 1
+	}
+	check(p.writeInput(p.x, x))
+	// Compare against the direct Q8 WMMA path, which reads the original
+	// blocks without the packed byte permutation.
+	wide := p.wideQKV
+	p.wideQKV = 0
+	check(p.dense(w, p.x, p.y, n, cols, rows))
+	ref := make([]float32, n*rows)
+	check(p.readOutput(p.y, ref))
+	p.wideQKV = wide
+	y := make([]float32, len(ref))
+	for i := range y {
+		y[i] = float32(math.NaN())
+	}
+	check(p.writeInput(p.y, y))
+	var packing densePacking
+	check(p.denseWith(w, p.x, p.y, n, cols, rows, &packing))
+	if packing != packedDenseWide {
+		t.Fatal("wide Q8 path was not used")
+	}
+	check(p.readOutput(p.y, y))
+	for i, v := range y {
+		r, c := i%rows, cols-n+i/rows
+		want := float32(int8(data[(r*(cols/32)+c/32)*34+2+c%32]))
+		// Both WMMA paths can differ from the exact integer by one
+		// FP32 step at magnitude 128. Require identical output bits.
+		if math.Float32bits(v) != math.Float32bits(ref[i]) || !(math.Abs(float64(v-want)) <= 0x1p-16) {
+			t.Fatalf("row=%d column=%d got %g reference %g code %g", r, c, v, ref[i], want)
+		}
+	}
+}
+
 func TestFlashNextProjections(t *testing.T) {
 	if os.Getenv("PERCH_TEST_MTP") != "1" {
 		t.Skip("set PERCH_TEST_MTP=1")

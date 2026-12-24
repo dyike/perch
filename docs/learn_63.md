@@ -890,3 +890,18 @@ export PERCH_FLASH_NEXT_DIR="$HOME/gufo/models/flash-next/UD-Q4_K_XL"
 scripts/hip-go test -count=2 -v ./internal/model/qwen4 -run '^TestFlashNextBatch$'
 PERCH_FLASH_NEXT_ROUTER_F16=1 PERCH_FLASH_NEXT_SCALE=1 PERCH_FLASH_NEXT_32K=1 scripts/hip-go test -timeout=30m -count=1 -v ./internal/model/qwen4 -run '^TestFlashNextLongKV$/^(320|2250|8804)$'
 ```
+
+### Flash-Next 的 Q8 宽矩阵投影
+
+[wide_mm](../internal/compute/hip/kernels/wmma.ll) 从 `pack_q8` 取得符号位已翻转、按 a、c、b、d 排列的四个字节。`wide_unpack_q8` 用两条 AMD 字节置换指令把它们与 0x64 交织，直接生成两对 FP16 位模式。每个数恰好等于原始有符号值加 1152，减去 1152 后按原顺序乘以块尺度。Q8 路径允许编译器把下一块的加载和当前块的解码交错调度。LDS 的线程同步和两次 K16 矩阵乘加顺序均保留，FP16 和 K 量化路径保留原调度约束。
+
+在 Radeon 8060S 上用 UD-Q4_K_XL 第 0、2、4 层权重与 `TestFlashNextBatch` 的固定输入，轮转原版和四个候选版本。每种配置预热一次，记录七次中位数，按层相加。[原版与采用版本的计时](benchmarks/flash-next/perch-wide-q8.jsonl) 中，`gdn_sync` 只在 `DenseGDN.run` 前后同步。2048 行从 29.817 降到 29.384 ms，4096 行从 57.764 降到 56.831 ms，分别缩短 1.45% 和 1.62%。在投影和递推阶段之间也同步的 `stage_sync` 测试中，降幅分别为 1.24% 和 0.86%。各版本的单层输出相同。
+
+整模配置沿用上节。32694 词元按旧、新、新、旧交替，原版首词均值 21.205 秒，新版 21.264 秒，慢 0.28%，单次耗时交叠，无法确认整模提速。新版 131004 词元首词 87.848 秒，三个编号全部正确，此长度没有同进程对照。
+
+`TestFlashNextWideQ8Codes` 逐列选择 Q8 权重矩阵中最后 129 列，覆盖全部 256 个字节值、最后一个 K32 块和只剩一个词元的尾块。宽矩阵与直接读取 Q8 的 WMMA 结果必须逐位一致，且与数学整数的绝对误差不超过 2⁻¹⁶。复测整模沿用上节命令，原版对应 `5817eae`。
+
+```bash
+scripts/build-quant
+PERCH_TEST_MTP=1 PERCH_WIDE_DENSE=1 scripts/hip-go test -count=2 -v ./internal/compute/hip -run '^Test(WideDense|RecurrentPrefill|FlashNextWideQ8Codes|FlashNextGDNFusion|FlashNextProjections)$'
+```

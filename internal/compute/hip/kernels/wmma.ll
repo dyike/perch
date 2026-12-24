@@ -1234,6 +1234,47 @@ define amdgpu_kernel void @wide27_23(ptr addrspace(1) %w, ptr addrspace(1) %x, p
   ret void
 }
 
+; The wide Q8 loop consumes pack_q8's [a,c,b,d] bytes. Two v_perm
+; selectors (0x01060004, 0x03070105) interleave a,b and c,d with
+; bytes from 0x64646464, forming the same FP16 bits as unpack_q8.
+define internal <16 x half> @wide_unpack_q8(<16 x i8> %codes) alwaysinline {
+  %raw = bitcast <16 x i8> %codes to <4 x i32>
+  %a0 = extractelement <4 x i32> %raw, i32 0
+  %p0 = call i32 @llvm.amdgcn.perm(i32 %a0, i32 1684300900, i32 17170436)
+  %r0 = insertelement <8 x i32> poison, i32 %p0, i32 0
+  %p1 = call i32 @llvm.amdgcn.perm(i32 %a0, i32 1684300900, i32 50790661)
+  %r1 = insertelement <8 x i32> %r0, i32 %p1, i32 1
+  %a1 = extractelement <4 x i32> %raw, i32 1
+  %p2 = call i32 @llvm.amdgcn.perm(i32 %a1, i32 1684300900, i32 17170436)
+  %r2 = insertelement <8 x i32> %r1, i32 %p2, i32 2
+  %p3 = call i32 @llvm.amdgcn.perm(i32 %a1, i32 1684300900, i32 50790661)
+  %r3 = insertelement <8 x i32> %r2, i32 %p3, i32 3
+  %a2 = extractelement <4 x i32> %raw, i32 2
+  %p4 = call i32 @llvm.amdgcn.perm(i32 %a2, i32 1684300900, i32 17170436)
+  %r4 = insertelement <8 x i32> %r3, i32 %p4, i32 4
+  %p5 = call i32 @llvm.amdgcn.perm(i32 %a2, i32 1684300900, i32 50790661)
+  %r5 = insertelement <8 x i32> %r4, i32 %p5, i32 5
+  %a3 = extractelement <4 x i32> %raw, i32 3
+  %p6 = call i32 @llvm.amdgcn.perm(i32 %a3, i32 1684300900, i32 17170436)
+  %r6 = insertelement <8 x i32> %r5, i32 %p6, i32 6
+  %p7 = call i32 @llvm.amdgcn.perm(i32 %a3, i32 1684300900, i32 50790661)
+  %r7 = insertelement <8 x i32> %r6, i32 %p7, i32 7
+  %h = bitcast <8 x i32> %r7 to <16 x half>
+  %v = fsub <16 x half> %h, <half 1152.0, half 1152.0, half 1152.0, half 1152.0, half 1152.0, half 1152.0, half 1152.0, half 1152.0, half 1152.0, half 1152.0, half 1152.0, half 1152.0, half 1152.0, half 1152.0, half 1152.0, half 1152.0>
+  ret <16 x half> %v
+}
+
+; Let the compiler overlap the next Q8 loads with byte permutations.
+; Keep the scheduling boundary for FP16 and K-quant projections.
+define internal void @wide_prefetch_end(i1 %keep) alwaysinline {
+  br i1 %keep, label %schedule, label %done
+schedule:
+  call void @llvm.amdgcn.sched.barrier(i32 0)
+  br label %done
+done:
+  ret void
+}
+
 define internal void @wide_mm(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %cols, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i1 %halfWeights, ptr addrspace(1) %conv, ptr addrspace(1) %filtered, i32 %kind, ptr addrspace(1) %gate) alwaysinline {
 entry:
   %group = call i32 @llvm.amdgcn.workgroup.id.x()
@@ -1353,15 +1394,16 @@ loop:
   %d1_next = load half, ptr addrspace(1) %s1_next, align 2
   %q1_next = getelementptr i8, ptr addrspace(1) %blk1_next, i32 %codeOff
   %c1_next = load <16 x i8>, ptr addrspace(1) %q1_next, align 16
-  call void @llvm.amdgcn.sched.barrier(i32 0)
+  %keepSchedule = or i1 %halfWeights, %dense27
+  call void @wide_prefetch_end(i1 %keepSchedule)
 
   %u0 = insertelement <16 x half> poison, half %d0, i32 0
   %b0 = shufflevector <16 x half> %u0, <16 x half> poison, <16 x i32> zeroinitializer
-  %h0 = call <16 x half> @unpack_q8(<16 x i8> %c0)
+  %h0 = call <16 x half> @wide_unpack_q8(<16 x i8> %c0)
   %aQ0 = fmul <16 x half> %h0, %b0
   %u1 = insertelement <16 x half> poison, half %d1, i32 0
   %b1 = shufflevector <16 x half> %u1, <16 x half> poison, <16 x i32> zeroinitializer
-  %h1 = call <16 x half> @unpack_q8(<16 x i8> %c1)
+  %h1 = call <16 x half> @wide_unpack_q8(<16 x i8> %c1)
   %aQ1 = fmul <16 x half> %h1, %b1
   %std0 = select i1 %halfWeights, <16 x half> %aH0, <16 x half> %aQ0
   %std1 = select i1 %halfWeights, <16 x half> %aH1, <16 x half> %aQ1
