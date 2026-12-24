@@ -561,7 +561,7 @@ PERCH_FLASH_NEXT_SCALE=1 PERCH_FLASH_NEXT_32K=1 ./scripts/hip-go test -v -count=
 
 ### Flash-Next 在 QKV 投影内完成卷积
 
-[DenseGDN.run](../internal/compute/hip/dense_gdn.go) 在 Flash-Next 的 Q8_0 投影使用 WMMA、批次至少 512 行且能整分为 128 行时，复用 [wmma_qkv_conv 的分块卷积](../internal/compute/hip/kernels/wmma.ll)。Flash-Next 的 Gate 单独投影，QKV 行宽为 10240，卷积历史也为每行 10240。35B 的投影含 Gate，行宽 12288，历史每行只有 8192。[conv_heads_impl](../internal/compute/hip/kernels/quant.ll) 分别传入投影和历史的步长。每块开头三行需要上一块的原始输入，投影保留各块首尾三行，[边界内核](../internal/compute/hip/kernels/quant.ll)补算块首并保存批末历史。临时数据占用稍后才写入的 DeltaNet 输出区及其后方空间。
+[DenseGDN.run](../internal/compute/hip/dense_gdn.go) 在 Flash-Next 的 Q8_0 投影使用 WMMA、批次至少 512 行时，对其中完整的 128 行块复用 [wmma_qkv_conv27 的分块卷积](../internal/compute/hip/kernels/wmma.ll)。Flash-Next 的 Gate 单独投影，QKV 行宽为 10240，卷积历史也为每行 10240。35B 的投影含 Gate，行宽 12288，历史每行只有 8192。[conv_heads_impl](../internal/compute/hip/kernels/quant.ll) 分别传入投影和历史的步长。每块开头三行需要上一块的原始输入，投影保留各块首尾三行，[边界内核](../internal/compute/hip/kernels/quant.ll)补算块首并保存批末历史。临时数据占用稍后才写入的 DeltaNet 输出区及其后方空间。
 
 [flash_next_head_pack](../internal/compute/hip/kernels/gdn27.ll) 直接写出供 Q8_0 输出投影使用的 FP16 面板。用真实权重、4096 行固定输入，四种路径交替运行，预热后各取七轮中位数。第 0 层整层耗时从 71.981 降到 69.212 毫秒，第 2 层从 71.865 降到 68.978 毫秒。另将 [128 行 Down](../internal/compute/hip/kernels/flash_pair.hip) 扩展到 Q5_1，路由专家按缩放值和最小值还原，仍为共享专家使用 Q8_0。固定上述两项后，单独开关 Q5_1 分块，第 0、1 层耗时分别从 69.341、70.030 降到 66.933、67.492 毫秒。各次整层输出逐项相同。
 
@@ -576,7 +576,7 @@ PERCH_FLASH_NEXT_SCALE=1 PERCH_FLASH_NEXT_32K=1 ./scripts/hip-go test -v -count=
 
 同一进程再各测一次长题，131004 词元首词 103.592 秒，1264.61 tok/s。262066 词元首词 212.847 秒，1231.24 tok/s。分别为 [Gufo 0.43.0 存档](benchmarks/flash-next/gufo-0.43.0-long-off.jsonl)的 1.37 和 1.34 倍。128K 中间编号仍错答为 `6009`（预期 `2858`），完整测试失败。256K 三个编号全部正确。
 
-[状态回归](../internal/compute/hip/flash_mix_test.go)用固定随机权重连续跑 512、640、513、512 和 1 行，覆盖分块、非整批和解码切换。每批输出、递归矩阵、卷积历史和关闭两项 GDN 融合时逐位相同。实权重用第 0、2、4 层，连续跑 512、640、513、2048、1 行，输出逐项相同。设置上文的模型目录并重新构建后，可分别复测状态与整层输出。
+[状态回归](../internal/compute/hip/flash_mix_test.go)用固定随机权重连续输入不同长度，覆盖仅余 1、2、3 行的尾块、跨批历史、没有联合输入内核的旧模块和切回单词元解码。每批输出、递推矩阵和卷积历史与关闭融合的路径逐位相同。实权重用第 0、2、4 层，连续跑 512、640、513、2048、1 行，输出逐项相同。设置上文的模型目录并重新构建后，可分别复测状态与整层输出。
 
 ```bash
 ./scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^TestFlashNextGDNFusion$'
@@ -584,6 +584,29 @@ PERCH_FLASH_NEXT_SCALE=1 PERCH_FLASH_NEXT_32K=1 ./scripts/hip-go test -v -count=
 ```
 
 沿用上文的预测测试设置，4656 词元跨批题普通解码 23.25 tok/s，单候选 35.88 tok/s，自适应预测 38.19 tok/s，前 256 个词元均与普通解码一致。强制接受和回滚检查通过。
+
+#### GDN 尾块卷积与输入投影
+
+[`flashQKV`](../internal/compute/hip/dense_gdn.go) 对完整块执行投影和卷积，复用同一份 Q8 权重面板和 FP16 激活面板为尾块单独投影。边界内核先把完整块末尾的三行原始投影写入历史，尾块沿用这份历史做原地卷积。重置只在批首生效。以 4022 行为例，前 3968 行走融合路径，只有 54 行单独做卷积。
+
+[`flash_gdn_input`](../internal/compute/hip/kernels/router.ll) 将每 16 个词元的输入打包和两次 FP32 投影放在同一网格中。80 个波前为 QKV 与 Z 打包激活，Alpha 和 Beta 各用 12 个波前从原始输入计算 48 个系数。投影沿用 `block8x8_at` 的乘加与归约顺序，只有打包内核写末尾补齐行。缺少新入口或系数权重不符合 FP32 布局时，仍可分开投影。
+
+在 Radeon 8060S、UD-Q4_K_XL 上用 `TestFlashNextBatch` 的固定输入与第 0、2、4 层权重，轮转执行 `ae26bcf` 的原路径、仅改尾块、同时改尾块与输入网格三种配置。每轮重置状态，在 `DenseGDN.run` 前后同步 HIP 流。预热时逐位核对输出、递推矩阵和卷积历史，之后每种配置取 15 次中位数并按层相加。
+
+[三层 GDN 耗时与整模原始记录](benchmarks/flash-next/perch-gdn-input.jsonl)中，整分 128 行的批次在前两种配置下执行相同路径。下表为三层耗时之和，降幅以原路径为基准。
+
+| 行数 | 原路径 ms | 仅改尾块 ms | 两项都开 ms | 降幅 |
+|---:|---:|---:|---:|---:|
+| 512 | 9.410 | 9.452 | 9.386 | 0.26% |
+| 513 | 11.488 | 10.706 | 10.542 | 8.23% |
+| 1024 | 16.773 | 16.721 | 16.276 | 2.96% |
+| 2048 | 30.892 | 30.870 | 30.124 | 2.49% |
+| 2049 | 35.980 | 33.073 | 32.378 | 10.01% |
+| 3072 | 44.216 | 44.184 | 43.695 | 1.18% |
+| 4022 | 63.726 | 58.961 | 57.190 | 10.26% |
+| 4096 | 59.512 | 59.607 | 58.402 | 1.87% |
+
+整模用 `TestFlashNextLongKV`，开启 `PERCH_FLASH_NEXT_SCALE=1 PERCH_FLASH_NEXT_32K=1 PERCH_FLASH_NEXT_ROUTER_F16=1`，262144 窗口、FP16 KV、WMMA、TiledKV、FP32 Down，关闭 MTP。先用 4421 词元预热，再对 32694 词元按旧、新、新、旧交替，每次清空前缀。复现旧版时同时置零 `p.gdn27.input` 并给 `fused` 恢复 `n%128 == 0` 条件。四次首词依次为 19.998、19.925、20.173、20.230 秒，均值从 20.114 降到 20.049 秒，仅差 0.32%，小于各自两次的波动。该提示只有最后 4022 行能受益于尾块卷积。新版随后单跑 131004 词元，首词 84.161 秒，1556.59 tok/s。所有请求均找回三个编号。
 
 ### Flash-Next 短提示与尾批的融合门槛
 
@@ -853,7 +876,7 @@ PERCH_TEST_MTP=1 scripts/hip-go test -v -count=2 ./internal/compute/hip -run '^T
 
 ### Flash-Next 长尾批的 GDN 与混合层打包
 
-长提示的最后一批经常接近 4096 行，却因不足整块退回独立打包。现在 `flash_next.go` 的 `clearFlashPanelTail` 只清零末尾未填满的 16 行面板及其到图块边界的填充区，再由融合内核覆盖有效行。对未对齐批次，`flash_next_trunk.go` 从 512 行起融合 HC 残差与打包，2048 行起可使用紧凑注入。`dense_gdn.go` 从 2048 行起直接打包 GDN 输出，QKV 卷积仍要求 128 行对齐。`kernels/wmma.ll` 的 `flash_activate_pack` 在写入 FP16 面板前保留原有 FP32 激活舍入。
+长提示的最后一批经常接近 4096 行，却因不足整块退回独立打包。现在 `flash_next.go` 的 `clearFlashPanelTail` 只清零末尾未填满的 16 行面板及其到图块边界的填充区，再由融合内核覆盖有效行。对未对齐批次，`flash_next_trunk.go` 从 512 行起融合 HC 残差与打包，2048 行起可使用紧凑注入。`dense_gdn.go` 从 2048 行起直接打包 GDN 输出，这组实验时 QKV 卷积仍要求 128 行对齐。`kernels/wmma.ll` 的 `flash_activate_pack` 在写入 FP16 面板前保留原有 FP32 激活舍入。
 
 Radeon 8060S，Flash-Next UD-Q4_K_XL，262144 窗口，WMMA、TiledKV、FP16 KV、FP16 路由初筛与 FP32 复核、FP32 Down，关闭 MTP。先用 4421 词元预热，再对 32694 词元空前缀检索题按旧、新、新、旧交替运行。对照按 `ead78ce` 的条件限制 HC 和 GDN 输出打包分别为 64、128 行对齐，并分开执行激活和打包。
 

@@ -561,6 +561,7 @@ func OpenPacked(path string) (*Packed, error) {
 	for name, fn := range map[string]*uintptr{
 		"gdn_q8_4_4":      &p.gdn27.q8,
 		"verify_conv27_8": &p.gdn27.verifyConv8, "verify_conv27": &p.gdn27.verifyConv, "verify_delta27": &p.gdn27.verifyDelta,
+		"flash_gdn_input": &p.gdn27.input,
 		"wmma_qkv_conv27": &p.gdn27.qkvConv, "conv_boundary27": &p.gdn27.boundary, "flash_next_head_pack": &p.gdn27.headPack,
 		"delta27_three": &p.gdn27.triple, "delta27_three_rows8": &p.gdn27.tripleRows8,
 		"conv_norm27": &p.gdn27.conv, "gates27": &p.gdn27.gates, "delta27": &p.gdn27.delta, "head27": &p.gdn27.head,

@@ -443,7 +443,7 @@ func TestFlashNextGDNFusion(t *testing.T) {
 	defer p.Close()
 	p.WMMA = true
 	k := p.gdn27
-	if k.qkvConv == 0 || k.boundary == 0 || k.headPack == 0 || k.tripleRows8 == 0 {
+	if k.input == 0 || k.qkvConv == 0 || k.boundary == 0 || k.headPack == 0 || k.tripleRows8 == 0 {
 		t.Fatal("rebuild quant.hsaco with Flash Next GDN kernels")
 	}
 	check := func(e error) {
@@ -472,7 +472,7 @@ func TestFlashNextGDNFusion(t *testing.T) {
 	check(err)
 	// Cross the four/eight-row dispatch boundary in both directions
 	// without resetting the recurrent state or convolution history.
-	for step, n := range []int{512, 640, compute.FlashNextBatch, 513, 2049, 3072, 3071, 4022, 4095, 512, 1} {
+	for step, n := range []int{513, 514, 515, 519, 520, 528, 639, 640, compute.FlashNextBatch, 2049, 3072, 3071, 4022, 4095, 512, 1} {
 		x := make([]float32, n*width)
 		for i := range x {
 			x[i] = rng.Float32()*2 - 1
@@ -488,6 +488,10 @@ func TestFlashNextGDNFusion(t *testing.T) {
 		p.gdn27.qkvConv, p.gdn27.headPack, p.gdn27.tripleRows8 = 0, 0, 0
 		want := run(ref)
 		p.gdn27 = k
+		if n == 519 {
+			// A previous module has the convolution but no joint input kernel.
+			p.gdn27.input = 0
+		}
 		got := run(fused)
 		for i, v := range got {
 			if math.Float32bits(v) != math.Float32bits(want[i]) || math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {

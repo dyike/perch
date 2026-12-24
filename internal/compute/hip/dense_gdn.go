@@ -20,7 +20,7 @@ const (
 )
 
 type denseGDNKernels struct {
-	qkvConv, boundary, headPack              uintptr
+	input, qkvConv, boundary, headPack       uintptr
 	verifyConv, verifyConv8, verifyDelta, q8 uintptr
 	triple, tripleRows8                      uintptr
 	conv, gates, delta, head, rms, add       uintptr
@@ -192,6 +192,24 @@ func (p *Packed) finishDenseFFN(f *compute.ExpertFFN, n int, res, after uintptr,
 	return p.decodeKernel(p.gdn27.add, uint32(n*denseWidth/128), p.x, res)
 }
 
+// Pack the 2560-wide input for both QKV and Z. The joint kernel also
+// projects alpha and beta using the same FP32 rows before conversion.
+func (g *DenseGDN) flashInput(n int, alpha, beta uintptr) (bool, error) {
+	p, w := g.p, &g.w
+	const width = 2560
+	panels := uint32((n + 127) / 128 * 8)
+	if p.gdn27.input != 0 && w.Alpha.Kind == 0 && w.Beta.Kind == 0 &&
+		len(w.Alpha.Data) == gdnHeads*width*4 && len(w.Beta.Data) == gdnHeads*width*4 {
+		a, b := p.cache[&w.Alpha.Data[0]], p.cache[&w.Beta.Data[0]]
+		if a != 0 && b != 0 {
+			// Per 16 tokens: 80 packing waves plus 12 per projection.
+			const groups = width/32 + 2*(gdnHeads/8)*(16/8)
+			return true, p.kernelGrid(p.gdn27.input, groups, panels, 32, p.x, p.halfWorkspace, a, b, alpha, beta, uintptr(n))
+		}
+	}
+	return false, p.kernelGrid(p.packHalf, width/32, panels, 32, p.x, p.halfWorkspace, width, width, uintptr(n))
+}
+
 // Convolve inside each 128-token projection tile. Its first and last
 // three raw rows live in the future DeltaNet output region until the
 // boundary kernel has consumed them. At 4096 rows, the end of this
@@ -204,13 +222,11 @@ func (g *DenseGDN) flashQKV(n int, raw, filtered uintptr) error {
 	if w == 0 {
 		return errors.New("Flash Next QKV weights not resident")
 	}
-	if err := p.kernelGrid(p.packHalf, width/32, uint32(n/16), 32, p.x, p.halfWorkspace, width, width, uintptr(n)); err != nil {
-		return err
-	}
 	if err := p.kernelGrid(p.packQ8, width/32, gdnChannels/16, 32, w, p.scratch, stride, gdnChannels); err != nil {
 		return err
 	}
-	dims := [5]uint32{width, stride, gdnChannels, width, uint32(n)}
+	full := n / 128 * 128
+	dims := [5]uint32{width, stride, gdnChannels, width, uint32(full)}
 	args := [10]unsafe.Pointer{
 		unsafe.Pointer(&p.scratch), unsafe.Pointer(&p.halfWorkspace), unsafe.Pointer(&raw),
 		unsafe.Pointer(&dims[0]), unsafe.Pointer(&dims[1]), unsafe.Pointer(&dims[2]),
@@ -218,7 +234,18 @@ func (g *DenseGDN) flashQKV(n int, raw, filtered uintptr) error {
 	}
 	rc := p.launch(p.gdn27.qkvConv, 2, uint32(n/128), gdnChannels/512, 256, 1, 1, 0, p.stream, &args[0], 0)
 	runtime.KeepAlive(args)
-	return p.check("Flash Next QKV convolution", rc)
+	if err := p.check("Flash Next QKV convolution", rc); err != nil || full == n {
+		return err
+	}
+	// Reuse both panels for the partial tile. Write only its live rows
+	// to the unfiltered tail, leaving the prefix boundary data in raw.
+	x := p.halfWorkspace + uintptr(full*width*2)
+	y := filtered + uintptr(full*gdnChannels*4)
+	dims[4] = uint32(n - full)
+	args[1], args[2] = unsafe.Pointer(&x), unsafe.Pointer(&y)
+	rc = p.launch(p.wideQKV, 2, 1, gdnChannels/512, 256, 1, 1, 0, p.stream, &args[0], 0)
+	runtime.KeepAlive(args)
+	return p.check("Flash Next QKV tail", rc)
 }
 
 func (g *DenseGDN) run(reset bool, n int) error {
@@ -239,8 +266,14 @@ func (g *DenseGDN) run(reset bool, n int) error {
 	wide := w.QKV.Cols == 2560 && n >= 512 && n <= compute.FlashNextBatch &&
 		p.WMMA && !p.DisableDensePanel && !p.mixed && p.Probe == 0 && p.stream == 0 &&
 		p.packHalf != 0 && p.packQ8 != 0 && p.wideQKV != 0 && g.snap == 0
-	fused := wide && n%128 == 0 && w.QKV.Kind == 8 && len(w.QKV.Data) >= gdnChannels*2560/32*34 && k.qkvConv != 0 && k.boundary != 0
+	fused := wide && w.QKV.Kind == 8 && len(w.QKV.Data) >= gdnChannels*2560/32*34 && k.qkvConv != 0 && k.boundary != 0
+	joined := false
 	if fused {
+		var err error
+		joined, err = g.flashInput(n, alpha, beta)
+		if err != nil {
+			return err
+		}
 		if err := g.flashQKV(n, out, qkv); err != nil {
 			return err
 		}
@@ -251,11 +284,14 @@ func (g *DenseGDN) run(reset bool, n int) error {
 	if err := project(w.Gate, gate); err != nil {
 		return err
 	}
-	dual, err := p.flashDual(w.Alpha, w.Beta, alpha, beta, n)
-	if err != nil {
-		return err
+	if !joined {
+		var err error
+		joined, err = p.flashDual(w.Alpha, w.Beta, alpha, beta, n)
+		if err != nil {
+			return err
+		}
 	}
-	if !dual {
+	if !joined {
 		if err := project(w.Alpha, alpha); err != nil {
 			return err
 		}
@@ -289,8 +325,18 @@ func (g *DenseGDN) run(reset bool, n int) error {
 		}
 	} else {
 		if fused {
-			if err := p.kernelGrid(k.boundary, gdnChannels/128, uint32(n/128), 32, out, g.conv, g.state+4*gdnMatrix, clear, uintptr(n), qkv); err != nil {
+			full := n / 128 * 128
+			history := g.state + 4*gdnMatrix
+			if err := p.kernelGrid(k.boundary, gdnChannels/128, uint32(full/128), 32, out, g.conv, history, clear, uintptr(full), qkv); err != nil {
 				return err
+			}
+			if full < n {
+				// The prefix has already applied reset and saved its last
+				// three raw rows. Continue in place from that history.
+				tail := qkv + uintptr(full*gdnChannels*4)
+				if err := p.decodeKernel(k.conv, gdnChannels/128, tail, g.conv, history, 0, uintptr(n-full)); err != nil {
+					return err
+				}
 			}
 		} else if err := p.decodeKernel(k.conv, gdnChannels/128, qkv, g.conv, g.state+4*gdnMatrix, clear, uintptr(n)); err != nil {
 			return err

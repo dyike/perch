@@ -300,6 +300,38 @@ define amdgpu_kernel void @bf16_block8(ptr addrspace(1) %w, ptr addrspace(1) %x,
   ret void
 }
 
+; Share each 16-token FP32 input tile between the QKV/Z panel packer
+; (80 waves) and both 48-row projections (two sets of 12 waves).
+; Only the packer writes padded rows in the final 128-token panel.
+define amdgpu_kernel void @flash_gdn_input(ptr addrspace(1) %x, ptr addrspace(1) %panel, ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %alpha, ptr addrspace(1) %beta, i32 %n) #0 {
+entry:
+  %gx = call i32 @llvm.amdgcn.workgroup.id.x()
+  %gy = call i32 @llvm.amdgcn.workgroup.id.y()
+  %activation = icmp ult i32 %gx, 80
+  br i1 %activation, label %pack, label %project
+pack:
+  call void @pack_half_impl(ptr addrspace(1) %x, ptr addrspace(1) %panel, i32 2560, i32 2560, i32 %n, i1 false)
+  br label %done
+project:
+  %first = icmp ult i32 %gx, 92
+  %start = select i1 %first, i32 80, i32 92
+  %tile = sub i32 %gx, %start
+  %rx = lshr i32 %tile, 1
+  %half = and i32 %tile, 1
+  %base = shl i32 %gy, 1
+  %ty = or i32 %base, %half
+  %row = shl i32 %ty, 3
+  %live = icmp ult i32 %row, %n
+  br i1 %live, label %compute, label %done
+compute:
+  %w = select i1 %first, ptr addrspace(1) %a, ptr addrspace(1) %b
+  %y = select i1 %first, ptr addrspace(1) %alpha, ptr addrspace(1) %beta
+  call void @block8x8_at(i32 %rx, i32 %ty, ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 10240, i32 48, i32 2560, i32 %n, i32 0, i32 2560)
+  br label %done
+done:
+  ret void
+}
+
 define internal void @block8x8(ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 %kind, i32 %width) alwaysinline {
 entry:
   %gx = call i32 @llvm.amdgcn.workgroup.id.x()
@@ -327,6 +359,12 @@ entry:
   %mappedX = or i32 %base, %local
   %rx = select i1 %swap, i32 %mappedX, i32 %gx
   %ty = select i1 %swap, i32 %mappedY, i32 %gy
+  call void @block8x8_at(i32 %rx, i32 %ty, ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 %kind, i32 %width)
+  ret void
+}
+
+define internal void @block8x8_at(i32 %rx, i32 %ty, ptr addrspace(1) %w, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %stride, i32 %rows, i32 %pitch, i32 %n, i32 %kind, i32 %width) alwaysinline {
+entry:
   %lane = call i32 @llvm.amdgcn.workitem.id.x()
   %last = sub i32 %n, 1
   %rb = mul i32 %rx, 8
