@@ -1,0 +1,18 @@
+{"task": "matrix", "prompt": 36, "engine": "perch", "mode": "base", "trial": 1, "depth": 3, "decode": 41.64, "generated": 256, "accepted": 146, "proposed": 199, "calls": 110}
+{"task": "matrix", "prompt": 36, "engine": "perch", "mode": "new", "trial": 2, "depth": 3, "decode": 44.22, "generated": 256, "accepted": 146, "proposed": 199, "calls": 110}
+{"task": "matrix", "prompt": 36, "engine": "perch", "mode": "new", "trial": 3, "depth": 3, "decode": 44.22, "generated": 256, "accepted": 146, "proposed": 199, "calls": 110}
+{"task": "matrix", "prompt": 36, "engine": "perch", "mode": "base", "trial": 4, "depth": 3, "decode": 43.76, "generated": 256, "accepted": 146, "proposed": 199, "calls": 110}
+{"task": "matrix", "prompt": 36, "engine": "perch", "mode": "base", "trial": 5, "depth": 3, "decode": 43.86, "generated": 256, "accepted": 146, "proposed": 199, "calls": 110}
+{"task": "matrix", "prompt": 36, "engine": "perch", "mode": "new", "trial": 6, "depth": 3, "decode": 44.07, "generated": 256, "accepted": 146, "proposed": 199, "calls": 110}
+{"task": "code", "prompt": 30, "engine": "perch", "mode": "base", "trial": 1, "depth": 3, "decode": 56.03, "generated": 256, "accepted": 182, "proposed": 200, "calls": 73}
+{"task": "code", "prompt": 30, "engine": "perch", "mode": "new", "trial": 2, "depth": 3, "decode": 57.51, "generated": 256, "accepted": 182, "proposed": 200, "calls": 73}
+{"task": "code", "prompt": 30, "engine": "perch", "mode": "new", "trial": 3, "depth": 3, "decode": 57.47, "generated": 256, "accepted": 182, "proposed": 200, "calls": 73}
+{"task": "code", "prompt": 30, "engine": "perch", "mode": "base", "trial": 4, "depth": 3, "decode": 56.75, "generated": 256, "accepted": 182, "proposed": 200, "calls": 73}
+{"task": "code", "prompt": 30, "engine": "perch", "mode": "base", "trial": 5, "depth": 3, "decode": 56.73, "generated": 256, "accepted": 182, "proposed": 200, "calls": 73}
+{"task": "code", "prompt": 30, "engine": "perch", "mode": "new", "trial": 6, "depth": 3, "decode": 57.59, "generated": 256, "accepted": 182, "proposed": 200, "calls": 73}
+{"task": "matrix", "engine": "gufo", "trial": 1, "prompt": 36, "cached": 0, "generated": 256, "decode": 60.997, "calls": 67, "accepted": 189, "proposed": 275}
+{"task": "code", "engine": "gufo", "trial": 1, "prompt": 30, "cached": 0, "generated": 256, "decode": 81.377, "calls": 51, "accepted": 205, "proposed": 276}
+{"task": "matrix", "engine": "gufo", "trial": 2, "prompt": 36, "cached": 0, "generated": 256, "decode": 62.65, "calls": 67, "accepted": 189, "proposed": 275}
+{"task": "code", "engine": "gufo", "trial": 2, "prompt": 30, "cached": 0, "generated": 256, "decode": 82.113, "calls": 51, "accepted": 205, "proposed": 276}
+{"task": "matrix", "engine": "gufo", "trial": 3, "prompt": 36, "cached": 0, "generated": 256, "decode": 62.737, "calls": 67, "accepted": 189, "proposed": 275}
+{"task": "code", "engine": "gufo", "trial": 3, "prompt": 30, "cached": 0, "generated": 256, "decode": 82.2, "calls": 51, "accepted": 205, "proposed": 276}

@@ -385,6 +385,32 @@ C 较同轮 A 快 7.3%。按上节的命令分别在 `3f44a37` 和本版重新�
 
 移除测试变体并重新编译后，3556 词元、FP16 KV 的跨批用例单次实测为普通解码 23.64 tok/s、单候选 33.03 tok/s、自适应预测 38.99 tok/s。自适应预测用 108 次主干验证接受 209 个候选中的 149 个，两个预测路径的前 256 个词元均与普通解码一致。该组未做同进程新旧版本对照。
 
+#### Flash-Next 短批专家复用与 Gufo 同机对照
+
+对照本地 Gufo 源码 `098f47ae` 的 `qwen4exp_engine/rocm/batch.cpp` 和 `qwen4exp_mmq/qwen4exp_mmq.hip.cpp`。其向量路径支持 Q4_K 和 Q5_K 的 Gate/Up，并按专家给 Down 输入排序。Perch 在[短批调度](../internal/compute/hip/flash_next_trunk.go)中为 Q5_K 增加同专家配对，四行起启用。UD-Q4_K_XL 仅第 2 层（从零计）使用这一格式。双方的激活精度仍有区别，Perch 保留 FP32 输入，未采用 Gufo 的 Q8_1 输入量化。
+
+[专家内核](../internal/compute/hip/kernels/experts_mv.ll)的 `flash_ordered_down_51x2` 覆盖 43 个 Q5_1 Down 层。每个半波处理一个输出行，每个线程分别累加每块中相隔 16 列的两个元素，再相加，保留原先先跨半波、后在半波内归约的顺序。配对槽共用解包权重。将两个槽的输入起点移出循环，按十块展开。原有共享 Q8_0 槽和路由槽都写回原位置。
+
+[同机逐轮数据](benchmarks/flash-next/perch-gufo-short-experts.jsonl)使用 Radeon 8060S、UD-Q4_K_XL、共享 Q8_0 MTP、4096 窗口、单会话、关闭思考、贪心生成 256 词元，矩阵题与 Python 合并区间题沿用本文提示。Perch 采用 FP32 KV、深度 3，临时在同一进程按旧、新、新、旧、旧、新切换，每次重新预填充并逐词对照普通解码，记录首词后的 255 词元。Gufo 使用 0.43.0 容器，`--speculative mtp --sessions 1 --context 4096 --cache-ram-bytes off`，启动日志显示预测上限 7，交替请求两题各三次，缓存命中均为零。取服务端 `predicted_per_second`，分子为 256。两端独立生成，表中为三次中位数，单位 tok/s。
+
+| 任务 | Perch 旧 | Perch 新 | Gufo | 验证轮数 Perch / Gufo |
+|---|---:|---:|---:|---:|
+| 矩阵 | 43.76 | 44.22 | 62.65 | 110 / 67 |
+| Python | 56.73 | 57.51 | 82.11 | 73 / 51 |
+
+另做一次[固定文本回放](benchmarks/flash-next/perch-gufo-short-replay.jsonl)，只用于定位验证成本。Gufo 每题三次文本相同，取第一次的正文，用 Perch 的 `Encode` 重新分词，两题各 256 个词元。未取得 Gufo 内部原始 ID。Perch 自由生成与重新分词文本分别有 30 和 215 个连续相同的开头词元。
+
+测试版在 `verifyPrediction` 中照常运行完整主干与 `GreedyBatch`，再用参考文本的下一个词元决定继续接受还是回退，记录主干最大分数对应的词元与参考不同的次数。仅统计实际进入历史的行，末轮超出参考长度的部分不参与分歧计数。两题分别有 11 处和 1 处分歧。此测试强制改变后续输入，吞吐不能当作自由生成成绩。
+
+深度 7、阈值 0.90 下，矩阵题 69 轮，代码题 53 轮，已接近 Gufo 的 67 和 51 轮。按 Perch 的 255 个计时词元与 Gufo 的 256 个服务计时词元各自折算，矩阵题平均每轮约 73 和 61 ms，代码题约 90 和 61 ms。将 Perch 阈值降到 0.75，代码题轮数进一步降至 49，回放速度从 53.34 降至 52.39 tok/s。仍需减少宽批主干验证与连续预测的合计耗时。
+
+重新执行 `scripts/build-quant`，设置前文的模型路径，运行以下命令。分层测试覆盖 2～8 行，比较独立路由和验证路径的重复及不同输入。整模测试用 `PERCH_FLASH_NEXT_PREDICT_PROMPT` 指定问题；复现上表时把 `TestFlashNextPrediction` 的会话窗口改为 4096，分别在 `ce4e394` 和本版测试深度 3。
+
+```bash
+scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestFlashNextBatch$'
+PERCH_FLASH_NEXT_PREDICT=1 scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestFlashNextPrediction$'
+```
+
 ### Flash-Next 预填充复用专家权重
 
 [专家分组](../internal/compute/hip/kernels/flash_moe.ll)把同一专家的任务从 16 个输入扩到 64 个。一个波前只读入、反量化一次权重，同时更新四组 16×16 WMMA 累加器。尾块中缺少输入的通道复用首个有效槽并跳过写回，最终仍按原路由顺序求和。调度端和设备端使用新入口 `fn_jobs64`，避免旧版内核按 16 行写入缩小后的任务缓冲区。

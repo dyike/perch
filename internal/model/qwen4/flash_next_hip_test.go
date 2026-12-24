@@ -546,6 +546,36 @@ func TestFlashNextBatch(t *testing.T) {
 			t.Fatal(err)
 		}
 		const wide = 4 * flashWidth
+		// Below 16 rows the ordinary batch uses independent expert slots.
+		// Compare verification against it for mixed and repeated inputs.
+		if i != 3 {
+			verify, err := gpu.FlashNextSpan([]compute.FlashNextBlock{block}, angles, &compute.FlashNextVerify{Active: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for n := 2; n <= compute.FlashNextVerifyRows; n++ {
+				for _, repeat := range []bool{false, true} {
+					want := make(vector, n*wide)
+					for j := range want {
+						k := j
+						if repeat {
+							k %= wide
+						}
+						want[j] = float32((k*71+k/23+(k>>5)*101)%503-251) / 128
+					}
+					got := slices.Clone(want)
+					if err := batch(0, want); err != nil {
+						t.Fatal(err)
+					}
+					if err := verify(0, got); err != nil {
+						t.Fatal(err)
+					}
+					if !slices.Equal(got, want) {
+						t.Fatalf("layer %d verification mismatch n=%d repeat=%t", i, n, repeat)
+					}
+				}
+			}
+		}
 		// Exercise both expert formats with a partial job and a full batch.
 		// Direct, panel and fused paths must agree exactly, including SwiGLU.
 		if i != 3 {

@@ -594,12 +594,20 @@ func (p *Packed) flashBatchExperts(b *flashBlock, desc uintptr, n int, checking 
 	// Adjacent wavefronts on the same expert reuse weight cache lines.
 	// Keep each slot's original destination and final accumulation order.
 	order := scalar + uintptr(n*4)
-	ordered := (checking || n >= 16) && e.Routed.Gate.Kind == 12 && p.flashOrder != 0 && p.flashOrderedGate != 0 && p.flashOrderedDown != 0
+	orderedGate := p.flashOrderedGate
+	if e.Routed.Gate.Kind == 13 {
+		// Q5_K has a higher setup cost on two-row batches.
+		orderedGate = 0
+		if n >= 4 {
+			orderedGate = p.flashOrderedGateQ5
+		}
+	}
+	ordered := (checking || n >= 16) && p.flashOrder != 0 && orderedGate != 0 && p.flashOrderedDown != 0
 	if ordered {
 		if err := p.decodeKernel(p.flashOrder, uint32(n*slots), table, order, uintptr(n*slots)); err != nil {
 			return err
 		}
-		if err := p.kernelGrid(p.flashOrderedGate, uint32(n*slots*64), hidden/64, 32, table, p.x, gate, order); err != nil {
+		if err := p.kernelGrid(orderedGate, uint32(n*slots*64), hidden/64, 32, table, p.x, gate, order); err != nil {
 			return err
 		}
 	} else if err := p.kernelGrid(p.flashNextGate[e.Routed.Gate.Kind-12], slots*hidden, uint32(n), 32, table, p.x, gate); err != nil {
@@ -611,7 +619,7 @@ func (p *Packed) flashBatchExperts(b *flashBlock, desc uintptr, n int, checking 
 			return err
 		}
 	} else if ordered {
-		if err := p.kernelGrid(p.flashOrderedDown, uint32(n*slots*64), width/64, 32, down, gate, p.y, order); err != nil {
+		if err := p.kernelGrid(p.flashOrderedDown, uint32(n*slots*64), width/128, 32, down, gate, p.y, order); err != nil {
 			return err
 		}
 	} else if err := p.kernelGrid(p.flashNextDown51, slots*width, uint32(n), 32, down, gate, p.y); err != nil {
