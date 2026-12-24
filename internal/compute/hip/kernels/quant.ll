@@ -2209,6 +2209,26 @@ define amdgpu_kernel void @flash_next_batch_mix(ptr addrspace(1) %parts, ptr add
   ret void
 }
 
+; One wave covers 10240 / 32 groups. Unroll 16 loads at a time for this
+; fixed width while keeping the original FP32 accumulation order.
+define internal void @flash_mix_dot(ptr addrspace(1) %base, ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %r, i32 %rows, i32 %kind, i32 %lane) alwaysinline {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [0, %entry], [%next, %loop]
+  %sum = phi float [0.0, %entry], [%acc, %loop]
+  %acc = call float @group(ptr addrspace(1) %base, ptr addrspace(1) %x, i32 0, i32 %lane, i32 %kind, i32 %i, float %sum)
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, 320
+  br i1 %more, label %loop, label %save, !llvm.loop !14016
+save:
+  call void @save_row(ptr addrspace(1) %y, i32 %r, i32 %rows, i32 0, i32 1, i32 %lane, float %acc)
+  ret void
+}
+
+!14016 = distinct !{!14016, !15016}
+!15016 = !{!"llvm.loop.unroll.count", i32 16}
+
 ; Flash-Next short batches. Launch the four FP32 injection rows first so
 ; they overlap the 320 Q8 bottleneck rows reading the same residual.
 define amdgpu_kernel void @flash_mix_down(ptr addrspace(1) %down, ptr addrspace(1) %inject, ptr addrspace(1) %x, ptr addrspace(1) %low, ptr addrspace(1) %coeff) #0 {
@@ -2224,7 +2244,7 @@ logit:
   %w = getelementptr float, ptr addrspace(1) %inject, i32 %offset
   %i = mul i32 %t, 4
   %c = getelementptr float, ptr addrspace(1) %coeff, i32 %i
-  call void @dot4rows(ptr addrspace(1) %w, ptr addrspace(1) %in, ptr addrspace(1) %c, i32 %id, i32 4, i32 10240, i32 0, i32 %lane, i32 1, i32 0, i32 1, i32 2, i32 3, i32 0, i32 0, i32 0, i32 0)
+  call void @flash_mix_dot(ptr addrspace(1) %w, ptr addrspace(1) %in, ptr addrspace(1) %c, i32 %id, i32 4, i32 0, i32 %lane)
   br label %end
 project:
   %r = sub i32 %id, 4
@@ -2232,7 +2252,7 @@ project:
   %base = getelementptr i8, ptr addrspace(1) %down, i32 %b
   %o = mul i32 %t, 320
   %out = getelementptr float, ptr addrspace(1) %low, i32 %o
-  call void @dot4rows(ptr addrspace(1) %base, ptr addrspace(1) %in, ptr addrspace(1) %out, i32 %r, i32 320, i32 10240, i32 8, i32 %lane, i32 1, i32 0, i32 1, i32 2, i32 3, i32 0, i32 0, i32 0, i32 0)
+  call void @flash_mix_dot(ptr addrspace(1) %base, ptr addrspace(1) %in, ptr addrspace(1) %out, i32 %r, i32 320, i32 8, i32 %lane)
   %first = icmp eq i32 %lane, 0
   br i1 %first, label %activate, label %end
 activate:

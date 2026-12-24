@@ -285,7 +285,7 @@ func (p *Packed) runFlashMixer(down, up, inject compute.PackedMatrix, src, dst, 
 	// Only target blocks have FP32 injection weights. The draft layer
 	// uses Q8, and vocabulary mixers have no injection projection.
 	fused := false
-	if n <= 4 && p.flashMixDown != 0 && inject.Rows == 4 && inject.Kind == 0 &&
+	if n <= compute.FlashNextVerifyRows && p.flashMixDown != 0 && inject.Rows == 4 && inject.Kind == 0 &&
 		len(down.Data) == rank*wide/32*34 && len(inject.Data) == 4*wide*4 {
 		d, i := p.cache[&down.Data[0]], p.cache[&inject.Data[0]]
 		if d != 0 && i != 0 {

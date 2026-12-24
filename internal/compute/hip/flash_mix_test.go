@@ -41,12 +41,12 @@ func TestFlashNextMixDown(t *testing.T) {
 	for i := range layers {
 		layers[i] = compute.FlashNextMixer{Down: flashTestMatrix(t, p, rng, 8, 320, 10240), Up: flashTestMatrix(t, p, rng, 8, 10240, 320), Inject: flashTestMatrix(t, p, rng, 0, 4, 10240)}
 	}
-	x := make([]float32, 4*10240)
+	x := make([]float32, compute.FlashNextVerifyRows*10240)
 	for i := range x {
 		x[i] = rng.Float32()*2 - 1
 	}
 	check(p.writeInput(p.x, x))
-	for n := 1; n <= 4; n++ {
+	for n := 1; n <= compute.FlashNextVerifyRows; n++ {
 		var samples [2][]time.Duration
 		var ref []float32
 		out := make([]float32, count*n*2564)
