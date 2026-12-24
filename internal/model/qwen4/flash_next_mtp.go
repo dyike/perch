@@ -25,6 +25,8 @@ type flashPredictor struct {
 	depth      int
 	adaptive   bool
 	full       bool
+	history    []int // prompt followed by target-confirmed predictions
+	lookup     gufoPolicy
 }
 
 // SetMTPDepth sets the candidate limit after EnableMTP. Zero selects
@@ -161,6 +163,24 @@ func (s *FlashNextSession) forecast(kvOnly bool) (int, error) {
 	return id, err
 }
 
+func (d *flashPredictor) resetHistory(prompt []int) {
+	d.history = append(d.history[:0], prompt...)
+	d.lookup = gufoPolicy{requestStart: len(prompt)}
+}
+
+// Prefer a continuation from the prompt or confirmed output. Numbered
+// fields can continue even when their digits have never appeared together.
+func (d *flashPredictor) continuation(limit int, vocab []string) []int {
+	if limit < 3 || len(d.history) == 0 {
+		return nil
+	}
+	answer := d.history[d.lookup.requestStart:]
+	if ids := sequenceDraft(answer, limit, vocab); len(ids) != 0 {
+		return ids
+	}
+	return d.lookup.lookup043(d.history, d.history[len(d.history)-1:], limit, 3)
+}
+
 // StepMTP returns up to eight target-confirmed predictions. If the draft
 // misses, discard its KV row and restore all 36 GDNs plus the PLE history.
 func (s *FlashNextSession) StepMTP() ([]int, error) {
@@ -182,9 +202,18 @@ func (s *FlashNextSession) StepMTP() ([]int, error) {
 	}
 	limit := min(d.depth, s.capacity-q.pos-1)
 	chain := []int{token}
+	tail := d.continuation(limit, s.w.file.tokens)
+	if len(tail) != 0 {
+		// The next neural prediction still needs the confirmed draft KV.
+		// Skip the draft output projection and all speculative draft rows.
+		if _, err := s.forecast(true); err != nil {
+			return nil, err
+		}
+		chain = append(chain, tail...)
+	}
 	// A low-confidence guess still gets verified, but do not condition
 	// further predictions on it. Always verify with the full target head.
-	for len(chain) <= limit {
+	for len(tail) == 0 && len(chain) <= limit {
 		guess, err := s.forecast(false)
 		d.ids = nil
 		if err != nil {
@@ -250,6 +279,7 @@ func (s *FlashNextSession) verifyPrediction(chain ...int) ([]int, error) {
 	q.pos += len(ids)
 	d.hidden = res[:len(ids)*wide]
 	d.ids = append(d.ids[:0], ids...)
+	d.history = append(d.history, ids...)
 	return ids, nil
 }
 

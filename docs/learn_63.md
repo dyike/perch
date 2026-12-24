@@ -1021,6 +1021,25 @@ PERCH_TEST_MTP=1 scripts/hip-go test -count=1 -v ./internal/compute/hip -run '^T
 PERCH_FLASH_NEXT_PREDICT=1 scripts/hip-go test -count=1 -v -timeout=15m ./internal/model/qwen4 -run '^TestFlashNextPrediction$'
 ```
 
+#### Flash-Next 在验证前复用已确认文本
+
+[预测器](../internal/model/qwen4/flash_next_mtp.go)在本轮能容纳至少三个候选时，先用[数字序列](../internal/model/qwen4/sequence.go)检查当前回答里的等差字段，再用 [Gufo 0.43 匹配策略](../internal/model/qwen4/gufo.go)从提示或已确认回答中找续文。命中时只为已确认输入补齐预测层 KV，省去逐个生成候选和预测层输出投影。主干照常用完整词表验证，只把确认结果写入历史。新请求清空匹配索引。固定深度 3 和自适应深度均可使用，默认值保持 3。
+
+[逐轮数据](benchmarks/flash-next/perch-mtp-lookup.jsonl)使用 Radeon 8060S、UD-Q4_K_XL、共享 Q8_0 MTP、FP32 KV、4096 词元窗口和自适应深度。沿用上面的整模测试，临时在 `continuation` 入口返回 nil 作为对照。每题每种配置都重新预填充，比较普通解码的前 256 个词元，计时仅含首词之后的 255 个词元。最后一轮计数含超出截断位置的候选。日志题用以下 Python 表达式构造，再交给 `UserPrompt`。
+
+```python
+"请原样抄写下面的日志，不要增加解释。\n" + "2026-06-21 13:05:30 [INFO] worker-3 request finished successfully in 12ms.\n" * 16
+```
+
+首组四题按关、开、开、关交替。矩阵题和小说均未命中，验证轮数仍为 110 和 127。数字序列对照两次为 52.56 和 63.74 tok/s，波动较大。另起进程对两道命中题按关、开、关、开、开、关复测，下表取复测各三次的中位数。
+
+| 任务 | 关闭 tok/s | 开启 tok/s | 提升 | 主干验证轮数 | 匹配候选接受数 |
+|---|---:|---:|---:|---:|---:|
+| 数字序列 | 68.46 | 81.77 | 19.4% | 34 → 34 | 220 / 220 |
+| 日志复写 | 65.42 | 79.73 | 21.9% | 37 → 34 | 215 / 215 |
+
+两题每次都有 32 轮省去逐词草稿计算。数字序列主干工作量基本不变，日志复写还少了三轮验证。四题都通过逐词比对。[真机测试](../internal/model/qwen4/flash_next_hip_test.go)另向匹配历史注入错误续文，检查拒绝、切回神经预测和新请求重置。
+
 ### Flash-Next 长提示中间批次只更新末层历史
 
 [FlashNextSession.Next](../internal/model/qwen4/flash_next_session.go) 逐批消耗提示，最后一批的最后一行才送入输出头。关闭 MTP 时，中间批次第 47 层的注意力输出和专家输出都不会被后续批次读取。开启 MTP 时，预测层的移位输入需要每一行主干隐藏状态，因此主干照常计算，只在[预测层](../internal/model/qwen4/flash_next_mtp.go)不产生候选的中间批次启用相同处理。单批提示、最后一批和候选验证保留完整路径。

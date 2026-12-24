@@ -186,3 +186,35 @@ func TestFlashNextMTPDepth(t *testing.T) {
 		}
 	}
 }
+
+func TestFlashNextContinuation(t *testing.T) {
+	var d flashPredictor
+	vocab := make([]string, 25)
+	for i := range 10 {
+		vocab[15+i] = string('0' + rune(i))
+	}
+	check := func(limit int, want ...int) {
+		t.Helper()
+		if got := d.continuation(limit, vocab); !slices.Equal(got, want) {
+			t.Fatalf("limit=%d got %v want %v", limit, got, want)
+		}
+	}
+	d.resetHistory([]int{16, 11, 17, 11})
+	d.history = append(d.history, 18, 11)
+	check(7) // Don't count fields in the prompt.
+	d.resetHistory(nil)
+	d.history = append(d.history, 16, 11, 17, 11, 18, 11)
+	check(2)
+	check(3, 19, 11, 20)
+	check(7, 19, 11, 20, 11, 21, 11, 22)
+
+	prefix := []int{30, 31, 32, 33, 34, 35}
+	prompt := append(make([]int, 4096), prefix...)
+	prompt = append(prompt, 36, 37, 38, 248044, 39, 40, 41)
+	d.resetHistory(prompt)
+	d.history = append(d.history, prefix...)
+	check(7, 36, 37, 38)
+	d.resetHistory(make([]int, len(prompt)))
+	d.history = append(d.history, prefix...)
+	check(7)
+}

@@ -936,6 +936,29 @@ func TestFlashNextPrediction(t *testing.T) {
 	if err != nil || first != ref[0] {
 		t.Fatalf("prefill=%d want %d err=%v", first, ref[0], err)
 	}
+	// Seed only the lookup table with a false continuation. Keep the
+	// actual prompt and both models' KV unchanged. The next neural step
+	// must use the corrected history after the target rejects the copy.
+	d := s.draft
+	prefix := []int{31, 32, 33, 34, 35, ref[0]}
+	wrong := (ref[1] + 1) % 248044
+	d.resetHistory(append(slices.Clone(prefix), wrong, 36, 37))
+	d.history = append(d.history, prefix...)
+	if tail := d.continuation(3, w.file.tokens); len(tail) != 3 || tail[0] != wrong {
+		t.Fatalf("missing forced continuation: %v", tail)
+	}
+	ids, err := s.StepMTP()
+	if err != nil || d.proposed != 3 || !slices.Equal(ids, ref[1:2]) || d.history[len(d.history)-1] != ref[1] {
+		t.Fatalf("rejected copy: %v proposed=%d err=%v", ids, d.proposed, err)
+	}
+	ids, err = s.StepMTP()
+	if err != nil || len(ids) == 0 || !slices.Equal(ids, ref[2:2+len(ids)]) {
+		t.Fatalf("neural step after rejected copy: %v err=%v", ids, err)
+	}
+	first, err = s.Next(true, prompt)
+	if err != nil || first != ref[0] || !slices.Equal(d.history, append(slices.Clone(prompt), first)) {
+		t.Fatalf("reset after rejected copy: %d err=%v", first, err)
+	}
 	// Force every possible accepted prefix and continue without a reset.
 	i := 1
 	for width := 2; width <= compute.FlashNextVerifyRows; width++ {
@@ -984,7 +1007,7 @@ func TestFlashNextPrediction(t *testing.T) {
 	if _, err := s.Next(true, prompt); err != nil {
 		t.Fatal(err)
 	}
-	ids, err := s.StepMTP()
+	ids, err = s.StepMTP()
 	if err != nil || !slices.Equal(ids, ref[1:2]) {
 		t.Fatalf("last position got %v want %v err=%v", ids, ref[1:2], err)
 	}

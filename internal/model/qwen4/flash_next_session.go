@@ -199,6 +199,7 @@ func (s *FlashNextSession) Next(reset bool, ids []int) (int, error) {
 		if reset {
 			s.draft.pos = 0
 			s.draft.resetDepth()
+			s.draft.resetHistory(ids)
 		}
 	}
 	var res vector
@@ -239,6 +240,7 @@ func (s *FlashNextSession) Next(reset bool, ids []int) (int, error) {
 	first, err := s.gpu.Greedy(q.matrix("output"), x)
 	if err == nil && reset && s.draft != nil {
 		s.draft.ids = append(s.draft.ids, first)
+		s.draft.history = append(s.draft.history, first)
 	}
 	return first, err
 }
