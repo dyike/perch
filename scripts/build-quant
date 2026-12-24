@@ -31,4 +31,8 @@ fi
 "$llvm/clang" -target amdgcn-amd-amdhsa -mcpu=gfx1151 -Wno-override-module -nogpulib -x ir -O3 -c "$input" -o build/quant.o
 "$llvm/clang" -x hip -nogpuinc -nogpulib -std=c++20 -O3 -ffp-contract=off --offload-arch=gfx1151 --cuda-device-only -fgpu-rdc -c internal/compute/hip/kernels/flash_pair.hip -o build/flash_pair.bc
 "$llvm/clang" -target amdgcn-amd-amdhsa -mcpu=gfx1151 -Wno-override-module -nogpulib -x ir -O3 -c build/flash_pair.bc -o build/flash_pair.o
-"$llvm/ld.lld" -shared build/quant.o build/flash_pair.o -o "$output"
+"$llvm/clang" -x hip -nogpuinc -nogpulib -std=c++20 -O3 -ffp-contract=off --offload-arch=gfx1151 --cuda-device-only -fgpu-rdc -c internal/compute/hip/kernels/flash_decode.hip -o build/flash_decode.bc
+"$llvm/clang" -target amdgcn-amd-amdhsa -mcpu=gfx1151 -Wno-override-module -nogpulib -x ir -O3 -c build/flash_decode.bc -o build/flash_decode.o
+"$llvm/clang" -x hip -nogpuinc -nogpulib -std=c++20 -O3 -ffp-contract=off --offload-arch=gfx1151 --cuda-device-only -fgpu-rdc -c internal/compute/hip/kernels/flash_w8a8.hip -o build/flash_w8a8.bc
+"$llvm/clang" -target amdgcn-amd-amdhsa -mcpu=gfx1151 -Wno-override-module -nogpulib -x ir -O3 -c build/flash_w8a8.bc -o build/flash_w8a8.o
+"$llvm/ld.lld" -shared build/quant.o build/flash_pair.o build/flash_decode.o build/flash_w8a8.o -o "$output"

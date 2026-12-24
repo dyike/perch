@@ -41,6 +41,15 @@ const kvBytes = 2048 * 512 * 4
 
 // Packed 直接使用量化权重。单线程同步调用，模型的稠密矩阵常驻，专家按需上传。
 type Packed struct {
+	flashDec                                                         flashDecodeKernels
+	flashW8A8                                                        flashW8A8Kernels
+	DisableFlashQ8                                                   bool
+	DisableFlashW8A8                                                 bool
+	DisableFlashGraph                                                bool
+	FlashDirectStream                                                bool
+	flashDecMixedValid                                               bool
+	flashMapped                                                      []unsafe.Pointer
+	flashSketch                                                      flashSketchHead
 	gdn27                                                            denseGDNKernels
 	attn27                                                           denseAttentionKernels
 	denseStates                                                      []uintptr
@@ -613,6 +622,8 @@ func OpenPacked(path string) (*Packed, error) {
 			*fn = 0
 		}
 	}
+	p.loadFlashDecode(getFunction)
+	p.loadFlashW8A8(getFunction)
 	// Older modules launch two overlapping eight-head groups per KV head.
 	// Never launch those kernels with the smaller packed grid.
 	if p.flashNextSparse == 0 && p.flashNextSparse16 == 0 && p.flashNextTiled == 0 {
@@ -693,6 +704,10 @@ func (p *Packed) Close() error {
 		err = errors.Join(err, p.check("free mapped experts", p.mapped.release(p.mapped.expertHost)))
 		p.mapped.expertHost = nil
 	}
+	for _, host := range p.flashMapped {
+		err = errors.Join(err, p.check("free flash mapped", p.mapped.release(host)))
+	}
+	p.flashMapped = nil
 	if p.attn27.angles != 0 {
 		err = errors.Join(err, p.check("free dense angles", p.free(p.attn27.angles)))
 		p.attn27.angles = 0
@@ -1905,6 +1920,15 @@ func (p *Packed) Greedy(w compute.PackedMatrix, x []float32) (int, error) {
 	if err := p.writeInput(p.x, x); err != nil {
 		return 0, err
 	}
+	if w.Cols == 2560 && w.Kind == 8 && p.useFlashDecodeQ8(1) {
+		if err := p.quantizeFlashQ8(p.x, p.flashDecMixedQ8(), len(x)); err != nil {
+			return 0, err
+		}
+		if err := p.flashQ8DensePreQ(w, p.flashDecMixedQ8(), p.scratch, 1); err != nil {
+			return 0, err
+		}
+		return p.selectToken()
+	}
 	if err := p.project(w, nil, p.x, p.scratch, len(x), maxFloats); err != nil {
 		return 0, err
 	}
@@ -1928,7 +1952,26 @@ func (p *Packed) DraftToken(w compute.PackedMatrix, x []float32, anchor int, rec
 		if anchor >= 0 && anchor < frequent && !p.SplitDraft {
 			w.Rows = frequent
 		}
-		if err := p.project(w, nil, p.x, p.scratch, len(x), w.Rows); err != nil {
+		if p.useFlashDecodeQ8(1) {
+			if err := p.quantizeFlashQ8(p.x, p.flashDecMixedQ8(), len(x)); err != nil {
+				return 0, 0, err
+			}
+			if anchor >= 0 && anchor < flashSketchRows && !p.SplitDraft && p.flashSketch.ready {
+				rows := uint32(flashSketchRows)
+				if anchor < flashSketchFastRows {
+					rows = flashSketchFastRows
+				}
+				if err := p.flashSketchProject(p.flashDecMixedQ8(), p.scratch, rows); err != nil {
+					return 0, 0, err
+				}
+				var prob float32
+				id, err := p.selectRows(rows, &prob)
+				return id, prob, err
+			}
+			if err := p.flashQ8DensePreQ(w, p.flashDecMixedQ8(), p.scratch, 1); err != nil {
+				return 0, 0, err
+			}
+		} else if err := p.project(w, nil, p.x, p.scratch, len(x), w.Rows); err != nil {
 			return 0, 0, err
 		}
 		var prob float32
@@ -2166,7 +2209,14 @@ func (p *Packed) GreedyBatch(w compute.PackedMatrix, x []float32) ([]int, error)
 	if err := p.writeInput(p.x, x); err != nil {
 		return nil, err
 	}
-	if err := p.dense(w, p.x, p.scratch, n, width, maxFloats); err != nil {
+	if width == 2560 && w.Kind == 8 && p.useFlashDecodeQ8(n) {
+		if err := p.quantizeFlashQ8(p.x, p.flashDecMixedQ8(), n*width); err != nil {
+			return nil, err
+		}
+		if err := p.flashQ8DensePreQ(w, p.flashDecMixedQ8(), p.scratch, n); err != nil {
+			return nil, err
+		}
+	} else if err := p.dense(w, p.x, p.scratch, n, width, maxFloats); err != nil {
 		return nil, err
 	}
 	result := p.y + uintptr(n*512*4)

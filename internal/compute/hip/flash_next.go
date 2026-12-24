@@ -278,8 +278,11 @@ func (p *Packed) flashMixerPanels(down, up compute.PackedMatrix, src uintptr, n 
 func (p *Packed) runFlashMixer(down, up, inject compute.PackedMatrix, src, dst, coeff uintptr, n int) error {
 	const width, wide, rank = 2560, 10240, 320
 	low := p.scratch
+	if p.useFlashDecodeQ8(n) {
+		return p.runFlashDecodeMixOnly(down, up, inject, src, dst, coeff, n)
+	}
 	if d, u := p.flashMixerPanels(down, up, src, n); d != 0 {
-		return p.flashMixerPrefill(d, u, inject, src, dst, coeff, n, false, nil)
+		return p.flashMixerPrefill(d, u, inject, src, dst, coeff, n, false, false, nil)
 	}
 	gate := low + uintptr(n*rank*4)
 	// Only target blocks have FP32 injection weights. The draft layer
@@ -359,7 +362,7 @@ func (p *Packed) flashCompactInject(m compute.PackedMatrix, n int) uintptr {
 // flashMixerPrefill keeps the rank-320 intermediate in scratch. At 4096
 // tokens even the unfused gate fits below 165 MiB, leaving room for a
 // temporary Q8 panel at 192 MiB.
-func (p *Packed) flashMixerPrefill(down, up uintptr, inject compute.PackedMatrix, src, dst, coeff uintptr, n int, packedDown bool, compact *flashCompactInput) error {
+func (p *Packed) flashMixerPrefill(down, up uintptr, inject compute.PackedMatrix, src, dst, coeff uintptr, n int, packedDown, w8a8Down bool, compact *flashCompactInput) error {
 	const width, wide, rank = 2560, 10240, 320
 	low, panel := p.scratch, p.scratch+(192<<20)
 	joined := compact != nil && p.flashHCInject != 0
@@ -394,7 +397,11 @@ func (p *Packed) flashMixerPrefill(down, up uintptr, inject compute.PackedMatrix
 		}
 		return p.kernelGrid(fn, uint32(groups), tiles, uint32(threads), panel, p.halfWorkspace, y, uintptr(cols), stride, uintptr(rows), uintptr(cols), uintptr(n))
 	}
-	if err := project(down, src, low, wide, rank, packedDown); err != nil {
+	if w8a8Down {
+		if err := p.flashW8A8MatMul(down, p.halfWorkspace, low, n, rank, wide); err != nil {
+			return err
+		}
+	} else if err := project(down, src, low, wide, rank, packedDown); err != nil {
 		return err
 	}
 	if p.flashActivatePack != 0 {

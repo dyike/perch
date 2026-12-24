@@ -829,3 +829,50 @@ define amdgpu_kernel void @flash_next_head_pack(ptr addrspace(1) %x, ptr addrspa
   store <4 x half> %value, ptr addrspace(1) %dst
   ret void
 }
+
+; Graph-capturable indirect GDN conv+norm: reads reset from ctrl[1] and
+; active/snapshot history pointers from gdnPtrs[2..9].
+define amdgpu_kernel void @flash_gdn_conv_ind(ptr addrspace(1) %inputs, ptr addrspace(1) %w, ptr addrspace(1) %gdnPtrs, ptr addrspace(1) %ctrl, i32 %tokens, i32 %verify) #0 {
+  %rp = getelementptr i32, ptr addrspace(1) %ctrl, i32 1
+  %reset = load i32, ptr addrspace(1) %rp
+  %hp = getelementptr ptr addrspace(1), ptr addrspace(1) %gdnPtrs, i32 2
+  %history = load ptr addrspace(1), ptr addrspace(1) %hp
+  %isV = icmp ne i32 %verify, 0
+  %p3 = getelementptr ptr addrspace(1), ptr addrspace(1) %gdnPtrs, i32 3
+  %p4 = getelementptr ptr addrspace(1), ptr addrspace(1) %gdnPtrs, i32 4
+  %p5 = getelementptr ptr addrspace(1), ptr addrspace(1) %gdnPtrs, i32 5
+  %p6 = getelementptr ptr addrspace(1), ptr addrspace(1) %gdnPtrs, i32 6
+  %p7 = getelementptr ptr addrspace(1), ptr addrspace(1) %gdnPtrs, i32 7
+  %p8 = getelementptr ptr addrspace(1), ptr addrspace(1) %gdnPtrs, i32 8
+  %p9 = getelementptr ptr addrspace(1), ptr addrspace(1) %gdnPtrs, i32 9
+  %h0r = load ptr addrspace(1), ptr addrspace(1) %p3
+  %h1r = load ptr addrspace(1), ptr addrspace(1) %p4
+  %h2r = load ptr addrspace(1), ptr addrspace(1) %p5
+  %h3r = load ptr addrspace(1), ptr addrspace(1) %p6
+  %h4r = load ptr addrspace(1), ptr addrspace(1) %p7
+  %h5r = load ptr addrspace(1), ptr addrspace(1) %p8
+  %h6r = load ptr addrspace(1), ptr addrspace(1) %p9
+  %h0 = select i1 %isV, ptr addrspace(1) %h0r, ptr addrspace(1) null
+  %h1 = select i1 %isV, ptr addrspace(1) %h1r, ptr addrspace(1) null
+  %h2 = select i1 %isV, ptr addrspace(1) %h2r, ptr addrspace(1) null
+  %h3 = select i1 %isV, ptr addrspace(1) %h3r, ptr addrspace(1) null
+  %h4 = select i1 %isV, ptr addrspace(1) %h4r, ptr addrspace(1) null
+  %h5 = select i1 %isV, ptr addrspace(1) %h5r, ptr addrspace(1) null
+  %h6 = select i1 %isV, ptr addrspace(1) %h6r, ptr addrspace(1) null
+  call void @conv_norm_impl(ptr addrspace(1) %inputs, ptr addrspace(1) %w, ptr addrspace(1) %history, i32 %reset, i32 %tokens, ptr addrspace(1) %h0, ptr addrspace(1) %h1, ptr addrspace(1) %h2, ptr addrspace(1) %h3, ptr addrspace(1) %h4, ptr addrspace(1) %h5, ptr addrspace(1) %h6, i32 2560, i32 2560)
+  ret void
+}
+
+; Graph-capturable indirect GDN recurrence: reads state/prior from gdnPtrs[0..1]
+; and reset from ctrl[1].
+define amdgpu_kernel void @flash_gdn_delta_ind(ptr addrspace(1) %gdnPtrs, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, ptr addrspace(1) %ctrl, ptr addrspace(1) %coeffs, i32 %tokens, i32 %verify) #0 {
+  %rp = getelementptr i32, ptr addrspace(1) %ctrl, i32 1
+  %reset = load i32, ptr addrspace(1) %rp
+  %state = load ptr addrspace(1), ptr addrspace(1) %gdnPtrs
+  %pp = getelementptr ptr addrspace(1), ptr addrspace(1) %gdnPtrs, i32 1
+  %prior = load ptr addrspace(1), ptr addrspace(1) %pp
+  %isV = icmp ne i32 %verify, 0
+  %dest = select i1 %isV, ptr addrspace(1) %prior, ptr addrspace(1) %state
+  call void @delta_body(ptr addrspace(1) %state, ptr addrspace(1) %inputs, ptr addrspace(1) %outputs, i32 %reset, ptr addrspace(1) %coeffs, i32 %tokens, i1 true, i32 48, i32 10240, ptr addrspace(1) null, ptr addrspace(1) %dest)
+  ret void
+}

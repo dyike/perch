@@ -117,11 +117,23 @@ func (p *Packed) PLE(w compute.PLEBatch, x, res, history []float32) (bool, error
 			return false, err
 		}
 	}
-	if err := p.dense(w.Key, p.x, keys, n, width, wide); err != nil {
-		return false, err
-	}
-	if err := p.dense(w.Value, p.x, values, n, width, width); err != nil {
-		return false, err
+	if width == 2560 && p.useFlashF16Q8(n) && w.Key.Kind == 8 && w.Value.Kind == 8 {
+		if err := p.flashNarrowF16(p.x, p.halfWorkspace, n, width); err != nil {
+			return false, err
+		}
+		if err := p.flashF16Q8DensePreF16(w.Key, p.halfWorkspace, keys, n); err != nil {
+			return false, err
+		}
+		if err := p.flashF16Q8DensePreF16(w.Value, p.halfWorkspace, values, n); err != nil {
+			return false, err
+		}
+	} else {
+		if err := p.dense(w.Key, p.x, keys, n, width, wide); err != nil {
+			return false, err
+		}
+		if err := p.dense(w.Value, p.x, values, n, width, width); err != nil {
+			return false, err
+		}
 	}
 	launch := func(fn uintptr, groups int, values ...uintptr) error {
 		var args [5]unsafe.Pointer

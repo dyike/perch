@@ -269,30 +269,66 @@ func (g *DenseGDN) run(reset bool, n int) error {
 		return p.denseWith(m, p.x, dst, n, w.QKV.Cols, m.Rows, &packing)
 	}
 	k := &p.gdn27
-	wide := w.QKV.Cols == 2560 && n >= 512 && n <= compute.FlashNextBatch &&
+	useQ8 := w.QKV.Cols == 2560 && w.QKV.Kind == 8 && w.Gate.Kind == 8 && p.useFlashDecodeQ8(n)
+	useF16Q8 := !useQ8 && w.QKV.Cols == 2560 && w.QKV.Kind == 8 && w.Gate.Kind == 8 && w.Out.Kind == 8 &&
+		p.useFlashF16Q8(n) && p.flashW8A8.f16Q8QKVConv != 0 && p.flashW8A8.convBoundary32 != 0 &&
+		p.flashW8A8.gdnPrefillF16 != 0 && p.flashW8A8.f32ABPrefill != 0 &&
+		w.Alpha.Kind == 0 && w.Beta.Kind == 0 && g.snap == 0 && g.replay == nil
+	wide := !useF16Q8 && w.QKV.Cols == 2560 && n >= 512 && n <= compute.FlashNextBatch &&
 		p.WMMA && !p.DisableDensePanel && !p.mixed && p.Probe == 0 && p.stream == 0 &&
 		p.packHalf != 0 && p.packQ8 != 0 && p.wideQKV != 0 && g.snap == 0
 	fused := wide && w.QKV.Kind == 8 && len(w.QKV.Data) >= gdnChannels*2560/32*34 && k.qkvConv != 0 && k.boundary != 0
 	joined := false
-	if fused {
-		var err error
-		joined, err = g.flashInput(n, alpha, beta)
-		if err != nil {
+	if useQ8 {
+		xQ8 := p.flashDecMixedQ8()
+		if !p.flashDecMixedValid {
+			if err := p.quantizeFlashQ8(p.x, xQ8, n*2560); err != nil {
+				return err
+			}
+		}
+		p.flashDecMixedValid = false
+		if err := p.flashQ8DualDensePreQ(w.QKV, w.Gate, xQ8, qkv, gate, n); err != nil {
 			return err
 		}
-		if err := g.flashQKV(n, out, qkv); err != nil {
+	} else if useF16Q8 {
+		if err := p.flashNarrowF16(p.x, p.halfWorkspace, n, 2560); err != nil {
 			return err
 		}
-		packing = packedDenseWide
-	} else if err := project(w.QKV, qkv); err != nil {
-		return err
-	}
-	if err := project(w.Gate, gate); err != nil {
-		return err
+		if err := p.flashF16Q8QKVConv(w.QKV, p.halfWorkspace, out, g.conv, qkv, n); err != nil {
+			return err
+		}
+		if err := p.flashF16Q8DensePreF16(w.Gate, p.halfWorkspace, gate, n); err != nil {
+			return err
+		}
+		if err := p.flashF32ABPrefill(p.x, w.Alpha, w.Beta, alpha, beta, n); err != nil {
+			return err
+		}
+		joined = true
+	} else {
+		if fused {
+			var err error
+			joined, err = g.flashInput(n, alpha, beta)
+			if err != nil {
+				return err
+			}
+			if err := g.flashQKV(n, out, qkv); err != nil {
+				return err
+			}
+			packing = packedDenseWide
+		} else if err := project(w.QKV, qkv); err != nil {
+			return err
+		}
+		if err := project(w.Gate, gate); err != nil {
+			return err
+		}
 	}
 	if !joined {
 		var err error
-		joined, err = p.flashDual(w.Alpha, w.Beta, alpha, beta, n)
+		if useQ8 {
+			joined, err = p.flashDualVec4(w.Alpha, w.Beta, alpha, beta, n)
+		} else {
+			joined, err = p.flashDual(w.Alpha, w.Beta, alpha, beta, n)
+		}
 		if err != nil {
 			return err
 		}
@@ -304,6 +340,15 @@ func (g *DenseGDN) run(reset bool, n int) error {
 		if err := project(w.Beta, beta); err != nil {
 			return err
 		}
+	}
+	if useF16Q8 {
+		if err := p.flashConvBoundary32(out, g.conv, g.history, qkv, reset, n); err != nil {
+			return err
+		}
+		if err := p.flashGDNPrefillF16(qkv, alpha, beta, g.a, g.dt, gate, g.norm, g.state, p.halfWorkspace, out, g.history, reset, n); err != nil {
+			return err
+		}
+		return p.flashF16Q8DensePreF16(w.Out, p.halfWorkspace, p.x, n)
 	}
 	var clear uintptr
 	if reset {
@@ -339,7 +384,11 @@ func (g *DenseGDN) run(reset bool, n int) error {
 			return err
 		}
 	} else {
-		if fused {
+		if useF16Q8 {
+			if err := p.flashConvBoundary32(out, g.conv, g.history, qkv, reset, n); err != nil {
+				return err
+			}
+		} else if fused {
 			full := n / 128 * 128
 			history := g.history
 			if err := p.kernelGrid(k.boundary, gdnChannels/128, uint32(full/128), 32, out, g.conv, history, clear, uintptr(full), qkv); err != nil {
@@ -368,6 +417,19 @@ func (g *DenseGDN) run(reset bool, n int) error {
 		}
 	}
 	if w.QKV.Cols != denseWidth {
+		if useQ8 && w.Out.Kind == 8 {
+			subQ8 := p.flashDecSubQ8()
+			if err := p.decodeKernel(p.flashDec.gdnHeadQ8, uint32(n*gdnHeads), out, gate, g.norm, subQ8); err != nil {
+				return err
+			}
+			return p.flashQ8DensePreQ(w.Out, subQ8, p.x, n)
+		}
+		if useF16Q8 && w.Out.Kind == 8 {
+			if err := p.flashGDNHeadF16(out, gate, g.norm, p.halfWorkspace, n); err != nil {
+				return err
+			}
+			return p.flashF16Q8DensePreF16(w.Out, p.halfWorkspace, p.x, n)
+		}
 		// Only long partial batches amortize clearing the last output panel.
 		if wide && (n%128 == 0 || n >= 2048) && w.Out.Kind == 8 && k.headPack != 0 {
 			if err := p.clearFlashPanelTail(n, gdnValues, 128); err != nil {

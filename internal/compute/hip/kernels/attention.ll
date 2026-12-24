@@ -592,3 +592,36 @@ define amdgpu_kernel void @flash_next_keys(ptr addrspace(1) %k, ptr addrspace(1)
   call void @rotate_heads_impl(ptr addrspace(1) null, ptr addrspace(1) %k, ptr addrspace(1) %w, ptr addrspace(1) %angles, i32 0, i32 0, i32 512)
   ret void
 }
+
+; Graph-capturable indirect attention helpers reading pos from ctrl[0].
+define amdgpu_kernel void @flash_rotate_ind(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %w, ptr addrspace(1) %ropeBase, ptr addrspace(1) %ctrl) #0 {
+  %pos = load i32, ptr addrspace(1) %ctrl
+  %off = mul i32 %pos, 64
+  %angles = getelementptr float, ptr addrspace(1) %ropeBase, i32 %off
+  call void @rotate_heads_impl(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %w, ptr addrspace(1) %angles, i32 24, i32 12288, i32 512)
+  ret void
+}
+
+define amdgpu_kernel void @flash_attn_single_ind(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %v, ptr addrspace(1) %out, ptr addrspace(1) %ctrl, ptr addrspace(1) %list) #0 {
+  %pos = load i32, ptr addrspace(1) %ctrl
+  call void @causal_heads_impl(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %pos, ptr addrspace(1) %list, i1 false, i1 false, i1 false, i32 24, i32 12, i32 64)
+  ret void
+}
+
+define amdgpu_kernel void @flash_attn_single_f16_ind(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %v, ptr addrspace(1) %out, ptr addrspace(1) %ctrl, ptr addrspace(1) %list) #0 {
+  %pos = load i32, ptr addrspace(1) %ctrl
+  call void @causal_heads_impl(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %pos, ptr addrspace(1) %list, i1 false, i1 false, i1 true, i32 24, i32 12, i32 64)
+  ret void
+}
+
+define amdgpu_kernel void @flash_attn_split_ind(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %v, ptr addrspace(1) %out, ptr addrspace(1) %ctrl, ptr addrspace(1) %list) #0 {
+  %pos = load i32, ptr addrspace(1) %ctrl
+  call void @causal_heads_impl(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %pos, ptr addrspace(1) %list, i1 false, i1 true, i1 false, i32 24, i32 12, i32 64)
+  ret void
+}
+
+define amdgpu_kernel void @flash_attn_split_f16_ind(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %v, ptr addrspace(1) %out, ptr addrspace(1) %ctrl, ptr addrspace(1) %list) #0 {
+  %pos = load i32, ptr addrspace(1) %ctrl
+  call void @causal_heads_impl(ptr addrspace(1) %q, ptr addrspace(1) %k, ptr addrspace(1) %v, ptr addrspace(1) %out, i32 %pos, ptr addrspace(1) %list, i1 false, i1 true, i1 true, i32 24, i32 12, i32 64)
+  ret void
+}

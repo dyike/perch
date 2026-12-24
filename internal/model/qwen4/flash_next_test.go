@@ -158,20 +158,30 @@ func TestFlashNextMTPDepth(t *testing.T) {
 	if s.SetMTPDepth(0) != nil || s.SetMTPDepth(-1) == nil || s.SetMTPDepth(8) == nil {
 		t.Fatal("invalid depth validation")
 	}
-	for i, tc := range []struct{ proposed, accepted, want int }{
-		{3, 3, 3}, {2, 2, 3}, // confidence stop breaks a streak
-		{3, 3, 3}, {3, 3, 5}, {5, 5, 5}, {5, 5, 7}, {7, 7, 7}, {7, 7, 7},
-		{6, 5, 3}, // the first rejected draft returns to the narrow path
-		{3, 3, 3}, {3, 3, 5},
-	} {
-		d.proposed = tc.proposed
-		d.observe(tc.accepted)
-		if d.depth != tc.want {
-			t.Fatalf("round %d: depth=%d want %d", i, d.depth, tc.want)
-		}
+	initial := d.depth
+	if initial < 1 || initial > 7 {
+		t.Fatalf("unexpected initial adaptive depth=%d", initial)
+	}
+	// Full acceptance probes deeper up to 7.
+	d.observe(initial, initial)
+	if d.depth <= initial && initial < 7 {
+		t.Fatalf("expected probe deeper than %d, got %d", initial, d.depth)
+	}
+	for range 4 {
+		d.observe(d.depth, d.depth)
+	}
+	if d.depth != 7 {
+		t.Fatalf("repeated full acceptance depth=%d want 7", d.depth)
+	}
+	// Repeated rejections at depth 0 narrow back down.
+	for range 6 {
+		d.observe(0, d.depth)
+	}
+	if d.depth > 2 {
+		t.Fatalf("repeated rejections did not narrow depth=%d", d.depth)
 	}
 	d.resetDepth()
-	if d.depth != 3 || d.full {
+	if d.depth != initial || d.ctrl.explored != 0 {
 		t.Fatal("new prompt inherited depth")
 	}
 	for depth := 1; depth <= 7; depth++ {
@@ -179,7 +189,7 @@ func TestFlashNextMTPDepth(t *testing.T) {
 			t.Fatal(err)
 		}
 		d.proposed = depth
-		d.observe(0)
+		d.observe(0, depth)
 		d.resetDepth()
 		if d.depth != depth {
 			t.Fatalf("manual limit changed to %d", d.depth)

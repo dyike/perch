@@ -31,6 +31,10 @@ type FlashNextSession struct {
 	attn     [12]state
 	verify   [2]compute.FlashNextVerify
 	draft    *flashPredictor
+	engine   compute.FlashNextEngine
+	pleOnGPU bool
+	embBuf   vector
+	pleBuf   vector
 	spans    [2]func(int, []float32) error
 	gdn      [48]func(bool, []float32, []float32) error
 }
@@ -83,6 +87,36 @@ func (w *FlashNextWeights) NewSessionWithContext(gpu FlashNextBackend, capacity 
 			if blocks[i].Attention != nil && capacity > compute.QwenDenseContext {
 				blocks[i].Index = m.attentionIndexWeights(fmt.Sprintf("blk.%d.", i), angles)
 			}
+		}
+		if engDev, ok := gpu.(interface {
+			NewFlashNextEngine(compute.FlashNextEngineConfig) (compute.FlashNextEngine, error)
+		}); ok {
+			const prefix = "blk.1.ple_"
+			ple := compute.PLEBatch{
+				Key:       m.matrix(prefix + "key"),
+				Value:     m.matrix(prefix + "value"),
+				KeyNorm:   m.tensors[prefix+"norm_key.weight"].values(),
+				QueryNorm: m.tensors[prefix+"norm_query.weight"].values(),
+				ConvNorm:  m.tensors[prefix+"norm_conv.weight"].values(),
+				Conv:      m.tensors[prefix+"conv1d.weight"].values(),
+			}
+			eng, err := engDev.NewFlashNextEngine(compute.FlashNextEngineConfig{
+				Blocks:     blocks,
+				Angles:     angles,
+				PLE:        ple,
+				OutputNorm: m.tensors["output_hc_norm.weight"].data,
+				OutputDown: m.matrix("output_hc_down"),
+				OutputUp:   m.matrix("output_hc_up"),
+				OutputHead: m.matrix("output"),
+				Verify:     &s.verify,
+			})
+			if err != nil {
+				return nil, err
+			}
+			s.engine = eng
+			s.spans[0] = eng.Span0
+			s.spans[1] = eng.Span1
+			return s, nil
 		}
 		for i, layers := range [][]compute.FlashNextBlock{blocks[:1], blocks[1:]} {
 			span, err := device.FlashNextSpan(layers, angles, &s.verify[i])
@@ -186,6 +220,7 @@ func (s *FlashNextSession) Next(reset bool, ids []int) (int, error) {
 		q.pos, q.err = 0, nil
 		q.prev = [2]uint64{248044, 248044}
 		clear(q.pleHistory)
+		s.pleOnGPU = false
 		for i := range s.attn {
 			a := &s.attn[i]
 			a.k, a.v = a.k[:0], a.v[:0]
@@ -196,11 +231,36 @@ func (s *FlashNextSession) Next(reset bool, ids []int) (int, error) {
 	}
 	if s.draft != nil {
 		s.draft.ids = nil
+		s.draft.hiddenGPU = false
+		s.draft.draftInGPU = false
 		if reset {
 			s.draft.pos = 0
 			s.draft.resetDepth()
 			s.draft.resetHistory(ids)
 		}
+	}
+	// Fast path: single-token decode via unified 48-layer HIP Graph (1 launch + 1 sync!).
+	if len(ids) == 1 && s.engine != nil && s.engine.CanGraph(q.pos, 1) {
+		emb, ple := s.prepGraphInputs(ids)
+		s.syncPLEToGPU()
+		var out [1]int
+		if err := s.engine.DecodeGraph(q.pos, false, emb, ple, out[:]); err != nil {
+			q.err = err
+			return 0, err
+		}
+		q.pos++
+		first := out[0]
+		if reset && s.draft != nil {
+			s.draft.hiddenGPU = true
+			s.draft.hidden = nil
+			s.draft.ids = append(s.draft.ids, first)
+			s.draft.history = append(s.draft.history, first)
+		}
+		return first, nil
+	}
+	if err := s.syncPLEToHost(); err != nil {
+		q.err = err
+		return 0, err
 	}
 	var res vector
 	for len(ids) > 0 {
@@ -247,6 +307,50 @@ func (s *FlashNextSession) Next(reset bool, ids []int) (int, error) {
 
 // Flash-Next PLE lookups are independent of the first transformer layer.
 // Each worker starts with the same two IDs it would see in a serial scan.
+func (s *FlashNextSession) prepGraphInputs(ids []int) (emb, ple vector) {
+	q := s.seq
+	n := len(ids)
+	if cap(s.embBuf) < n*flashWidth {
+		s.embBuf = make(vector, compute.FlashNextVerifyRows*flashWidth)
+		s.pleBuf = make(vector, compute.FlashNextVerifyRows*flashWidth)
+	}
+	emb = s.embBuf[:n*flashWidth]
+	ple = s.pleBuf[:n*flashWidth]
+	table := q.tensors["token_embd.weight"]
+	for t, id := range ids {
+		unpack(table.kind, table.data[id*table.stride:(id+1)*table.stride], emb[t*flashWidth:(t+1)*flashWidth])
+	}
+	q.prev = q.gatherPLE(ids, ple, nil, q.prev)
+	return emb, ple
+}
+
+func (s *FlashNextSession) syncPLEToGPU() {
+	if s.pleOnGPU || s.engine == nil {
+		return
+	}
+	const wide = streams * flashWidth
+	if len(s.seq.pleHistory) != 9*wide {
+		s.seq.pleHistory = make(vector, 9*wide)
+	}
+	s.engine.SyncPLEFromHost(s.seq.pleHistory)
+	s.pleOnGPU = true
+}
+
+func (s *FlashNextSession) syncPLEToHost() error {
+	if !s.pleOnGPU || s.engine == nil {
+		return nil
+	}
+	const wide = streams * flashWidth
+	if len(s.seq.pleHistory) != 9*wide {
+		s.seq.pleHistory = make(vector, 9*wide)
+	}
+	if err := s.engine.SyncPLEToHost(s.seq.pleHistory); err != nil {
+		return err
+	}
+	s.pleOnGPU = false
+	return nil
+}
+
 func (q *session) flashPLEInput(ids []int, dst vector) [2]uint64 {
 	workers := min(8, runtime.GOMAXPROCS(0), len(ids)/64)
 	if workers < 2 {

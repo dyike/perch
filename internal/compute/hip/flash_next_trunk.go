@@ -30,11 +30,14 @@ func (p *Packed) SetFlashNextGufo(enabled bool) error {
 type flashExpertMix struct{ weights, scalar uintptr }
 
 type flashBlock struct {
-	w      compute.FlashNextBlock
-	g      *DenseGDN
-	bank   attentionBank
-	replay flashReplay
-	norm   uintptr
+	w         compute.FlashNextBlock
+	g         *DenseGDN
+	bank      attentionBank
+	replay    flashReplay
+	norm      uintptr
+	routerF16 uintptr
+	alphaF16  uintptr
+	betaF16   uintptr
 }
 
 // Run verification into a second matrix. If the target rejects a suffix,
@@ -106,6 +109,16 @@ func (p *Packed) FlashNextSpan(weights []compute.FlashNextBlock, angles []float3
 	if draft && p.flashNextGateUp == 0 {
 		return nil, errors.New("invalid Flash-Next predictor")
 	}
+	layers, descriptors, rope, err := p.allocFlashBlocks(weights, angles, draft)
+	if err != nil {
+		return nil, err
+	}
+	run, _, _ := p.makeFlashSpan(layers, descriptors, rope, capacity, draft, verify)
+	return run, nil
+}
+
+func (p *Packed) allocFlashBlocks(weights []compute.FlashNextBlock, angles []float32, draft bool) ([]flashBlock, []uintptr, uintptr, error) {
+	capacity := len(angles) / 64
 	layers := make([]flashBlock, len(weights))
 	descriptors := make([]uintptr, 9*len(layers))
 	var rope uintptr
@@ -117,26 +130,26 @@ func (p *Packed) FlashNextSpan(weights []compute.FlashNextBlock, angles []float3
 				m.Down.Kind != 8 || m.Down.Cols != 10240 || m.Down.Rows != 320 ||
 				m.Up.Kind != 8 || m.Up.Cols != 320 || m.Up.Rows != 10240 ||
 				(m.Inject.Kind != 0 && !(draft && m.Inject.Kind == 8)) || m.Inject.Cols != 10240 || m.Inject.Rows != 4 {
-				return nil, errors.New("invalid Flash-Next mixer")
+				return nil, nil, 0, errors.New("invalid Flash-Next mixer")
 			}
 			if err := p.PreparePacked(m.Norm); err != nil {
-				return nil, err
+				return nil, nil, 0, err
 			}
 		}
 		if !draft && w.Experts.Routed.Gate.Kind == 8 || w.Experts.Next != nil ||
 			w.Router.Kind != 0 || w.Router.Rows != 512 || w.Router.Cols != 2560 ||
 			(w.GDN == nil) == (w.Attention == nil) {
-			return nil, errors.New("invalid Flash-Next block")
+			return nil, nil, 0, errors.New("invalid Flash-Next block")
 		}
 		banks, err := p.flashBanks(w.Experts)
 		if err != nil {
-			return nil, err
+			return nil, nil, 0, err
 		}
 		copy(descriptors[9*i:], banks[:])
 		if w.GDN != nil {
 			b.g, err = p.newGDN(*w.GDN, 2560)
 			if err != nil {
-				return nil, err
+				return nil, nil, 0, err
 			}
 			continue
 		}
@@ -144,42 +157,101 @@ func (p *Packed) FlashNextSpan(weights []compute.FlashNextBlock, angles []float3
 		if len(a.Norm) != 512*4 || a.Q.Cols != 2560 || a.Q.Rows != 12288 ||
 			a.K.Cols != 2560 || a.K.Rows != 512 || a.V.Cols != 2560 || a.V.Rows != 512 ||
 			a.Out.Cols != 6144 || a.Out.Rows != 2560 {
-			return nil, errors.New("invalid Flash-Next attention")
+			return nil, nil, 0, errors.New("invalid Flash-Next attention")
 		}
 		if err := p.PreparePacked(a.Norm); err != nil {
-			return nil, err
+			return nil, nil, 0, err
 		}
 		b.norm = p.cache[&a.Norm[0]]
 		if rope == 0 {
 			if err := p.check("allocate Flash-Next angles", p.malloc(&rope, uintptr(capacity*64*4))); err != nil {
-				return nil, err
+				return nil, nil, 0, err
 			}
 			p.denseStates = append(p.denseStates, rope)
 			if err := p.check("upload Flash-Next angles", p.upload(rope, &angles[0], uintptr(capacity*64*4), hostToDevice)); err != nil {
-				return nil, err
+				return nil, nil, 0, err
 			}
 		}
 		b.bank.rows, b.bank.half = capacity, p.halfKV
 		size := 2 * b.bank.planeBytes()
 		if capacity > compute.QwenDenseContext {
 			if len(w.Index.Rope) != len(angles) || p.indexNorm == 0 || p.indexScore == 0 || p.indexSelect == 0 {
-				return nil, errors.New("missing Flash-Next attention index")
+				return nil, nil, 0, errors.New("missing Flash-Next attention index")
 			}
 			for _, m := range []compute.PackedMatrix{w.Index.Key, w.Index.Query, w.Index.KNorm, w.Index.QNorm} {
 				if len(m.Data) == 0 {
-					return nil, errors.New("empty Flash-Next attention index weight")
+					return nil, nil, 0, errors.New("empty Flash-Next attention index weight")
 				}
 				if err := p.PreparePacked(m.Data); err != nil {
-					return nil, err
+					return nil, nil, 0, err
 				}
 			}
 			size = b.bank.bytes()
 		}
 		if err := p.check("allocate Flash-Next KV", p.malloc(&b.bank.ptr, size)); err != nil {
-			return nil, err
+			return nil, nil, 0, err
 		}
 		p.denseStates = append(p.denseStates, b.bank.ptr)
 	}
+	// Pre-narrow unquantized F32 decode weights (router 512x2560 + GDN alpha/beta 48x2560)
+	// once into a single contiguous F16 buffer (halves DRAM reads during decode/verify).
+	if p.flashW8A8.narrowF16 != 0 {
+		const routerBytes = uintptr(512 * 2560 * 2)
+		const abBytes = uintptr(48 * 2560 * 2)
+		var totalF16 uintptr
+		for i := range layers {
+			totalF16 += routerBytes
+			if layers[i].g != nil {
+				totalF16 += 2 * abBytes
+			}
+		}
+		var f16Base uintptr
+		if err := p.check("allocate Flash-Next F16 router/ab", p.malloc(&f16Base, totalF16)); err != nil {
+			return nil, nil, 0, err
+		}
+		p.denseStates = append(p.denseStates, f16Base)
+		off := f16Base
+		for i := range layers {
+			b := &layers[i]
+			wr := p.cache[&b.w.Router.Data[0]]
+			if wr == 0 {
+				if err := p.PreparePacked(b.w.Router.Data); err != nil {
+					return nil, nil, 0, err
+				}
+				wr = p.cache[&b.w.Router.Data[0]]
+			}
+			b.routerF16 = off
+			off += routerBytes
+			if err := p.flashNarrowF16(wr, b.routerF16, 512, 2560); err != nil {
+				return nil, nil, 0, err
+			}
+			if b.g != nil {
+				for j, mat := range []compute.PackedMatrix{b.w.GDN.Alpha, b.w.GDN.Beta} {
+					wa := p.cache[&mat.Data[0]]
+					if wa == 0 {
+						if err := p.PreparePacked(mat.Data); err != nil {
+							return nil, nil, 0, err
+						}
+						wa = p.cache[&mat.Data[0]]
+					}
+					dst := off
+					off += abBytes
+					if j == 0 {
+						b.alphaF16 = dst
+					} else {
+						b.betaF16 = dst
+					}
+					if err := p.flashNarrowF16(wa, dst, 48, 2560); err != nil {
+						return nil, nil, 0, err
+					}
+				}
+			}
+		}
+	}
+	return layers, descriptors, rope, nil
+}
+
+func (p *Packed) makeFlashSpan(layers []flashBlock, descriptors []uintptr, rope uintptr, capacity int, draft bool, verify *compute.FlashNextVerify) (func(int, []float32) error, *int, *int) {
 	next := 0
 	verified := 0
 	if verify != nil && !draft {
@@ -235,8 +307,20 @@ func (p *Packed) FlashNextSpan(weights []compute.FlashNextBlock, angles []float3
 			return err
 		}
 		normalized := coeff + uintptr(n*16)
+		useBF16Res := p.useFlashF16Q8(n) && !draft && !checking &&
+			p.flashW8A8.f32ToBF16 != 0 && p.flashW8A8.bf16ToF32 != 0 &&
+			p.flashW8A8.resBF16Q8T != 0 && p.flashW8A8.combineMoeBF16Q8T != 0 &&
+			p.flashW8A8.w8a8HcDown != 0 && p.flashW8A8.hcUpBF16 != 0
+		var rawBF16 uintptr
+		if useBF16Res {
+			rawBF16 = normalized + uintptr(n*16+256)
+			if err := p.flashF32ToBF16(raw, rawBF16, n*10240); err != nil {
+				return err
+			}
+		}
 		var delta uintptr
 		var pending flashExpertMix
+		var pendingDecMoe flashExpertMix
 		combine := func(norm uintptr) error {
 			parts := pending
 			pending = flashExpertMix{}
@@ -252,7 +336,50 @@ func (p *Packed) FlashNextSpan(weights []compute.FlashNextBlock, angles []float3
 			return p.kernelGrid(fn, uint32(n), 1, threads, p.y, parts.weights, parts.scalar, raw, coeff, norm, normalized, p.halfWorkspace)
 		}
 		mix := func(m compute.FlashNextMixer) error {
+			if pending.weights == 0 && p.useFlashDecodeQ8(n) {
+				var moeParts, moeW, moeG uintptr
+				if pendingDecMoe.weights != 0 {
+					moeParts, moeW, moeG = p.y, pendingDecMoe.weights, pendingDecMoe.scalar
+					pendingDecMoe = flashExpertMix{}
+					delta = 0
+				}
+				if err := p.runFlashDecodeMixer(m, raw, delta, coeff, normalized, p.x, moeParts, moeW, moeG, n); err != nil {
+					return err
+				}
+				p.flashDecMixedValid = true
+				return nil
+			}
+			p.flashDecMixedValid = false
+			if pendingDecMoe.weights != 0 {
+				if err := p.launchPairMix(p.flashBatchMix, 2560/32, n, p.y, pendingDecMoe.weights, p.x, pendingDecMoe.scalar); err != nil {
+					return err
+				}
+				pendingDecMoe = flashExpertMix{}
+				delta = p.x
+			}
 			norm := p.cache[&m.Norm[0]]
+			if useBF16Res && m.Down.Kind == 8 && m.Up.Kind == 8 && m.Inject.Kind == 0 && len(m.Inject.Data) == 4*10240*4 {
+				d, u, inj := p.cache[&m.Down.Data[0]], p.cache[&m.Up.Data[0]], p.cache[&m.Inject.Data[0]]
+				if d != 0 && u != 0 && inj != 0 {
+					if pending.weights != 0 {
+						parts := pending
+						pending = flashExpertMix{}
+						delta = 0
+						if err := p.flashCombineMoeBF16Q8T(p.y, parts.weights, parts.scalar, rawBF16, coeff, norm, inj, normalized, coeff, p.halfWorkspace, n, p.flashGufo); err != nil {
+							return err
+						}
+					} else {
+						if err := p.flashResBF16Q8T(rawBF16, delta, coeff, norm, inj, normalized, coeff, p.halfWorkspace, n); err != nil {
+							return err
+						}
+						delta = 0
+					}
+					if err := p.flashW8A8HcDown(d, p.halfWorkspace, p.scratch, n); err != nil {
+						return err
+					}
+					return p.flashHcUpBF16(u, p.scratch, rawBF16, normalized, norm, p.x, n)
+				}
+			}
 			var d, u uintptr
 			var compact *flashCompactInput
 			// Below 512 rows a separate pack is faster than clearing a partial tile.
@@ -272,7 +399,7 @@ func (p *Packed) FlashNextSpan(weights []compute.FlashNextBlock, angles []float3
 					if err := combine(norm); err != nil {
 						return err
 					}
-					return p.flashMixerPrefill(d, u, m.Inject, raw, p.x, coeff, n, true, compact)
+					return p.flashMixerPrefill(d, u, m.Inject, raw, p.x, coeff, n, true, false, compact)
 				}
 				// The noncompact mixer still needs a full normalized FP32 tensor.
 				if err := combine(0); err != nil {
@@ -287,7 +414,7 @@ func (p *Packed) FlashNextSpan(weights []compute.FlashNextBlock, angles []float3
 				if err := p.kernelGrid(fn, 4, uint32(n), 32, raw, delta, coeff, norm, normalized, p.halfWorkspace); err != nil {
 					return err
 				}
-				return p.flashMixerPrefill(d, u, m.Inject, src, p.x, coeff, n, true, compact)
+				return p.flashMixerPrefill(d, u, m.Inject, src, p.x, coeff, n, true, false, compact)
 			}
 			if err := p.kernelGrid(p.flashRes, 4, uint32(n), 32, raw, delta, coeff, norm, normalized); err != nil {
 				return err
@@ -341,7 +468,15 @@ func (p *Packed) FlashNextSpan(weights []compute.FlashNextBlock, angles []float3
 				return err
 			}
 			desc := table + uintptr(i*9*8)
-			if n == 1 {
+			if p.useFlashDecodeQ8(n) {
+				mw, ms, err := p.runFlashDecodeExperts(b, desc, n)
+				if err != nil {
+					return err
+				}
+				p.flashDecMixedValid = false
+				pendingDecMoe = flashExpertMix{mw, ms}
+				delta = 0
+			} else if n == 1 {
 				if err := p.runFlashExperts(b.w.Experts, &b.w.Router, nil, nil, [9]uintptr{}, desc); err != nil {
 					return err
 				}
@@ -353,13 +488,35 @@ func (p *Packed) FlashNextSpan(weights []compute.FlashNextBlock, angles []float3
 				delta = p.x
 			}
 		}
+		if pendingDecMoe.weights != 0 {
+			if err := p.kernelGrid(p.flashDec.resQ8, 4, uint32(n), 640, raw, 0, coeff, 0, 0, 0, p.y, pendingDecMoe.weights, pendingDecMoe.scalar); err != nil {
+				return err
+			}
+			pendingDecMoe = flashExpertMix{}
+			delta = 0
+		}
 		if pending.weights != 0 {
-			if err := combine(0); err != nil {
+			if useBF16Res {
+				if err := p.flashCombineMoeBF16Q8T(p.y, pending.weights, pending.scalar, rawBF16, coeff, 0, 0, 0, 0, 0, n, p.flashGufo); err != nil {
+					return err
+				}
+				pending = flashExpertMix{}
+				delta = 0
+			} else if err := combine(0); err != nil {
 				return err
 			}
 		}
 		if delta != 0 {
-			if err := p.kernelGrid(p.flashRes, 4, uint32(n), 32, raw, delta, coeff, 0, 0); err != nil {
+			if useBF16Res {
+				if err := p.flashResBF16Q8T(rawBF16, delta, coeff, 0, 0, 0, 0, 0, n); err != nil {
+					return err
+				}
+			} else if err := p.kernelGrid(p.flashRes, 4, uint32(n), 32, raw, delta, coeff, 0, 0); err != nil {
+				return err
+			}
+		}
+		if useBF16Res {
+			if err := p.flashBF16ToF32(rawBF16, raw, n*10240); err != nil {
 				return err
 			}
 		}
@@ -371,7 +528,7 @@ func (p *Packed) FlashNextSpan(weights []compute.FlashNextBlock, angles []float3
 			verified = end - pos
 		}
 		return nil
-	}, nil
+	}, &next, &verified
 }
 
 // Each of two KV heads serves 12 query heads per token, 32 rows per group.
@@ -405,15 +562,54 @@ func (p *Packed) flashAttention(b *flashBlock, pos, n int, rope uintptr, kvOnly 
 		single, split, sparse = p.flashHeads16, p.flashSplit16, p.flashNextSparse16
 	}
 	var packing densePacking
-	for i, proj := range [...]struct {
-		m   compute.PackedMatrix
-		dst uintptr
-	}{{a.Q, q}, {a.K, k}, {a.V, v}} {
-		if kvOnly && i == 0 {
-			continue
+	useQ8 := p.useFlashDecodeQ8(n) && a.Q.Kind == 8 && a.K.Kind == 8 && a.V.Kind == 8
+	useF16Q8 := !useQ8 && p.useFlashF16Q8(n) && a.Q.Kind == 8 && a.K.Kind == 8 && a.V.Kind == 8
+	var xQ8 uintptr
+	if useQ8 {
+		xQ8 = p.flashDecMixedQ8()
+		if !p.flashDecMixedValid {
+			if err := p.quantizeFlashQ8(p.x, xQ8, n*2560); err != nil {
+				return err
+			}
 		}
-		if err := p.denseWith(proj.m, p.x, proj.dst, n, 2560, proj.m.Rows, &packing); err != nil {
+		p.flashDecMixedValid = false
+	}
+	if useQ8 && !kvOnly {
+		if err := p.flashQ8TripleDensePreQ(a.Q, a.K, a.V, xQ8, q, k, v, n); err != nil {
 			return err
+		}
+	} else if useF16Q8 {
+		if err := p.flashNarrowF16(p.x, p.halfWorkspace, n, 2560); err != nil {
+			return err
+		}
+		if !kvOnly {
+			if err := p.flashF16Q8DensePreF16(a.Q, p.halfWorkspace, q, n); err != nil {
+				return err
+			}
+		}
+		if err := p.flashF16Q8DensePreF16(a.K, p.halfWorkspace, k, n); err != nil {
+			return err
+		}
+		if err := p.flashF16Q8DensePreF16(a.V, p.halfWorkspace, v, n); err != nil {
+			return err
+		}
+	} else {
+		for i, proj := range [...]struct {
+			m   compute.PackedMatrix
+			dst uintptr
+		}{{a.Q, q}, {a.K, k}, {a.V, v}} {
+			if kvOnly && i == 0 {
+				continue
+			}
+			if useQ8 {
+				if err := p.flashQ8DensePreQ(proj.m, xQ8, proj.dst, n); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := p.denseWith(proj.m, p.x, proj.dst, n, 2560, proj.m.Rows, &packing); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -464,6 +660,24 @@ func (p *Packed) flashAttention(b *flashBlock, pos, n int, rope uintptr, kvOnly 
 		if err := p.decodeKernel(p.mergeAttention, heads, q, p.scratch, out); err != nil {
 			return err
 		}
+	} else if n <= 16 && pos+n > 64 {
+		// Match serial n=1 decode across the single/split boundary at pos=64.
+		k := 64 - pos
+		if err := p.decodeKernel(single, uint32(24*k), q, keys, values, out, uintptr(pos), list); err != nil {
+			return err
+		}
+		rem := uint32(24 * (n - k))
+		q2, out2 := q+uintptr(k*12288*4), out+uintptr(k*6144*4)
+		list2 := list
+		if list2 != 0 {
+			list2 += uintptr(k * 513 * 4)
+		}
+		if err := p.decodeKernel(split, rem*16, q2, keys, values, p.scratch, 64, list2); err != nil {
+			return err
+		}
+		if err := p.decodeKernel(p.mergeAttention, rem, q2, p.scratch, out2); err != nil {
+			return err
+		}
 	} else if err := p.decodeKernel(single, heads, q, keys, values, out, uintptr(pos), list); err != nil {
 		return err
 	}
@@ -473,6 +687,19 @@ func (p *Packed) flashAttention(b *flashBlock, pos, n int, rope uintptr, kvOnly 
 		if err := p.restoreKV(&b.bank); err != nil {
 			return err
 		}
+	}
+	if p.useFlashDecodeQ8(n) && a.Out.Kind == 8 {
+		subQ8 := p.flashDecSubQ8()
+		if err := p.quantizeFlashQ8(out, subQ8, n*6144); err != nil {
+			return err
+		}
+		return p.flashQ8DensePreQ(a.Out, subQ8, p.x, n)
+	}
+	if p.useFlashF16Q8(n) && a.Out.Kind == 8 {
+		if err := p.flashNarrowF16(out, p.halfWorkspace, n, 6144); err != nil {
+			return err
+		}
+		return p.flashF16Q8DensePreF16(a.Out, p.halfWorkspace, p.x, n)
 	}
 	return p.dense(a.Out, out, p.x, n, 6144, 2560)
 }
@@ -574,7 +801,7 @@ func (p *Packed) flashBatchExperts(b *flashBlock, desc uintptr, n int, checking 
 				}
 			default:
 				// Only a compact HC consumer benefits from deferring FP32.
-				deferMix = n >= 2048 && p.flashCombineExact != 0 && down != 0
+				deferMix = (n >= 2048 && p.flashCombineExact != 0 || p.useFlashW8A8(n) && p.flashW8A8.combineExactQ8T != 0) && down != 0
 			}
 		}
 		if err := p.flashGrouped(e, desc, table, gate, scalar, pair, down, n); err != nil {
@@ -653,7 +880,13 @@ func (p *Packed) flashGrouped(e compute.ExpertWeights, desc, table, gate, scalar
 	// 513 * 10 * 4096 slots of four bytes fit in the second 128 MiB.
 	pitch := uintptr(10 * n)
 	total := n * 11
+	useJobs128 := pair != 0 && down != 0 && p.flashW8A8.jobs128 != 0
 	tiles := (total+63)/64 + experts
+	jobsFn := p.flashJobs
+	if useJobs128 {
+		tiles = (total+127)/128 + experts
+		jobsFn = p.flashW8A8.jobs128
+	}
 	// The first 128 MiB contain gate, weights and routes for <=4096 rows.
 	counts := p.scratch + (128 << 20)
 	jobs := counts + counters*4
@@ -667,7 +900,7 @@ func (p *Packed) flashGrouped(e compute.ExpertWeights, desc, table, gate, scalar
 	if err := p.decodeKernel(p.flashScatter, uint32(n), table, desc, counts, slots, pitch); err != nil {
 		return err
 	}
-	if err := p.decodeKernel(p.flashJobs, experts, counts, jobs, pitch); err != nil {
+	if err := p.decodeKernel(jobsFn, experts, counts, jobs, pitch); err != nil {
 		return err
 	}
 	mm := func(fn uintptr, offset, rows int, input, out uintptr) error {

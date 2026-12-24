@@ -1206,3 +1206,60 @@ PERCH_FLASH_NEXT_PREDICT=1 PERCH_FLASH_NEXT_PREDICT_LONG=1 scripts/hip-go test -
 ```
 
 两次独立启动的 32K 首词均值分别从 21.755 降到 21.553 秒、从 22.498 降到 21.503 秒。合计每种路径各四个样本，均值从 22.127 降到 21.528 秒，缩短 2.71%，中位数缩短 2.37%。两组降幅分别为 0.93% 和 4.42%，存在明显波动。第一组用临时测试切换同一个执行段，第二组使用上述 `history` 入口，测试名过滤为 `^TestFlashNextLongKV$/^(320|2250)$`。第一组的优化版 128K 单次首词 86.941 秒，1506.81 tok/s，没有同进程旧版对照。所有请求均找回三个编号。
+
+### Flash-Next 直读 Q8_0 预填充与单次 HIP Graph 解码
+
+本轮在 Radeon 8060S（gfx1151、UD-Q4_K_XL 主干 + 共享 Q8_0 MTP）上同时优化了长上下文预填充、单词元 AR 解码与 MTP 预测验证。
+
+#### 预填充：直读 Q8_0 FP16 WMMA、融合 GDN 递归与 FP16 残差流
+
+- **直读 Q8_0 投影与融合卷积**（[flash_w8a8.hip](../internal/compute/hip/kernels/flash_w8a8.hip)、[flash_w8a8.go](../internal/compute/hip/flash_w8a8.go)、[dense_gdn.go](../internal/compute/hip/dense_gdn.go)）：`fn_f16_q8_256x128` / `fn_f16_q8_128x128` 与 `fn_f16_q8_qkv_conv` 直接消费原始 GGML Q8_0 权重和平铺带步长填充（`+64` halves 避免 4096B 缓存组冲突）的 FP16 激活，省去 `packQ8` 与面板打包。`fn_conv_boundary32` 仅完成各 32 词元块的 3 行边界卷积，末 3 行原始 QKV 历史延迟到下一个启动 `fn_gdn_prefill_f16` 中保存，消除批边界并发读写竞态。
+- **三窗预取 GDN 融合递归**（`fn_gdn_prefill_f16`）：将 GDN 门控、Q/K 归一化、3 窗前瞻递推、Head RMSNorm 与 `sigmoid(z)` 融为单核，直接输出供 `w.Out` 使用的填充 FP16 激活（4096 行 36 层从 177.4 ms 降至 116.2 ms）。
+- **FP16 残差流与 256×128 HC Down**（`fn_res_bf16_q8t`、`fn_combine_moe_bf16_q8t`、`fn_f16_q8_hc_down`、`fn_hc_up_bf16`、[flash_next_trunk.go](../internal/compute/hip/flash_next_trunk.go)）：在 `makeFlashSpan` 内将 4 路残差以截断 FP16 维护（每 4096 行批次 96 次 HC 残差流量减半），并融合 MoE 归并、RMSNorm 与 4 路注入点积；`fn_f16_q8_hc_down` 采用 `256×128` 寄存器权重分块（仅 2 趟读取 `normF16`）。配套 `fn_jobs128` 生成 128 行专家任务以匹配 `flash_pair.hip` 的配对分块。`TestFlashNextBatch` 全层全尺寸通过（`relL2 = 2.8e-5 .. 7.0e-5 < 1e-4`）。
+
+长上下文冷启动检索（262144 窗口，FP16 KV + TiledKV + FP16 路由初筛，关闭 MTP；Gufo 0.43.0 参考同前文存档）：
+
+| 长度（词元） | 配置 | Perch 旧版 | Perch 新版 | Gufo 0.43.0 | 吞吐（tok/s） | 检索结果 |
+|---:|---|---:|---:|---:|---:|---|
+| 32694（32K） | `GUFO=1` | 21.194 s | **18.235 s** | 18.256 s | **1792.96** vs 1790.86 | 3/3 |
+| 131004（128K） | `GUFO=1` | 88.524 s | **75.360 s** | 75.662 s | **1738.37** vs 1731.43 | 2/3（`7009` vs `6926`） |
+| 131004（128K） | `GUFO=0` | 86.941 s | **78.430 s** | 75.662 s | 1670.33 | 2/3（`6009`） |
+
+#### 解码与 MTP：Q8_1 `dp4a` 内核套件、单次 HIP Graph 与 2-bit 草稿草图
+
+- **逐位一致的 Q8_1 `dp4a` 解码/验证内核**（[flash_decode.hip](../internal/compute/hip/kernels/flash_decode.hip)、[flash_decode.go](../internal/compute/hip/flash_decode.go)）：
+  - `allocFlashBlocks` 一次性将路由权重（512×2560×48 层）和 GDN `alpha`/`beta`（48×2560×36 层）收窄为 FP16，每词元减少 144 MB 权重读取。
+  - `fn_hc_fused_1`（80 块合作单核融合 MoE 归并 + 残差 + RMSNorm + 注入 + Down + Up + Mix）、`fn_route_fused_1`（37 VGPR，4 波寄存器 top-10 并按专家编号升序排序）、`fn_gdn_fused_1`（融合 `alpha`/`beta`、卷积、秩-1 状态链更新与 Head Norm+Q8）、`fn_rot_store_kv_ind` 与 `fn_merge_attn_q8`、`fn_ple_gate_2560`（640 线程 FP32，208 us → 8 us）。
+  - `K=2560` 的 `fn_q8_dual_vec_1` / `fn_q8_triple_vec_1` 使用 1 行/波 5 步突发（2 次内存突发完成 80 块，36 VGPR）；`Out` 与融合 `fn_lm_head_argmax`（16 行/工作组、`uint64` 保序 `atomicMax`，跳过 993 KiB logits 往返与独立 argmax，62 VGPR）在 `n=1..8` 之间严格逐位一致。
+- **单次启动 HIP Graph 与 GPU 草稿路径**（[flash_graph.go](../internal/compute/hip/flash_graph.go)、[flash_draft.go](../internal/compute/hip/flash_draft.go)）：`n=1` 稳态解码通过单次 `hipGraphLaunch` 回放全部 48 层 + PLE + `output_hc` + `fn_lm_head_argmax`；MTP 验证使用秩-1 GDN 状态链实现零重算回滚，草稿头采用 2-bit 草图初筛 + 精确 Q8_0 复核（仅用于草稿，主干保留完整精确 `lm_head`）。
+
+实测汇总（Radeon 8060S，UD-Q4_K_XL + 共享 Q8_0 MTP，注：测试期间后台常驻服务占用约 15 GiB 统一内存）：
+
+| 场景 | Perch 旧版 | Perch 新版 | Gufo 0.43.0 | 校验 |
+|---|---:|---:|---:|---|
+| 稳态 AR（`TestFlashGraphBench` steady64） | 29.69 tok/s（33.69 ms） | **32.05 tok/s（31.20 ms）** | 32.23 tok/s（31.03 ms） | 逐词一致 |
+| 矩阵中文 MTP `→256`（depth=7 / 自适应） | 44.85 tok/s | **54.41 / 52.56 tok/s（+21.3%）** | — | 强制回滚 + 256 词一致 |
+| Python 区间合并 MTP `→256`（depth=7） | 61.72 tok/s | **81.12 tok/s（+31.4%）** | 82.11 tok/s | 强制回滚 + 256 词一致 |
+
+复现命令：
+
+```bash
+./scripts/build-quant
+export LD_LIBRARY_PATH="$HOME/.cache/perch/hip/opt/rocm/lib:${LD_LIBRARY_PATH:-}"
+export PERCH_FLASH_NEXT_DIR="$HOME/gufo/models/flash-next/UD-Q4_K_XL"
+export PERCH_FLASH_NEXT_MTP="$HOME/gufo/models/flash-next/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf"
+
+# 单元与精度回归
+go test -tags hip -count=1 -v ./internal/compute/hip -run '^(TestFlashW8A8Unit|TestFlashW8A8Bench4096)$'
+go test -tags hip -count=1 -v ./internal/model/qwen4 -run '^(TestFlashDecodeQ8|TestFlashDecodeVerifyDiff|TestFlashNextBatch|TestFlashSketchUnit)$'
+
+# AR 稳态与 MTP 预测（矩阵中文 & Python 区间合并）
+go test -tags hip -count=1 -v ./internal/model/qwen4 -run '^TestFlashGraphBench$'
+PERCH_FLASH_NEXT_PREDICT=1 go test -tags hip -count=1 -timeout 15m -v ./internal/model/qwen4 -run '^TestFlashNextPrediction$'
+PERCH_FLASH_NEXT_PREDICT=1 PERCH_FLASH_NEXT_PREDICT_PROMPT="Write a Python function to merge overlapping intervals and explain its time complexity. Include unit tests." \
+  go test -tags hip -count=1 -timeout 15m -v ./internal/model/qwen4 -run '^TestFlashNextPrediction$'
+
+# 长上下文 4K / 32K / 128K 预填充
+PERCH_FLASH_NEXT_SCALE=1 PERCH_FLASH_NEXT_32K=1 PERCH_FLASH_NEXT_GUFO=1 PERCH_FLASH_NEXT_ROUTER_F16=1 \
+  go test -tags hip -count=1 -timeout 15m -v ./internal/model/qwen4 -run '^TestFlashNextLongKV$/^(320|2250|8804)$'
+```

@@ -307,7 +307,7 @@ func TestFlashNextProjections(t *testing.T) {
 				check(p.writeInput(coeff, x[:4*n]))
 				check(p.clearFlashPanelTail(n, wide, 64))
 				check(p.kernelGrid(fn, 4, uint32(n), 32, p.x, delta, coeff, c.weight, p.y, p.halfWorkspace))
-				check(p.flashMixerPrefill(d, u, inj, src, dst, coeff, n, true, compact))
+				check(p.flashMixerPrefill(d, u, inj, src, dst, coeff, n, true, false, compact))
 				check(p.readOutput(dst, out))
 				if !slices.Equal(out[n*2564:], x[:guard]) {
 					t.Fatalf("injection wrote past row %d", n)

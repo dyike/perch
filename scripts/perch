@@ -3,7 +3,7 @@ set -euo pipefail
 export PERCH_INVOKE_DIR="$PWD"
 cd "$(dirname "$(readlink -f "$0")")/.."
 source scripts/hip-env
-for source in scripts/build-quant internal/compute/hip/kernels/*.ll; do
+for source in scripts/build-quant internal/compute/hip/kernels/*.ll internal/compute/hip/kernels/*.hip; do
     if [[ ! -s build/quant.hsaco || $source -nt build/quant.hsaco ]]; then
         ./scripts/build-quant >&2
         break

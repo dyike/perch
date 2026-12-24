@@ -368,12 +368,14 @@ DEVICE void execDown(const int2 job, const int *slots,
   constexpr int blockBytes = Q51 ? 24 : 34;
   const auto w = table[leader + 22 * (leader / 11) + 22] +
                  (row0 + wave * 16 + l) * (20 * blockBytes);
-  // Only Q8 with FP32 output benefits from fetching the next panel
-  // while WMMA consumes the current one. This includes shared experts.
-  constexpr bool prefetch = !Q51 && sizeof(Output) == 4;
+  // Double-buffer LDS for Mixed Down (2 x 16 KiB = 32 KiB) so we prefetch next
+  // activation panel while WMMA runs AND cut barriers from 2 to 1 per K-step!
+  constexpr bool doubleBuf = Mixed;
+  constexpr bool prefetch = (!Q51 && sizeof(Output) == 4) || doubleBuf;
   // XOR the K8 fragment into the token index to avoid padding the
   // prefetched panel. The same mapping is used by producers and readers.
   constexpr int stride = prefetch ? BN : BN + 1;
+  constexpr int panelChunks = 8 * stride;
   const auto index = [](int chunk, int token) {
     return chunk * stride + (prefetch ? token ^ chunk : token);
   };
@@ -396,6 +398,8 @@ DEVICE void execDown(const int2 job, const int *slots,
   }
 #pragma unroll 1
   for (int k = 0; k < 20; k += 2) {
+    const int stage = doubleBuf ? ((k >> 1) & 1) : 0;
+    uint4 *aStage = a + stage * panelChunks;
     if constexpr (!prefetch) {
 #pragma unroll
       for (int i = 0; i < BN / 32; i++)
@@ -430,7 +434,7 @@ DEVICE void execDown(const int2 job, const int *slots,
     }
 #pragma unroll
     for (int i = 0; i < BN / 32; i++)
-      a[index(tid % 8, tid / 8 + 32 * i)] = data[i];
+      aStage[index(tid % 8, tid / 8 + 32 * i)] = data[i];
     syncBlock();
     if constexpr (prefetch) {
       if (k + 2 < 20) {
@@ -453,7 +457,7 @@ DEVICE void execDown(const int2 job, const int *slots,
         uint4 v[4];
 #pragma unroll
         for (int i = 0; i < 4; i++)
-          v[i] = a[index(b * 4 + i, 16 * j + l)];
+          v[i] = aStage[index(b * 4 + i, 16 * j + l)];
         v16h lo, hi;
         __builtin_memcpy(&lo, v, 32);
         __builtin_memcpy(&hi, v + 2, 32);
@@ -461,7 +465,8 @@ DEVICE void execDown(const int2 job, const int *slots,
         acc[j] = Wmma(__builtin_bit_cast(v16h, peer), hi, acc[j]);
       }
     }
-    syncBlock();
+    if constexpr (!doubleBuf)
+      syncBlock();
   }
 #pragma unroll
   for (int j = 0; j < BN / 16; j++)
@@ -504,8 +509,9 @@ DEVICE void down(const int *counts, const int2 *jobs, const int *slots,
   const int leader = slots[0];
 
   // Q5 needs the padded panel even though its shared expert uses Q8.
-  constexpr int stride = !Q51 && sizeof(Output) == 4 ? BN : BN + 1;
-  __attribute__((shared, aligned(16))) unsigned char buf[8 * stride * 16];
+  constexpr int stride = (!Q51 && sizeof(Output) == 4) || Mixed ? BN : BN + 1;
+  constexpr int stages = Mixed ? 2 : 1;
+  __attribute__((shared, aligned(16))) unsigned char buf[stages * 8 * stride * 16];
   // Shared slots always use Q8_0. Specialize the entire K loop so
   // both the block stride and the decoder are fixed before the first load.
   if (Q51 && leader % 11 != 10)

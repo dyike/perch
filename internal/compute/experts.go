@@ -192,3 +192,46 @@ type FlashNextVerify struct {
 	Active bool
 	Rewind func(keep int) error
 }
+
+// FlashNextEngineConfig describes the complete 48-layer trunk, PLE, and
+// output head so the backend can share KV/GDN state between prefill spans
+// and single-sync HIP Graph decode/verification.
+type FlashNextEngineConfig struct {
+	Blocks     []FlashNextBlock
+	Angles     []float32
+	PLE        PLEBatch
+	OutputNorm []byte
+	OutputDown PackedMatrix
+	OutputUp   PackedMatrix
+	OutputHead PackedMatrix
+	Verify     *[2]FlashNextVerify
+}
+
+// FlashNextDraftConfig configures the single-sync GPU MTP predictor layer
+// (blk.48 + eh_proj + hc_head + 2-bit sketch/Q4_K draft head).
+type FlashNextDraftConfig struct {
+	Block      FlashNextBlock
+	Angles     []float32
+	EHProj     PackedMatrix
+	ENorm      []byte
+	HNorm      []byte
+	HeadNorm   []byte
+	HeadDown   PackedMatrix
+	HeadUp     PackedMatrix
+	OutputHead PackedMatrix
+}
+
+// FlashNextEngine unifies prefill spans with single-sync GPU decode and MTP draft.
+type FlashNextEngine interface {
+	Span0(pos int, res []float32) error
+	Span1(pos int, res []float32) error
+	CanGraph(pos, n int) bool
+	SyncPLEFromHost(hist []float32)
+	SyncPLEToHost(hist []float32) error
+	DecodeGraph(pos int, verify bool, embIn, pleIn []float32, outIDs []int) error
+	ReadTrunkHidden(dst []float32) error
+	RewindGraph(keep int) error
+	EnableDraft(cfg FlashNextDraftConfig, verify *FlashNextVerify) (func(int, []float32) error, error)
+	CanDraft(pos, n int) bool
+	DraftStep(pos int, useTrunk, kvOnly bool, anchor int, embIn []float32, fullHead bool) (int, float32, error)
+}
