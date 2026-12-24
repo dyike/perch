@@ -812,6 +812,10 @@ PERCH_FLASH_NEXT_DIR="$HOME/gufo/models/flash-next/UD-Q4_K_XL" scripts/hip-go te
 
 沿用上节整模配置，32694 词元旧、新、新、旧首词分别为 25.582、24.230、24.179、24.299 秒，四轮均命中三个编号。旧版两轮相差 1.283 秒，无法据此确定整模提速幅度。运行 `scripts/build-quant` 后，使用上节的 `TestFlashNextBatch` 命令验证两种格式的 FP32 输出与独立投影逐项相等。
 
+FP32 输出的 Q8_0 Down 先读取第一组 64 列激活，在当前组写入 LDS 并同步后发出下一组读取，与当前组的 WMMA 重叠。读写两端都将词元下标与 8 列片段编号异或，使 Q8_0 面板无需补列。Q5_1 路由专家保留原读取顺序，同层的共享专家仍走 Q8_0 预取。权重格式、FP32 写回量和累加顺序不变。
+
+[逐层计时](benchmarks/flash-next/perch-down-prefetch.jsonl)使用上述 4421 词元检索题，开启 FP16 路由初筛，关闭 MTP。用 `TestFlashNextLongKV` 的 320 条记录用例，在 `flashGrouped` 的配对投影之后对相同输入交替调用 `4987f11` 和新版的 `fn_down_7` 或 `fn_down_8`，每次前后同步，预热后各取 12 次的中位数。两次空前缀请求均找回全部编号。4096 行中间批跳过末层专家，47 层 Down 中位数之和分别从 302.50 降至 301.80 ms、302.93 降至 302.23 ms，均缩短 0.23%。其中四个 Q8_0 路由层合计缩短 1.40% 和 1.45%。325 行尾批执行全部 48 层，Down 合计两次均缩短 0.19%。这些计时只覆盖 Down，不能用于推算首词提速。
+
 ### Flash-Next 合并 Gate/Up 输入打包与共享门控
 
 [flashGroupInput](../internal/compute/hip/flash_next_trunk.go) 对使用 FP32 共享门控权重的分组批次调用 [fn_input_gate](../internal/compute/hip/kernels/pair.ll)。每个波前处理一个词元，在同一次读取中按原顺序累加 FP32 门控分数，并将输入按 0、2、1、3 排列写成 FP16。2560 列和原有的 2048 列版本共用内核实现，列数在编译时确定。4096 词元时每层省去一次内核启动和 40 MiB 的输入读取。旧模块仍可分别计算门控和打包。

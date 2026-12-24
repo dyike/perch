@@ -368,8 +368,15 @@ DEVICE void execDown(const int2 job, const int *slots,
   constexpr int blockBytes = Q51 ? 24 : 34;
   const auto w = table[leader + 22 * (leader / 11) + 22] +
                  (row0 + wave * 16 + l) * (20 * blockBytes);
-  constexpr int stride = BN + 1;
-
+  // Only Q8 with FP32 output benefits from fetching the next panel
+  // while WMMA consumes the current one. This includes shared experts.
+  constexpr bool prefetch = !Q51 && sizeof(Output) == 4;
+  // XOR the K8 fragment into the token index to avoid padding the
+  // prefetched panel. The same mapping is used by producers and readers.
+  constexpr int stride = prefetch ? BN : BN + 1;
+  const auto index = [](int chunk, int token) {
+    return chunk * stride + (prefetch ? token ^ chunk : token);
+  };
   auto a = reinterpret_cast<uint4 *>(buf);
   const int tileCount = job.y >= BN ? BN / 16 : (job.y + 15) / 16;
   v8f acc[BN / 16] = {};
@@ -381,12 +388,19 @@ DEVICE void execDown(const int2 job, const int *slots,
         reinterpret_cast<const uint4 *>(x + slots[t < job.y ? t : 0] * 640) +
         (tid % 8);
   }
-#pragma unroll 1
-  for (int k = 0; k < 20; k += 2) {
-    uint4 data[BN / 32];
+  uint4 data[BN / 32];
+  if constexpr (prefetch) {
 #pragma unroll
     for (int i = 0; i < BN / 32; i++)
-      data[i] = src[i][k * 4];
+      data[i] = src[i][0];
+  }
+#pragma unroll 1
+  for (int k = 0; k < 20; k += 2) {
+    if constexpr (!prefetch) {
+#pragma unroll
+      for (int i = 0; i < BN / 32; i++)
+        data[i] = src[i][k * 4];
+    }
     // WMMA consumes opposite halves for alternating rows. Decode one
     // half of each Q8 block per lane and obtain the other via permlanex16.
     v16h own[2];
@@ -416,8 +430,15 @@ DEVICE void execDown(const int2 job, const int *slots,
     }
 #pragma unroll
     for (int i = 0; i < BN / 32; i++)
-      a[(tid % 8) * stride + tid / 8 + 32 * i] = data[i];
+      a[index(tid % 8, tid / 8 + 32 * i)] = data[i];
     syncBlock();
+    if constexpr (prefetch) {
+      if (k + 2 < 20) {
+#pragma unroll
+        for (int i = 0; i < BN / 32; i++)
+          data[i] = src[i][(k + 2) * 4];
+      }
+    }
 #pragma unroll
     for (int b = 0; b < 2; b++) {
       using u8 = unsigned __attribute__((ext_vector_type(8)));
@@ -432,7 +453,7 @@ DEVICE void execDown(const int2 job, const int *slots,
         uint4 v[4];
 #pragma unroll
         for (int i = 0; i < 4; i++)
-          v[i] = a[(b * 4 + i) * stride + 16 * j + l];
+          v[i] = a[index(b * 4 + i, 16 * j + l)];
         v16h lo, hi;
         __builtin_memcpy(&lo, v, 32);
         __builtin_memcpy(&hi, v + 2, 32);
@@ -482,7 +503,9 @@ DEVICE void down(const int *counts, const int2 *jobs, const int *slots,
   slots += job.x;
   const int leader = slots[0];
 
-  __attribute__((shared, aligned(16))) unsigned char buf[8 * (BN + 1) * 16];
+  // Q5 needs the padded panel even though its shared expert uses Q8.
+  constexpr int stride = !Q51 && sizeof(Output) == 4 ? BN : BN + 1;
+  __attribute__((shared, aligned(16))) unsigned char buf[8 * stride * 16];
   // Shared slots always use Q8_0. Specialize the entire K loop so
   // both the block stride and the decoder are fixed before the first load.
   if (Q51 && leader % 11 != 10)
