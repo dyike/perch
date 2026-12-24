@@ -17,6 +17,8 @@ type graphKey struct {
 	layer                     int
 	tokens                    int
 	reset                     bool
+	flashTag                  uintptr
+	flashSplit, flashHalfKV   bool
 }
 type graphCache struct {
 	stream        uintptr

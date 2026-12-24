@@ -1,0 +1,15 @@
+{"run": "scale", "records": 320, "n": 4421, "gufo_prefill": true, "first_ms": 3358.054, "prefill_tok_s": 1316.54, "decode_tok_s": 23.24, "text": "1530,7344,8592", "expected": "1530,7344,8592"}
+{"run": "scale", "records": 2250, "n": 32694, "gufo_prefill": true, "first_ms": 21045.175, "prefill_tok_s": 1553.52, "decode_tok_s": 24.17, "text": "1530,4249,2402", "expected": "1530,4249,2402"}
+{"run": "scale", "records": 8804, "n": 131004, "gufo_prefill": true, "first_ms": 87818.967, "prefill_tok_s": 1491.75, "decode_tok_s": 22.22, "text": "1530,7009,9620", "expected": "1530,2858,9620"}
+{"run": "scale", "records": 17070, "n": 262066, "gufo_prefill": true, "first_ms": 180793.299, "prefill_tok_s": 1449.53, "decode_tok_s": 23.02, "text": "1530,7219,8342", "expected": "1530,7219,8342"}
+{"run": "abba", "records": 320, "n": 4421, "gufo_prefill": false, "first_ms": 4757.035, "prefill_tok_s": 929.36, "decode_tok_s": 24.35, "text": "1530,7344,8592", "expected": "1530,7344,8592"}
+{"run": "abba", "records": 2250, "n": 32694, "gufo_prefill": false, "first_ms": 21853.593, "prefill_tok_s": 1496.05, "decode_tok_s": 24.06, "text": "1530,4249,2402", "expected": "1530,4249,2402"}
+{"run": "abba", "records": 2250, "n": 32694, "gufo_prefill": true, "first_ms": 21167.128, "prefill_tok_s": 1544.56, "decode_tok_s": 24.65, "text": "1530,4249,2402", "expected": "1530,4249,2402"}
+{"run": "abba", "records": 2250, "n": 32694, "gufo_prefill": true, "first_ms": 21221.661, "prefill_tok_s": 1540.6, "decode_tok_s": 24.65, "text": "1530,4249,2402", "expected": "1530,4249,2402"}
+{"run": "abba", "records": 2250, "n": 32694, "gufo_prefill": false, "first_ms": 22019.655, "prefill_tok_s": 1484.76, "decode_tok_s": 24.66, "text": "1530,4249,2402", "expected": "1530,4249,2402"}
+{"run": "fp32_abba", "records": 320, "n": 4421, "fp32_fused": true, "gufo_prefill": false, "first_ms": 4353.374, "prefill_tok_s": 1015.53, "decode_tok_s": 21.89, "text": "1530,7344,8592", "expected": "1530,7344,8592"}
+{"run": "fp32_abba", "records": 2250, "n": 32694, "fp32_fused": false, "gufo_prefill": false, "first_ms": 21410.271, "prefill_tok_s": 1527.02, "decode_tok_s": 23.97, "text": "1530,4249,2402", "expected": "1530,4249,2402"}
+{"run": "fp32_abba", "records": 2250, "n": 32694, "fp32_fused": true, "gufo_prefill": false, "first_ms": 21265.704, "prefill_tok_s": 1537.41, "decode_tok_s": 24.64, "text": "1530,4249,2402", "expected": "1530,4249,2402"}
+{"run": "fp32_abba", "records": 2250, "n": 32694, "fp32_fused": true, "gufo_prefill": false, "first_ms": 21305.39, "prefill_tok_s": 1534.54, "decode_tok_s": 24.26, "text": "1530,4249,2402", "expected": "1530,4249,2402"}
+{"run": "fp32_abba", "records": 2250, "n": 32694, "fp32_fused": false, "gufo_prefill": false, "first_ms": 21492.759, "prefill_tok_s": 1521.16, "decode_tok_s": 24.71, "text": "1530,4249,2402", "expected": "1530,4249,2402"}
+{"run": "fp32_abba", "records": 8804, "n": 131004, "fp32_fused": true, "gufo_prefill": false, "first_ms": 89474.931, "prefill_tok_s": 1464.14, "decode_tok_s": 22.16, "text": "1530,2858,9620", "expected": "1530,2858,9620"}

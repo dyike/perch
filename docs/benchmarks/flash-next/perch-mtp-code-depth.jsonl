@@ -1,0 +1,9 @@
+{"task": "code", "prompt": 30, "generated": 256, "trial": 1, "depth": 3, "decode": 49.24, "accepted": 182, "proposed": 200, "calls": 73}
+{"task": "code", "prompt": 30, "generated": 256, "trial": 2, "depth": 0, "decode": 51.58, "accepted": 191, "proposed": 225, "calls": 68}
+{"task": "code", "prompt": 30, "generated": 256, "trial": 3, "depth": 7, "decode": 52.83, "accepted": 209, "proposed": 256, "calls": 52}
+{"task": "code", "prompt": 30, "generated": 256, "trial": 4, "depth": 0, "decode": 52.58, "accepted": 191, "proposed": 225, "calls": 68}
+{"task": "code", "prompt": 30, "generated": 256, "trial": 5, "depth": 3, "decode": 55.36, "accepted": 182, "proposed": 200, "calls": 73}
+{"task": "code", "prompt": 30, "generated": 256, "trial": 6, "depth": 7, "decode": 50.58, "accepted": 209, "proposed": 256, "calls": 52}
+{"task": "code", "prompt": 30, "generated": 256, "trial": 7, "depth": 7, "decode": 53.69, "accepted": 209, "proposed": 256, "calls": 52}
+{"task": "code", "prompt": 30, "generated": 256, "trial": 8, "depth": 3, "decode": 55.38, "accepted": 182, "proposed": 200, "calls": 73}
+{"task": "code", "prompt": 30, "generated": 256, "trial": 9, "depth": 0, "decode": 52.84, "accepted": 191, "proposed": 225, "calls": 68}

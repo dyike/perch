@@ -1,0 +1,30 @@
+{"task": "matrix", "prompt": 36, "generated": 256, "mode": "AR", "decode": 21.5}
+{"task": "matrix", "prompt": 36, "generated": 256, "trial": 1, "warmup": true, "mode": "old", "depth": 7, "decode": 41.57, "accepted": 158, "proposed": 234, "calls": 102}
+{"task": "matrix", "prompt": 36, "generated": 256, "trial": 2, "warmup": true, "mode": "fixed", "depth": 7, "decode": 44.92, "accepted": 158, "proposed": 234, "calls": 102}
+{"task": "matrix", "prompt": 36, "generated": 256, "trial": 3, "warmup": false, "mode": "old", "depth": 3, "decode": 44.26, "accepted": 146, "proposed": 199, "calls": 110}
+{"task": "matrix", "prompt": 36, "generated": 256, "trial": 4, "warmup": false, "mode": "fixed", "depth": 3, "decode": 45.1, "accepted": 146, "proposed": 199, "calls": 110}
+{"task": "matrix", "prompt": 36, "generated": 256, "trial": 5, "warmup": false, "mode": "old", "depth": 7, "decode": 43.41, "accepted": 158, "proposed": 234, "calls": 102}
+{"task": "matrix", "prompt": 36, "generated": 256, "trial": 6, "warmup": false, "mode": "fixed", "depth": 7, "decode": 44.69, "accepted": 158, "proposed": 234, "calls": 102}
+{"task": "matrix", "prompt": 36, "generated": 256, "trial": 7, "warmup": false, "mode": "fixed", "depth": 7, "decode": 44.92, "accepted": 158, "proposed": 234, "calls": 102}
+{"task": "matrix", "prompt": 36, "generated": 256, "trial": 8, "warmup": false, "mode": "old", "depth": 7, "decode": 43.55, "accepted": 158, "proposed": 234, "calls": 102}
+{"task": "matrix", "prompt": 36, "generated": 256, "trial": 9, "warmup": false, "mode": "fixed", "depth": 3, "decode": 45.02, "accepted": 146, "proposed": 199, "calls": 110}
+{"task": "matrix", "prompt": 36, "generated": 256, "trial": 10, "warmup": false, "mode": "old", "depth": 3, "decode": 44.69, "accepted": 146, "proposed": 199, "calls": 110}
+{"task": "matrix", "prompt": 36, "generated": 256, "trial": 11, "warmup": false, "mode": "old", "depth": 3, "decode": 44.7, "accepted": 146, "proposed": 199, "calls": 110}
+{"task": "matrix", "prompt": 36, "generated": 256, "trial": 12, "warmup": false, "mode": "fixed", "depth": 3, "decode": 45.0, "accepted": 146, "proposed": 199, "calls": 110}
+{"task": "matrix", "prompt": 36, "generated": 256, "trial": 13, "warmup": false, "mode": "old", "depth": 7, "decode": 43.25, "accepted": 158, "proposed": 234, "calls": 102}
+{"task": "matrix", "prompt": 36, "generated": 256, "trial": 14, "warmup": false, "mode": "fixed", "depth": 7, "decode": 44.85, "accepted": 158, "proposed": 234, "calls": 102}
+{"task": "code", "prompt": 30, "generated": 256, "mode": "AR", "decode": 24.86}
+{"task": "code", "prompt": 30, "generated": 256, "trial": 1, "warmup": true, "mode": "old", "depth": 7, "decode": 54.94, "accepted": 209, "proposed": 256, "calls": 52}
+{"task": "code", "prompt": 30, "generated": 256, "trial": 2, "warmup": true, "mode": "fixed", "depth": 7, "decode": 61.88, "accepted": 209, "proposed": 256, "calls": 52}
+{"task": "code", "prompt": 30, "generated": 256, "trial": 3, "warmup": false, "mode": "old", "depth": 3, "decode": 57.31, "accepted": 182, "proposed": 200, "calls": 73}
+{"task": "code", "prompt": 30, "generated": 256, "trial": 4, "warmup": false, "mode": "fixed", "depth": 3, "decode": 59.32, "accepted": 182, "proposed": 200, "calls": 73}
+{"task": "code", "prompt": 30, "generated": 256, "trial": 5, "warmup": false, "mode": "old", "depth": 7, "decode": 56.74, "accepted": 209, "proposed": 256, "calls": 52}
+{"task": "code", "prompt": 30, "generated": 256, "trial": 6, "warmup": false, "mode": "fixed", "depth": 7, "decode": 61.84, "accepted": 209, "proposed": 256, "calls": 52}
+{"task": "code", "prompt": 30, "generated": 256, "trial": 7, "warmup": false, "mode": "fixed", "depth": 7, "decode": 61.56, "accepted": 209, "proposed": 256, "calls": 52}
+{"task": "code", "prompt": 30, "generated": 256, "trial": 8, "warmup": false, "mode": "old", "depth": 7, "decode": 56.73, "accepted": 209, "proposed": 256, "calls": 52}
+{"task": "code", "prompt": 30, "generated": 256, "trial": 9, "warmup": false, "mode": "fixed", "depth": 3, "decode": 58.93, "accepted": 182, "proposed": 200, "calls": 73}
+{"task": "code", "prompt": 30, "generated": 256, "trial": 10, "warmup": false, "mode": "old", "depth": 3, "decode": 57.85, "accepted": 182, "proposed": 200, "calls": 73}
+{"task": "code", "prompt": 30, "generated": 256, "trial": 11, "warmup": false, "mode": "old", "depth": 3, "decode": 57.84, "accepted": 182, "proposed": 200, "calls": 73}
+{"task": "code", "prompt": 30, "generated": 256, "trial": 12, "warmup": false, "mode": "fixed", "depth": 3, "decode": 59.72, "accepted": 182, "proposed": 200, "calls": 73}
+{"task": "code", "prompt": 30, "generated": 256, "trial": 13, "warmup": false, "mode": "old", "depth": 7, "decode": 56.4, "accepted": 209, "proposed": 256, "calls": 52}
+{"task": "code", "prompt": 30, "generated": 256, "trial": 14, "warmup": false, "mode": "fixed", "depth": 7, "decode": 61.72, "accepted": 209, "proposed": 256, "calls": 52}

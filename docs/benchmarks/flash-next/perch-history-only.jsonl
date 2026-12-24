@@ -1,0 +1,13 @@
+{"test": "TestFlashNextHistoryOnly", "layer": 47, "past": 4096, "n": 4096, "kv": "fp32", "full_ms": 84.254351, "kv_only_ms": 6.490312, "median_rounds": 5}
+{"test": "TestFlashNextHistoryOnly", "layer": 47, "past": 4096, "n": 4096, "kv": "fp16", "full_ms": 70.787097, "kv_only_ms": 6.538451, "median_rounds": 5}
+{"test": "TestFlashNextLongKV", "n": 4421, "kv": "fp16", "router_f16": true, "mtp": false, "window": 262144, "mode": "warmup", "first_ms": 3671.1397, "rate": 1204.26, "decode": 24.38, "output": "1530,7344,8592", "run": 1}
+{"test": "TestFlashNextLongKV", "n": 32694, "kv": "fp16", "router_f16": true, "mtp": false, "window": 262144, "mode": "full", "first_ms": 21377.7058, "rate": 1529.35, "decode": 24.25, "output": "1530,4249,2402", "run": 1}
+{"test": "TestFlashNextLongKV", "n": 32694, "kv": "fp16", "router_f16": true, "mtp": false, "window": 262144, "mode": "kv", "first_ms": 22051.0055, "rate": 1482.65, "decode": 23.68, "output": "1530,4249,2402", "run": 1}
+{"test": "TestFlashNextLongKV", "n": 32694, "kv": "fp16", "router_f16": true, "mtp": false, "window": 262144, "mode": "kv", "first_ms": 21055.1168, "rate": 1552.78, "decode": 24.66, "output": "1530,4249,2402", "run": 1}
+{"test": "TestFlashNextLongKV", "n": 32694, "kv": "fp16", "router_f16": true, "mtp": false, "window": 262144, "mode": "full", "first_ms": 22132.6824, "rate": 1477.18, "decode": 24.72, "output": "1530,4249,2402", "run": 1}
+{"test": "TestFlashNextLongKV", "n": 131004, "kv": "fp16", "router_f16": true, "mtp": false, "window": 262144, "mode": "kv", "first_ms": 86941.0245, "rate": 1506.81, "decode": 22.37, "output": "1530,2858,9620", "run": 1}
+{"test": "TestFlashNextLongKV", "n": 4421, "kv": "fp16", "router_f16": true, "mtp": false, "window": 262144, "mode": "warmup", "first_ms": 5259.2691, "rate": 840.61, "decode": 23.1, "output": "1530,7344,8592", "run": 2}
+{"test": "TestFlashNextLongKV", "n": 32694, "kv": "fp16", "router_f16": true, "mtp": false, "window": 262144, "mode": "full", "first_ms": 23080.2073, "rate": 1416.54, "decode": 22.38, "output": "1530,4249,2402", "run": 2}
+{"test": "TestFlashNextLongKV", "n": 32694, "kv": "fp16", "router_f16": true, "mtp": false, "window": 262144, "mode": "kv", "first_ms": 21666.6183, "rate": 1508.96, "decode": 24.67, "output": "1530,4249,2402", "run": 2}
+{"test": "TestFlashNextLongKV", "n": 32694, "kv": "fp16", "router_f16": true, "mtp": false, "window": 262144, "mode": "kv", "first_ms": 21339.5402, "rate": 1532.09, "decode": 24.67, "output": "1530,4249,2402", "run": 2}
+{"test": "TestFlashNextLongKV", "n": 32694, "kv": "fp16", "router_f16": true, "mtp": false, "window": 262144, "mode": "full", "first_ms": 21916.3732, "rate": 1491.76, "decode": 24.67, "output": "1530,4249,2402", "run": 2}

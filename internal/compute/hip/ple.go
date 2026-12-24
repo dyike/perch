@@ -14,7 +14,17 @@ func (p *Packed) DevicePrefill() bool { return p.WMMA && !p.HostPLE }
 
 // PLE 将四路残差的门控、归一化和因果卷积放在同一条 GPU 队列。
 func (p *Packed) PLE(w compute.PLEBatch, x, res, history []float32) (bool, error) {
-	const width, wide = 2048, 8192
+	width := w.Key.Cols
+	gate, conv := p.pleGate, p.pleConv
+	if width == 2560 {
+		gate, conv = p.pleGate2560, p.pleConv2560
+		if w.State != nil || len(p.active) > 1 || p.step.recording || len(w.PackedIQ4) > 0 || gate == 0 || conv == 0 {
+			return false, nil
+		}
+	} else if width != 2048 {
+		return false, errors.New("invalid PLE width")
+	}
+	wide := 4 * width
 	n := len(x) / width
 	if !p.WMMA || p.HostPLE || (n <= 8 && w.State == nil) || n < 1 {
 		return false, nil
@@ -35,6 +45,16 @@ func (p *Packed) PLE(w compute.PLEBatch, x, res, history []float32) (bool, error
 	// 九行历史与本批归一化结果相邻，卷积只读这段连续内存。
 	// 短批的九行历史可能覆盖尚未消费的专家输出，放到增量尾部之后。
 	past := p.y + uintptr(n*9*width*4)
+	// Flash-Next has no pending expert delta. Keep history next to values
+	// so the 4096-row normalized output fits in the 512 MiB workspace.
+	if width == 2560 {
+		past = values + uintptr(4*len(x))
+		// Match the two Flash-Next spans. At 64 rows and above the
+		// embedding and seven weight vectors fit entirely below this offset.
+		if n >= 64 {
+			residual = p.x + uintptr(4*len(res))
+		}
+	}
 	norm := past + uintptr(4*len(history))
 	if p.step.recording {
 		d := &p.step
@@ -72,7 +92,7 @@ func (p *Packed) PLE(w compute.PLEBatch, x, res, history []float32) (bool, error
 			return false, errors.New("missing PLE expert delta")
 		}
 		delta := p.y + uintptr(n*8*width*4)
-		scale := weights + 7*wide*4
+		scale := weights + uintptr(7*wide*4)
 		if b.DeviceScale {
 			scale = p.deviceCoefficients()
 			b.DeviceScale = false
@@ -97,11 +117,23 @@ func (p *Packed) PLE(w compute.PLEBatch, x, res, history []float32) (bool, error
 			return false, err
 		}
 	}
-	if err := p.dense(w.Key, p.x, keys, n, width, wide); err != nil {
-		return false, err
-	}
-	if err := p.dense(w.Value, p.x, values, n, width, width); err != nil {
-		return false, err
+	if width == 2560 && p.useFlashF16Q8(n) && w.Key.Kind == 8 && w.Value.Kind == 8 {
+		if err := p.flashNarrowF16(p.x, p.halfWorkspace, n, width); err != nil {
+			return false, err
+		}
+		if err := p.flashF16Q8DensePreF16(w.Key, p.halfWorkspace, keys, n); err != nil {
+			return false, err
+		}
+		if err := p.flashF16Q8DensePreF16(w.Value, p.halfWorkspace, values, n); err != nil {
+			return false, err
+		}
+	} else {
+		if err := p.dense(w.Key, p.x, keys, n, width, wide); err != nil {
+			return false, err
+		}
+		if err := p.dense(w.Value, p.x, values, n, width, width); err != nil {
+			return false, err
+		}
 	}
 	launch := func(fn uintptr, groups int, values ...uintptr) error {
 		var args [5]unsafe.Pointer
@@ -117,19 +149,19 @@ func (p *Packed) PLE(w compute.PLEBatch, x, res, history []float32) (bool, error
 		for i := range n {
 			row := uintptr(i * wide * 4)
 			h := past + row*10
-			if err := launch(p.pleGate, 4, keys+row, values+uintptr(i*width*4), residual+row, weights, h+9*wide*4); err != nil {
+			if err := launch(gate, 4, keys+row, values+uintptr(i*width*4), residual+row, weights, h+uintptr(9*wide*4)); err != nil {
 				return false, err
 			}
-			if err := launch(p.pleConv, wide/32, h, weights+3*4*wide, keys+row, residual+row); err != nil {
+			if err := launch(conv, wide/32, h, weights+uintptr(3*4*wide), keys+row, residual+row); err != nil {
 				return false, err
 			}
 		}
 		return true, p.readOutput(past, history)
 	}
-	if err := launch(p.pleGate, n*4, keys, values, residual, weights, norm); err != nil {
+	if err := launch(gate, n*4, keys, values, residual, weights, norm); err != nil {
 		return false, err
 	}
-	if err := launch(p.pleConv, len(res)/32, past, weights+3*4*wide, keys, residual); err != nil {
+	if err := launch(conv, len(res)/32, past, weights+uintptr(3*4*wide), keys, residual); err != nil {
 		return false, err
 	}
 	if p.step.recording {

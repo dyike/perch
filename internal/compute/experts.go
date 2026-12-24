@@ -11,6 +11,7 @@ const (
 	QwenContext       = 1 << 20 // Qwen4-35B-A3B GGUF 的 qwen4exp.context_length
 	QwenDFlashContext = 16384   // 独立草稿模型的固定缓存
 	QwenDenseContext  = 2048
+	FlashNextContext  = 1 << 18 // Flash-Next GGUF context_length
 )
 
 type AttentionIndex struct {
@@ -158,4 +159,79 @@ type Dense27MTP interface {
 	GreedyHidden(reset bool, x, hidden []float32) (int, error)
 	Draft(pos int, input, hidden []float32) (int, error)
 	Verify(x, hidden []float32, drafts []int) ([]int, error)
+}
+
+// FlashNextMixer combines four residual streams and projects injection logits.
+type FlashNextMixer struct {
+	Norm             []byte
+	Down, Up, Inject PackedMatrix
+}
+
+// FlashNextBlock contains one recurrent or attention sublayer and one MoE.
+type FlashNextBlock struct {
+	Index      AttentionIndex
+	Input, FFN FlashNextMixer
+	GDN        *DenseGDNWeights
+	Attention  *DenseAttentionWeights
+	Experts    ExpertWeights
+	Router     PackedMatrix
+}
+
+// FlashNextBatch bounds the working set of one causal prefill tile.
+const FlashNextBatch = 4096
+
+// FlashNextVerifyRows includes one confirmed token and up to seven drafts.
+const FlashNextVerifyRows = 8
+
+// FlashNextVerify checkpoints a target batch. On rejection the
+// caller retains the accepted prefix and rewinds the recurrent state.
+type FlashNextVerify struct {
+	// KVOnly discards the final attention output on intermediate prompt
+	// tiles. All persistent history must still advance. Exclusive with Active.
+	KVOnly bool
+	Active bool
+	Rewind func(keep int) error
+}
+
+// FlashNextEngineConfig describes the complete 48-layer trunk, PLE, and
+// output head so the backend can share KV/GDN state between prefill spans
+// and single-sync HIP Graph decode/verification.
+type FlashNextEngineConfig struct {
+	Blocks     []FlashNextBlock
+	Angles     []float32
+	PLE        PLEBatch
+	OutputNorm []byte
+	OutputDown PackedMatrix
+	OutputUp   PackedMatrix
+	OutputHead PackedMatrix
+	Verify     *[2]FlashNextVerify
+}
+
+// FlashNextDraftConfig configures the single-sync GPU MTP predictor layer
+// (blk.48 + eh_proj + hc_head + 2-bit sketch/Q4_K draft head).
+type FlashNextDraftConfig struct {
+	Block      FlashNextBlock
+	Angles     []float32
+	EHProj     PackedMatrix
+	ENorm      []byte
+	HNorm      []byte
+	HeadNorm   []byte
+	HeadDown   PackedMatrix
+	HeadUp     PackedMatrix
+	OutputHead PackedMatrix
+}
+
+// FlashNextEngine unifies prefill spans with single-sync GPU decode and MTP draft.
+type FlashNextEngine interface {
+	Span0(pos int, res []float32) error
+	Span1(pos int, res []float32) error
+	CanGraph(pos, n int) bool
+	SyncPLEFromHost(hist []float32)
+	SyncPLEToHost(hist []float32) error
+	DecodeGraph(pos int, verify bool, embIn, pleIn []float32, outIDs []int) error
+	ReadTrunkHidden(dst []float32) error
+	RewindGraph(keep int) error
+	EnableDraft(cfg FlashNextDraftConfig, verify *FlashNextVerify) (func(int, []float32) error, error)
+	CanDraft(pos, n int) bool
+	DraftStep(pos int, useTrunk, kvOnly bool, anchor int, embIn []float32, fullHead bool) (int, float32, error)
 }

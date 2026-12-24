@@ -7,6 +7,8 @@ import (
 	"sync"
 	"time"
 	"unsafe"
+
+	"github.com/dyike/perch/internal/compute"
 )
 
 // Radeon 8060S 的 CPU 和 GPU 共享物理内存，但两边的地址可能不同。
@@ -73,6 +75,19 @@ func (p *Packed) beginInput() error {
 	return nil
 }
 
+// FlashNextResidual borrows the mapped residual shared by both spans and
+// PLE. The caller must consume it before the next batch reuses the workspace.
+func (p *Packed) FlashNextResidual(n int) ([]float32, error) {
+	if n < 64 || n > compute.FlashNextBatch || !p.mapped.active || p.mod == 0 || !p.WMMA || p.HostPLE || p.pleGate2560 == 0 || p.pleConv2560 == 0 || p.step.recording || len(p.active) > 0 {
+		return nil, nil
+	}
+	if err := p.finishMapped(); err != nil {
+		return nil, err
+	}
+	size := n * 10240
+	return unsafe.Slice((*float32)(unsafe.Add(p.mapped.host, size*4)), size), nil
+}
+
 func (p *Packed) writeInput(addr uintptr, v []float32) error {
 	if p.step.recording {
 		return errors.New("unexpected host input during decode capture")
@@ -91,7 +106,9 @@ func (p *Packed) writeInput(addr uintptr, v []float32) error {
 		}
 	}
 	dst := unsafe.Add(p.mapped.host, addr-p.x)
-	copy(unsafe.Slice((*float32)(dst), len(v)), v)
+	if unsafe.Pointer(unsafe.SliceData(v)) != dst {
+		copy(unsafe.Slice((*float32)(dst), len(v)), v)
+	}
 	return nil
 }
 
@@ -129,7 +146,9 @@ func (p *Packed) readOutput(addr uintptr, v []float32) error {
 			return err
 		}
 		src := unsafe.Add(p.mapped.host, addr-p.x)
-		copy(v, unsafe.Slice((*float32)(src), len(v)))
+		if unsafe.Pointer(unsafe.SliceData(v)) != src {
+			copy(v, unsafe.Slice((*float32)(src), len(v)))
+		}
 		return nil
 	}
 	return p.check("download result", p.download(&v[0], addr, uintptr(len(v))*4, deviceToHost))

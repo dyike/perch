@@ -1,0 +1,28 @@
+{"task": "matrix", "prompt": 36, "generated": 256, "mode": "AR", "decode": 17.24}
+{"task": "matrix", "prompt": 36, "generated": 256, "trial": 1, "mode": "prefix", "decode": 38.66, "accepted": 146, "proposed": 199, "calls": 110}
+{"task": "matrix", "prompt": 36, "generated": 256, "trial": 2, "mode": "bands", "decode": 39.59, "accepted": 142, "proposed": 207, "calls": 114}
+{"task": "matrix", "prompt": 36, "generated": 256, "trial": 3, "mode": "prefix", "decode": 42.84, "accepted": 146, "proposed": 199, "calls": 110}
+{"task": "matrix", "prompt": 36, "generated": 256, "trial": 4, "mode": "bands", "decode": 42.04, "accepted": 142, "proposed": 207, "calls": 114}
+{"task": "matrix", "prompt": 36, "generated": 256, "trial": 5, "mode": "bands", "decode": 42.1, "accepted": 142, "proposed": 207, "calls": 114}
+{"task": "matrix", "prompt": 36, "generated": 256, "trial": 6, "mode": "prefix", "decode": 42.34, "accepted": 146, "proposed": 199, "calls": 110}
+{"task": "english", "prompt": 31, "generated": 256, "mode": "AR", "decode": 23.88}
+{"task": "english", "prompt": 31, "generated": 256, "trial": 1, "mode": "prefix", "decode": 40.83, "accepted": 153, "proposed": 204, "calls": 102}
+{"task": "english", "prompt": 31, "generated": 256, "trial": 2, "mode": "bands", "decode": 41.56, "accepted": 151, "proposed": 209, "calls": 104}
+{"task": "english", "prompt": 31, "generated": 256, "trial": 3, "mode": "prefix", "decode": 41.7, "accepted": 153, "proposed": 204, "calls": 102}
+{"task": "english", "prompt": 31, "generated": 256, "trial": 4, "mode": "bands", "decode": 42.36, "accepted": 151, "proposed": 209, "calls": 104}
+{"task": "english", "prompt": 31, "generated": 256, "trial": 5, "mode": "bands", "decode": 44.53, "accepted": 151, "proposed": 209, "calls": 104}
+{"task": "english", "prompt": 31, "generated": 256, "trial": 6, "mode": "prefix", "decode": 43.84, "accepted": 153, "proposed": 204, "calls": 102}
+{"task": "code", "prompt": 30, "generated": 256, "mode": "AR", "decode": 24.76}
+{"task": "code", "prompt": 30, "generated": 256, "trial": 1, "mode": "prefix", "decode": 54.29, "accepted": 182, "proposed": 200, "calls": 73}
+{"task": "code", "prompt": 30, "generated": 256, "trial": 2, "mode": "bands", "decode": 49.05, "accepted": 176, "proposed": 214, "calls": 82}
+{"task": "code", "prompt": 30, "generated": 256, "trial": 3, "mode": "prefix", "decode": 51.9, "accepted": 182, "proposed": 200, "calls": 73}
+{"task": "code", "prompt": 30, "generated": 256, "trial": 4, "mode": "bands", "decode": 50.41, "accepted": 176, "proposed": 214, "calls": 82}
+{"task": "code", "prompt": 30, "generated": 256, "trial": 5, "mode": "bands", "decode": 51.45, "accepted": 176, "proposed": 214, "calls": 82}
+{"task": "code", "prompt": 30, "generated": 256, "trial": 6, "mode": "prefix", "decode": 55.15, "accepted": 182, "proposed": 200, "calls": 73}
+{"task": "story", "prompt": 29, "generated": 256, "mode": "AR", "decode": 24.72}
+{"task": "story", "prompt": 29, "generated": 256, "trial": 1, "mode": "prefix", "decode": 36.76, "accepted": 130, "proposed": 217, "calls": 127}
+{"task": "story", "prompt": 29, "generated": 256, "trial": 2, "mode": "bands", "decode": 38.63, "accepted": 130, "proposed": 218, "calls": 127}
+{"task": "story", "prompt": 29, "generated": 256, "trial": 3, "mode": "prefix", "decode": 38.0, "accepted": 130, "proposed": 217, "calls": 127}
+{"task": "story", "prompt": 29, "generated": 256, "trial": 4, "mode": "bands", "decode": 38.76, "accepted": 130, "proposed": 218, "calls": 127}
+{"task": "story", "prompt": 29, "generated": 256, "trial": 5, "mode": "bands", "decode": 38.8, "accepted": 130, "proposed": 218, "calls": 127}
+{"task": "story", "prompt": 29, "generated": 256, "trial": 6, "mode": "prefix", "decode": 37.95, "accepted": 130, "proposed": 217, "calls": 127}

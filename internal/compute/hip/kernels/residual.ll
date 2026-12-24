@@ -477,3 +477,208 @@ define amdgpu_kernel void @add_delta(ptr addrspace(1) %res, ptr addrspace(1) %de
   store float %next, ptr addrspace(1) %rp
   ret void
 }
+
+; One wave per Flash-Next residual stream. First mixer has no prior
+; delta. At a span boundary scatter only, leaving the raw streams for PLE.
+define amdgpu_kernel void @flash_next_residual(ptr addrspace(1) %resFN, ptr addrspace(1) %delta, ptr addrspace(1) %coeffFN, ptr addrspace(1) %weight, ptr addrspace(1) %out) #0 {
+entry:
+  %tokenFN = call i32 @llvm.amdgcn.workgroup.id.y()
+  %resOffFN = mul i32 %tokenFN, 10240
+  %res = getelementptr float, ptr addrspace(1) %resFN, i32 %resOffFN
+  %coeffOffFN = mul i32 %tokenFN, 4
+  %coeff = getelementptr float, ptr addrspace(1) %coeffFN, i32 %coeffOffFN
+  %h = call i32 @llvm.amdgcn.workgroup.id.x()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %row = mul i32 %h, 640
+  %has = icmp ne ptr addrspace(1) %delta, null
+  br i1 %has, label %apply, label %start
+apply:
+  %cp = getelementptr float, ptr addrspace(1) %coeff, i32 %h
+  %c = load float, ptr addrspace(1) %cp
+  %logit = fmul float %c, 0.25
+  %sig = call float @sigmoid(float %logit)
+  %a = fmul float %sig, 2.0
+  %one = insertelement <4 x float> poison, float %a, i32 0
+  %gain = shufflevector <4 x float> %one, <4 x float> poison, <4 x i32> zeroinitializer
+  br label %start
+start:
+  %factor = phi <4 x float> [%gain,%apply],[zeroinitializer,%entry]
+  br label %read
+read:
+  %i = phi i32 [%lane,%start],[%next,%accumulate]
+  %sum = phi <4 x float> [zeroinitializer,%start],[%total,%accumulate]
+  %idx = add i32 %row, %i
+  %src = getelementptr <4 x float>, ptr addrspace(1) %res, i32 %idx
+  %v = load <4 x float>, ptr addrspace(1) %src
+  br i1 %has, label %add, label %accumulate
+add:
+  %dv = mul i32 %tokenFN, 640
+  %di = add i32 %dv, %i
+  %dp = getelementptr <4 x float>, ptr addrspace(1) %delta, i32 %di
+  %d = load <4 x float>, ptr addrspace(1) %dp
+  %term = fmul <4 x float> %d, %factor
+  %updated = fadd <4 x float> %v, %term
+  store <4 x float> %updated, ptr addrspace(1) %src
+  br label %accumulate
+accumulate:
+  %r = phi <4 x float> [%updated,%add],[%v,%read]
+  %total = call <4 x float> @llvm.fma.v4f32(<4 x float> %r, <4 x float> %r, <4 x float> %sum)
+  %next = add i32 %i, 32
+  %more = icmp ult i32 %next, 640
+  br i1 %more, label %read, label %finish
+finish:
+  %normalize = icmp ne ptr addrspace(1) %weight, null
+  br i1 %normalize, label %reduce, label %done
+reduce:
+  %s = call float @dot128(<4 x float> %total, <4 x float> splat (float 1.0), i32 %lane)
+  %mean = fdiv float %s, 2.560000e+03
+  %var = fadd float %mean, 0x3EB0C6F7A0000000
+  %root = call float @llvm.sqrt.f32(float %var)
+  %inv = fdiv float 1.0, %root
+  %inv0 = insertelement <4 x float> poison, float %inv, i32 0
+  %scale = shufflevector <4 x float> %inv0, <4 x float> poison, <4 x i32> zeroinitializer
+  br label %write
+write:
+  %j = phi i32 [%lane,%reduce],[%inc,%write]
+  %index = add i32 %row, %j
+  %rp = getelementptr <4 x float>, ptr addrspace(1) %res, i32 %index
+  %wp = getelementptr <4 x float>, ptr addrspace(1) %weight, i32 %index
+  %ov = mul i32 %tokenFN, 2560
+  %oi = add i32 %ov, %index
+  %dst = getelementptr <4 x float>, ptr addrspace(1) %out, i32 %oi
+  %u = load <4 x float>, ptr addrspace(1) %rp
+  %w = load <4 x float>, ptr addrspace(1) %wp
+  %norm = fmul <4 x float> %u, %scale
+  %result = fmul <4 x float> %norm, %w
+  store <4 x float> %result, ptr addrspace(1) %dst
+  %inc = add i32 %j, 32
+  %again = icmp ult i32 %inc, 640
+  br i1 %again, label %write, label %done
+done:
+  ret void
+}
+
+; Full tiles always need a packed Down panel. When both other projections
+; can normalize in registers, save four inverse RMS values per token in
+; place of 10240 normalized FP32 values.
+define amdgpu_kernel void @flash_next_residual_pack(ptr addrspace(1) %resFN, ptr addrspace(1) %delta, ptr addrspace(1) %coeffFN, ptr addrspace(1) %weight, ptr addrspace(1) %out, ptr addrspace(1) %packed) #0 {
+  call void @flash_pack_body(ptr addrspace(1) %resFN, ptr addrspace(1) %delta, ptr addrspace(1) %coeffFN, ptr addrspace(1) %weight, ptr addrspace(1) %out, ptr addrspace(1) %packed, i1 false)
+  ret void
+}
+
+define amdgpu_kernel void @flash_next_residual_compact(ptr addrspace(1) %resFN, ptr addrspace(1) %delta, ptr addrspace(1) %coeffFN, ptr addrspace(1) %weight, ptr addrspace(1) %out, ptr addrspace(1) %packed) #0 {
+  call void @flash_pack_body(ptr addrspace(1) %resFN, ptr addrspace(1) %delta, ptr addrspace(1) %coeffFN, ptr addrspace(1) %weight, ptr addrspace(1) %out, ptr addrspace(1) %packed, i1 true)
+  ret void
+}
+
+define internal void @flash_pack_body(ptr addrspace(1) %resFN, ptr addrspace(1) %delta, ptr addrspace(1) %coeffFN, ptr addrspace(1) %weight, ptr addrspace(1) %out, ptr addrspace(1) %packed, i1 %compact) alwaysinline {
+entry:
+  %cache = alloca [20 x <4 x float>], align 16, addrspace(5)
+  %tokenFN = call i32 @llvm.amdgcn.workgroup.id.y()
+  %resOffFN = mul i32 %tokenFN, 10240
+  %res = getelementptr float, ptr addrspace(1) %resFN, i32 %resOffFN
+  %coeffOffFN = mul i32 %tokenFN, 4
+  %coeff = getelementptr float, ptr addrspace(1) %coeffFN, i32 %coeffOffFN
+  %h = call i32 @llvm.amdgcn.workgroup.id.x()
+  %lane = call i32 @llvm.amdgcn.workitem.id.x()
+  %row = mul i32 %h, 640
+  %has = icmp ne ptr addrspace(1) %delta, null
+  br i1 %has, label %apply, label %start
+apply:
+  %cp = getelementptr float, ptr addrspace(1) %coeff, i32 %h
+  %c = load float, ptr addrspace(1) %cp
+  %logit = fmul float %c, 0.25
+  %sig = call float @sigmoid(float %logit)
+  %a = fmul float %sig, 2.0
+  %one = insertelement <4 x float> poison, float %a, i32 0
+  %gain = shufflevector <4 x float> %one, <4 x float> poison, <4 x i32> zeroinitializer
+  br label %start
+start:
+  %factor = phi <4 x float> [%gain,%apply],[zeroinitializer,%entry]
+  br label %read
+read:
+  %ri = phi i32 [0,%start],[%next,%accumulate]
+  %sum = phi <4 x float> [zeroinitializer,%start],[%total,%accumulate]
+  %offseti = shl i32 %ri, 5
+  %i = add i32 %lane, %offseti
+  %idx = add i32 %row, %i
+  %src = getelementptr <4 x float>, ptr addrspace(1) %res, i32 %idx
+  %v = load <4 x float>, ptr addrspace(1) %src
+  br i1 %has, label %add, label %accumulate
+add:
+  %dv = mul i32 %tokenFN, 640
+  %di = add i32 %dv, %i
+  %dp = getelementptr <4 x float>, ptr addrspace(1) %delta, i32 %di
+  %d = load <4 x float>, ptr addrspace(1) %dp
+  %term = fmul <4 x float> %d, %factor
+  %updated = fadd <4 x float> %v, %term
+  store <4 x float> %updated, ptr addrspace(1) %src
+  br label %accumulate
+accumulate:
+  %r = phi <4 x float> [%updated,%add],[%v,%read]
+  %save = getelementptr <4 x float>, ptr addrspace(5) %cache, i32 %ri
+  store <4 x float> %r, ptr addrspace(5) %save
+  %total = call <4 x float> @llvm.fma.v4f32(<4 x float> %r, <4 x float> %r, <4 x float> %sum)
+  %next = add i32 %ri, 1
+  %more = icmp ult i32 %next, 20
+  br i1 %more, label %read, label %finish, !llvm.loop !904
+finish:
+  %s = call float @dot128(<4 x float> %total, <4 x float> splat (float 1.0), i32 %lane)
+  %mean = fdiv float %s, 2.560000e+03
+  %var = fadd float %mean, 0x3EB0C6F7A0000000
+  %root = call float @llvm.sqrt.f32(float %var)
+  %inv = fdiv float 1.0, %root
+  %inv0 = insertelement <4 x float> poison, float %inv, i32 0
+  %scale = shufflevector <4 x float> %inv0, <4 x float> poison, <4 x i32> zeroinitializer
+  %firstLane = icmp eq i32 %lane, 0
+  %saveScale = and i1 %compact, %firstLane
+  br i1 %saveScale, label %saveRMS, label %write0
+saveRMS:
+  %rmsidx = add i32 %coeffOffFN, %h
+  %rmsptr = getelementptr float, ptr addrspace(1) %out, i32 %rmsidx
+  store float %inv, ptr addrspace(1) %rmsptr
+  br label %write0
+write0:
+  br label %write
+write:
+  %rj = phi i32 [0,%write0],[%inc,%pack]
+  %offsetj = shl i32 %rj, 5
+  %j = add i32 %lane, %offsetj
+  %index = add i32 %row, %j
+  %wp = getelementptr <4 x float>, ptr addrspace(1) %weight, i32 %index
+  %ov = mul i32 %tokenFN, 2560
+  %oi = add i32 %ov, %index
+  %dst = getelementptr <4 x float>, ptr addrspace(1) %out, i32 %oi
+  %load = getelementptr <4 x float>, ptr addrspace(5) %cache, i32 %rj
+  %u = load <4 x float>, ptr addrspace(5) %load
+  %w = load <4 x float>, ptr addrspace(1) %wp
+  %norm = fmul <4 x float> %u, %scale
+  %result = fmul <4 x float> %norm, %w
+  br i1 %compact, label %pack, label %materialize
+materialize:
+  store <4 x float> %result, ptr addrspace(1) %dst
+  br label %pack
+pack:
+  ; pack_half order: [token/16, column/16, token%16, column%16].
+  %panel = lshr i32 %tokenFN, 4
+  %base = mul i32 %panel, 40960
+  %inpanel = and i32 %tokenFN, 15
+  %toff = shl i32 %inpanel, 2
+  %chunk = and i32 %index, -4
+  %koff = shl i32 %chunk, 4
+  %sub = and i32 %index, 3
+  %p0 = add i32 %base, %toff
+  %p1 = add i32 %p0, %koff
+  %p2 = add i32 %p1, %sub
+  %hp = getelementptr <4 x half>, ptr addrspace(1) %packed, i32 %p2
+  ; Force an FP32 rounding point before the half conversion, matching
+  ; a separate store and reload of the normalized vector.
+  %rounded = call <4 x float> asm sideeffect "", "=v,0"(<4 x float> %result)
+  %half = fptrunc <4 x float> %rounded to <4 x half>
+  store <4 x half> %half, ptr addrspace(1) %hp
+  %inc = add i32 %rj, 1
+  %again = icmp ult i32 %inc, 20
+  br i1 %again, label %write, label %done, !llvm.loop !904
+done:
+  ret void
+}

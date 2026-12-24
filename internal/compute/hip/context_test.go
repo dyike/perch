@@ -728,3 +728,151 @@ func TestSparseKVLayout(t *testing.T) {
 		slices.Reverse(input)
 	}
 }
+
+// Compare each of the 24 heads independently. The synthetic high-position
+// test only initializes the two ends of KV that the supplied lists visit.
+func TestFlashNextSparseHeads(t *testing.T) {
+	if os.Getenv("PERCH_TEST_CONTEXT") != "1" {
+		t.Skip("set PERCH_TEST_CONTEXT=1 for device tests")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(err)
+	defer p.Close()
+	if p.flashNextLegacyGrid || p.flashNextSparse == 0 || p.flashHeads == 0 || p.flashNextSparse16 == 0 || p.flashNextTiled == 0 || p.flashHeads16 == 0 || p.flashSplit16 == 0 || p.storeKV16 == 0 {
+		t.Fatal("rebuild Flash-Next kernels")
+	}
+	const n = 129
+	const plane = 262144 * 512 * 2
+	var hk uintptr
+	check(p.check("allocate FP16 KV", p.malloc(&hk, plane*2)))
+	defer p.free(hk)
+	hv := hk + plane
+	q, k, v, out, list := p.scratch, p.x, p.y, p.scratch+(16<<20), p.scratch+indexListOffset
+	rng := rand.New(rand.NewPCG(24, 12))
+	fill := func(ptr uintptr, count int) {
+		x := make([]float32, count)
+		for i := range x {
+			x[i] = 2*rng.Float32() - 1
+		}
+		check(p.writeInput(ptr, x))
+	}
+	fill(q, n*12288)
+	for _, end := range []int{512, 2113, 2114, 2115, 262142, 262144} {
+		past := end - n
+		var selection uintptr
+		for _, base := range []uintptr{k, v} {
+			fill(base, min(end, 2048)*512)
+			if end > 2048 {
+				fill(base+uintptr((end-2048)*512*4), 2048*512)
+			}
+		}
+		if end > 2048 {
+			ids := make([]float32, n*513)
+			for i := range n {
+				blocks := (past + i + 1) / 4
+				for j := range 512 {
+					b := j
+					// Vary the split per token so adjacent rows have distinct
+					// masks even within the same four-token KV block.
+					if j >= 256+(i%4)*32 {
+						b = blocks - 512 + j
+					}
+					ids[i*513+j] = math.Float32frombits(uint32(b))
+				}
+				ids[i*513+512] = math.Float32frombits(uint32(blocks))
+			}
+			check(p.writeInput(list, ids))
+			selection = list
+		}
+		ref, got := make([]float32, n*6144), make([]float32, n*6144)
+		check(p.decodeKernel(p.flashHeads, n*24, q, k, v, out, uintptr(past), selection))
+		check(p.readOutput(out, ref))
+		convert := func(start, rows int) {
+			off := uintptr(start * 512)
+			check(p.decodeKernel(p.storeKV16, uint32(rows*2), k+off*4, v+off*4, hk+off*2, hv+off*2))
+		}
+		convert(0, min(end, 2048))
+		if end > 2048 {
+			convert(end-2048, 2048)
+		}
+		var raw []float32
+		for _, mode := range []string{"sparse", "sparse16", "heads16", "split16", "tiled16", "restored"} {
+			clear(got)
+			check(p.writeInput(out, got))
+			switch mode {
+			case "sparse":
+				check(p.kernelThreads(p.flashNextSparse, p.flashNextGroups(n), 256, q, k, v, out, uintptr(past), n, selection))
+			case "tiled16":
+				bank := attentionBank{ptr: hk, rows: 262144, half: true}
+				check(p.tileKV(&bank, past&^3))
+				check(p.flashTileKV(&bank, end, (end+3)&^3))
+				check(p.kernelThreads(p.flashNextTiled, p.flashNextGroups(n), 256, q, hk, hv, out, uintptr(past), n, selection))
+				check(p.restoreKV(&bank))
+			case "sparse16", "restored":
+				check(p.kernelThreads(p.flashNextSparse16, p.flashNextGroups(n), 256, q, hk, hv, out, uintptr(past), n, selection))
+			case "heads16":
+				check(p.decodeKernel(p.flashHeads16, n*24, q, hk, hv, out, uintptr(past), selection))
+			case "split16":
+				tmp := p.scratch + (32 << 20)
+				check(p.decodeKernel(p.flashSplit16, n*24*16, q, hk, hv, tmp, uintptr(past), selection))
+				check(p.decodeKernel(p.mergeAttention, n*24, q, tmp, out))
+			}
+			check(p.readOutput(out, got))
+			if mode == "sparse16" {
+				raw = slices.Clone(got)
+			}
+			if (mode == "tiled16" || mode == "restored") && !slices.Equal(raw, got) {
+				t.Errorf("end=%d mode=%s differs from raw FP16 attention", end, mode)
+			}
+			if mode == "sparse" && end == 262144 {
+				// The first group per KV head covers 12 + 12 + 8 rows.
+				// Change only token 3's list, shifting the union by one
+				// block if it is accidentally included in that group.
+				fourth := list + 3*513*4
+				original := make([]float32, 513)
+				check(p.readOutput(fourth, original))
+				changed := slices.Clone(original)
+				changed[352] = math.Float32frombits(352)
+				check(p.writeInput(fourth, changed))
+				check(p.kernelThreads(p.flashNextSparse, p.flashNextGroups(n), 256, q, k, v, out, uintptr(past), n, selection))
+				after := make([]float32, 4*6144)
+				check(p.readOutput(out, after))
+				check(p.writeInput(fourth, original))
+				for kv := range 2 {
+					for row := range 32 {
+						off := (row/12*24 + kv*12 + row%12) * 256
+						if !slices.Equal(got[off:off+256], after[off:off+256]) {
+							t.Fatalf("fourth list affected KV head %d row %d", kv, row)
+						}
+					}
+				}
+				if slices.Equal(got[3*6144:4*6144], after[3*6144:]) {
+					t.Fatal("fourth list change had no effect on its own token")
+				}
+			}
+			var worst float64
+			for h := range 24 {
+				var d, norm float64
+				for i := range n {
+					offset := (i*24 + h) * 256
+					for j, x := range ref[offset : offset+256] {
+						diff := float64(x - got[offset+j])
+						d += diff * diff
+						norm += float64(x) * float64(x)
+					}
+				}
+				worst = max(worst, math.Sqrt(d/norm))
+			}
+			t.Logf("end=%d mode=%s worst head relative L2=%g", end, mode, worst)
+			if !(worst < .001) {
+				t.Fatalf("attention mismatch at %d in %s", end, mode)
+			}
+		}
+	}
+}

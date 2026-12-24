@@ -337,7 +337,20 @@ func (p *Packed) denseProjection(m compute.PackedMatrix, x, y uintptr, n, pitch,
 			fn, gx = p.gdn27.q8, rows/4
 		} else if rows >= 2048 && rows%4 == 0 && pitch%4 == 0 && x%16 == 0 {
 			if (p.verifyRows == uint32(n) || p.verifyRows == 0) && n <= 8 {
-				if fast := p.verifyQ8[n-2]; fast != 0 {
+				fast := p.verifyQ8[n-2]
+				if fast != 0 && pitch == m.Cols {
+					switch m.Cols {
+					case 2560:
+						if f := p.flashQ8[0][n-2]; f != 0 {
+							fast = f
+						}
+					case 6144:
+						if f := p.flashQ8[1][n-2]; f != 0 {
+							fast = f
+						}
+					}
+				}
+				if fast != 0 {
 					fn, gx, gy = fast, rows/4, 1
 				}
 			} else if p.verifyRows == uint32(n) && n >= 9 && p.verifyQ8Tiles != 0 {
@@ -345,6 +358,18 @@ func (p *Packed) denseProjection(m compute.PackedMatrix, x, y uintptr, n, pitch,
 			}
 		} else if p.verifyRows == uint32(n) && rows >= 256 && n >= 5 && p.verifyQ8Small8 != 0 {
 			fn, gy = p.verifyQ8Small8, (n+7)/8
+		}
+	}
+	// Flash-Next uses 2560 columns for routing, GDN coefficients and
+	// attention indexing. Preserve the original FP32 reduction order.
+	if !p.DisableDensePanel && pitch == m.Cols && n >= 32 {
+		switch {
+		case m.Kind == 0 && m.Cols == 2560 && (rows == 512 || rows == 48) && p.flashRouter8 != 0:
+			fn, gx, gy = p.flashRouter8, rows/8, (n+7)/8
+		case m.Kind == 30 && m.Cols == 2560 && (rows == 512 || rows == 128) && p.flashIndex8 != 0:
+			fn, gx, gy = p.flashIndex8, rows/8, (n+7)/8
+		case m.Kind == 0 && m.Cols == 10240 && rows == 4 && n >= 512 && p.flashInject4 != 0:
+			fn, gx, gy = p.flashInject4, 1, (n+3)/4
 		}
 	}
 	router := m.Kind == 0 && rows == 256
@@ -391,10 +416,13 @@ func (p *Packed) denseProjection(m compute.PackedMatrix, x, y uintptr, n, pitch,
 	// need a fresh activation panel.
 	kv27 := previous == packedDenseWide && m.Cols == denseWidth && rows == 1024
 	out27 := m.Cols == gdnValues && rows == denseWidth && n >= 256
-	if m.Kind == 8 && pitch == m.Cols && (kv27 || out27) && p.WMMA && p.stream == 0 &&
+	// Flash-Next Q/K/V and GDN share 2560-wide inputs. Pack weights
+	// transiently below the sparse list, without extra resident copies.
+	flashWide := n >= 128 && ((m.Cols == 2560 && (rows == 12288 || rows == 10240 || rows == 6144 || rows == 512)) || (m.Cols == 6144 && rows == 2560))
+	if m.Kind == 8 && pitch == m.Cols && (kv27 || out27 || flashWide) && p.WMMA && p.stream == 0 &&
 		p.packQ8 != 0 && p.wideQKV != 0 && p.packHalf != 0 && !p.DisableDensePanel &&
 		y%16 == 0 && (y < p.scratch || y >= p.scratch+scratchSize) {
-		if out27 {
+		if out27 || flashWide && previous != packedDenseWide {
 			tmp := p.halfWorkspace
 			pack := [5]unsafe.Pointer{unsafe.Pointer(&x), unsafe.Pointer(&tmp), unsafe.Pointer(&dims[0]), unsafe.Pointer(&dims[3]), unsafe.Pointer(&dims[4])}
 			if err := p.check("pack dense Q8 activations", p.launch(p.packHalf, dims[0]/32, uint32((n+127)/128*8), 1, 32, 1, 1, 0, p.stream, &pack[0], 0)); err != nil {
@@ -407,7 +435,7 @@ func (p *Packed) denseProjection(m compute.PackedMatrix, x, y uintptr, n, pitch,
 			return err
 		}
 		addr, x = dst, p.halfWorkspace
-		if kv27 {
+		if kv27 || flashWide && packing != nil {
 			*packing = packedDenseWide
 		}
 		status := p.launch(p.wideQKV, 2, uint32((n+127)/128), uint32(rows/512), 256, 1, 1, 0, p.stream, &args[0], 0)

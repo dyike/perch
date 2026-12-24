@@ -1,0 +1,8 @@
+{"task": "matrix", "mode": "forced_text", "depth": 3, "threshold": 0.9, "reference_tokens": 256, "common_native_prefix": 30, "target_mismatches": 11, "calls": 87, "accepted": 170, "proposed": 200, "replay_tok_s": 48.69}
+{"task": "matrix", "mode": "forced_text", "depth": 7, "threshold": 0.9, "reference_tokens": 256, "common_native_prefix": 30, "target_mismatches": 11, "calls": 69, "accepted": 188, "proposed": 243, "replay_tok_s": 50.47}
+{"task": "matrix", "mode": "forced_text", "depth": 7, "threshold": 0.75, "reference_tokens": 256, "common_native_prefix": 30, "target_mismatches": 11, "calls": 69, "accepted": 188, "proposed": 285, "replay_tok_s": 46.08}
+{"task": "matrix", "mode": "forced_text", "depth": 0, "threshold": 0.9, "reference_tokens": 256, "common_native_prefix": 30, "target_mismatches": 11, "calls": 79, "accepted": 178, "proposed": 214, "replay_tok_s": 51.35}
+{"task": "code", "mode": "forced_text", "depth": 3, "threshold": 0.9, "reference_tokens": 256, "common_native_prefix": 215, "target_mismatches": 1, "calls": 75, "accepted": 180, "proposed": 203, "replay_tok_s": 55.31}
+{"task": "code", "mode": "forced_text", "depth": 7, "threshold": 0.9, "reference_tokens": 256, "common_native_prefix": 215, "target_mismatches": 1, "calls": 53, "accepted": 209, "proposed": 258, "replay_tok_s": 53.34}
+{"task": "code", "mode": "forced_text", "depth": 7, "threshold": 0.75, "reference_tokens": 256, "common_native_prefix": 215, "target_mismatches": 1, "calls": 49, "accepted": 213, "proposed": 285, "replay_tok_s": 52.39}
+{"task": "code", "mode": "forced_text", "depth": 0, "threshold": 0.9, "reference_tokens": 256, "common_native_prefix": 215, "target_mismatches": 1, "calls": 71, "accepted": 185, "proposed": 224, "replay_tok_s": 53.43}

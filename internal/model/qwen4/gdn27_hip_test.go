@@ -15,14 +15,14 @@ import (
 )
 
 // A scalar recurrence with independent CPU dequantization and FP64 dot sums.
-func dense27GDNReference(w compute.DenseGDNWeights, x []float32) (y, state, history []float32) {
+func gdn48Reference(w compute.DenseGDNWeights, x []float32, activate func(float32) float32) (y, state, history []float32) {
 	floats := func(b []byte) []float32 { v := make([]float32, len(b)/4); unpack(f32, b, v); return v }
 	conv, normW, a, dt := floats(w.Conv), floats(w.Norm), floats(w.A), floats(w.DT)
 	state = make([]float32, 48*128*128)
 	var past vector
 	for len(x) > 0 {
-		input := x[:5120]
-		x = x[5120:]
+		input := x[:w.QKV.Cols]
+		x = x[w.QKV.Cols:]
 		qkv := convolve(&past, denseReference(w.QKV, input), conv, 1)
 		gate := denseReference(w.Gate, input)
 		alpha, beta := denseReference(w.Alpha, input), denseReference(w.Beta, input)
@@ -50,7 +50,7 @@ func dense27GDNReference(w compute.DenseGDNWeights, x []float32) (y, state, hist
 			norm(out[h*128:(h+1)*128], normW)
 		}
 		for i := range out {
-			out[i] *= silu(gate[i])
+			out[i] *= activate(gate[i])
 		}
 		y = append(y, denseReference(w.Out, out)...)
 	}
@@ -104,7 +104,7 @@ func TestDense27GDN(t *testing.T) {
 				t.Fatal("continued uninitialized state")
 			}
 			check(g.Forward(true, input, got))
-			want, s, h := dense27GDNReference(f, input)
+			want, s, h := gdn48Reference(f, input, silu)
 			matrix, hist := make([]float32, len(s)), make([]float32, len(h))
 			check(g.ReadState(matrix, hist))
 			compare := func(name string, got, want []float32) {
@@ -137,7 +137,7 @@ func TestDense27GDN(t *testing.T) {
 			unpack(f32, f.Before, before)
 			unpack(f32, f.After, after)
 			norm(raw, before)
-			delta, _, _ := dense27GDNReference(f, raw)
+			delta, _, _ := gdn48Reference(f, raw, silu)
 			for i := range delta {
 				delta[i] += input[i]
 			}

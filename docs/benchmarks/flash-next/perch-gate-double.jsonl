@@ -1,0 +1,42 @@
+{"run": "kernel", "trial": 1, "layer": 0, "kind": 12, "n": 512, "old_us": 2192, "new_us": 2177}
+{"run": "kernel", "trial": 1, "layer": 0, "kind": 12, "n": 2048, "old_us": 4941, "new_us": 4813}
+{"run": "kernel", "trial": 1, "layer": 0, "kind": 12, "n": 4096, "old_us": 9065, "new_us": 8878}
+{"run": "kernel", "trial": 1, "layer": 2, "kind": 13, "n": 512, "old_us": 3155, "new_us": 3121}
+{"run": "kernel", "trial": 1, "layer": 2, "kind": 13, "n": 2048, "old_us": 5460, "new_us": 5354}
+{"run": "kernel", "trial": 1, "layer": 2, "kind": 13, "n": 4096, "old_us": 9517, "new_us": 9346}
+{"run": "kernel", "trial": 1, "layer": 4, "kind": 12, "n": 512, "old_us": 2740, "new_us": 2714}
+{"run": "kernel", "trial": 1, "layer": 4, "kind": 12, "n": 2048, "old_us": 5530, "new_us": 5399}
+{"run": "kernel", "trial": 1, "layer": 4, "kind": 12, "n": 4096, "old_us": 9292, "new_us": 9117}
+{"run": "kernel", "trial": 1, "layer": 16, "kind": 12, "n": 512, "old_us": 2596, "new_us": 2575}
+{"run": "kernel", "trial": 1, "layer": 16, "kind": 12, "n": 2048, "old_us": 5249, "new_us": 5129}
+{"run": "kernel", "trial": 1, "layer": 16, "kind": 12, "n": 4096, "old_us": 9212, "new_us": 9064}
+{"run": "kernel", "trial": 1, "layer": 24, "kind": 12, "n": 512, "old_us": 2385, "new_us": 2369}
+{"run": "kernel", "trial": 1, "layer": 24, "kind": 12, "n": 2048, "old_us": 5205, "new_us": 5106}
+{"run": "kernel", "trial": 1, "layer": 24, "kind": 12, "n": 4096, "old_us": 9340, "new_us": 9145}
+{"run": "kernel", "trial": 1, "layer": 46, "kind": 12, "n": 512, "old_us": 2281, "new_us": 2264}
+{"run": "kernel", "trial": 1, "layer": 46, "kind": 12, "n": 2048, "old_us": 5136, "new_us": 5005}
+{"run": "kernel", "trial": 1, "layer": 46, "kind": 12, "n": 4096, "old_us": 9161, "new_us": 8958}
+{"run": "kernel", "trial": 2, "layer": 0, "kind": 12, "n": 512, "old_us": 2207, "new_us": 2194}
+{"run": "kernel", "trial": 2, "layer": 0, "kind": 12, "n": 2048, "old_us": 4954, "new_us": 4901}
+{"run": "kernel", "trial": 2, "layer": 0, "kind": 12, "n": 4096, "old_us": 8786, "new_us": 8708}
+{"run": "kernel", "trial": 2, "layer": 2, "kind": 13, "n": 512, "old_us": 3271, "new_us": 3276}
+{"run": "kernel", "trial": 2, "layer": 2, "kind": 13, "n": 2048, "old_us": 5457, "new_us": 5384}
+{"run": "kernel", "trial": 2, "layer": 2, "kind": 13, "n": 4096, "old_us": 9459, "new_us": 9375}
+{"run": "kernel", "trial": 2, "layer": 4, "kind": 12, "n": 512, "old_us": 2763, "new_us": 2762}
+{"run": "kernel", "trial": 2, "layer": 4, "kind": 12, "n": 2048, "old_us": 5327, "new_us": 5239}
+{"run": "kernel", "trial": 2, "layer": 4, "kind": 12, "n": 4096, "old_us": 9287, "new_us": 9210}
+{"run": "kernel", "trial": 2, "layer": 16, "kind": 12, "n": 512, "old_us": 2639, "new_us": 2607}
+{"run": "kernel", "trial": 2, "layer": 16, "kind": 12, "n": 2048, "old_us": 5231, "new_us": 5174}
+{"run": "kernel", "trial": 2, "layer": 16, "kind": 12, "n": 4096, "old_us": 9255, "new_us": 9185}
+{"run": "kernel", "trial": 2, "layer": 24, "kind": 12, "n": 512, "old_us": 2380, "new_us": 2354}
+{"run": "kernel", "trial": 2, "layer": 24, "kind": 12, "n": 2048, "old_us": 5090, "new_us": 5027}
+{"run": "kernel", "trial": 2, "layer": 24, "kind": 12, "n": 4096, "old_us": 9161, "new_us": 9053}
+{"run": "kernel", "trial": 2, "layer": 46, "kind": 12, "n": 512, "old_us": 2312, "new_us": 2296}
+{"run": "kernel", "trial": 2, "layer": 46, "kind": 12, "n": 2048, "old_us": 5163, "new_us": 5113}
+{"run": "kernel", "trial": 2, "layer": 46, "kind": 12, "n": 4096, "old_us": 9140, "new_us": 9147}
+{"run": "lookup", "double_buffer": true, "records": 320, "n": 4421, "first_ms": 3498.692, "prefill_tok_s": 1263.62, "decode_tok_s": 22.46, "text": "1530,7344,8592", "expected": "1530,7344,8592"}
+{"run": "lookup", "double_buffer": false, "records": 2250, "n": 32694, "first_ms": 22791.568, "prefill_tok_s": 1434.48, "decode_tok_s": 24.06, "text": "1530,4249,2402", "expected": "1530,4249,2402"}
+{"run": "lookup", "double_buffer": true, "records": 2250, "n": 32694, "first_ms": 21258.875, "prefill_tok_s": 1537.9, "decode_tok_s": 24.73, "text": "1530,4249,2402", "expected": "1530,4249,2402"}
+{"run": "lookup", "double_buffer": true, "records": 2250, "n": 32694, "first_ms": 21638.285, "prefill_tok_s": 1510.93, "decode_tok_s": 24.64, "text": "1530,4249,2402", "expected": "1530,4249,2402"}
+{"run": "lookup", "double_buffer": false, "records": 2250, "n": 32694, "first_ms": 21449.809, "prefill_tok_s": 1524.21, "decode_tok_s": 24.67, "text": "1530,4249,2402", "expected": "1530,4249,2402"}
+{"run": "lookup", "double_buffer": true, "records": 8804, "n": 131004, "first_ms": 88524.026, "prefill_tok_s": 1479.87, "decode_tok_s": 22.31, "text": "1530,2858,9620", "expected": "1530,2858,9620"}

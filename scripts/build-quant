@@ -8,7 +8,7 @@ fi
 export LD_LIBRARY_PATH="$root/lib:$root/lib/llvm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 mkdir -p build
 llvm="$root/lib/llvm/bin"
-cat internal/compute/hip/kernels/{quant,dense_quant,delta,gdn27,residual,wmma,attention,flash_prefill,dot,probe,int8_tile,mmq,w8a8,pair,ple,router,decode,experts_mv,index,index_prefill,draft,dflash}.ll >build/packed.ll
+cat internal/compute/hip/kernels/{quant,dense_quant,delta,gdn27,residual,wmma,attention,flash_prefill,dot,probe,int8_tile,mmq,w8a8,pair,ple,router,decode,experts_mv,flash_moe,index,index_prefill,draft,dflash}.ll >build/packed.ll
 output=build/quant.hsaco
 if [[ ${PERCH_PROFILE_SLOTS:-0} == 1 ]]; then
     output=build/quant-slots.hsaco
@@ -29,4 +29,10 @@ if [[ $gates == true && -x $llvm/llvm-link ]]; then
     input=build/packed.bc
 fi
 "$llvm/clang" -target amdgcn-amd-amdhsa -mcpu=gfx1151 -Wno-override-module -nogpulib -x ir -O3 -c "$input" -o build/quant.o
-"$llvm/ld.lld" -shared build/quant.o -o "$output"
+"$llvm/clang" -x hip -nogpuinc -nogpulib -std=c++20 -O3 -ffp-contract=off --offload-arch=gfx1151 --cuda-device-only -fgpu-rdc -c internal/compute/hip/kernels/flash_pair.hip -o build/flash_pair.bc
+"$llvm/clang" -target amdgcn-amd-amdhsa -mcpu=gfx1151 -Wno-override-module -nogpulib -x ir -O3 -c build/flash_pair.bc -o build/flash_pair.o
+"$llvm/clang" -x hip -nogpuinc -nogpulib -std=c++20 -O3 -ffp-contract=off --offload-arch=gfx1151 --cuda-device-only -fgpu-rdc -c internal/compute/hip/kernels/flash_decode.hip -o build/flash_decode.bc
+"$llvm/clang" -target amdgcn-amd-amdhsa -mcpu=gfx1151 -Wno-override-module -nogpulib -x ir -O3 -c build/flash_decode.bc -o build/flash_decode.o
+"$llvm/clang" -x hip -nogpuinc -nogpulib -std=c++20 -O3 -ffp-contract=off --offload-arch=gfx1151 --cuda-device-only -fgpu-rdc -c internal/compute/hip/kernels/flash_w8a8.hip -o build/flash_w8a8.bc
+"$llvm/clang" -target amdgcn-amd-amdhsa -mcpu=gfx1151 -Wno-override-module -nogpulib -x ir -O3 -c build/flash_w8a8.bc -o build/flash_w8a8.o
+"$llvm/ld.lld" -shared build/quant.o build/flash_pair.o build/flash_decode.o build/flash_w8a8.o -o "$output"

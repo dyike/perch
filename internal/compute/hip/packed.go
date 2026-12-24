@@ -41,6 +41,15 @@ const kvBytes = 2048 * 512 * 4
 
 // Packed 直接使用量化权重。单线程同步调用，模型的稠密矩阵常驻，专家按需上传。
 type Packed struct {
+	flashDec                                                         flashDecodeKernels
+	flashW8A8                                                        flashW8A8Kernels
+	DisableFlashQ8                                                   bool
+	DisableFlashW8A8                                                 bool
+	DisableFlashGraph                                                bool
+	FlashDirectStream                                                bool
+	flashDecMixedValid                                               bool
+	flashMapped                                                      []unsafe.Pointer
+	flashSketch                                                      flashSketchHead
 	gdn27                                                            denseGDNKernels
 	attn27                                                           denseAttentionKernels
 	denseStates                                                      []uintptr
@@ -56,6 +65,7 @@ type Packed struct {
 	narrowProjections                                                bool
 	narrow                                                           matrixTiles
 	verifyQ8                                                         [7]uintptr
+	flashQ8                                                          [2][7]uintptr
 	verifyQ81, verifyQ8Tiles, verifyQ8Small8                         uintptr
 	mvBF16, verifyBF168, verifyF328                                  uintptr
 	headQ64, headQ68, denseHead4                                     uintptr
@@ -85,6 +95,7 @@ type Packed struct {
 	DisableLongAttention                                             bool // 用于对照 4K 后的 FP32 路径。
 	prefillEnd                                                       int
 	TiledKV                                                          bool // 实验性 FP16 KV 分头布局。
+	DisableFlashGrouped                                              bool // Reference Flash-Next experts with the same trunk precision.
 	DisablePairedHeads                                               bool // 对照测试时每个波前只计算一个查询头。
 	pairedHeads                                                      uintptr
 	sequences                                                        [8]sequence
@@ -110,6 +121,7 @@ type Packed struct {
 	GufoPrefill                                        bool // 128 个专家槽共用一组权重。
 	halfDown                                           [2]uintptr
 	mixHalf                                            uintptr
+	flashGufo                                          bool
 	HalfOutput                                         bool
 	devicePair, deviceDown, gate128                    [2]uintptr
 	w8a8Partial                                        uintptr
@@ -158,11 +170,13 @@ type Packed struct {
 	HalfDown                              bool // 融合激活直接写半精度，交给矩阵指令处理 Down。
 	pairHalf, downHalf                    [2]uintptr
 	pairInput, pairInputGate              uintptr
+	flashInputGate, flashActivatePack     uintptr
 	pairKernel                            [2]uintptr
 	packX8, packSwiGLU                    uintptr
 	routerBlock, router8, bf16Block8      uintptr
 	dotDown, routeTop8                    uintptr
 	pleGate, pleConv                      uintptr
+	pleGate2560, pleConv2560              uintptr
 	mixedTokens, mixedRows                int // 上一次 MixStreams 留在输入区的批大小和附加投影行数。
 	hcReadyX                              uintptr
 	hcReadyN                              int
@@ -179,10 +193,47 @@ type Packed struct {
 	wmmaHCMix                             uintptr
 	tiles                                 matrixTiles
 	denseMVK                              [3]uintptr
+	flashNextGateUp, flashNextDown        uintptr
+	flashNextGate                         [2]uintptr
+	flashNextLegacyGrid                   bool
+	flashNextSparse                       uintptr
+	flashNextSparse16, flashNextTiled     uintptr
+	flashHeads16, flashSplit16            uintptr
+	flashClear, flashScatter, flashJobs   uintptr
+	flashSwiGLUPack                       uintptr
+	flashMM, flashPanel                   [14]uintptr
+	flashPackJobs                         uintptr
+	flashPair                             [14]uintptr
+	flashDown7, flashDown8                uintptr
+	flashDownMixed7, flashDownMixed8      uintptr
+	flashCombineMoe, flashCombineExact    uintptr
+	flashDownHalf7, flashDownHalf8        uintptr
+	flashMixHalf                          uintptr
+	flashOrder, flashOrderedGate          uintptr
+	flashOrderedDown, flashOrderedGateQ5  uintptr
+	flashKeys                             uintptr
+	flashRotate, flashHead, flashBatchMix uintptr
+	flashHeads, flashSplit, flashRes      uintptr
+	flashResPack, flashResCompact         uintptr
+	flashHCCompact, flashInjectCompact    uintptr
+	flashHCInject                         uintptr
+	flashNextHC, flashNextAct             uintptr
+	flashMixDown, flashHCMix              uintptr
+	flashDualF32                          uintptr
+	FlashRouterFP16                       bool
+	flashRouterPanel, flashShortlist      uintptr
+	flashRouterRefine                     uintptr
+	flashInject4, flashRouter8            uintptr
+	flashIndex8                           uintptr
+	flashNextRoute                        uintptr
+	flashNextDown51                       uintptr
+	flashNextMix                          uintptr
 	denseMVXS, denseMVNL                  uintptr
 	densePanel                            [24][3]uintptr
 	denseWide, denseExpand                [24]uintptr
 	DisableDensePanel                     bool
+	DisableFlashPanel                     bool
+	DisableFlashPair                      bool
 	denseWMMA                             [3]uintptr
 	wmmaQ8, causalHeads                   uintptr
 	mmQ8Pair, mmQ6Pair                    uintptr
@@ -314,6 +365,11 @@ func OpenPacked(path string) (*Packed, error) {
 	for i := range p.verifyQ8 {
 		if getFunction(&p.verifyQ8[i], p.mod, fmt.Sprintf("verify_q8_%d", i+2)) != 0 {
 			p.verifyQ8[i] = 0
+		}
+		for j, cols := range [...]int{2560, 6144} {
+			if getFunction(&p.flashQ8[j][i], p.mod, fmt.Sprintf("flash_q8_%d_%d", cols, i+2)) != 0 {
+				p.flashQ8[j][i] = 0
+			}
 		}
 	}
 	for name, fn := range map[string]*uintptr{
@@ -478,6 +534,7 @@ func OpenPacked(path string) (*Packed, error) {
 		p.deltaGates = 0
 	}
 	for name, fn := range map[string]*uintptr{
+		"ple_gate_2560": &p.pleGate2560, "ple_conv_2560": &p.pleConv2560,
 		"ple_gate": &p.pleGate, "ple_conv": &p.pleConv,
 		"pair_half_12": &p.pairHalf[0], "pair_half_13": &p.pairHalf[1], "down_13": &p.downHalf[0], "down_14": &p.downHalf[1],
 		"pair_input": &p.pairInput, "pair_12": &p.pairKernel[0], "pair_13": &p.pairKernel[1],
@@ -517,9 +574,38 @@ func OpenPacked(path string) (*Packed, error) {
 		}
 	}
 	for name, fn := range map[string]*uintptr{
-		"gdn_q8_4_4":    &p.gdn27.q8,
-		"verify_conv27": &p.gdn27.verifyConv, "verify_delta27": &p.gdn27.verifyDelta,
+		"gdn_q8_4_4":      &p.gdn27.q8,
+		"verify_conv27_8": &p.gdn27.verifyConv8, "verify_conv27": &p.gdn27.verifyConv, "verify_delta27": &p.gdn27.verifyDelta,
+		"flash_delta_to": &p.gdn27.deltaTo, "flash_gdn_input": &p.gdn27.input,
+		"wmma_qkv_conv27": &p.gdn27.qkvConv, "conv_boundary27": &p.gdn27.boundary, "flash_next_head_pack": &p.gdn27.headPack,
+		"delta27_three": &p.gdn27.triple, "delta27_three_rows8": &p.gdn27.tripleRows8,
 		"conv_norm27": &p.gdn27.conv, "gates27": &p.gdn27.gates, "delta27": &p.gdn27.delta, "head27": &p.gdn27.head,
+		"flash_next_sparse12_tiled": &p.flashNextTiled, "flash_next_sparse12": &p.flashNextSparse, "flash_next_sparse12_f16": &p.flashNextSparse16,
+		"flash_next_indexed_heads_f16": &p.flashHeads16, "flash_next_indexed_split_f16": &p.flashSplit16,
+		"fn_input_gate": &p.flashInputGate, "flash_activate_pack": &p.flashActivatePack,
+		"fn_clear": &p.flashClear, "fn_scatter": &p.flashScatter, "fn_jobs64": &p.flashJobs,
+		"fn_down_mixed_7": &p.flashDownMixed7, "fn_down_mixed_8": &p.flashDownMixed8, "fn_combine_moe": &p.flashCombineMoe,
+		"fn_combine_exact": &p.flashCombineExact,
+		"fn_down_half_7":   &p.flashDownHalf7, "fn_down_half_8": &p.flashDownHalf8, "fn_mix_half": &p.flashMixHalf,
+		"fn_down_7": &p.flashDown7, "fn_down_8": &p.flashDown8, "fn_pair_12": &p.flashPair[12], "fn_pair_13": &p.flashPair[13],
+		"fn_swiglu_pack": &p.flashSwiGLUPack,
+		"fn_pack_jobs":   &p.flashPackJobs,
+		"fn_panel_12":    &p.flashPanel[12], "fn_panel_13": &p.flashPanel[13],
+		"fn_mm_7": &p.flashMM[7], "fn_mm_8": &p.flashMM[8], "fn_mm_12": &p.flashMM[12], "fn_mm_13": &p.flashMM[13],
+		"flash_next_order": &p.flashOrder, "flash_ordered_gate": &p.flashOrderedGate,
+		"flash_ordered_gate_q5k": &p.flashOrderedGateQ5, "flash_ordered_down_51x2": &p.flashOrderedDown,
+		"flash_next_keys": &p.flashKeys, "flash_next_rotate": &p.flashRotate, "flash_next_head": &p.flashHead, "flash_next_batch_mix": &p.flashBatchMix,
+		"flash_next_indexed_heads": &p.flashHeads, "flash_next_indexed_split": &p.flashSplit, "flash_next_residual": &p.flashRes,
+		"flash_next_residual_compact": &p.flashResCompact, "flash_hc_compact": &p.flashHCCompact, "flash_inject_compact": &p.flashInjectCompact,
+		"flash_hc_inject": &p.flashHCInject, "flash_next_residual_pack": &p.flashResPack,
+		"flash_next_hc": &p.flashNextHC, "flash_next_activate": &p.flashNextAct,
+		"flash_hc_mix": &p.flashHCMix, "flash_mix_down": &p.flashMixDown,
+		"flash_dual_f32":     &p.flashDualF32,
+		"flash_router_panel": &p.flashRouterPanel, "flash_shortlist": &p.flashShortlist, "fn_router_refine": &p.flashRouterRefine,
+		"flash_index8": &p.flashIndex8, "flash_inject4": &p.flashInject4, "flash_router8": &p.flashRouter8,
+		"flash_next_route":   &p.flashNextRoute,
+		"flash_next_gate_12": &p.flashNextGate[0], "flash_next_gate_13": &p.flashNextGate[1], "flash_next_down_51": &p.flashNextDown51,
+		"flash_next_gate_up": &p.flashNextGateUp, "flash_next_down": &p.flashNextDown, "mix_flash_next": &p.flashNextMix,
 		"dense_mv_12": &p.denseMVK[0], "dense_mv_13": &p.denseMVK[1], "dense_mv_14": &p.denseMVK[2],
 		"dense_mv_xs":   &p.denseMVXS,
 		"dense_mv_nl":   &p.denseMVNL,
@@ -534,6 +620,20 @@ func OpenPacked(path string) (*Packed, error) {
 	} {
 		if getFunction(fn, p.mod, name) != 0 {
 			*fn = 0
+		}
+	}
+	p.loadFlashDecode(getFunction)
+	p.loadFlashW8A8(getFunction)
+	// Older modules launch two overlapping eight-head groups per KV head.
+	// Never launch those kernels with the smaller packed grid.
+	if p.flashNextSparse == 0 && p.flashNextSparse16 == 0 && p.flashNextTiled == 0 {
+		p.flashNextLegacyGrid = true
+		for name, fn := range map[string]*uintptr{
+			"flash_next_sparse": &p.flashNextSparse, "flash_next_sparse_f16": &p.flashNextSparse16, "flash_next_sparse_tiled": &p.flashNextTiled,
+		} {
+			if getFunction(fn, p.mod, name) != 0 {
+				*fn = 0
+			}
 		}
 	}
 	for _, kind := range []int{11, 12, 13, 14, 20, 23} {
@@ -604,6 +704,10 @@ func (p *Packed) Close() error {
 		err = errors.Join(err, p.check("free mapped experts", p.mapped.release(p.mapped.expertHost)))
 		p.mapped.expertHost = nil
 	}
+	for _, host := range p.flashMapped {
+		err = errors.Join(err, p.check("free flash mapped", p.mapped.release(host)))
+	}
+	p.flashMapped = nil
 	if p.attn27.angles != 0 {
 		err = errors.Join(err, p.check("free dense angles", p.free(p.attn27.angles)))
 		p.attn27.angles = 0
@@ -740,6 +844,8 @@ func (p *Packed) projectInput(m compute.PackedMatrix, experts []int, x, y uintpt
 		stride = cols * 4
 	case 30:
 		stride = cols * 2
+	case 7:
+		stride = cols / 32 * 24
 	case 8:
 		stride = cols / 32 * 34
 	case 12, 13, 14:
@@ -1814,6 +1920,15 @@ func (p *Packed) Greedy(w compute.PackedMatrix, x []float32) (int, error) {
 	if err := p.writeInput(p.x, x); err != nil {
 		return 0, err
 	}
+	if w.Cols == 2560 && w.Kind == 8 && p.useFlashDecodeQ8(1) {
+		if err := p.quantizeFlashQ8(p.x, p.flashDecMixedQ8(), len(x)); err != nil {
+			return 0, err
+		}
+		if err := p.flashQ8DensePreQ(w, p.flashDecMixedQ8(), p.scratch, 1); err != nil {
+			return 0, err
+		}
+		return p.selectToken()
+	}
 	if err := p.project(w, nil, p.x, p.scratch, len(x), maxFloats); err != nil {
 		return 0, err
 	}
@@ -1824,11 +1939,44 @@ func (p *Packed) selectToken() (int, error) { return p.selectRows(maxFloats, nil
 
 // DraftToken 计算草稿词表内的最大概率。主干仍用完整词表确认结果。
 func (p *Packed) DraftToken(w compute.PackedMatrix, x []float32, anchor int, recent []int) (int, float32, error) {
-	if w.Rows != maxFloats || len(x) != w.Cols || w.Cols != 2048 || p.mod == 0 {
+	if w.Rows != maxFloats || len(x) != w.Cols || (w.Cols != 2048 && !(w.Cols == 2560 && w.Kind == 8)) || p.mod == 0 {
 		return 0, 0, errors.New("invalid draft projection")
 	}
 	if err := p.writeInput(p.x, x); err != nil {
 		return 0, 0, err
+	}
+	if w.Cols == 2560 {
+		// Flash-Next shares the Q8 head. Outside the frequent prefix,
+		// keep the full vocabulary so rare scripts can continue a run.
+		const frequent = 131072
+		if anchor >= 0 && anchor < frequent && !p.SplitDraft {
+			w.Rows = frequent
+		}
+		if p.useFlashDecodeQ8(1) {
+			if err := p.quantizeFlashQ8(p.x, p.flashDecMixedQ8(), len(x)); err != nil {
+				return 0, 0, err
+			}
+			if anchor >= 0 && anchor < flashSketchRows && !p.SplitDraft && p.flashSketch.ready {
+				rows := uint32(flashSketchRows)
+				if anchor < flashSketchFastRows {
+					rows = flashSketchFastRows
+				}
+				if err := p.flashSketchProject(p.flashDecMixedQ8(), p.scratch, rows); err != nil {
+					return 0, 0, err
+				}
+				var prob float32
+				id, err := p.selectRows(rows, &prob)
+				return id, prob, err
+			}
+			if err := p.flashQ8DensePreQ(w, p.flashDecMixedQ8(), p.scratch, 1); err != nil {
+				return 0, 0, err
+			}
+		} else if err := p.project(w, nil, p.x, p.scratch, len(x), w.Rows); err != nil {
+			return 0, 0, err
+		}
+		var prob float32
+		id, err := p.selectRows(uint32(w.Rows), &prob)
+		return id, prob, err
 	}
 	prefix := 32768
 	if !p.SplitDraft {
@@ -2050,14 +2198,25 @@ func (p *Packed) argmaxBatch(rows, batch uint32, result uintptr) error {
 
 // GreedyBatch 对所有验证行共用一次词表读取，最后只取回每行胜出的 ID。
 func (p *Packed) GreedyBatch(w compute.PackedMatrix, x []float32) ([]int, error) {
-	n := len(x) / 2048
-	if p.mod == 0 || n < 2 || n > 8 && uint32(n) != p.verifyRows || len(x) != n*2048 || w.Cols != 2048 || w.Rows != maxFloats || p.step.recording {
+	width := w.Cols
+	if width != 2048 && !(width == 2560 && w.Kind == 8 && len(x) <= compute.FlashNextVerifyRows*width) {
+		return nil, errors.New("invalid verification head width")
+	}
+	n := len(x) / width
+	if p.mod == 0 || n < 2 || n > 8 && uint32(n) != p.verifyRows || len(x) != n*width || w.Rows != maxFloats || p.step.recording {
 		return nil, errors.New("invalid verification head")
 	}
 	if err := p.writeInput(p.x, x); err != nil {
 		return nil, err
 	}
-	if err := p.dense(w, p.x, p.scratch, n, 2048, maxFloats); err != nil {
+	if width == 2560 && w.Kind == 8 && p.useFlashDecodeQ8(n) {
+		if err := p.quantizeFlashQ8(p.x, p.flashDecMixedQ8(), n*width); err != nil {
+			return nil, err
+		}
+		if err := p.flashQ8DensePreQ(w, p.flashDecMixedQ8(), p.scratch, n); err != nil {
+			return nil, err
+		}
+	} else if err := p.dense(w, p.x, p.scratch, n, width, maxFloats); err != nil {
 		return nil, err
 	}
 	result := p.y + uintptr(n*512*4)

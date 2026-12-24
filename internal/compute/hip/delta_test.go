@@ -190,3 +190,86 @@ func TestGDNFMA(t *testing.T) {
 		}
 	}
 }
+
+// Compare all three banks, including the saved state after a continuation.
+func TestDelta27Three(t *testing.T) {
+	if os.Getenv("PERCH_FLASH_NEXT_DIR") == "" && os.Getenv("PERCH_QWEN38_GGUF") == "" {
+		t.Skip("enable HIP integration tests")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if p.gdn27.triple == 0 || p.gdn27.tripleRows8 == 0 {
+		t.Fatal("rebuild quant.hsaco with both delta27_three kernels")
+	}
+	const n = 4096 // Exercise the unrolled loop and a partial tail.
+	x := make([]float32, n*gdnChannels)
+	params := make([]float32, n*gdnHeads*2)
+	for i := range x {
+		x[i] = float32(i%97-48) / 512
+	}
+	for i := range params {
+		params[i] = float32(64+i%61) / 128
+	}
+	coeff := p.x + uintptr(len(x)*4)
+	if err := p.writeInput(p.x, x); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.writeInput(coeff, params); err != nil {
+		t.Fatal(err)
+	}
+	launch := func(fn uintptr, waves uint32, reset uintptr) {
+		if err := p.decodeKernel(fn, waves, p.scratch, p.x, p.y, reset, coeff, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(fn uintptr, waves uint32) []float32 {
+		y := make([]float32, n*gdnValues+gdnMatrix)
+		for _, reset := range []uintptr{1, 0} {
+			launch(fn, waves, reset)
+		}
+		if err := p.readOutput(p.y, y[:n*gdnValues]); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.readOutput(p.scratch, y[n*gdnValues:]); err != nil {
+			t.Fatal(err)
+		}
+		return y
+	}
+	want := run(p.gdn27.delta, gdnValues/4)
+	paths := [...]struct {
+		rows uint32
+		fn   uintptr
+	}{{4, p.gdn27.triple}, {8, p.gdn27.tripleRows8}}
+	for _, tc := range paths {
+		got := run(tc.fn, gdnValues/(3*tc.rows))
+		for i, v := range got {
+			if math.Float32bits(v) != math.Float32bits(want[i]) {
+				t.Fatalf("%d rows: output/state[%d] = %g, want %g", tc.rows, i, v, want[i])
+			}
+		}
+	}
+	// Alternate launch order and synchronize once per group of three layers.
+	var times [2][]time.Duration
+	for round := range 10 {
+		for _, i := range []int{round % 2, 1 - round%2} {
+			tc := paths[i]
+			start := time.Now()
+			for range 3 {
+				launch(tc.fn, gdnValues/(3*tc.rows), 1)
+			}
+			if err := p.readOutput(p.y, x[:1]); err != nil {
+				t.Fatal(err)
+			}
+			if round > 0 {
+				times[i] = append(times[i], time.Since(start)/3)
+			}
+		}
+	}
+	for i, ts := range times {
+		slices.Sort(ts)
+		t.Logf("%d tokens, %d rows/wave, median %v per layer", n, paths[i].rows, ts[len(ts)/2])
+	}
+}

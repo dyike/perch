@@ -106,7 +106,10 @@ func (w *Dense27Weights) UserPrompt(text string) ([]int, error) {
 	if w.file == nil || text == "" {
 		return nil, errors.New("closed dense weights or empty prompt")
 	}
-	m := w.file
+	return w.file.userPromptNoThinking(text)
+}
+
+func (m *Model) userPromptNoThinking(text string) ([]int, error) {
 	user, err := m.Encode("user\n" + text)
 	if err != nil {
 		return nil, err

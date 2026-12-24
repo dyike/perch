@@ -1,0 +1,20 @@
+{"task": "matrix", "prompt": 36, "generated": 256, "mode": "AR", "decode": 18.86}
+{"task": "matrix", "prompt": 36, "generated": 256, "trial": 1, "mode": "recent", "decode": 41.35, "accepted": 144, "proposed": 206, "calls": 112}
+{"task": "matrix", "prompt": 36, "generated": 256, "trial": 2, "mode": "prefix", "decode": 42.47, "accepted": 146, "proposed": 199, "calls": 110}
+{"task": "matrix", "prompt": 36, "generated": 256, "trial": 3, "mode": "prefix", "decode": 42.65, "accepted": 146, "proposed": 199, "calls": 110}
+{"task": "matrix", "prompt": 36, "generated": 256, "trial": 4, "mode": "recent", "decode": 42.47, "accepted": 144, "proposed": 206, "calls": 112}
+{"task": "english", "prompt": 31, "generated": 256, "mode": "AR", "decode": 24.7}
+{"task": "english", "prompt": 31, "generated": 256, "trial": 1, "mode": "recent", "decode": 43.53, "accepted": 151, "proposed": 209, "calls": 104}
+{"task": "english", "prompt": 31, "generated": 256, "trial": 2, "mode": "prefix", "decode": 43.71, "accepted": 153, "proposed": 204, "calls": 102}
+{"task": "english", "prompt": 31, "generated": 256, "trial": 3, "mode": "prefix", "decode": 43.97, "accepted": 153, "proposed": 204, "calls": 102}
+{"task": "english", "prompt": 31, "generated": 256, "trial": 4, "mode": "recent", "decode": 44.55, "accepted": 151, "proposed": 209, "calls": 104}
+{"task": "code", "prompt": 30, "generated": 256, "mode": "AR", "decode": 24.78}
+{"task": "code", "prompt": 30, "generated": 256, "trial": 1, "mode": "recent", "decode": 51.36, "accepted": 179, "proposed": 210, "calls": 79}
+{"task": "code", "prompt": 30, "generated": 256, "trial": 2, "mode": "prefix", "decode": 55.14, "accepted": 182, "proposed": 200, "calls": 73}
+{"task": "code", "prompt": 30, "generated": 256, "trial": 3, "mode": "prefix", "decode": 55.27, "accepted": 182, "proposed": 200, "calls": 73}
+{"task": "code", "prompt": 30, "generated": 256, "trial": 4, "mode": "recent", "decode": 53.04, "accepted": 179, "proposed": 210, "calls": 79}
+{"task": "story", "prompt": 29, "generated": 256, "mode": "AR", "decode": 24.74}
+{"task": "story", "prompt": 29, "generated": 256, "trial": 1, "mode": "recent", "decode": 37.33, "accepted": 130, "proposed": 218, "calls": 127}
+{"task": "story", "prompt": 29, "generated": 256, "trial": 2, "mode": "prefix", "decode": 38.04, "accepted": 130, "proposed": 217, "calls": 127}
+{"task": "story", "prompt": 29, "generated": 256, "trial": 3, "mode": "prefix", "decode": 38.03, "accepted": 130, "proposed": 217, "calls": 127}
+{"task": "story", "prompt": 29, "generated": 256, "trial": 4, "mode": "recent", "decode": 38.83, "accepted": 130, "proposed": 218, "calls": 127}

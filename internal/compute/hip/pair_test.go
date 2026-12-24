@@ -6,7 +6,9 @@ import (
 	"encoding/binary"
 	"math"
 	"os"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/dyike/perch/internal/compute"
 )
@@ -361,10 +363,17 @@ func TestPairKernelInputGate(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Close()
-	if p.pairInputGate == 0 {
-		t.Fatal("missing pair_input_gate")
+	testInputGate(t, p, p.pairInputGate, 129, 2048)
+	for _, n := range []int{48, 96, 325, 1024, 2049, 4096} {
+		testInputGate(t, p, p.flashInputGate, n, 2560)
 	}
-	const n, cols = 129, 2048
+}
+
+func testInputGate(t *testing.T, p *Packed, fn uintptr, n, cols int) {
+	t.Helper()
+	if fn == 0 {
+		t.Fatalf("missing input gate for %d columns", cols)
+	}
 	w := compute.PackedMatrix{Kind: 0, Rows: 1, Cols: cols, Data: make([]byte, cols*4)}
 	for k := range cols {
 		binary.LittleEndian.PutUint32(w.Data[k*4:], math.Float32bits(float32(k%73-36)/37))
@@ -379,14 +388,23 @@ func TestPairKernelInputGate(t *testing.T) {
 	if err := p.writeInput(p.x, x); err != nil {
 		t.Fatal(err)
 	}
-	const words = n*cols/2 + n
-	scalar := p.y + n*cols*2
-	if err := p.decodeKernel(p.pairInput, n*16, p.x, p.y); err != nil {
-		t.Fatal(err)
+	words := n*cols/2 + n
+	scalar := p.y + uintptr(n*cols*2)
+	run := func(fused bool) {
+		if fused {
+			if err := p.decodeKernel(fn, uint32(n), p.x, p.y, p.cache[&w.Data[0]], scalar); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+		if err := p.dense(w, p.x, scalar, n, cols, 1); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.decodeKernel(p.pairInput, uint32(n*cols/128), p.x, p.y); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := p.dense(w, p.x, scalar, n, cols, 1); err != nil {
-		t.Fatal(err)
-	}
+	run(false)
 	want, got := make([]float32, words), make([]float32, words)
 	if err := p.readOutput(p.y, want); err != nil {
 		t.Fatal(err)
@@ -394,9 +412,7 @@ func TestPairKernelInputGate(t *testing.T) {
 	if err := p.writeInput(p.y, got); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.decodeKernel(p.pairInputGate, n, p.x, p.y, p.cache[&w.Data[0]], scalar); err != nil {
-		t.Fatal(err)
-	}
+	run(true)
 	if err := p.readOutput(p.y, got); err != nil {
 		t.Fatal(err)
 	}
@@ -405,4 +421,87 @@ func TestPairKernelInputGate(t *testing.T) {
 			t.Fatalf("word %d: got %08x want %08x", i, math.Float32bits(v), math.Float32bits(want[i]))
 		}
 	}
+	if cols != 2560 {
+		return
+	}
+	// Time both launches together and alternate the order on each round.
+	const repeats = 10
+	var times [2][]time.Duration
+	for round := range 16 {
+		for _, path := range []int{round % 2, 1 - round%2} {
+			start := time.Now()
+			for range repeats {
+				run(path == 1)
+			}
+			if err := p.check("sync", p.mapped.sync(p.stream)); err != nil {
+				t.Fatal(err)
+			}
+			if round > 0 {
+				times[path] = append(times[path], time.Since(start)/repeats)
+			}
+		}
+	}
+	for _, v := range times {
+		slices.Sort(v)
+	}
+	t.Logf("n=%d separate=%v fused=%v", n, times[0][7], times[1][7])
+}
+
+// Flash-Next down projection reads pairs of interleaved FP16 values.
+// Compare their raw bits, including signed zero, against the two launches.
+func TestFlashNextSwiGLUPack(t *testing.T) {
+	if os.Getenv("PERCH_TEST_MTP") != "1" {
+		t.Skip("set PERCH_TEST_MTP=1")
+	}
+	p, err := OpenPacked("../../../build/quant.hsaco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if p.flashSwiGLUPack == 0 {
+		t.Fatal("missing fn_swiglu_pack")
+	}
+	const n = 2048 * 11 * 640
+	gate, up := make([]float32, n), make([]float32, n)
+	for i := range gate {
+		gate[i] = float32((i*17)%4093-2046) / 111
+		up[i] = float32((i*31)%4099-2049) / 333
+	}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(p.writeInput(p.y, up))
+	var times [2][]time.Duration
+	ref := make([]float32, n/2)
+	got := make([]float32, n/2)
+	for i := range 16 {
+		check(p.writeInput(p.x, gate))
+		start := time.Now()
+		if i%2 == 0 {
+			check(p.decodeKernel(p.swiglu, n/32, p.x, p.y))
+			check(p.decodeKernel(p.pairInput, n/128, p.x, p.scratch))
+		} else {
+			check(p.decodeKernel(p.flashSwiGLUPack, n/32, p.x, p.y, p.scratch))
+		}
+		check(p.readOutput(p.scratch, got[:1]))
+		if i >= 2 {
+			times[i%2] = append(times[i%2], time.Since(start))
+		}
+		if i == 0 {
+			check(p.readOutput(p.scratch, ref))
+		}
+	}
+	check(p.readOutput(p.scratch, got))
+	for i, x := range got {
+		if math.Float32bits(x) != math.Float32bits(ref[i]) {
+			t.Fatalf("packed word %d got %08x want %08x", i, math.Float32bits(x), math.Float32bits(ref[i]))
+		}
+	}
+	for _, v := range times {
+		slices.Sort(v)
+	}
+	t.Logf("2048 rows median separate=%v fused=%v", times[0][3], times[1][3])
 }

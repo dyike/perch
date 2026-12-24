@@ -186,12 +186,12 @@ done:
   ret void
 }
 
-; The histogram only needs the high 15 bits. Keep one extra bit to
-; tighten the upper endpoint used to reject candidates during repair.
+; ReLU scores are nonnegative. Drop the sign bit and retain the exponent
+; and eight mantissa bits. Repair compares cutoffs in this same encoding.
 define internal void @screen_store(ptr addrspace(1) %out, i32 %idx, float %value) alwaysinline {
   %op = getelementptr i16, ptr addrspace(1) %out, i32 %idx
   %bits = bitcast float %value to i32
-  %top = lshr i32 %bits, 16
+  %top = lshr i32 %bits, 15
   %code = trunc i32 %top to i16
   store i16 %code, ptr addrspace(1) %op
   ret void
@@ -416,8 +416,10 @@ decode:
   %codes8 = phi <8 x i16> [%raw8,%count],[%tail8,%mask_tail]
   %scores8 = zext <8 x i16> %codes8 to <8 x i32>
   %keys8 = lshr <8 x i32> %scores8, splat (i32 1)
-  %diffs8 = sub <8 x i32> %keys8, splat (i32 7168)
-  %small8 = icmp ult <8 x i32> %keys8, splat (i32 7168)
+  ; One histogram bin spans two codes. Center the 2048 bins on
+  ; [2^-4, 2^12), with conservative endpoints for both saturated bins.
+  %diffs8 = sub <8 x i32> %keys8, splat (i32 15744)
+  %small8 = icmp ult <8 x i32> %keys8, splat (i32 15744)
   %lo8 = select <8 x i1> %small8, <8 x i32> zeroinitializer, <8 x i32> %diffs8
   %bins8 = call <8 x i32> @llvm.umin.v8i32(<8 x i32> %lo8, <8 x i32> splat (i32 2047))
   %orBins = call i32 @llvm.vector.reduce.or.v8i32(<8 x i32> %bins8)
@@ -470,8 +472,8 @@ refine:
 save:
   %id = add i32 %block, %bit
   %low = icmp eq i32 %id, 0
-  %raw = add i32 %id, 7168
-  %nonzero = shl i32 %raw, 17
+  %raw = add i32 %id, 15744
+  %nonzero = shl i32 %raw, 16
   %bits = select i1 %low, i32 0, i32 %nonzero
   %lower = bitcast i32 %bits to float
   %ep = getelementptr float, ptr addrspace(1) %bounds, i32 %row
@@ -483,7 +485,7 @@ save:
   ; The next bin bounds it from above, except in the saturated last bin.
   ; Use the same padded 2E margin as the lower cut.
   %saturated = icmp eq i32 %id, 2047
-  %nextBin = add i32 %nonzero, 131072
+  %nextBin = add i32 %nonzero, 65536
   %binEnd = bitcast i32 %nextBin to float
   %limit = fadd float %binEnd, %margin
   %high = select i1 %saturated, float 0x7FF0000000000000, float %limit
@@ -494,7 +496,7 @@ done:
   ret void
 }
 
-define internal {i32, i32} @repair_ballot32(ptr addrspace(1) %scores, i16 %highCode, ptr addrspace(1) %codes, i32 %rowOff, i32 %keyStart, i32 %complete, i32 %stride, i16 %cutCode, i32 %lane) alwaysinline {
+define internal {i32, i32} @repair_ballot32(i16 %highCode, ptr addrspace(1) %codes, i32 %rowOff, i32 %keyStart, i32 %complete, i32 %stride, i16 %cutCode, i32 %lane) alwaysinline {
 entry:
   %inStride = icmp ult i32 %keyStart, %stride
   br i1 %inStride, label %eval, label %out_zero
@@ -511,12 +513,6 @@ eval:
   %sure = and i1 %take, %above
   %need = xor i1 %take, %sure
   %redo = call i32 @llvm.amdgcn.ballot.i32(i1 %need)
-  br i1 %sure, label %winner, label %done
-winner:
-  %dst = getelementptr float, ptr addrspace(1) %scores, i32 %ci
-  store float 0x7FF0000000000000, ptr addrspace(1) %dst
-  br label %done
-done:
   %pair = insertvalue {i32, i32} poison, i32 %bits, 0
   %result = insertvalue {i32, i32} %pair, i32 %redo, 1
   ret {i32, i32} %result
@@ -612,12 +608,12 @@ entry:
   %high = load float, ptr addrspace(1) %hp
   %cutPos = fcmp ogt float %cut, 0.0
   %cutBits = bitcast float %cut to i32
-  %cutHi32 = lshr i32 %cutBits, 16
+  %cutHi32 = lshr i32 %cutBits, 15
   %cutHi16 = trunc i32 %cutHi32 to i16
   %cutCode = select i1 %cutPos, i16 %cutHi16, i16 0
   %highPos = fcmp ogt float %high, 0.0
   %highBits = bitcast float %high to i32
-  %highHi32 = lshr i32 %highBits, 16
+  %highHi32 = lshr i32 %highBits, 15
   %highHi16 = trunc i32 %highHi32 to i16
   %highCode = select i1 %highPos, i16 %highHi16, i16 0
   %ks0 = add i32 %keyBase, 0
@@ -628,28 +624,28 @@ entry:
   %ks5 = add i32 %keyBase, 160
   %ks6 = add i32 %keyBase, 192
   %ks7 = add i32 %keyBase, 224
-  %pair0 = call {i32, i32} @repair_ballot32(ptr addrspace(1) %scores, i16 %highCode, ptr addrspace(1) %codes, i32 %rowOff, i32 %ks0, i32 %complete, i32 %stride, i16 %cutCode, i32 %lane)
+  %pair0 = call {i32, i32} @repair_ballot32(i16 %highCode, ptr addrspace(1) %codes, i32 %rowOff, i32 %ks0, i32 %complete, i32 %stride, i16 %cutCode, i32 %lane)
   %m0 = extractvalue {i32, i32} %pair0, 0
   %r0 = extractvalue {i32, i32} %pair0, 1
-  %pair1 = call {i32, i32} @repair_ballot32(ptr addrspace(1) %scores, i16 %highCode, ptr addrspace(1) %codes, i32 %rowOff, i32 %ks1, i32 %complete, i32 %stride, i16 %cutCode, i32 %lane)
+  %pair1 = call {i32, i32} @repair_ballot32(i16 %highCode, ptr addrspace(1) %codes, i32 %rowOff, i32 %ks1, i32 %complete, i32 %stride, i16 %cutCode, i32 %lane)
   %m1 = extractvalue {i32, i32} %pair1, 0
   %r1 = extractvalue {i32, i32} %pair1, 1
-  %pair2 = call {i32, i32} @repair_ballot32(ptr addrspace(1) %scores, i16 %highCode, ptr addrspace(1) %codes, i32 %rowOff, i32 %ks2, i32 %complete, i32 %stride, i16 %cutCode, i32 %lane)
+  %pair2 = call {i32, i32} @repair_ballot32(i16 %highCode, ptr addrspace(1) %codes, i32 %rowOff, i32 %ks2, i32 %complete, i32 %stride, i16 %cutCode, i32 %lane)
   %m2 = extractvalue {i32, i32} %pair2, 0
   %r2 = extractvalue {i32, i32} %pair2, 1
-  %pair3 = call {i32, i32} @repair_ballot32(ptr addrspace(1) %scores, i16 %highCode, ptr addrspace(1) %codes, i32 %rowOff, i32 %ks3, i32 %complete, i32 %stride, i16 %cutCode, i32 %lane)
+  %pair3 = call {i32, i32} @repair_ballot32(i16 %highCode, ptr addrspace(1) %codes, i32 %rowOff, i32 %ks3, i32 %complete, i32 %stride, i16 %cutCode, i32 %lane)
   %m3 = extractvalue {i32, i32} %pair3, 0
   %r3 = extractvalue {i32, i32} %pair3, 1
-  %pair4 = call {i32, i32} @repair_ballot32(ptr addrspace(1) %scores, i16 %highCode, ptr addrspace(1) %codes, i32 %rowOff, i32 %ks4, i32 %complete, i32 %stride, i16 %cutCode, i32 %lane)
+  %pair4 = call {i32, i32} @repair_ballot32(i16 %highCode, ptr addrspace(1) %codes, i32 %rowOff, i32 %ks4, i32 %complete, i32 %stride, i16 %cutCode, i32 %lane)
   %m4 = extractvalue {i32, i32} %pair4, 0
   %r4 = extractvalue {i32, i32} %pair4, 1
-  %pair5 = call {i32, i32} @repair_ballot32(ptr addrspace(1) %scores, i16 %highCode, ptr addrspace(1) %codes, i32 %rowOff, i32 %ks5, i32 %complete, i32 %stride, i16 %cutCode, i32 %lane)
+  %pair5 = call {i32, i32} @repair_ballot32(i16 %highCode, ptr addrspace(1) %codes, i32 %rowOff, i32 %ks5, i32 %complete, i32 %stride, i16 %cutCode, i32 %lane)
   %m5 = extractvalue {i32, i32} %pair5, 0
   %r5 = extractvalue {i32, i32} %pair5, 1
-  %pair6 = call {i32, i32} @repair_ballot32(ptr addrspace(1) %scores, i16 %highCode, ptr addrspace(1) %codes, i32 %rowOff, i32 %ks6, i32 %complete, i32 %stride, i16 %cutCode, i32 %lane)
+  %pair6 = call {i32, i32} @repair_ballot32(i16 %highCode, ptr addrspace(1) %codes, i32 %rowOff, i32 %ks6, i32 %complete, i32 %stride, i16 %cutCode, i32 %lane)
   %m6 = extractvalue {i32, i32} %pair6, 0
   %r6 = extractvalue {i32, i32} %pair6, 1
-  %pair7 = call {i32, i32} @repair_ballot32(ptr addrspace(1) %scores, i16 %highCode, ptr addrspace(1) %codes, i32 %rowOff, i32 %ks7, i32 %complete, i32 %stride, i16 %cutCode, i32 %lane)
+  %pair7 = call {i32, i32} @repair_ballot32(i16 %highCode, ptr addrspace(1) %codes, i32 %rowOff, i32 %ks7, i32 %complete, i32 %stride, i16 %cutCode, i32 %lane)
   %m7 = extractvalue {i32, i32} %pair7, 0
   %r7 = extractvalue {i32, i32} %pair7, 1
   %mv0 = insertelement <8 x i32> poison, i32 %m0, i32 0
@@ -678,7 +674,12 @@ emit_masks:
   %myMask = extractelement <8 x i32> %mv7, i32 %lane7
   %maskIdx = add i32 %rowWordOff, %myWord
   %mp = getelementptr i32, ptr addrspace(1) %masks, i32 %maskIdx
+  ; A second mask 40 MiB after the first marks exact scores. A sure
+  ; winner needs neither a sparse FP32 store here nor a load in collect.
   store i32 %myMask, ptr addrspace(1) %mp, align 4
+  %rp = getelementptr i32, ptr addrspace(1) %mp, i32 10485760
+  %rm = extractelement <8 x i32> %rv7, i32 %lane7
+  store i32 %rm, ptr addrspace(1) %rp, align 4
   br label %check_any
 check_any:
   %anyBits = call i32 @llvm.vector.reduce.or.v8i32(<8 x i32> %rv7)
@@ -838,20 +839,25 @@ wait:
   %room = icmp ule i32 %size, 2048
   br i1 %room, label %fit, label %fallback
 fallback:
-  ; A rejected nonnegative score is below all winners. Clear its stale
-  ; FP32 slot only when the selector will actually scan the full row.
+  ; Only overflow scans the dense row. Keep repaired scores and
+  ; materialize +inf for sure winners and zero for rejected keys.
   %f = phi i32 [%tid,%wait],[%fn,%step]
   %wi = lshr i32 %f, 5
   %mp = getelementptr i32, ptr addrspace(1) %mask, i32 %wi
   %flags = load i32, ptr addrspace(1) %mp
   %lane = and i32 %f, 31
   %flag = shl i32 1, %lane
-  %hit = and i32 %flags, %flag
+  %rp = getelementptr i32, ptr addrspace(1) %mp, i32 10485760
+  %redo = load i32, ptr addrspace(1) %rp
+  %hit = and i32 %redo, %flag
   %skip = icmp ne i32 %hit, 0
-  br i1 %skip, label %step, label %zero
-zero:
+  br i1 %skip, label %step, label %fill_missing
+fill_missing:
   %fp = getelementptr i32, ptr addrspace(1) %src, i32 %f
-  store i32 0, ptr addrspace(1) %fp
+  %candidate = and i32 %flags, %flag
+  %sure = icmp ne i32 %candidate, 0
+  %fill = select i1 %sure, i32 2139095040, i32 0
+  store i32 %fill, ptr addrspace(1) %fp
   br label %step
 step:
   %fn = add i32 %f, 256
@@ -874,18 +880,29 @@ from_mem:
   br label %got_bits
 got_bits:
   %bits = phi i32 [%cbits,%from_cache],[%mbits,%from_mem]
+  %rbase = getelementptr i32, ptr addrspace(1) %mask, i32 10485760
+  %rptr = getelementptr i32, ptr addrspace(1) %rbase, i32 %j
+  %rmask = load i32, ptr addrspace(1) %rptr
   %offset = shl i32 %j, 5
   br label %test
 test:
-  %remaining = phi i32 [%bits,%got_bits],[%rest,%write]
-  %index = phi i32 [%start,%got_bits],[%plus,%write]
+  %remaining = phi i32 [%bits,%got_bits],[%rest,%put]
+  %index = phi i32 [%start,%got_bits],[%plus,%put]
   %any = icmp ne i32 %remaining, 0
   br i1 %any, label %write, label %advance
 write:
   %bit = call i32 @llvm.cttz.i32(i32 %remaining, i1 false)
   %key = add i32 %offset, %bit
+  %want = shl i32 1, %bit
+  %redoBit = and i32 %rmask, %want
+  %exact = icmp ne i32 %redoBit, 0
+  br i1 %exact, label %get, label %put
+get:
   %ip = getelementptr i32, ptr addrspace(1) %src, i32 %key
-  %v = load i32, ptr addrspace(1) %ip
+  %val = load i32, ptr addrspace(1) %ip
+  br label %put
+put:
+  %v = phi i32 [2139095040, %write], [%val, %get] ; +inf or exact FP32
   %op = getelementptr i32, ptr addrspace(1) %out, i32 %index
   %id = getelementptr i32, ptr addrspace(1) %ids, i32 %index
   store i32 %v, ptr addrspace(1) %op

@@ -44,7 +44,7 @@ func main() {
 		return
 	}
 	if len(os.Args) < 2 || os.Args[1] != "run" {
-		fmt.Fprintln(os.Stderr, "usage: perch run qwen4-35b-a3b [-prompt TEXT] [-tokens N]\n       perch serve qwen4-35b-a3b [-addr HOST:PORT]\n       perch run -model FILE -prompt TEXT [-tokens N]\n       perch qkv -model DIR [-token ID] [-backend cpu|hip]\n       perch attention -model DIR -ids 0,1,2 [-head N] [-backend cpu|hip]\n       perch block -model DIR -ids 0,1,2 [-backend cpu|hip]\n       perch predict -model DIR -ids 0,1,2 [-tokens N] [-backend cpu|hip]\n       perch tokenize -model DIR -prompt TEXT\n       perch chat -model DIR -prompt TEXT [-tokens N] [-backend cpu|hip]")
+		fmt.Fprintln(os.Stderr, "usage: perch run qwen4-35b-a3b [-prompt TEXT] [-tokens N]\n       perch run flash-next -prompt TEXT [-tokens N]\n       perch serve qwen4-35b-a3b [-addr HOST:PORT]\n       perch run -model FILE -prompt TEXT [-tokens N]\n       perch qkv -model DIR [-token ID] [-backend cpu|hip]\n       perch attention -model DIR -ids 0,1,2 [-head N] [-backend cpu|hip]\n       perch block -model DIR -ids 0,1,2 [-backend cpu|hip]\n       perch predict -model DIR -ids 0,1,2 [-tokens N] [-backend cpu|hip]\n       perch tokenize -model DIR -prompt TEXT\n       perch chat -model DIR -prompt TEXT [-tokens N] [-backend cpu|hip]")
 		os.Exit(2)
 	}
 	flags := flag.NewFlagSet("run", flag.ExitOnError)
