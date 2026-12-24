@@ -875,3 +875,18 @@ scripts/hip-go test -count=1 ./internal/compute/hip -run '^TestFlashNextCombine(
 scripts/hip-go test -count=1 ./internal/model/qwen4 -run '^TestFlashNextBatch$'
 PERCH_FLASH_NEXT_GUFO=1 PERCH_FLASH_NEXT_ROUTER_F16=1 PERCH_FLASH_NEXT_SCALE=1 PERCH_FLASH_NEXT_32K=1 scripts/hip-go test -timeout=30m -count=1 -v ./internal/model/qwen4 -run '^TestFlashNextLongKV$'
 ```
+
+### Flash-Next 的 Gate/Up 双缓冲
+
+[gate_up::paired](../internal/compute/hip/kernels/flash_pair.hip) 沿用 256 线程、128 词元、64 对 Gate/Up 行。每个工作组交替使用两个 16 KiB 的 LDS 面板。写入第一个面板时，其他波可以继续读第二个面板。每个阶段提交后同步一次，最后复用 LDS 写入 SwiGLU 前再同步一次。40 个阶段连同输出重排从 81 次工作组同步降到 42 次。将词元下标与 8 个 FP16 元素组成的片段编号做异或，读写两侧用相同映射。输出暂存行宽从 66 改为 72 个 FP16，使各行按 16 字节对齐，每条向量存储写回 8 个 FP16。权重布局、解量化、WMMA 累加顺序和专家精度均保持不变。
+
+Radeon 8060S，UD-Q4_K_XL。[两轮内核对照和整模检索记录](benchmarks/flash-next/perch-gate-double.jsonl) 中的内核测试用 `TestFlashNextBatch` 固定输入和第 0、2、4、16、24、46 层权重，关闭主机映射。在 `flashGrouped` 中复用同一份专家任务、路由和输入，轮转调用 `d89779b` 与候选内核，计时前后同步 HIP 流。先逐位比较整个 FP16 SwiGLU 输出，再各取 13 次中位数。4096 行六层中位数之和在两轮中分别从 55.587 降到 54.508 ms（缩短 1.94%）和从 55.088 降到 54.678 ms（缩短 0.74%）。2048 行分别缩短 2.27% 和 1.23%。
+
+整模用 FP32 Down、FP16 KV、TiledKV 和 FP16 路由初筛加 FP32 复核，关闭 MTP。262144 窗口下先跑 4421 词元预热，再以 32694 词元按旧、新、新、旧交替，每次清空前缀。首词分别为 22.792、21.259、21.638、21.450 秒，全部命中。旧版两次相差 1.342 秒，超过新旧均值差，无法确认整模有稳定的 3% 提升。新版随后单跑 131004 词元，首词 88.524 秒，返回正确的三个编号。
+
+```bash
+scripts/build-quant
+export PERCH_FLASH_NEXT_DIR="$HOME/gufo/models/flash-next/UD-Q4_K_XL"
+scripts/hip-go test -count=2 -v ./internal/model/qwen4 -run '^TestFlashNextBatch$'
+PERCH_FLASH_NEXT_ROUTER_F16=1 PERCH_FLASH_NEXT_SCALE=1 PERCH_FLASH_NEXT_32K=1 scripts/hip-go test -timeout=30m -count=1 -v ./internal/model/qwen4 -run '^TestFlashNextLongKV$/^(320|2250|8804)$'
+```

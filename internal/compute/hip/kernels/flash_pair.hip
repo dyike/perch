@@ -70,9 +70,12 @@ constexpr int BN = 128;
 constexpr int BK = 2; // K32 blocks per stage: one nibble group
 constexpr int kTokTiles = BN / 16;
 constexpr int kRows = 64; // output rows (gate/up pairs) per block
-constexpr int kActStride = BN + 1;
-constexpr int kActBytes = BK * 4 * kActStride * 16;
-constexpr int kPairStride = kRows + 2;
+// Two 16 KiB panels alternate. XOR the token with its K8 fragment
+// to spread a wave's stores across banks without padding either panel.
+constexpr int kActStride = BN;
+constexpr int kPanelChunks = BK * 4 * kActStride;
+constexpr int kActBytes = 2 * kPanelChunks * sizeof(uint4);
+constexpr int kPairStride = kRows + 8;
 constexpr int kEpilogueBytes = BN * kPairStride * 2;
 constexpr int kLdsBytes =
     kActBytes > kEpilogueBytes ? kActBytes : kEpilogueBytes;
@@ -116,7 +119,7 @@ DEVICE void paired(int2 job, const int *slots, const unsigned char *w_gate,
     const int src = c_row < bucket_rows ? slots[bucket_begin + c_row] / 11 : -1;
     a_src[i] =
         src >= 0 ? x + (static_cast<unsigned>(src) * k) + (sub * 8) : nullptr;
-    a_slot[i] = (sub * kActStride) + t;
+    a_slot[i] = (sub * kActStride) + (t ^ sub);
   }
 
   // A superblock's raw header, high bits and this lane's code chunks,
@@ -194,7 +197,7 @@ DEVICE void paired(int2 job, const int *slots, const unsigned char *w_gate,
     }
 #pragma unroll
     for (int i = 0; i < kActFetch; ++i)
-      s_act[a_slot[i]] = a_data[i];
+      s_act[(G & 1) * kPanelChunks + a_slot[i]] = a_data[i];
   };
 
   v8f acc[kTokTiles];
@@ -241,14 +244,15 @@ DEVICE void paired(int2 job, const int *slots, const unsigned char *w_gate,
         // One token tile's LDS fragments live at a time (a compiler
         // barrier only): hoisting all eight spills registers.
         asm volatile("" ::: "memory");
-        if (j >= live_tok_tiles)
+        // Jobs are nonempty, so the first tile always runs.
+        if (j != 0 && j >= live_tok_tiles)
           continue;
-        const uint4 *frag =
-            s_act + ((kb * 4) * kActStride) + (j * 16) + sub_lane;
+        const uint4 *frag = s_act + (G & 1) * kPanelChunks +
+                            kb * 4 * kActStride + j * 16;
         uint4 b[4];
 #pragma unroll
         for (int q = 0; q < 4; ++q)
-          b[q] = frag[q * kActStride];
+          b[q] = frag[q * kActStride + (sub_lane ^ (kb * 4 + q))];
         v16h b_lo;
         v16h b_hi;
         __builtin_memcpy(&b_lo, &b[0], 32);
@@ -260,6 +264,8 @@ DEVICE void paired(int2 job, const int *slots, const unsigned char *w_gate,
   };
 
   const auto run_stage = [&]<int G>(int sb) {
+    // The previous stage read the other panel. This barrier publishes
+    // our writes and finishes all reads before that panel is reused.
     commit_stage.template operator()<G>();
     syncBlock();
     if constexpr (G < 3)
@@ -267,7 +273,6 @@ DEVICE void paired(int2 job, const int *slots, const unsigned char *w_gate,
     else if (sb + 1 < num_sb)
       fetch_stage.template operator()<0>(sb + 1);
     compute_stage.template operator()<G>(sb);
-    syncBlock();
   };
   fetch_stage.template operator()<0>(0);
   for (int sb = 0; sb < num_sb; ++sb) {
@@ -277,13 +282,14 @@ DEVICE void paired(int2 job, const int *slots, const unsigned char *w_gate,
     run_stage.template operator()<3>(sb);
   }
 
+  syncBlock(); // All waves must finish reading before reusing LDS.
   // Lane (token n, rows 2l + half) holds gate rows in acc[j][l] and the
   // matching up rows in acc[j][l + 4]. SwiGLU in registers, then all F16
   // results are staged once so stores cover the full 64-column output row.
   _Float16 *scratch = reinterpret_cast<_Float16 *>(lds);
 #pragma unroll
   for (int j = 0; j < kTokTiles; ++j) {
-    if (j >= live_tok_tiles)
+    if (j != 0 && j >= live_tok_tiles)
       continue;
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
@@ -299,15 +305,15 @@ DEVICE void paired(int2 job, const int *slots, const unsigned char *w_gate,
   }
   syncBlock();
 #pragma unroll
-  for (int unit = 0; unit < BN * kRows / (2 * 256); ++unit) {
-    const int flat = (unit * 256 + tid) * 2;
+  for (int unit = 0; unit < BN * kRows / (8 * 256); ++unit) {
+    const int flat = (unit * 256 + tid) * 8;
     const int t = flat / kRows;
     const int r = r_block + flat % kRows;
     if (t < bucket_rows) {
       const int offset = slots[bucket_begin + t] * m + r;
       const int src = (flat / kRows) * kPairStride + flat % kRows;
-      *reinterpret_cast<Half2 *>(out + offset) =
-          *reinterpret_cast<const Half2 *>(scratch + src);
+      *reinterpret_cast<uint4 *>(out + offset) =
+          *reinterpret_cast<const uint4 *>(scratch + src);
     }
   }
 }

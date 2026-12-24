@@ -532,7 +532,8 @@ func TestFlashNextBatch(t *testing.T) {
 		// Exercise both expert formats with a partial job and a full batch.
 		// Direct, panel and fused paths must agree exactly, including SwiGLU.
 		if i != 3 {
-			sizes := []int{96, 128, 255, 325}
+			// 129 leaves only one live row in the shared expert's last tile.
+			sizes := []int{96, 128, 129, 255, 325}
 			if i == 2 {
 				// Exercise Q5_K high bits with both a tail and a full batch.
 				sizes = append(sizes, 2049)
