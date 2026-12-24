@@ -218,3 +218,50 @@ func TestFlashNextContinuation(t *testing.T) {
 	d.history = append(d.history, prefix...)
 	check(7)
 }
+
+func TestFlashNextExtendDraft(t *testing.T) {
+	var d flashPredictor
+	// The prompt has two possible continuations after five tokens.
+	// A draft token disambiguates them without entering confirmed history.
+	prompt := []int{30, 31, 32, 33, 34, 35, 36, 37, 248044, 30, 31, 32, 33, 34, 40, 41, 42}
+	d.resetHistory(prompt)
+	d.history = append(d.history, prompt[:5]...)
+	before := slices.Clone(d.history)
+	if got := d.continuation(3, nil); len(got) != 0 {
+		t.Fatalf("ambiguous anchor got %v", got)
+	}
+	for _, tc := range []struct {
+		guess, limit int
+		want         []int
+	}{
+		{35, 1, nil},
+		{35, 2, []int{36}},
+		{35, 3, []int{36, 37}},
+		{40, 3, []int{41, 42}},
+		{39, 3, nil},
+		{248044, 3, nil},
+		{248046, 3, nil},
+	} {
+		got := d.extendDraft([]int{34, tc.guess}, tc.limit)
+		if !slices.Equal(got, tc.want) || !slices.Equal(d.history, before) {
+			t.Fatalf("guess=%d limit=%d got=%v want=%v history=%v", tc.guess, tc.limit, got, tc.want, d.history)
+		}
+	}
+}
+
+func TestFlashNextDraftLimits(t *testing.T) {
+	d := flashPredictor{depth: 3}
+	for _, adaptive := range []bool{false, true} {
+		d.adaptive = adaptive
+		for room := 0; room <= 9; room++ {
+			neural, copied := d.draftLimits(room)
+			want := min(room, 3)
+			if adaptive {
+				want = min(room, 7)
+			}
+			if neural != min(room, 3) || copied != want {
+				t.Fatalf("adaptive=%t room=%d neural=%d copied=%d", adaptive, room, neural, copied)
+			}
+		}
+	}
+}

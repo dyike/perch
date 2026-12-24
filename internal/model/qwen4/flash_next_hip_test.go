@@ -900,6 +900,15 @@ func TestFlashNextPLE(t *testing.T) {
 	}
 }
 
+type forcedFlashDraft struct {
+	flashNextDevice
+	token int
+}
+
+func (f forcedFlashDraft) DraftToken(compute.PackedMatrix, []float32, int, []int) (int, float32, error) {
+	return f.token, 0, nil
+}
+
 // Compare against autoregressive decoding on exactly the same prompt.
 // Force both decisions before measuring real draft acceptance.
 func TestFlashNextPrediction(t *testing.T) {
@@ -989,6 +998,27 @@ func TestFlashNextPrediction(t *testing.T) {
 	if err != nil || first != ref[0] || !slices.Equal(d.history, append(slices.Clone(prompt), first)) {
 		t.Fatalf("reset after rejected copy: %d err=%v", first, err)
 	}
+	// A low-confidence neural guess completes a six-token match. Accept
+	// that guess but reject the copied suffix, then continue normally.
+	if ref[1] < 248044 {
+		key := []int{31, 32, 33, 34, ref[0]}
+		d.resetHistory(append(slices.Clone(key), ref[1], (ref[2]+1)%248044, 36))
+		d.history = append(d.history, key...)
+		device := d.device
+		d.device = forcedFlashDraft{device, ref[1]}
+		ids, err = s.StepMTP()
+		d.device = device
+		if err != nil || d.proposed != 3 || d.lookup.resume != 0 || !slices.Equal(ids, ref[1:3]) {
+			t.Fatalf("mixed rejection: %v proposed=%d resume=%d err=%v", ids, d.proposed, d.lookup.resume, err)
+		}
+		ids, err = s.StepMTP()
+		if err != nil || len(ids) == 0 || !slices.Equal(ids, ref[3:3+len(ids)]) {
+			t.Fatalf("after mixed rejection: %v err=%v", ids, err)
+		}
+		if first, err = s.Next(true, prompt); err != nil || first != ref[0] {
+			t.Fatalf("reset after mixed rejection: %d err=%v", first, err)
+		}
+	}
 	// Force every possible accepted prefix and continue without a reset.
 	i := 1
 	for width := 2; width <= compute.FlashNextVerifyRows; width++ {
@@ -1016,7 +1046,10 @@ func TestFlashNextPrediction(t *testing.T) {
 		start = time.Now()
 		calls, accepted, proposed := 0, 0, 0
 		for i := 1; i < n; {
-			limit := s.draft.depth
+			limit := depth
+			if depth == 0 {
+				limit = compute.FlashNextVerifyRows - 1
+			}
 			ids, err := s.StepMTP()
 			if err != nil || len(ids) < 1 || len(ids) > limit+1 {
 				t.Fatalf("step %d: %v %v", i, ids, err)

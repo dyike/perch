@@ -1086,6 +1086,28 @@ PERCH_FLASH_NEXT_PREDICT=1 scripts/hip-go test -count=1 -v -timeout=15m ./intern
 
 两题每次都有 32 轮省去逐词草稿计算。数字序列主干工作量基本不变，日志复写还少了三轮验证。四题都通过逐词比对。[真机测试](../internal/model/qwen4/flash_next_hip_test.go)另向匹配历史注入错误续文，检查拒绝、切回神经预测和新请求重置。
 
+对照 Gufo 的 `qwen4exp_engine/engine.cpp`，`AppendDraft` 后还会尝试 `AppendLookup`。Perch 的 `extendDraft` 现把刚预测的词元也用于匹配，但索引只包含已确认的历史。命中后省去余下的神经预测，即使最后一次预测的置信度低于 0.90 也可续写。主干验证后，仅用复制段中实际接受的词元数更新匹配位置。手动深度限制整条候选链，自适应模式允许复制和数字续写直接用满七个候选，神经预测仍从上限三开始。
+
+[同机逐轮结果](benchmarks/flash-next/perch-mtp-extend.jsonl)沿用上面的硬件、权重、窗口和计时方法。对照为 `fb5f4f6`，每题先用旧版深度 7 预热，再在同一进程按记录顺序切换，每种配置取三次中位数。复测时用 `TestFlashNextPrediction`，窗口设为 4096，比较深度 3 和 0。每次均验证普通解码的前 256 个词元。神经调用只计 `forecast(false)`，不含补齐 KV。代码改写题用以下 Python 表达式生成。
+
+```python
+"Replace every call to fetch_record with load_record. Return the updated Python code only.\n\n" + "".join(
+    f'def get_{x}(key, timeout=10):\n    return fetch_record(key, timeout=timeout, table="{x}", retry=True)\n\n'
+    for x in "users orders items invoices products payments addresses customers accounts events tasks jobs".split()
+)
+```
+
+| 任务 | 深度 | 旧版 → 新版 tok/s | 主干轮数 | 神经调用 |
+|---|---|---:|---:|---:|
+| 代码改写 | 3 | 60.57 → 61.80 | 70 → 70 | 66 → 31 |
+| 代码改写 | 自适应 | 59.93 → 61.60 | 59 → 45 | 75 → 42 |
+| 日志复写 | 3 | 70.78 → 70.48 | 64 → 65 | 9 → 5 |
+| 日志复写 | 自适应 | 85.29 → 85.82 | 34 → 34 | 10 → 4 |
+| 合并区间 | 3 | 57.59 → 57.42 | 73 → 73 | 200 → 200 |
+| 合并区间 | 自适应 | 55.40 → 55.73 | 68 → 68 | 225 → 225 |
+
+代码改写的自适应吞吐提高 2.8%。按 255 个计时词元折算，平均每轮由 72.1 ms 增到 92.0 ms，抵消了减少 14 轮验证的大部分收益。日志复写在深度 3 下多验证一轮，吞吐下降 0.4%。合并区间题没有命中，验证轮数与神经调用数都不变。
+
 #### Flash-Next 草稿词表覆盖与主干验证成本
 
 同一张 Radeon 8060S，UD-Q4_K_XL、共享 Q8_0 MTP、FP32 KV，窗口 4096，深度 3，阈值 0.90。每题重新预填充，逐词对照普通解码的前 256 个词元，计时不含首词。两组测试分别在同一进程中交替运行，保留全部轮次。补充的英文题和代码题如下。

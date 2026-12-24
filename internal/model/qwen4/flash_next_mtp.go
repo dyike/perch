@@ -30,8 +30,8 @@ type flashPredictor struct {
 }
 
 // SetMTPDepth sets the candidate limit after EnableMTP. Zero selects
-// adaptive depth. Only grow after two saturated, fully accepted rounds,
-// so an isolated easy token does not trigger a wider verification batch.
+// adaptive depth. Neural drafts grow after two saturated, fully accepted
+// rounds. Known continuations can use all remaining verification rows.
 func (s *FlashNextSession) SetMTPDepth(depth int) error {
 	d := s.draft
 	if d == nil || depth < 0 || depth >= compute.FlashNextVerifyRows {
@@ -171,6 +171,7 @@ func (d *flashPredictor) resetHistory(prompt []int) {
 // Prefer a continuation from the prompt or confirmed output. Numbered
 // fields can continue even when their digits have never appeared together.
 func (d *flashPredictor) continuation(limit int, vocab []string) []int {
+	d.lookup.copyStart = 0 // Numeric continuations have no history source.
 	if limit < 3 || len(d.history) == 0 {
 		return nil
 	}
@@ -179,6 +180,26 @@ func (d *flashPredictor) continuation(limit int, vocab []string) []int {
 		return ids
 	}
 	return d.lookup.lookup043(d.history, d.history[len(d.history)-1:], limit, 3)
+}
+
+// Manual limits apply to the whole chain. In adaptive mode a copied
+// suffix needs no additional predictor passes.
+func (d *flashPredictor) draftLimits(room int) (neural, copied int) {
+	neural = min(d.depth, room)
+	if d.adaptive {
+		return neural, min(compute.FlashNextVerifyRows-1, room)
+	}
+	return neural, neural
+}
+
+// A neural guess can complete a match that was too short at the anchor.
+// Only the confirmed history is indexed. The chain includes the anchor.
+func (d *flashPredictor) extendDraft(chain []int, limit int) []int {
+	last := chain[len(chain)-1]
+	if last == 248044 || last == 248046 {
+		return nil
+	}
+	return d.lookup.lookup043(d.history, chain, limit+1-len(chain), 1)
 }
 
 // StepMTP returns up to eight target-confirmed predictions. If the draft
@@ -200,9 +221,9 @@ func (s *FlashNextSession) StepMTP() ([]int, error) {
 	if d.pos+len(d.ids) != q.pos {
 		return nil, errors.New("misaligned prediction history")
 	}
-	limit := min(d.depth, s.capacity-q.pos-1)
+	limit, copyLimit := d.draftLimits(s.capacity - q.pos - 1)
 	chain := []int{token}
-	tail := d.continuation(limit, s.w.file.tokens)
+	tail := d.continuation(copyLimit, s.w.file.tokens)
 	if len(tail) != 0 {
 		// The next neural prediction still needs the confirmed draft KV.
 		// Skip the draft output projection and all speculative draft rows.
@@ -220,6 +241,10 @@ func (s *FlashNextSession) StepMTP() ([]int, error) {
 			return nil, err
 		}
 		chain = append(chain, guess)
+		if tail = d.extendDraft(chain, copyLimit); len(tail) != 0 {
+			chain = append(chain, tail...)
+			break
+		}
 		if d.confidence < 0.90 || guess == 248044 || guess == 248046 {
 			break
 		}
@@ -231,7 +256,13 @@ func (s *FlashNextSession) StepMTP() ([]int, error) {
 	d.pos = q.pos
 	ids, err := s.verifyPrediction(chain...)
 	if err == nil {
-		d.observe(len(ids) - 1)
+		accepted := len(ids) - 1
+		if d.lookup.copyStart != 0 {
+			// A rejection before the copied suffix accepts none of it.
+			neural := d.proposed - len(tail)
+			d.lookup.observeCopy(len(tail), max(0, accepted-neural))
+		}
+		d.observe(accepted)
 	}
 	return ids, err
 }
