@@ -905,3 +905,41 @@ PERCH_FLASH_NEXT_ROUTER_F16=1 PERCH_FLASH_NEXT_SCALE=1 PERCH_FLASH_NEXT_32K=1 sc
 scripts/build-quant
 PERCH_TEST_MTP=1 PERCH_WIDE_DENSE=1 scripts/hip-go test -count=2 -v ./internal/compute/hip -run '^Test(WideDense|RecurrentPrefill|FlashNextWideQ8Codes|FlashNextGDNFusion|FlashNextProjections)$'
 ```
+
+### Flash-Next 整模耗时与验证轮数
+
+在 Radeon 8060S、UD-Q4_K_XL、`a4afef9` 上用临时 Go overlay 对 `TestFlashNextLongKV` 采样。开启 `PERCH_FLASH_NEXT_ROUTER_F16=1 PERCH_FLASH_NEXT_SCALE=1 PERCH_FLASH_NEXT_32K=1`，窗口 262144，WMMA、FP32 Down、FP16 KV、TiledKV，关闭 MTP。空前缀的 4421、32694、131004、262066 词元用例均通过三处检索。带采样的后两次首词分别为 89.319 和 183.496 秒，仅用于定位开销。
+
+[分段数据](benchmarks/flash-next/perch-stage-profile.jsonl)以毫秒计。在 `flash_next_trunk.go` 两段执行流内按阶段记录 HIP 事件，已有输出同步后读取，累计各层同名阶段。每 16384 个历史词元采一次，另采尾批及部分单词元解码。按 `case=17070, n=4096` 过滤同一次 256K 请求，排除首批，按批次起始位置求算术平均。两组分别为 7 和 8 批。
+
+| 每 4096 词元 | 16K 到 112K | 128K 到 240K |
+|---|---:|---:|
+| MoE 路由、Gate/Up、Down | 867.6 | 868.4 |
+| GDN 全路径 | 708.2 | 705.6 |
+| HC、残差和融合的专家归并 | 671.3 | 664.4 |
+| 注意力输入和输出投影 | 141.2 | 140.3 |
+| 索引投影及选块 | 121.8 | 222.4 |
+| 旋转、KV、注意力及布局恢复 | 256.8 | 266.1 |
+| 事件区间外 | 34.7 | 34.0 |
+| 单批 step | 2801.5 | 2901.2 |
+
+`step` 是会话墙钟时间，差额含嵌入、PLE、提交与同步等。HC 计入 `combine` 和 `final`，避免重复统计。解码还需加上单独计时的 `output`。两段均值相差 99.7 ms，其中索引增加 100.6 ms，其余阶段互有抵消。长上下文应在 `context.go` 的 `indexBlocksWidth` 和 `selectIndexBlocks` 内细分打分、复核和选块开销，核对选块序列。现有采样无法进一步归因到某个内核。
+
+按[无插桩 Perch](benchmarks/flash-next/perch-wide-q8.jsonl) 与 [Gufo 0.43.0 存档](benchmarks/flash-next/gufo-0.43.0-long-off.jsonl) 的 128K 首词 87.848 和 75.662 秒估算，每批需省约 381 ms。两者分别为会话内部和服务客户端计时，窗口不同，Gufo 该次中间编号错误，只作量级参考。前段 Gate/Up 平均 443.8 ms，即使耗时下降一成，整批也只省约 1.6%。可同时考察以下两处。
+
+- `flash_next_trunk.go` 和 `flash_next.go` 的 FP32 Down 与 HC。每层 4096 × 11 × 2560 个 FP32 分项占 440 MiB，48 层写回再读的逻辑数据量为 41.25 GiB，实际显存流量尚未测量。优先评估分块归并及延迟残差与注入融合，保留 FP32 精度。
+- `dense_gdn.go` 的 QKV、Z、输出投影及相邻操作，连同注意力投影约 608 ms，已包含在表内。递推本身约 170 ms。应同时评估跨层型共用的宽矩阵路径及投影与打包融合。
+
+[解码轮数](benchmarks/flash-next/perch-mtp-cycles.jsonl)来自同题 Gufo 服务记录和 Perch 的 `TestFlashNextPrediction`。用共享 Q8_0 预测层，36 词元提示，生成 256 个词元。Perch 窗口 293，计首词后的 255 个词元，AR 为 24.60 tok/s。临时将 `flash_next_mtp.go` 中继续预测的置信度阈值依次设为 0.90、0.75、0.50、0、0.75、0.90，深度固定 3。每轮均校验输出与本机 AR 一致，强制各前缀回退和窗口末端测试通过。候选和接受计数包括最后一轮截断前的结果。
+
+| 配置 | 接受 / 提出 | 验证轮数 | 每轮平均耗时 ms | tok/s |
+|---|---:|---:|---:|---:|
+| Perch 0.90 | 146 / 199 | 110 | 60.34、54.11 | 38.42、42.84 |
+| Perch 0.75 | 151 / 220 | 105 | 59.41、56.78 | 40.88、42.77 |
+| Perch 0.50 | 159 / 248 | 97 | 62.38 | 42.14 |
+| Perch 0 | 159 / 291 | 97 | 67.01 | 39.23 |
+| Gufo 0.43.0 | 189 / 275 | 67 | 61.39 | 62.24 |
+
+`by_rows` 按验证宽度汇总预测、主干、目标头与回退的主机计时，单位微秒，回退含异步提交。默认两次主干约占 84% 和 83%。Gufo 窗口 32768，按服务端 decode_ms 和 draft_rounds 计算，未验证跨引擎输出一致。Gufo 每轮平均提出 4.10 个候选，超过 Perch 上限 3。默认 Perch 接受比例更高，却平均只接受 1.33 个，Gufo 为 2.82 个。阈值降到零又比 0.50 多提 43 个，接受数不变。单题测速有波动，不能直接选定阈值。
+
+下一步按每个确认词元的耗时评估 Gufo 式动态深度 4 到 7。需先扩展 `flash_next_trunk.go`、`dense_gdn.go` 的状态检查点及卷积回退和 `packed.go` 的批量输出头，覆盖 5 到 8 行验证的每个接受前缀，再用多题及长上下文验证收益。
