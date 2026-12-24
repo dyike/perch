@@ -1040,6 +1040,26 @@ PERCH_FLASH_NEXT_PREDICT=1 scripts/hip-go test -count=1 -v -timeout=15m ./intern
 
 两题每次都有 32 轮省去逐词草稿计算。数字序列主干工作量基本不变，日志复写还少了三轮验证。四题都通过逐词比对。[真机测试](../internal/model/qwen4/flash_next_hip_test.go)另向匹配历史注入错误续文，检查拒绝、切回神经预测和新请求重置。
 
+#### Flash-Next 草稿词表覆盖与主干验证成本
+
+同一张 Radeon 8060S，UD-Q4_K_XL、共享 Q8_0 MTP、FP32 KV，窗口 4096，深度 3，阈值 0.90。每题重新预填充，逐词对照普通解码的前 256 个词元，计时不含首词。两组测试分别在同一进程中交替运行，保留全部轮次。补充的英文题和代码题如下。
+
+- Explain how a CPU cache works, with a detailed example of cache locality in an array.
+- Write a Python function to merge overlapping intervals and explain its time complexity. Include unit tests.
+
+对照沿用 [DraftToken](../internal/compute/hip/packed.go) 的 131072 行前缀。实验在锚点位于 `[0,32768)` 或 `[94208,131072)` 时只投影这两段，连续写入同一分数缓冲区，联合计算最大值和置信度，按段映射回原 ID。其余锚点沿用对照。每次命中少读 61440 行 Q8_0，按每行 2720 字节计共 159.375 MiB。第二组另从提示及已确认输出的最后 256 个词元中取出两段之间的 ID，去重后通过指针表补算。主干一直使用完整词表。
+
+| 任务 | [静态分段](benchmarks/flash-next/perch-mtp-bands.jsonl) 对照 → 实验 tok/s | [补近期词](benchmarks/flash-next/perch-mtp-recent.jsonl) 对照 → 实验 tok/s | 验证轮数（对照 / 分段 / 补近期词） |
+|---|---:|---:|---:|
+| 矩阵题 | 42.34 → 42.04 | 42.56 → 41.91 | 110 / 114 / 112 |
+| 英文题 | 41.70 → 42.36 | 43.84 → 44.04 | 102 / 104 / 104 |
+| Python 代码 | 54.29 → 50.41 | 55.21 → 52.20 | 73 / 82 / 79 |
+| 小说 | 37.95 → 38.76 | 38.04 → 38.08 | 127 / 127 / 127 |
+
+第一组按对照、实验、对照、实验、实验、对照执行，取三次中位数。第二组按实验、对照、对照、实验执行，取两次均值。代码题每轮少读的草稿权重不足以抵消额外主干验证，补近期词后仍慢 5.4%。保留原词表策略。后续比较草稿压缩时应同时检查代码题的验证轮数和完整解码耗时。
+
+[原草稿前缀的代码题深度对照](benchmarks/flash-next/perch-mtp-code-depth.jsonl)按 3、0、7、0、3、7、7、3、0 交替执行。三次中位数依次为 55.36、52.58、52.83 tok/s。深度 7 把 73 轮降为 52 轮，单轮均耗时从 63.1 ms 增至 92.8 ms。按 52 轮计，若要超过深度 3，每轮需低于 88.6 ms。这里用 255 除以解码速度再除以轮数，末轮多出的输出不计入吞吐。可把代码题赋给上文的 `PERCH_FLASH_NEXT_PREDICT_PROMPT`，在 `TestFlashNextPrediction` 中将窗口设为 4096 并按上述顺序替换深度列表复测。
+
 ### Flash-Next 长提示中间批次只更新末层历史
 
 [FlashNextSession.Next](../internal/model/qwen4/flash_next_session.go) 逐批消耗提示，最后一批的最后一行才送入输出头。关闭 MTP 时，中间批次第 47 层的注意力输出和专家输出都不会被后续批次读取。开启 MTP 时，预测层的移位输入需要每一行主干隐藏状态，因此主干照常计算，只在[预测层](../internal/model/qwen4/flash_next_mtp.go)不产生候选的中间批次启用相同处理。单批提示、最后一批和候选验证保留完整路径。
