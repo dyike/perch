@@ -80,6 +80,9 @@ func (s *eventStream) chat(generate generateText, input int, usage bool) error {
 		return err
 	}
 	if usage {
+		if s.tools.local != nil {
+			input += s.tools.local.extraInput
+		}
 		stats := object{"prompt_tokens": input, "completion_tokens": len(r.IDs), "total_tokens": input + len(r.IDs),
 			"prompt_tokens_details": object{"cached_tokens": r.Cached}}
 		if err := chunk(nil, nil, stats); err != nil {
@@ -203,6 +206,9 @@ func (s *eventStream) responses(generate generateText, input int) error {
 	}
 	response["status"] = status
 	response["output"] = output
+	if s.tools.local != nil {
+		input += s.tools.local.extraInput
+	}
 	response["usage"] = object{"input_tokens": input,
 		"input_tokens_details": object{"cached_tokens": r.Cached}, "output_tokens": len(r.IDs),
 		"output_tokens_details": object{"reasoning_tokens": 0}, "total_tokens": input + len(r.IDs)}

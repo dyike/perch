@@ -1,0 +1,289 @@
+#include <hip/hip_runtime.h>
+#include <rocblas/rocblas.h>
+
+// The Go session owns all device storage. All launches use the default stream.
+extern "C" int initBlas(rocblas_handle *h) { return rocblas_create_handle(h); }
+extern "C" int closeBlas(rocblas_handle h) { return rocblas_destroy_handle(h); }
+extern "C" int allocBuf(float **p, size_t n) { return hipMalloc(p, n); }
+extern "C" int freeBuf(float *p) { return hipFree(p); }
+extern "C" int copyBuf(float *dst, const float *src, size_t size, int kind) {
+  if (kind == 3)
+    return hipMemcpyAsync(dst, src, size, hipMemcpyDeviceToDevice);
+  return hipMemcpy(dst, src, size, (hipMemcpyKind)kind);
+}
+
+__device__ float sum(float a) {
+  __shared__ float buf[256];
+  int i = threadIdx.x;
+  buf[i] = a;
+  __syncthreads();
+  for (int s = blockDim.x / 2; s; s /= 2) {
+    if (i < s)
+      buf[i] += buf[i + s];
+    __syncthreads();
+  }
+  float r = buf[0];
+  __syncthreads();
+  return r;
+}
+__global__ void mv(const float *x, const float *w, float *y, int k) {
+  int r = blockIdx.x;
+  float v = 0;
+  for (int i = threadIdx.x; i < k / 4; i += blockDim.x) {
+    float4 a = ((const float4 *)x)[i], b = ((const float4 *)w)[r * (k / 4) + i];
+    v += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+  }
+  v = sum(v);
+  if (!threadIdx.x)
+    y[r] = v;
+}
+extern "C" int linear(rocblas_handle h, const float *x, const float *w,
+                      float *y, int n, int k, int m) {
+  if (n == 1 && k % 4 == 0) {
+    mv<<<m, 128>>>(x, w, y, k);
+    return hipGetLastError();
+  }
+  float one = 1, zero = 0;
+  return rocblas_sgemm(h, rocblas_operation_transpose, rocblas_operation_none,
+                       m, n, k, &one, w, k, x, k, &zero, y, m);
+}
+__global__ void normRow(const float *x, const float *w, const float *b,
+                        float *y, int k, int mode) {
+  int r = blockIdx.x;
+  x += r * k;
+  y += r * k;
+  float mean = 0, v = 0;
+  if (b) {
+    for (int i = threadIdx.x; i < k; i += blockDim.x)
+      mean += x[i];
+    mean = sum(mean) / k;
+  }
+  for (int i = threadIdx.x; i < k; i += blockDim.x) {
+    float a = x[i] - mean;
+    v += a * a;
+  }
+  v = rsqrtf(sum(v) / k + (mode ? 1e-5f : 1e-6f));
+  for (int i = threadIdx.x; i < k; i += blockDim.x)
+    y[i] = (x[i] - mean) * v * w[i] + (b ? b[i] : 0.f);
+}
+extern "C" int normalize(const float *x, const float *w, const float *b,
+                         float *y, int n, int k, int mode) {
+  normRow<<<n, 128>>>(x, w, b, y, k, mode);
+  return hipGetLastError();
+}
+__global__ void pointwise(float *x, const float *b, const float *c, int n,
+                          int k, int mode) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n)
+    return;
+  float v = x[i];
+  int j = i % k;
+  switch (mode) {
+  case 0:
+    v += b[j];
+    break;
+  case 1:
+    v = 0.5f * v * (1.f + erff(v * 0.70710678118f));
+    break;
+  case 2:
+    v = v / (1.f + expf(-v)) * (b ? b[i] : 1.f);
+    break;
+  case 3:
+    v += b[i] * (c ? c[j] : 1.f);
+    break;
+  case 4: {
+    float a = sinf(expf(b[j]) * v);
+    v += a * a / (expf(c[j]) + 1.e-9f);
+    break;
+  }
+  case 5:
+    v = 0.5f * v * (1.f + tanhf(0.79788456f * (v + 0.044715f * v * v * v)));
+    break;
+  case 6:
+    v = __uint_as_float(((unsigned *)b)[i / 2] >> (16 * (i % 2)) << 16);
+    break;
+  }
+  x[i] = v;
+}
+extern "C" int point(float *x, const float *b, const float *c, int n, int k,
+                     int op) {
+  pointwise<<<(n + 255) / 256, 256>>>(x, b, c, n, k, op);
+  return hipGetLastError();
+}
+__global__ void rotate(float *x, int heads, int d, int pos, float theta) {
+  int r = blockIdx.x, j = threadIdx.x;
+  x += r * d;
+  float angle = (pos + r / heads) * powf(theta, -2.f * j / d);
+  float a = x[j], b = x[j + d / 2], s = sinf(angle), c = cosf(angle);
+  x[j] = a * c - b * s;
+  x[j + d / 2] = b * c + a * s;
+}
+extern "C" int rope(float *x, int n, int heads, int d, int pos, int theta) {
+  rotate<<<n * heads, d / 2>>>(x, heads, d, pos, theta);
+  return hipGetLastError();
+}
+// causal = 0 for the bidirectional ASR encoder, >0 for a sliding causal window.
+__global__ void attend(const float *q, const float *k, const float *v, float *y,
+                       int n, int pos, int kv, int d, int causal) {
+  __shared__ float scores[2048], tmp[128];
+  int row = blockIdx.x, head = row % 16, t = threadIdx.x;
+  int end = causal ? pos + row / 16 + 1 : n,
+      start = causal ? max(0, end - causal) : 0;
+  q += row * d;
+  k += head / (16 / kv) * d;
+  v += head / (16 / kv) * d;
+  float peak = -INFINITY;
+  for (int i = start + t; i < end; i += 128) {
+    float a = 0;
+    for (int j = 0; j < d; j++)
+      a += q[j] * k[i * kv * d + j];
+    a *= rsqrtf((float)d);
+    scores[i - start] = a;
+    peak = fmaxf(peak, a);
+  }
+  tmp[t] = peak;
+  __syncthreads();
+  for (int w = 64; w; w /= 2) {
+    if (t < w)
+      tmp[t] = fmaxf(tmp[t], tmp[t + w]);
+    __syncthreads();
+  }
+  float total = 0;
+  for (int i = t; i < end - start; i += 128) {
+    float p = expf(scores[i] - tmp[0]);
+    scores[i] = p;
+    total += p;
+  }
+  total = sum(total);
+  if (t < d) {
+    float z = 0;
+    for (int i = start; i < end; i++)
+      z += scores[i - start] * v[i * kv * d + t];
+    y[row * d + t] = z / total;
+  }
+}
+extern "C" int attention(const float *q, const float *k, const float *v,
+                         float *y, int n, int pos, int kv, int d, int causal) {
+  if (n + pos > 2048 || d > 128)
+    return -1;
+  attend<<<n * 16, 128>>>(q, k, v, y, n, pos, kv, d, causal);
+  return hipGetLastError();
+}
+// NHWC stride-two convolutions for the ASR encoder.
+__global__ void patches(const float *x, float *y, int count, int h, int w,
+                        int c) {
+  int i = blockIdx.x * 256 + threadIdx.x;
+  if (i >= count)
+    return;
+  int r = i / (9 * c), u = r % ((w + 1) / 2), v = r / ((w + 1) / 2),
+      batch = v / ((h + 1) / 2);
+  u = u * 2 + i % 3 - 1;
+  v = v % ((h + 1) / 2) * 2 + i / 3 % 3 - 1;
+  y[i] = (u < 0 || v < 0 || u >= w || v >= h)
+             ? 0
+             : x[((batch * h + v) * w + u) * c + i / 9 % c];
+}
+__global__ void flatten(const float *x, float *y, int count) {
+  int i = blockIdx.x * 256 + threadIdx.x;
+  if (i >= count)
+    return;
+  int r = i / 7680;
+  y[i] = x[((r / 13 * 16 + i % 16) * 13 + r % 13) * 480 + i / 16 % 480];
+}
+extern "C" int unfold(const float *x, float *y, int count, int h, int w,
+                      int c) {
+  if (h)
+    patches<<<(count + 255) / 256, 256>>>(x, y, count, h, w, c);
+  else
+    flatten<<<(count + 255) / 256, 256>>>(x, y, count);
+  return hipGetLastError();
+}
+
+// Causal convolutions and overlap-add for the 12.5 Hz waveform decoder.
+__global__ void columns(const float *x, float *y, int count, int k, int taps,
+                        int dilation) {
+  int i = blockIdx.x * 256 + threadIdx.x;
+  if (i >= count)
+    return;
+  int t = i / (k * taps) - (taps - 1 - i % taps) * dilation;
+  y[i] = t < 0 ? 0 : x[t * k + i / taps % k];
+}
+__global__ void depthwise(const float *x, const float *w, float *y, int count,
+                          int k) {
+  int i = blockIdx.x * 256 + threadIdx.x;
+  if (i >= count)
+    return;
+  float a = 0;
+  for (int j = 0; j < 7; j++) {
+    int t = i - (6 - j) * k;
+    if (t >= 0)
+      a += x[t] * w[i % k * 7 + j];
+  }
+  y[i] = a;
+}
+__global__ void overlap(const float *x, float *y, int count, int k, int taps,
+                        int stride) {
+  int i = blockIdx.x * 256 + threadIdx.x;
+  if (i >= count)
+    return;
+  int t = i / k;
+  float a = 0;
+  for (int j = t % stride; j < taps && j <= t; j += stride)
+    a += x[((t - j) / stride * k + i % k) * taps + j];
+  y[i] = a;
+}
+extern "C" int conv(rocblas_handle h, const float *x, const float *w, float *y,
+                    float *tmp, int n, int k, int m, int taps, int dilation,
+                    int stride) {
+  if (!stride) {
+    if (!dilation) {
+      depthwise<<<(n * k + 255) / 256, 256>>>(x, w, y, n * k, k);
+      return hipGetLastError();
+    }
+    columns<<<(n * k * taps + 255) / 256, 256>>>(x, tmp, n * k * taps, k, taps,
+                                                 dilation);
+    return linear(h, tmp, w, y, n, k * taps, m);
+  }
+  float one = 1, zero = 0;
+  auto rc =
+      rocblas_sgemm(h, rocblas_operation_none, rocblas_operation_none, m * taps,
+                    n, k, &one, w, m * taps, x, k, &zero, tmp, m * taps);
+  if (rc)
+    return rc;
+  overlap<<<(n * stride * m + 255) / 256, 256>>>(tmp, y, n * stride * m, m,
+                                                 taps, stride);
+  return hipGetLastError();
+}
+
+// Decode directly from BF16 to reduce bandwidth on single-token steps.
+__global__ void bf16mv(const float4 *x, const uint2 *w, float *y, int k) {
+  int row = blockIdx.x;
+  float acc = 0;
+  for (int i = threadIdx.x; i < k; i += blockDim.x) {
+    float4 a = x[i];
+    uint2 b = w[row * k + i];
+    acc += a.x * __uint_as_float(b.x << 16) +
+           a.y * __uint_as_float(b.x & 0xffff0000) +
+           a.z * __uint_as_float(b.y << 16) +
+           a.w * __uint_as_float(b.y & 0xffff0000);
+  }
+  // 128 lanes. Keep the same addition order as the block reduction.
+  __shared__ float partial[128];
+  int lane = threadIdx.x;
+  partial[lane] = acc;
+  __syncthreads();
+  if (lane < 64)
+    partial[lane] += partial[lane + 64];
+  __syncthreads();
+  if (lane < 32) {
+    float result = partial[lane] + partial[lane + 32];
+    for (int offset = 16; offset; offset /= 2)
+      result += __shfl_down(result, offset, 32);
+    if (!lane)
+      y[row] = result;
+  }
+}
+extern "C" int bfLinear(const float *x, const void *w, float *y, int k, int m) {
+  bf16mv<<<m, 128>>>((const float4 *)x, (const uint2 *)w, y, k / 4);
+  return hipGetLastError();
+}

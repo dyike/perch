@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source scripts/hip-env
+bc="$root/amdgcn/bitcode"
+[[ -f $bc/ocml.bc ]] || bc=/opt/rocm/amdgcn/bitcode
+mkdir -p build
+tmp=$(mktemp build/speech.XXXXXX.so)
+trap 'rm -f "$tmp"' EXIT
+"$root/lib/llvm/bin/clang++" --rocm-path="$root" --hip-device-lib-path="$bc" --offload-arch=gfx1151 -std=c++17 -O3 -fPIC -shared internal/speech/ops.hip -o "$tmp" -L"$root/lib" -lamdhip64 -lrocblas
+mv "$tmp" build/speech.so

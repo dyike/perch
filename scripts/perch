@@ -3,11 +3,17 @@ set -euo pipefail
 export PERCH_INVOKE_DIR="$PWD"
 cd "$(dirname "$(readlink -f "$0")")/.."
 source scripts/hip-env
-for source in scripts/build-quant internal/compute/hip/kernels/*.ll internal/compute/hip/kernels/*.hip; do
-    if [[ ! -s build/quant.hsaco || $source -nt build/quant.hsaco ]]; then
-        ./scripts/build-quant >&2
-        break
+if [[ ${2:-} == qwen3-asr || ${2:-} == qwen3-tts ]]; then
+    if [[ ! -s build/speech.so || scripts/build-speech -nt build/speech.so || internal/speech/ops.hip -nt build/speech.so ]]; then
+        ./scripts/build-speech >&2
     fi
-done
+else
+    for source in scripts/build-quant internal/compute/hip/kernels/*.ll internal/compute/hip/kernels/*.hip; do
+        if [[ ! -s build/quant.hsaco || $source -nt build/quant.hsaco ]]; then
+            ./scripts/build-quant >&2
+            break
+        fi
+    done
+fi
 go build -tags hip -o build/perch ./cmd/perch
 exec ./build/perch "$@"

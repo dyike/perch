@@ -213,8 +213,17 @@ func (p *Packed) indexBlocks(bank *attentionBank, b compute.AttentionBatch, n in
 	return p.indexBlocksWidth(bank, b, n, kvOnly, angles, input, 2048)
 }
 
+// SetIndexAngles invalidates the pooled key position cache on both transitions.
+func (p *Packed) SetIndexAngles(angles []float32) {
+	p.visualAngles = angles
+	p.indexAngleRows = 0
+}
+
 func (p *Packed) indexBlocksWidth(bank *attentionBank, b compute.AttentionBatch, n int, kvOnly bool, angles, input uintptr, width int) (uintptr, error) {
 	idx := b.Index
+	if p.visualAngles != nil {
+		idx.Rope = p.visualAngles
+	}
 	past, end := b.Past, b.Past+n
 	if len(idx.Rope) < end*64 || len(idx.Rope) > compute.QwenContext*64 || idx.Query.Kind != 30 || idx.Key.Kind != 30 || idx.Key.Rows != 128 || idx.Query.Rows != 512 || idx.Query.Cols != width || idx.Key.Cols != width || len(idx.KNorm.Data) != 512 || len(idx.QNorm.Data) != 512 {
 		return 0, errors.New("invalid attention index")

@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Exercise native speech services and optionally compare local Gufo 0.43.0."""
+import argparse
+import contextlib
+import json
+import os
+import socket
+import statistics
+import subprocess
+import time
+import urllib.request
+import wave
+from io import BytesIO
+from pathlib import Path
+
+os.chdir(Path(__file__).resolve().parents[1])
+parser = argparse.ArgumentParser()
+parser.add_argument("--gufo", action="store_true", help="also test the locally installed Gufo Podman image")
+parser.add_argument("--fixture", type=Path,
+                    default=Path("../gufo/tests/functional/fixtures/audio/clear-english-voice.wav"))
+args = parser.parse_args()
+sentence = "你好，今天是星期五，欢迎使用语音服务。"
+models = {"asr": "qwen3-asr-1.7b", "tts": "qwen3-tts-12hz-1.7b-customvoice"}
+
+
+@contextlib.contextmanager
+def server(kind, reference):
+    if not reference:
+        proc = subprocess.Popen(["./scripts/perch", "serve", "qwen3-" + kind, "-addr", "127.0.0.1:0"],
+                                stderr=subprocess.PIPE, text=True)
+        try:
+            for line in proc.stderr:
+                print(line.strip(), flush=True)
+                if line.startswith("Perch API "):
+                    yield line.split()[2] + "/audio/"
+                    return
+            raise RuntimeError("Perch failed to start")
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+            proc.wait(timeout=15)
+    else:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = str(sock.getsockname()[1])
+        folder = "qwen3-tts-customvoice" if kind == "tts" else models[kind]
+        path = os.getenv("PERCH_" + kind.upper() + "_DIR", str(Path.home() / "gufo/models" / folder))
+        base = "http://127.0.0.1:" + port + "/v1/"
+        cid = subprocess.check_output([
+            "podman", "run", "-d", "--pull=never", "--network", "host",
+            "--device", "/dev/kfd", "--device", "/dev/dri/renderD128", "-v", path + ":/model:ro",
+            "ghcr.io/gufo-org/toolboxes/gufo-runtime:0.43.0", "gufo", "serve", "--host", "127.0.0.1",
+            "--port", port, kind, "--model", "/model"], text=True).strip()
+        try:
+            for _ in range(60):
+                try:
+                    with urllib.request.urlopen(base + "models", timeout=2) as r:
+                        assert json.load(r)["data"][0]["id"] == models[kind]
+                    break
+                except OSError:
+                    time.sleep(1)
+            else:
+                raise RuntimeError("Gufo failed to start")
+            yield base + "audio/"
+        finally:
+            subprocess.run(["podman", "rm", "-f", cid], check=True, stdout=subprocess.DEVNULL)
+
+
+def post(url, data, mime):
+    req = urllib.request.Request(url, data, {"Content-Type": mime})
+    start = time.monotonic()
+    with urllib.request.urlopen(req, timeout=120) as r:
+        first = r.read(1)
+        delay = time.monotonic() - start
+        result = first + r.read()
+    return delay, time.monotonic() - start, result
+
+
+def transcribe(base, audio, stream=False):
+    fields = {"model": models["asr"], "response_format": "json" if stream else "verbose_json",
+              "stream": str(stream).lower()}
+    body = b"".join(f'--perch123\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+                    for k, v in fields.items())
+    body += b'--perch123\r\nContent-Disposition: form-data; name="file"; filename="test.wav"\r\n\r\n'
+    return post(base + "transcriptions", body + audio + b"\r\n--perch123--\r\n",
+                "multipart/form-data; boundary=perch123")
+
+
+def measure(label, run):
+    runs = [run() for _ in range(4)][1:]
+    first, total = (statistics.mean(row[i] for row in runs) for i in (0, 1))
+    print(f"{label} first byte {first:.3f}s, total {total:.3f}s", flush=True)
+    return runs[-1][2]
+
+
+outputs = {}
+for ref in ([True, False] if args.gufo else [False]):
+    label = "Gufo" if ref else "Perch"
+    with server("tts", ref) as url:
+        req = dict(model=models["tts"], voice="vivian", language="chinese", input=sentence,
+                   greedy=True, repetition_penalty=1.05, response_format="pcm")
+        pcm = measure(label + " TTS", lambda: post(url + "speech", json.dumps(req).encode(), "application/json"))
+        print(f"audio {len(pcm)/48000:.2f}s")
+        assert len(pcm) > 48000 and len(pcm) % 3840 == 0
+        buf = BytesIO()
+        with wave.open(buf, "wb") as wav:
+            wav.setparams((1, 2, 24000, 0, "NONE", ""))
+            wav.writeframes(pcm)
+        outputs[label] = buf.getvalue()
+
+    with server("asr", ref) as url:
+        if args.fixture.is_file():
+            audio = args.fixture.read_bytes()
+            result = measure(label + " ASR", lambda: transcribe(url, audio))
+            text = json.loads(result)["text"]
+            print(text)
+            if args.fixture.with_suffix(".txt").is_file():
+                assert text == args.fixture.with_suffix(".txt").read_text().strip()
+        if not ref:
+            for source, wav in outputs.items():
+                _, _, data = transcribe(url, wav, True)
+                events = [json.loads(line[6:]) for line in data.splitlines() if line.startswith(b"data: ")]
+                assert events[-1]["type"] == "transcript.text.done"
+                text = "".join(e["delta"] for e in events[:-1])
+                print(source, "→ Perch ASR", text)
+                assert text == events[-1]["text"] == sentence

@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/dyike/perch/internal/model/qwen4"
@@ -108,7 +109,7 @@ func interact(in io.Reader, out, log io.Writer, m generator, prompt string, limi
 				return err
 			}
 			tools = specs
-			fmt.Fprintf(log, "Loaded %d functions. Return results with /tool TEXT.\n", len(tools.specs))
+			fmt.Fprintf(log, "Loaded %d functions. Use /tool TEXT for manual results.\n", len(tools.specs))
 			return nil
 		}
 		role := "user"
@@ -121,27 +122,37 @@ func interact(in io.Reader, out, log io.Writer, m generator, prompt string, limi
 		} else if waiting {
 			return fmt.Errorf("return a result with /tool or use /clear")
 		}
+		mediaStart := time.Now()
 		current := imgs
-		if prompt == "" && role == "user" && strings.HasPrefix(line, "/image ") {
-			path, text, _ := strings.Cut(strings.TrimSpace(line[7:]), " ")
-			if len(imgs) >= maxImages {
-				return fmt.Errorf("use /clear before attaching more images")
-			}
+		command, rest, _ := strings.Cut(line, " ")
+		if prompt == "" && role == "user" && (command == "/image" || command == "/audio" || command == "/video") {
+			path, text, _ := strings.Cut(strings.TrimSpace(rest), " ")
 			path, err := configPath(os.Getenv("PERCH_INVOKE_DIR"), path)
 			if err != nil {
 				return err
 			}
-			img, err := localImage(path)
+			data, err := localMedia(path)
 			if err != nil {
 				return err
 			}
-			current = append(imgs, img)
-			line = qwen4.ImageMarker + text
+			req := textRequest{images: imgs}
+			var content string
+			if command == "/image" {
+				content, err = req.addImage(data)
+			} else {
+				content, err = req.media(command[1:], data)
+			}
+			if err != nil {
+				return err
+			}
+			current = req.images
+			line = content + text
 		}
 		turn, err := attachImages(m, current)
 		if err != nil {
 			return err
 		}
+		mediaTime := time.Since(mediaStart)
 		messages := append(history, qwen4.Message{Role: role, Content: line})
 		input := messages
 		if len(tools.specs) > 0 {
@@ -151,12 +162,22 @@ func interact(in io.Reader, out, log io.Writer, m generator, prompt string, limi
 		if err != nil {
 			return err
 		}
-		r, calls, err := tools.run(func(send func(string) error) (qwen4.Result, error) {
+		active := tools
+		if dir := os.Getenv("PERCH_TOOL_DIR"); dir != "" && len(tools.specs) > 0 {
+			active.local = &localLoop{ctx: context.Background(), dir: dir, model: turn, history: messages, remaining: n, window: window}
+		}
+		r, calls, err := active.run(func(send func(string) error) (qwen4.Result, error) {
 			return streamText(context.Background(), turn, ids, n, send)
 		}, func(s string) error { _, err := io.WriteString(out, s); return err })
 		fmt.Fprintln(out)
 		if err != nil {
 			return err
+		}
+		extra := 0
+		if active.local != nil {
+			messages = active.local.history
+			extra = active.local.extraInput
+			r.Text = active.local.lastText
 		}
 		if len(calls) > 0 {
 			block, err := calls[0].render()
@@ -175,8 +196,11 @@ func interact(in io.Reader, out, log io.Writer, m generator, prompt string, limi
 			imgs = current
 			history = append(messages, qwen4.Message{Role: "assistant", Content: r.Text})
 		}
-		fmt.Fprintf(log, "Input Tokens %d · Output Tokens %d · TTFT %.1f ms", len(ids), len(r.IDs), r.First.Seconds()*1000)
-		fmt.Fprintf(log, " · Cached Tokens %d · Prefill Tokens %d", r.Cached, len(ids)-r.Cached)
+		fmt.Fprintf(log, "Input Tokens %d · Output Tokens %d · TTFT %.1f ms", len(ids)+extra, len(r.IDs), r.First.Seconds()*1000)
+		fmt.Fprintf(log, " · Cached Tokens %d · Prefill Tokens %d", r.Cached, len(ids)+extra-r.Cached)
+		if len(current) > 0 || command == "/audio" {
+			fmt.Fprintf(log, " · Media %.1f ms", mediaTime.Seconds()*1000)
+		}
 		if r.SSDLoad > 0 {
 			fmt.Fprintf(log, " · SSD restore %.1f ms", r.SSDLoad.Seconds()*1000)
 		}
@@ -212,7 +236,7 @@ func interact(in io.Reader, out, log io.Writer, m generator, prompt string, limi
 	if prompt != "" {
 		return ask(prompt)
 	}
-	fmt.Fprintln(log, "Enter a prompt or use /image FILE TEXT, /tools FILE, /clear, /exit.")
+	fmt.Fprintln(log, "Enter a prompt or use /image, /audio, /video FILE TEXT, /tools FILE, /clear, /exit.")
 	scan := bufio.NewScanner(in)
 	scan.Buffer(nil, maxChatBytes)
 	for {

@@ -251,6 +251,7 @@ func (s *FlashNextSession) forecast(kvOnly bool) (int, error) {
 		table := s.w.file.tensors["token_embd.weight"]
 		for j, id := range d.ids {
 			unpack(table.kind, table.data[id*table.stride:(id+1)*table.stride], emb[j*flashWidth:(j+1)*flashWidth])
+			s.seq.draftEmbedding(d.pos+j, emb[j*flashWidth:])
 		}
 		useTrunk := d.hiddenGPU
 		fullHead := !kvOnly && d.depth == 1 && !d.adaptive
@@ -291,6 +292,7 @@ func (s *FlashNextSession) forecast(kvOnly bool) (int, error) {
 		input := make(vector, 2*wide*count)
 		for j, id := range d.ids[start : start+count] {
 			emb := embeddings.row(id)
+			s.seq.draftEmbedding(d.pos+j, emb)
 			norm(emb, d.en)
 			h := d.hidden[(start+j)*wide : (start+j+1)*wide]
 			norm(h, d.hn)

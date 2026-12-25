@@ -75,6 +75,35 @@ CLI 每次只等待一个结果，`/clear` 可取消等待并清空历史。HTTP
 | Chat Completions | `{"type":"function","function":{...}}`，内层放函数定义 | `choices[0].delta.tool_calls`，结束原因为 `tool_calls` | assistant 的 `tool_calls`，随后为含 `tool_call_id` 和字符串 `content` 的 tool 消息 |
 | Responses | 上述文件里的扁平定义 | `response.function_call_arguments.delta` 和 `.done`，最终从 `response.output` 取 `function_call` | 原始输出项，随后为含相同 `call_id` 和字符串 `output` 的 `function_call_output` |
 
-[解析器](../cmd/perch/tools.go)保留可能跨词元的调用标记，普通文本继续流式输出。完整调用通过函数名、必填参数、基本类型和额外属性检查后，[SSE 层](../cmd/perch/stream.go)一次发出 JSON 参数。客户端仍需按完整 schema 校验参数、检查权限并执行工具。Perch 不执行外部命令。并行结果按调用 ID 匹配，再按原始顺序送入模型。
+[解析器](../cmd/perch/tools.go)保留可能跨词元的调用标记，普通文本继续流式输出。完整调用通过函数名、必填参数、基本类型和额外属性检查后，[SSE 层](../cmd/perch/stream.go)一次发出 JSON 参数。执行方仍需按完整 schema 校验参数并检查权限。默认由客户端执行。并行结果按调用 ID 匹配，再按原始顺序送入模型。
 
 在 gfx1151 上用 OpenAI Python SDK 验证两个模型的两种流式接口，均取得 `get_weather` 和 `{"city":"Paris"}`。回传模拟温度后，两种模型都能回答 17°C。运行 `go test ./cmd/perch -run 'Tool|InlineImages'` 可检查分片、参数错误和乱序回传。
+
+## 本地工具自动执行
+
+项目带有一个只读的 [UTC 时间工具](../examples/local-tools/bin/current_time)。在仓库根目录任选一种启动方式，两个入口各自配置工具目录。
+
+```bash
+PERCH_TOOL_DIR="$PWD/examples/local-tools/bin" ./scripts/perch run flash-next
+PERCH_HTTP_TOOL_DIR="$PWD/examples/local-tools/bin" ./scripts/perch serve flash-next
+```
+
+CLI 输入以下两行，Perch 会执行工具、回填结果并继续回答。
+
+```text
+/tools examples/local-tools/tools.json
+Use current_time and tell me the current UTC time including seconds.
+```
+
+HTTP 请求仍需声明工具。用 Responses 复现时可直接使用示例文件。
+
+```bash
+curl -N http://127.0.0.1:8080/v1/responses -H 'Content-Type: application/json' \
+  -d '{"model":"flash-next","stream":true,"input":"What time is it in UTC?","tool_choice":"required","tools":'"$(cat examples/local-tools/tools.json)"'}'
+```
+
+[本地执行器](../cmd/perch/local_tools.go)只在指定的绝对路径目录里查找与函数同名的普通可执行文件，拒绝符号链接。JSON 参数传入标准输入，标准输出作为工具结果。每次执行最多 15 秒、输出最多 64 KiB，每轮最多 8 个函数，每次请求最多自动执行 4 轮。若一组调用中有未注册函数，整组交给客户端。
+
+工具拥有启动用户的系统权限。只把审查过的程序放进专用目录，工具自身要校验输入。HTTP 服务没有鉴权，任何能访问服务的调用方都可以声明目录内的函数。不要把通用命令目录用作工具目录。
+
+本机使用返回固定温度的测试函数验证两个模型，两个 HTTP 接口均可在同一次请求中完成调用并给出 17°C。运行 `go test ./cmd/perch -run TestLocalTools` 检查参数传递、回填、路径限制和输出上限。

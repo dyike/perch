@@ -91,6 +91,14 @@ func visualInput(prompt []int, images []VisionImage, dim, end int) (*visionInput
 	return v, nil
 }
 
+func useVisualIndex(gpu Accelerator, angles []float32) func() {
+	if index, ok := gpu.(interface{ SetIndexAngles([]float32) }); ok {
+		index.SetIndexAngles(angles)
+		return func() { index.SetIndexAngles(nil) }
+	}
+	return func() {}
+}
+
 func (m *Model) GenerateImages(prompt []int, n int, imgs []VisionImage, emit func(string) error) (Result, error) {
 	if !m.DeviceDecode || m.decoder != nil || m.flash != nil {
 		return Result{}, errors.New("images require standard single-session device decode")
@@ -103,11 +111,12 @@ func (m *Model) GenerateImages(prompt []int, n int, imgs []VisionImage, emit fun
 	if err != nil {
 		return Result{}, err
 	}
+	defer useVisualIndex(m.gpu, v.angles)()
 	// Prefix keys contain token IDs only, so different pictures collide.
 	m.ClearPrefix()
-	mtp, reuse, path := m.MTP, m.ReusePrefix, m.ssdPath
-	m.MTP, m.ReusePrefix, m.ssdPath, m.vision = false, false, "", v
-	defer func() { m.ClearPrefix(); m.MTP, m.ReusePrefix, m.ssdPath, m.vision = mtp, reuse, path, nil }()
+	reuse, path := m.ReusePrefix, m.ssdPath
+	m.ReusePrefix, m.ssdPath, m.vision = false, "", v
+	defer func() { m.ClearPrefix(); m.ReusePrefix, m.ssdPath, m.vision = reuse, path, nil }()
 	return m.Generate(prompt, n, emit)
 }
 
@@ -124,11 +133,21 @@ func (s *FlashNextSession) GenerateImages(prompt []int, n int, imgs []VisionImag
 	if err = gpu.SetVisionAngles(v.angles); err != nil {
 		return r, err
 	}
-	draft := s.draft
-	s.seq.vision, s.draft = v, nil
+	defer useVisualIndex(s.gpu, v.angles)()
+	s.seq.vision = v
 	defer func() {
-		s.seq.vision, s.draft = nil, draft
+		s.seq.vision = nil
 		err = errors.Join(err, gpu.SetVisionAngles(ropeTable(end)[:end*64]))
 	}()
 	return s.Generate(prompt, n, emit)
+}
+
+// Draft rows pair hidden state i with the embedding at i+1.
+// Copy before normalization so the target sees unmodified visual features.
+func (s *session) draftEmbedding(pos int, dst []float32) {
+	if s.vision != nil {
+		if row := s.vision.embeddings[pos+1]; row != nil {
+			copy(dst, row)
+		}
+	}
 }

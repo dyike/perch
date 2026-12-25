@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +13,7 @@ import (
 )
 
 type textRequest struct {
+	ctx           context.Context
 	images        []image.Image
 	functions     toolSet
 	ToolChoice    json.RawMessage `json:"tool_choice"`
@@ -44,7 +47,7 @@ type inputMessage struct {
 	Content   json.RawMessage `json:"content"`
 }
 
-func (req *textRequest) textContent(raw json.RawMessage) (string, error) {
+func (req *textRequest) textContent(raw json.RawMessage, role string) (string, error) {
 	var text string
 	if json.Unmarshal(raw, &text) == nil {
 		if strings.ContainsRune(text, 0) {
@@ -55,7 +58,10 @@ func (req *textRequest) textContent(raw json.RawMessage) (string, error) {
 	var parts []struct {
 		Type     string
 		Text     string
-		ImageURL json.RawMessage `json:"image_url"`
+		Audio    struct{ Data, Format string } `json:"input_audio"`
+		AudioURL json.RawMessage               `json:"audio_url"`
+		VideoURL json.RawMessage               `json:"video_url"`
+		ImageURL json.RawMessage               `json:"image_url"`
 	}
 	if err := json.Unmarshal(raw, &parts); err != nil {
 		return "", errors.New("expected text content")
@@ -68,26 +74,46 @@ func (req *textRequest) textContent(raw json.RawMessage) (string, error) {
 				return "", errors.New("unexpected NUL in content")
 			}
 			b.WriteString(part.Text)
-		case "image_url", "input_image":
-			if len(req.images) >= maxImages {
-				return "", errors.New("too many images")
+		case "image_url", "input_image", "input_video", "video_url", "input_audio", "audio_url":
+			if role != "user" {
+				return "", errors.New("media requires user role")
 			}
-			var url string
-			if part.Type == "image_url" {
-				var obj struct{ URL string }
-				if err := json.Unmarshal(part.ImageURL, &obj); err != nil {
-					return "", errors.New("expected image_url object")
+			kind, raw := "image", part.ImageURL
+			var data []byte
+			var err error
+			switch part.Type {
+			case "input_video", "video_url":
+				kind, raw = "video", part.VideoURL
+			case "input_audio":
+				kind = "audio"
+				data, err = base64.StdEncoding.DecodeString(part.Audio.Data)
+			case "audio_url":
+				kind, raw = "audio", part.AudioURL
+			}
+			if part.Type != "input_audio" {
+				var url string
+				if json.Unmarshal(raw, &url) != nil {
+					var obj struct{ URL string }
+					if json.Unmarshal(raw, &obj) != nil {
+						return "", errors.New("expected inline media URL")
+					}
+					url = obj.URL
 				}
-				url = obj.URL
-			} else if err := json.Unmarshal(part.ImageURL, &url); err != nil {
-				return "", errors.New("expected input_image data URL")
+				data, err = inlineMedia(url, kind)
 			}
-			img, err := dataImage(url)
+			if err != nil || len(data) == 0 {
+				return "", errors.New("expected inline base64 media")
+			}
+			var content string
+			if kind == "image" {
+				content, err = req.addImage(data)
+			} else {
+				content, err = req.media(kind, data)
+			}
 			if err != nil {
 				return "", err
 			}
-			req.images = append(req.images, img)
-			b.WriteString(qwen4.ImageMarker)
+			b.WriteString(content)
 		default:
 			return "", fmt.Errorf("unsupported content type %q", part.Type)
 		}
@@ -150,12 +176,9 @@ func (req *textRequest) parse(responses bool, limit int) ([]qwen4.Message, int, 
 			}
 			var blocks []string
 			if len(msg.Content) > 0 {
-				text, err := req.textContent(msg.Content)
+				text, err := req.textContent(msg.Content, msg.Role)
 				if err != nil {
 					return nil, 0, err
-				}
-				if strings.Contains(text, qwen4.ImageMarker) {
-					return nil, 0, errors.New("images require user role")
 				}
 				if text != "" {
 					blocks = append(blocks, text)
@@ -195,10 +218,7 @@ func (req *textRequest) parse(responses bool, limit int) ([]qwen4.Message, int, 
 		default:
 			return nil, 0, fmt.Errorf("unsupported role %q", msg.Role)
 		}
-		text, err := req.textContent(msg.Content)
-		if msg.Role != "user" && strings.Contains(text, qwen4.ImageMarker) {
-			return nil, 0, errors.New("images require user role")
-		}
+		text, err := req.textContent(msg.Content, msg.Role)
 		if err != nil {
 			return nil, 0, err
 		}

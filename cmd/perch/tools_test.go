@@ -97,13 +97,15 @@ func TestInlineImages(t *testing.T) {
 		`[{"type":"input_image","image_url":"` + url + `"},{"type":"input_text","text":"颜色"}]`,
 	} {
 		var req textRequest
-		text, err := req.textContent([]byte(raw))
+		text, err := req.textContent([]byte(raw), "user")
 		if err != nil || text != qwen4.ImageMarker+"颜色" || len(req.images) != 1 {
 			t.Fatal(text, err)
 		}
 	}
-	for _, bad := range []string{"file:///dev/null", "https://example.com/a.png", "data:image/jpeg;base64,AA=="} {
-		if _, err := dataImage(bad); err == nil {
+	for _, bad := range []string{"file:///dev/null", "https://example.com/a.png", "data:image/jpeg;base64,@@", "data:image/jpeg;base64,AA=="} {
+		var req textRequest
+		raw, _ := json.Marshal([]object{{"type": "input_image", "image_url": bad}})
+		if _, err := req.textContent(raw, "user"); err == nil {
 			t.Fatal(bad)
 		}
 	}

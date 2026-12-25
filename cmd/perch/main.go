@@ -15,6 +15,13 @@ import (
 )
 
 func main() {
+	if len(os.Args) >= 3 && (os.Args[1] == "run" || os.Args[1] == "serve") && (os.Args[2] == asrName || os.Args[2] == ttsName) {
+		if err := runSpeech(os.Args[1], os.Args[2], os.Args[3:]); err != nil && !errors.Is(err, flag.ErrHelp) {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) > 1 && (os.Args[1] == "serve" || (os.Args[1] == "run" && len(os.Args) > 2 && !strings.HasPrefix(os.Args[2], "-"))) {
 		if err := runQwen4(os.Args[1], os.Args[2:]); err != nil && !errors.Is(err, flag.ErrHelp) {
 			fmt.Fprintln(os.Stderr, err)

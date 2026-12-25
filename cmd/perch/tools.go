@@ -34,6 +34,7 @@ type toolCall struct {
 }
 
 type toolSet struct {
+	local    *localLoop
 	specs    []toolSpec
 	selected string
 	required bool
@@ -226,7 +227,7 @@ func (t toolSet) parseCall(body string) (functionCall, error) {
 
 // Stream ordinary text immediately, holding only possible marker prefixes.
 // Never expose partial or unrecognized calls as executable arguments.
-func (t toolSet) run(generate generateText, send func(string) error) (qwen4.Result, []functionCall, error) {
+func (t toolSet) runOnce(generate generateText, send func(string) error) (qwen4.Result, []functionCall, error) {
 	if len(t.specs) == 0 {
 		r, err := generate(send)
 		return r, nil, err

@@ -43,3 +43,21 @@ func TestVisionPatchOrder(t *testing.T) {
 		t.Fatal("accepted invalid GGUF")
 	}
 }
+
+func TestDraftVisualShift(t *testing.T) {
+	m := &Model{vision: &visionInput{embeddings: map[int][]float32{2: {3, 4}}}}
+	s := session{Model: m}
+	dst := []float32{1, 2}
+	s.draftEmbedding(0, dst)
+	if dst[0] != 1 {
+		t.Fatal("changed text")
+	}
+	s.draftEmbedding(1, dst)
+	if !slices.Equal(dst, []float32{3, 4}) {
+		t.Fatal(dst)
+	}
+	dst[0] = 0
+	if m.vision.embeddings[2][0] != 3 {
+		t.Fatal("draft changed target features")
+	}
+}

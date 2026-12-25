@@ -2,14 +2,12 @@ package main
 
 import (
 	"bytes"
-	"encoding/base64"
 	"errors"
 	"image"
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
 	"os"
-	"strings"
 
 	"github.com/dyike/perch/internal/model/qwen4"
 )
@@ -30,7 +28,7 @@ func (m *visionModel) ClearPrefix() {
 	}
 }
 
-const maxImages = 4
+const maxImages = 8
 
 func decodeImage(data []byte) (image.Image, error) {
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
@@ -41,19 +39,22 @@ func decodeImage(data []byte) (image.Image, error) {
 	return img, err
 }
 
-func dataImage(url string) (image.Image, error) {
-	header, encoded, ok := strings.Cut(url, ",")
-	if !ok || header != "data:image/jpeg;base64" && header != "data:image/png;base64" {
-		return nil, errors.New("image must be an inline base64 PNG or JPEG data URL")
+func (r *textRequest) addImage(data []byte) (string, error) {
+	if len(r.images) >= maxImages {
+		return "", errors.New("too many images")
 	}
-	b, err := base64.StdEncoding.DecodeString(encoded)
+	img, err := decodeImage(data)
 	if err != nil {
-		return nil, err
+		if bytes.HasPrefix(data, []byte("\x89PNG")) || bytes.HasPrefix(data, []byte{255, 216}) {
+			return "", err
+		}
+		return r.media("image", data)
 	}
-	return decodeImage(b)
+	r.images = append(r.images, img)
+	return qwen4.ImageMarker, nil
 }
 
-func localImage(path string) (image.Image, error) {
+func localMedia(path string) ([]byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -64,9 +65,9 @@ func localImage(path string) (image.Image, error) {
 		return nil, err
 	}
 	if len(data) > maxChatBytes {
-		return nil, errors.New("image file too large")
+		return nil, errors.New("media file too large")
 	}
-	return decodeImage(data)
+	return data, nil
 }
 
 // Per-request wrapper. It never shares visual rows between HTTP requests.
@@ -96,7 +97,7 @@ func attachImages(m generator, imgs []image.Image) (generator, error) {
 		return nil, errors.New("images require single-session inference and a matching -mmproj")
 	}
 	if len(imgs) > maxImages {
-		return nil, errors.New("at most four images per conversation")
+		return nil, errors.New("too many images")
 	}
 	images, err := v.encode(imgs)
 	if err != nil {

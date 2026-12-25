@@ -42,6 +42,9 @@ func (s *session) predictRows(hidden vector, ids []int, kvOnly, device bool, rec
 	}
 	// 草稿有自己的注意力历史。补齐历史时不投影查询，也不运行专家。
 	angles := ropeTable(s.pos + n)
+	if s.vision != nil {
+		angles = s.vision.angles
+	}
 	batch := compute.AttentionBatch{Index: s.attentionIndex(p, angles), Draft: true, Past: s.pos,
 		Query: s.matrix(p + "attn_q"), Key: s.matrix(p + "attn_k"), Value: s.matrix(p + "attn_v"), Output: s.matrix(p + "attn_output"),
 		QNorm: s.values(p + "attn_q_norm"), KNorm: s.values(p + "attn_k_norm"), Angles: angles[s.pos*64 : (s.pos+n)*64],
@@ -386,6 +389,7 @@ func (s *session) draftInput(hidden vector, ids []int, kvOnly, device bool) (vec
 		t := s.tensors["token_embd.weight"]
 		for i, id := range ids {
 			unpack(t.kind, t.data[id*t.stride:(id+1)*t.stride], embeddings[i*width:(i+1)*width])
+			s.draftEmbedding(s.pos+i, embeddings[i*width:])
 		}
 		if device {
 			b.DeviceHidden, b.Previous = true, hidden
@@ -403,6 +407,7 @@ func (s *session) draftInput(hidden vector, ids []int, kvOnly, device bool) (vec
 	h := make(vector, wide)
 	for t, id := range ids {
 		emb := s.tensors["token_embd.weight"].row(id)
+		s.draftEmbedding(s.pos+t, emb)
 		norm(emb, ew)
 		copy(h, hidden[t*wide:(t+1)*wide])
 		norm(h, hw)

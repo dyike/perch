@@ -155,6 +155,7 @@ type Packed struct {
 	verifyRows                                            uint32
 	snapshots                                             [7]uintptr
 	kv, indexAngles                                       uintptr
+	visualAngles                                          []float32
 	indexAngleCapacity, indexAngleRows                    int
 	*api
 	side                                  sideQueue

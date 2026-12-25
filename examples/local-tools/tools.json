@@ -1,0 +1,8 @@
+[
+  {
+    "type": "function",
+    "name": "current_time",
+    "description": "Return the current UTC date and time in ISO 8601 format.",
+    "parameters": {"type": "object", "properties": {}, "additionalProperties": false}
+  }
+]

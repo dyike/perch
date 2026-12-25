@@ -1,0 +1,139 @@
+package speech
+
+import (
+	"errors"
+	"math"
+	"strconv"
+)
+
+const samplesPerFrame = 1920
+
+type codes [16]int
+type vocoder struct {
+	*Engine
+	pre *decoder
+	// Left context in channel-last layout, private to this utterance.
+	history map[string][]float32
+}
+
+func (v *vocoder) filter(x matrix, name string, taps, dilation, stride int) matrix {
+	w, b := v.weight(name+".weight"), v.weight(name+".bias")
+	m := b.size()
+	if w.size() != x.k*m*taps && dilation != 0 || dilation == 0 && (w.size() != x.k*7 || m != x.k) {
+		panic(errors.New("invalid speech convolution"))
+	}
+	past := (taps - 1) * dilation
+	if stride > 0 {
+		past = taps/stride - 1
+	}
+	old := v.history[name]
+	if past > 0 {
+		keep := min(past, x.n)
+		tail := v.get(x.rows(x.n-keep, keep))
+		if keep < past {
+			tail = append(old[max(0, len(old)-(past-keep)*x.k):], tail...)
+		}
+		v.history[name] = tail
+	}
+	skip := len(old) / x.k
+	if skip > 0 {
+		joined := v.buf(x.n+skip, x.k)
+		v.copy(joined.rows(0, skip), v.put(old, x.k))
+		v.copy(joined.rows(skip, x.n), x)
+		x = joined
+	}
+	step := max(stride, 1)
+	y := v.buf(x.n*step, m)
+	mark := v.top
+	tmp := matrix{}
+	if dilation != 0 {
+		cols := x.k * taps
+		if stride != 0 {
+			cols = m * taps
+		}
+		tmp = v.buf(x.n, cols)
+	}
+	check(v.conv(v.h, x.p, w.p, y.p, tmp.p, int32(x.n), int32(x.k), int32(m), int32(taps), int32(dilation), int32(stride)))
+	v.top = mark
+	v.apply(y, b, matrix{}, 0)
+	return y.rows(skip*step, (x.n-skip)*step)
+}
+
+func (v *vocoder) snake(x matrix, p string) { v.apply(x, v.weight(p+".alpha"), v.weight(p+".beta"), 4) }
+func (v *vocoder) quantize(frames []codes) matrix {
+	var sum matrix
+	for index, part := range []string{"first", "rest"} {
+		p := "decoder.quantizer.rvq_" + part + "."
+		data := make([]float32, len(frames)*256)
+		for j := range []int{1, 15}[index] {
+			group := index + j
+			table := v.books[group]
+			if table == nil {
+				key := p + "vq.layers." + strconv.Itoa(j) + "._codebook."
+				table = v.get(v.weight(key + "embedding_sum"))
+				counts := v.get(v.weight(key + "cluster_usage"))
+				for i := range table {
+					table[i] /= max(1e-5, counts[i/256])
+				}
+				v.books[group] = table
+			}
+			for i, frame := range frames {
+				for k, a := range table[frame[group]*256:][:256] {
+					data[i*256+k] += a
+				}
+			}
+		}
+		a := v.fc(v.put(data, 256), p+"output_proj")
+		if index == 0 {
+			sum = a
+		} else {
+			v.apply(sum, a, matrix{}, 3)
+		}
+	}
+	return sum
+}
+
+func (v *vocoder) decode(frames []codes) []byte {
+	mark := v.top
+	defer func() { v.top = mark }()
+	x := v.filter(v.quantize(frames), "decoder.pre_conv.conv", 3, 1, 0)
+	x = v.fc(x, "decoder.pre_transformer.input_proj")
+	x = v.fc(v.forward(v.pre, x), "decoder.pre_transformer.output_proj")
+	for i := range 2 {
+		p := "decoder.upsample." + strconv.Itoa(i) + "."
+		x = v.filter(x, p+"0.conv", 2, 1, 2)
+		p += "1."
+		branch := v.norm(v.filter(x, p+"dwconv.conv", 7, 0, 0), p+"norm", 0)
+		branch = v.fc(branch, p+"pwconv1")
+		v.apply(branch, matrix{}, matrix{}, 1)
+		v.apply(x, v.fc(branch, p+"pwconv2"), v.weight(p+"gamma"), 3)
+	}
+	x = v.filter(x, "decoder.decoder.0.conv", 7, 1, 0)
+	for i, stride := range []int{8, 5, 4, 3} {
+		p := "decoder.decoder." + strconv.Itoa(i+1) + ".block."
+		v.snake(x, p+"0")
+		x = v.filter(x, p+"1.conv", 2*stride, 1, stride)
+		scratch := v.top
+		for j, d := range []int{1, 3, 9} {
+			b := p + strconv.Itoa(j+2) + "."
+			y := v.buf(x.n, x.k)
+			v.copy(y, x)
+			v.snake(y, b+"act1")
+			y = v.filter(y, b+"conv1.conv", 7, d, 0)
+			v.snake(y, b+"act2")
+			v.apply(x, v.fc(y, b+"conv2.conv"), matrix{}, 3)
+			v.top = scratch
+		}
+	}
+	v.snake(x, "decoder.decoder.5")
+	wave := v.get(v.filter(x, "decoder.decoder.6.conv", 7, 1, 0))
+	pcm := make([]byte, len(wave)*2)
+	for i, s := range wave {
+		if math.IsNaN(float64(s)) {
+			panic(errors.New("invalid speech samples"))
+		}
+		value := int16(math.Round(float64(max(-1, min(1, s))) * 32767))
+		pcm[i*2], pcm[i*2+1] = byte(value), byte(value>>8)
+	}
+	return pcm
+}

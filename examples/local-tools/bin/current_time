@@ -1,0 +1,9 @@
+#!/usr/bin/python3
+"""Read-only local function. Accept an empty JSON object on stdin."""
+import datetime
+import json
+import sys
+
+if json.load(sys.stdin) != {}:
+    raise SystemExit("current_time takes no arguments")
+print(json.dumps({"utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")}))

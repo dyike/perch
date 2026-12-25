@@ -13,6 +13,11 @@ import (
 	"golang.org/x/text/unicode/norm"
 )
 
+type addedToken struct {
+	ID      int
+	Content string
+}
+
 type Tokenizer struct {
 	bytes   [256]int
 	merges  map[pair]merge
@@ -61,10 +66,7 @@ func Load(dir string) (*Tokenizer, error) {
 			Vocab  map[string]int
 			Merges []string
 		}
-		Added []struct {
-			ID      int
-			Content string
-		} `json:"added_tokens"`
+		Added []addedToken `json:"added_tokens"`
 	}
 	if err := json.Unmarshal(raw, &spec); err != nil {
 		return nil, err
@@ -72,8 +74,43 @@ func Load(dir string) (*Tokenizer, error) {
 	if spec.Model.Type != "BPE" || spec.Normalizer.Type != "NFC" || len(spec.Pre.Stages) != 2 || spec.Pre.Stages[0].Pattern.Regex != pattern || spec.Pre.Stages[1].Type != "ByteLevel" {
 		return nil, fmt.Errorf("expected Qwen2.5 NFC byte-level BPE")
 	}
-	vocab := spec.Model.Vocab
-	t := &Tokenizer{pieces: make([]string, len(vocab)+len(spec.Added)), merges: make(map[pair]merge, len(spec.Model.Merges)), added: make(map[string]int)}
+	return newTokenizer(spec.Model.Vocab, spec.Model.Merges, spec.Added)
+}
+
+// LoadSpeech reads the split byte-BPE files in the ASR and CustomVoice checkpoints.
+func LoadSpeech(dir string) (*Tokenizer, error) {
+	var vocab map[string]int
+	var cfg struct {
+		Added map[int]addedToken `json:"added_tokens_decoder"`
+	}
+	for file, out := range map[string]any{"vocab.json": &vocab, "tokenizer_config.json": &cfg} {
+		data, err := os.ReadFile(filepath.Join(dir, file))
+		if err != nil {
+			return nil, err
+		}
+		if err = json.Unmarshal(data, out); err != nil {
+			return nil, err
+		}
+	}
+	var added []addedToken
+	for id, a := range cfg.Added {
+		a.ID = id
+		added = append(added, a)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "merges.txt"))
+	if err != nil {
+		return nil, err
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if strings.HasPrefix(lines[0], "#version:") {
+		lines = lines[1:]
+	}
+	return newTokenizer(vocab, lines, added)
+}
+
+func newTokenizer(vocab map[string]int, rules []string, added []addedToken) (*Tokenizer, error) {
+	var err error
+	t := &Tokenizer{pieces: make([]string, len(vocab)+len(added)), merges: make(map[pair]merge, len(rules)), added: make(map[string]int)}
 	table := alphabet()
 	for r, b := range table {
 		id, ok := vocab[string(r)]
@@ -96,7 +133,7 @@ func Load(dir string) (*Tokenizer, error) {
 		}
 		t.pieces[id] = string(buf)
 	}
-	for rank, rule := range spec.Model.Merges {
+	for rank, rule := range rules {
 		a, b, ok := strings.Cut(rule, " ")
 		l, okL := vocab[a]
 		r, okR := vocab[b]
@@ -107,7 +144,7 @@ func Load(dir string) (*Tokenizer, error) {
 		t.merges[pair{l, r}] = merge{rank, id}
 	}
 	var names []string
-	for _, a := range spec.Added {
+	for _, a := range added {
 		if a.ID < len(vocab) || a.ID >= len(t.pieces) || a.Content == "" || t.pieces[a.ID] != "" {
 			return nil, fmt.Errorf("invalid added token %d", a.ID)
 		}

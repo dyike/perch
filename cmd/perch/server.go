@@ -40,7 +40,7 @@ func api(modelName string, m generator, limit, window int) http.Handler {
 				w.WriteHeader(code)
 				json.NewEncoder(w).Encode(object{"error": object{"message": err.Error(), "type": http.StatusText(code)}})
 			}
-			var req textRequest
+			req := textRequest{ctx: r.Context()}
 			dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxChatBytes))
 			if err := dec.Decode(&req); err != nil || dec.Decode(new(any)) != io.EOF {
 				fail(400, errors.New("invalid or oversized JSON"))
@@ -75,6 +75,9 @@ func api(modelName string, m generator, limit, window int) http.Handler {
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.Header().Set("Cache-Control", "no-cache")
 			w.Header().Set("X-Accel-Buffering", "no")
+			if dir := os.Getenv("PERCH_HTTP_TOOL_DIR"); dir != "" && len(req.functions.specs) > 0 {
+				req.functions.local = &localLoop{ctx: r.Context(), dir: dir, model: turn, history: messages[1:], remaining: n, window: window}
+			}
 			stream := &eventStream{tools: req.functions, w: w, ctrl: http.NewResponseController(w), model: modelName, now: time.Now()}
 			defer stream.ctrl.SetWriteDeadline(time.Time{})
 			generate := func(send func(string) error) (qwen4.Result, error) {

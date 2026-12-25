@@ -919,5 +919,10 @@ func (e *flashEngine) SetVisionAngles(angles []float32) error {
 	if len(angles) != e.capacity*64 {
 		return errors.New("invalid Flash-Next vision angles")
 	}
+	if e.draft != nil {
+		if err := e.p.check("upload multimodal draft positions", e.p.upload(e.draft.rope, &angles[0], uintptr(len(angles)*4), hostToDevice)); err != nil {
+			return err
+		}
+	}
 	return e.p.check("upload multimodal positions", e.p.upload(e.rope, &angles[0], uintptr(len(angles)*4), hostToDevice))
 }
