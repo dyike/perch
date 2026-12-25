@@ -230,7 +230,7 @@ func (g *Engine) Transcribe(ctx context.Context, samples []float32, language, pr
 				return result, err
 			}
 			h := g.forward(d, x)
-			id := g.bestToken(g.fc(h.rows(h.n-1, 1), "thinker.lm_head"))
+			id := g.bestToken(g.asrScores(h.rows(h.n-1, 1)))
 			if id == 151643 || id == 151645 {
 				break
 			}
@@ -284,4 +284,25 @@ func languageName(s string) string {
 		return name
 	}
 	return s
+}
+
+func (g *Engine) asrScores(h matrix) matrix {
+	if h.n != 1 || h.k != 2048 {
+		panic(errors.New("invalid ASR projection input"))
+	}
+	n := 0
+	for _, w := range g.asrHead {
+		n += w.n
+	}
+	scores := g.buf(n, 1)
+	offset := 0
+	for _, w := range g.asrHead {
+		check(g.bfLinear(h.p, w.p, scores.rows(offset, w.n).p, int32(w.k), int32(w.n), int32(w.stride), 1))
+		offset += w.n
+	}
+	scores = scores.reshape(n)
+	if bias, ok := g.weights["thinker.lm_head.bias"]; ok {
+		g.apply(scores, bias, matrix{}, 0)
+	}
+	return scores
 }

@@ -280,10 +280,55 @@ extern "C" int padRows(uint4 *dst, const uint4 *src, int n, int k, int stride) {
   return hipGetLastError();
 }
 
+// A tile of 512 BF16 weights stores 128 groups of four. Keep sign and
+// 12 low bits per weight, omitting the common exponent prefix 011.
+// Three weights occupy bits 0..11 and 15 of three halfwords. The fourth
+// uses the remaining three 3-bit gaps and a separate 4-bit plane.
+__global__ void compactTiles(const uint2 *src, unsigned *dst, int *invalid) {
+  int t = threadIdx.x;
+  auto w = src[blockIdx.x * 128 + t];
+  auto p = dst + blockIdx.x * 208;
+  unsigned a = w.x, b = w.y;
+  if ((a & 0x70007000) != 0x30003000 || (b & 0x70007000) != 0x30003000)
+    atomicExch(invalid, 1);
+  p[t] = (a & 0x8fff8fff) | ((b & 0x70000) >> 4) | ((b & 0x380000) << 9);
+  ((unsigned short *)(p + 128))[t] = (b & 0x8fff) | ((b >> 10) & 0x7000);
+  unsigned z = ((b >> 25) & 7) | ((b >> 28) & 8);
+  z <<= 4 * (t % 8);
+  for (int i = 4; i; i /= 2)
+    z |= __shfl_down(z, i, 8);
+  if (t % 8 == 0)
+    p[192 + t / 8] = z;
+}
+// Work in the upload arena and use the original tensor on any exception.
+extern "C" int compactBF(const uint2 *src, unsigned *dst, int n, int *invalid) {
+  int *flag = (int *)(dst + n / 32 * 13);
+  auto rc = hipMemsetAsync(flag, 0, sizeof(int));
+  if (rc)
+    return rc;
+  compactTiles<<<n / 512, 128>>>(src, dst, flag);
+  rc = hipGetLastError();
+  if (rc)
+    return rc;
+  return hipMemcpy(invalid, flag, sizeof(int), hipMemcpyDeviceToHost);
+}
+__device__ uint2 readCompact(const unsigned *p, int t) {
+  unsigned u = __builtin_nontemporal_load(p + t);
+  unsigned v =
+      __builtin_nontemporal_load((const unsigned short *)(p + 128) + t);
+  unsigned z = __builtin_nontemporal_load(p + 192 + t / 8) >> (4 * (t % 8));
+  unsigned a = (u & 0x8fff8fff) | 0x30003000;
+  unsigned b = (v & 0x8fff) | ((u & 0x7000) << 4) | ((u & 0x70000000) >> 9) |
+               ((v & 0x7000) << 10) | ((z & 7) << 25) | ((z & 8) << 28) |
+               0x30003000;
+  return make_uint2(a, b);
+}
+
 // Decode directly from BF16 to reduce bandwidth on single-token steps.
 // Fixed widths let the compiler issue independent weight reads together.
 // Four 32-lane waves reduce in the same order as the original 128-lane tree.
-template <int K, int Parts = 1, bool Add = false, int N = 1>
+template <int K, int Parts = 1, bool Add = false, int N = 1,
+          bool Compact = false>
 __global__ void bf16mv(const float4 *__restrict__ x,
                        const uint2 *__restrict__ w, float *y, int stride,
                        const uint2 *second = nullptr,
@@ -314,8 +359,14 @@ __global__ void bf16mv(const float4 *__restrict__ x,
   for (int i = 0; i < K / 512; i++) {
     int col = i * 128 + lane;
     using pair = unsigned __attribute__((ext_vector_type(2)));
-    auto b =
-        __builtin_nontemporal_load((const pair *)&w[row * (stride / 4) + col]);
+    uint2 b;
+    if constexpr (Compact) {
+      b = readCompact((const unsigned *)w + (row * (K / 512) + i) * 208, lane);
+    } else {
+      auto bits = __builtin_nontemporal_load(
+          (const pair *)&w[row * (stride / 4) + col]);
+      b = make_uint2(bits.x, bits.y);
+    }
 #pragma unroll
     for (int j = 0; j < N; j++) {
       float4 a = x[j * (K / 4) + col];
@@ -351,10 +402,16 @@ extern "C" int bfAdd(const float4 *x, const uint2 *w, float *y, int k, int m,
                      int stride) {
   switch (k) {
   case 2048:
-    bf16mv<2048, 1, true><<<m, 128>>>(x, w, y, stride);
+    if (!stride)
+      bf16mv<2048, 1, true, 1, true><<<m, 128>>>(x, w, y, stride);
+    else
+      bf16mv<2048, 1, true><<<m, 128>>>(x, w, y, stride);
     break;
   case 3072:
-    bf16mv<3072, 1, true><<<m, 128>>>(x, w, y, stride);
+    if (!stride)
+      bf16mv<3072, 1, true, 1, true><<<m, 128>>>(x, w, y, stride);
+    else
+      bf16mv<3072, 1, true><<<m, 128>>>(x, w, y, stride);
     break;
   case 6144:
     bf16mv<6144, 1, true><<<m, 128>>>(x, w, y, stride);
@@ -368,7 +425,12 @@ extern "C" int bfAdd(const float4 *x, const uint2 *w, float *y, int k, int m,
 template <int K>
 void launchMV(const float4 *x, const uint2 *w, float *y, int m, int stride,
               int n) {
-  if (n == 2)
+  if (!stride) {
+    if (n == 2)
+      bf16mv<K, 1, false, 2, true><<<m, 128>>>(x, w, y, stride);
+    else
+      bf16mv<K, 1, false, 1, true><<<m, 128>>>(x, w, y, stride);
+  } else if (n == 2)
     bf16mv<K, 1, false, 2><<<m, 128>>>(x, w, y, stride);
   else
     bf16mv<K><<<m, 128>>>(x, w, y, stride);
@@ -460,7 +522,14 @@ extern "C" int choose(const float *logits, const float *table, float *token,
   return hipGetLastError();
 }
 
-// Cast activations instead of expanding the entire projection matrix.
+// Expand one projection into temporary padded rows for prompt WMMA.
+__global__ void expandTiles(const unsigned *w, uint2 *out, int k) {
+  int group = blockIdx.x, lane = threadIdx.x;
+  // Each row contains k/512 tiles and 64 BF16 padding elements.
+  int row = group / (k / 512);
+  out[group * 128 + row * 16 + lane] = readCompact(w + group * 208, lane);
+}
+// Round activations to BF16 before the batched projection.
 __global__ void packBF(const unsigned *input, unsigned short *dst, int count) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < count) {
@@ -509,6 +578,12 @@ extern "C" int bfBatch(rocblas_handle h, const float *x, const void *w,
   packBF<<<(n * k + 255) / 256, 256>>>((const unsigned *)x,
                                        (unsigned short *)scratch, n * k);
   float one = 1, zero = 0;
+  if (!stride) {
+    auto expanded = (uint2 *)((unsigned short *)scratch + n * k);
+    expandTiles<<<m *(k / 512), 128>>>((const unsigned *)w, expanded, k);
+    w = expanded;
+    stride = k + 64;
+  }
   if (stride != k && m % 32 == 0) {
     promptTiles<2, 2><<<dim3(m / 32, (n + 31) / 32), 32>>>(
         (const bfTile *)w, (const bfTile *)scratch, y, n, k / 16, m,
@@ -533,7 +608,13 @@ extern "C" int bfBatch(rocblas_handle h, const float *x, const void *w,
 template <int K>
 void project(const float4 *x, const uint2 *a, const uint2 *b, const uint2 *c,
              float *y, float *values, int stride) {
-  if (c)
+  if (!stride) {
+    if (c)
+      bf16mv<K, 3, false, 1, true>
+          <<<4096, 128>>>(x, a, y, stride, b, c, values);
+    else
+      bf16mv<K, 2, false, 1, true><<<6 * K, 128>>>(x, a, y, stride, b);
+  } else if (c)
     bf16mv<K, 3><<<4096, 128>>>(x, a, y, stride, b, c, values);
   else
     bf16mv<K, 2><<<6 * K, 128>>>(x, a, y, stride, b);

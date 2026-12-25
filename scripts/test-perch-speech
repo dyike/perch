@@ -16,12 +16,20 @@ from pathlib import Path
 os.chdir(Path(__file__).resolve().parents[1])
 parser = argparse.ArgumentParser()
 parser.add_argument("--gufo", action="store_true", help="also test the locally installed Gufo Podman image")
-parser.add_argument("--long", action="store_true", help="synthesize a longer Chinese passage")
+sample = parser.add_mutually_exclusive_group()
+sample.add_argument("--mixed", action="store_true", help="check GitHub in a Chinese sentence")
+sample.add_argument("--paragraph", action="store_true", help="check five sentences for omissions or silent loops")
+sample.add_argument("--long", action="store_true", help="synthesize a longer Chinese passage")
 parser.add_argument("--fixture", type=Path,
                     default=Path("../gufo/tests/functional/fixtures/audio/clear-english-voice.wav"))
 args = parser.parse_args()
 sentence = "你好，今天是星期五，欢迎使用语音服务。"
-if args.long:
+if args.mixed:
+    sentence = "我把代码提交到 GitHub 上了。"
+elif args.paragraph:
+    sentence = ("今天早上，我沿着河边的小路走了一圈。天空刚刚放晴，树叶上还挂着水珠。走到桥头的时候，我在一家小店买了热豆浆和包子。"
+                "吃过早饭，我回到家里，打开电脑，把昨天整理好的照片发给了朋友。下午如果不下雨，我们打算一起去公园看看新开的花。")
+elif args.long:
     sentence = "早上好，今天的天气很适合出门散步。沿着河边往前走，过了小桥，就能看到一片开满鲜花的草地。"
 models = {"asr": "qwen3-asr-1.7b", "tts": "qwen3-tts-12hz-1.7b-customvoice"}
 
@@ -104,7 +112,8 @@ for ref in ([True, False] if args.gufo else [False]):
                    greedy=True, repetition_penalty=1.05, response_format="pcm")
         pcm, elapsed = measure(label + " TTS", lambda: post(url + "speech", json.dumps(req).encode(), "application/json"))
         duration = len(pcm) / 48000
-        print(f"audio {duration:.2f}s, {duration / elapsed:.2f}x realtime")
+        pause = 0 if ref else max(0, sentence.count("。") - 1) * 0.16
+        print(f"audio {duration:.2f}s, {(duration-pause) / elapsed:.2f}x realtime excluding {pause:.2f}s inserted pauses")
         assert len(pcm) > 48000 and len(pcm) % 3840 == 0
         buf = BytesIO()
         with wave.open(buf, "wb") as wav:
@@ -127,4 +136,10 @@ for ref in ([True, False] if args.gufo else [False]):
                 assert events[-1]["type"] == "transcript.text.done"
                 text = "".join(e["delta"] for e in events[:-1])
                 print(source, "→ Perch ASR", text)
-                assert text == events[-1]["text"] == sentence
+                assert text == events[-1]["text"]
+                if args.paragraph:
+                    # ASR may choose a comma instead of a full stop at a pause.
+                    punctuation = str.maketrans("", "", "。，")
+                    assert text.translate(punctuation) == sentence.translate(punctuation)
+                else:
+                    assert text == sentence

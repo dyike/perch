@@ -39,7 +39,8 @@ func (a matrix) reshape(k int) matrix {
 }
 
 // Packed BF16 weights have a physical row stride independent of their
-// logical width. Never use the FP32 activation row offset for these.
+// logical width. A zero stride denotes losslessly packed 13-bit tiles.
+// Never use the FP32 activation row offset for these.
 type packedWeight struct {
 	p            uintptr
 	n, k, stride int
@@ -48,6 +49,7 @@ type packedWeight struct {
 func (w packedWeight) size() int { return w.n * w.k }
 
 type ops struct {
+	compactBF    func(uintptr, uintptr, int32, *int32) int32
 	bfAdd        func(uintptr, uintptr, uintptr, int32, int32, int32) int32
 	lookupCodes  func(*[16][2]uintptr, uintptr, uintptr, int32) int32
 	padRows      func(uintptr, uintptr, int32, int32, int32) int32
@@ -72,9 +74,10 @@ type ops struct {
 }
 
 type Engine struct {
-	packed map[string]packedWeight
-	books  [16][2]uintptr
-	mu     sync.Mutex
+	asrHead []packedWeight
+	packed  map[string]packedWeight
+	books   [16][2]uintptr
+	mu      sync.Mutex
 	ops
 	lib, h, arena uintptr
 	top           int
@@ -127,6 +130,7 @@ func Open(dir string, tts bool) (model *Engine, err error) {
 		return nil, err
 	}
 	for key, fn := range map[string]any{
+		"compactBF":    &g.compactBF,
 		"bfAdd":        &g.bfAdd,
 		"lookupCodes":  &g.lookupCodes,
 		"padRows":      &g.padRows,
@@ -167,7 +171,7 @@ func Open(dir string, tts bool) (model *Engine, err error) {
 		if g.packed["talker.codec_head.weight"].k != 2048 || g.weights["decoder.decoder.6.conv.weight"].n != 1 {
 			return nil, errors.New("invalid CustomVoice checkpoint")
 		}
-	} else if g.packed["thinker.lm_head.weight"].k != 2048 {
+	} else if len(g.asrHead) == 0 {
 		return nil, errors.New("expected Qwen3-ASR 1.7B checkpoint")
 	}
 	return g, nil
@@ -205,6 +209,33 @@ func (g *Engine) buf(n, k int) matrix {
 	a := matrix{g.arena + uintptr(4*g.top), n, k}
 	g.top += (n*k + 63) &^ 63
 	return a
+}
+
+// Decode directly from compact tiles. For talker prefill, retain row padding
+// on dense fallback and recreate it in scratch for compressed matrices.
+// The original BF16 upload stays intact until the entire tile check passes.
+func (g *Engine) loadVectors(data []byte, rows, k int, padded bool) packedWeight {
+	n := rows * k
+	if n <= 0 || n >= arenaSize || k%512 != 0 || len(data) != n*2 {
+		panic(errors.New("invalid speech projection dimensions"))
+	}
+	check(g.copyBuf(g.arena, uintptr(unsafe.Pointer(&data[0])), uintptr(len(data)), 1))
+	runtime.KeepAlive(data)
+	compact := g.arena + uintptr(n*2)
+	var invalid int32
+	check(g.compactBF(g.arena, compact, int32(n), &invalid))
+	src, words, stride := compact, n/32*13, 0
+	if invalid != 0 {
+		src, words, stride = g.arena, n/2, k
+		if padded {
+			w := packedWeight{p: g.alloc(rows * (k + 64) / 2), n: rows, k: k, stride: k + 64}
+			check(g.padRows(w.p, src, int32(rows), int32(k), int32(w.stride)))
+			return w
+		}
+	}
+	w := packedWeight{p: g.alloc(words), n: rows, k: k, stride: stride}
+	check(g.copyBuf(w.p, src, uintptr(words*4), 3))
+	return w
 }
 
 func (g *Engine) load(path string) error {
@@ -258,6 +289,26 @@ func (g *Engine) load(path string) error {
 		if bytes == 2 && len(t.Shape) >= 2 && (n/t.Shape[0])%4 == 0 && !strings.Contains(name, "codec_embedding") {
 			w := packedWeight{n: t.Shape[0], k: n / t.Shape[0]}
 			w.stride = w.k
+			if name == "thinker.lm_head.weight" && w.k == 2048 {
+				// Isolate outliers to a single shard instead of falling back for
+				// the entire vocabulary. This also bounds upload scratch space.
+				for i := 0; i < w.n; i += 8192 {
+					rows := min(w.n-i, 8192)
+					off := end + lo + i*w.k*2
+					g.asrHead = append(g.asrHead, g.loadVectors(data[off:off+rows*w.k*2], rows, w.k, false))
+				}
+				continue
+			}
+			// Compress the bandwidth-bound talker projections. Leave 6144-wide
+			// down projections padded for prefill and single-token decoding.
+			if strings.HasPrefix(name, "talker.model.layers.") && w.k == 2048 && w.n%32 == 0 && w.n <= 8192 {
+				g.packed[name] = g.loadVectors(data[end+lo:end+hi], w.n, w.k, true)
+				continue
+			}
+			if strings.HasPrefix(name, predictor) && (w.k == 1024 || w.k == 2048 || w.k == 3072) && n < arenaSize {
+				g.packed[name] = g.loadVectors(data[end+lo:end+hi], w.n, w.k, false)
+				continue
+			}
 			// Offset adjacent projection rows by one extra 128-byte line.
 			// Keep embedding tables and the dense expansion fallback contiguous.
 			wide := w.k == 2048 || w.k == 6144
@@ -346,11 +397,18 @@ func (g *Engine) fc(x matrix, name string) matrix {
 			panic(fmt.Errorf("invalid projection %s", name))
 		}
 		y = g.buf(x.n, w.n)
-		if x.n <= 2 && (x.k == 1024 || x.k == 2048 || x.k == 3072 || x.k == 6144) {
-			check(g.bfLinear(x.p, w.p, y.p, int32(w.k), int32(w.n), int32(w.stride), int32(x.n)))
+		small := x.n <= 2 && (x.k == 1024 || x.k == 2048 || x.k == 3072 || x.k == 6144)
+		if small || (w.stride == 0 && w.n%32 != 0) {
+			for i := 0; i < x.n; i += 2 {
+				check(g.bfLinear(x.rows(i, 1).p, w.p, y.rows(i, 1).p, int32(w.k), int32(w.n), int32(w.stride), int32(min(2, x.n-i))))
+			}
 		} else if x.k%8 == 0 && w.n%8 == 0 {
 			mark := g.top
-			scratch := g.buf(x.n, x.k/2)
+			size := x.n * x.k / 2
+			if w.stride == 0 {
+				size += w.n * (w.k + 64) / 2
+			}
+			scratch := g.buf(1, size)
 			check(g.bfBatch(g.h, x.p, w.p, y.p, scratch.p, int32(x.n), int32(x.k), int32(w.n), int32(w.stride)))
 			g.top = mark
 		} else {

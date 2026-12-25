@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 var voices = map[string]int{"serena": 3066, "vivian": 3065, "uncle_fu": 3010, "ryan": 3061, "aiden": 2861, "ono_anna": 2873, "sohee": 2864, "eric": 2875, "dylan": 2878}
@@ -21,6 +22,18 @@ type Speech struct {
 
 const predictor = "talker.code_predictor."
 const codec = "talker.model.codec_embedding"
+
+func (g *Engine) promptTokens(s Speech) ([]int, int) {
+	var ids []int
+	if s.Instructions != "" {
+		ids = g.tok.Encode("<|im_start|>user\n" + s.Instructions + "<|im_end|>\n")
+	}
+	ids = append(ids, 151644, 77091, 198)
+	role := len(ids)
+	ids = append(ids, g.tok.Encode(s.Input)...)
+	ids = append(ids, 151673, 151672, 151671)
+	return ids, role
+}
 
 func (g *Engine) prompt(s Speech) (matrix, matrix, error) {
 	voice := strings.ToLower(s.Voice)
@@ -48,17 +61,7 @@ func (g *Engine) prompt(s Speech) (matrix, matrix, error) {
 		prefix = []int{2154, 2156, id, 2157}
 	}
 	prefix = append(prefix, speaker)
-	if strings.TrimSpace(s.Input) == "" || strings.Contains(s.Input+s.Instructions, "<|") {
-		return matrix{}, matrix{}, errors.New("expected plain speech input")
-	}
-	var ids []int
-	if s.Instructions != "" {
-		ids = g.tok.Encode("<|im_start|>user\n" + s.Instructions + "<|im_end|>\n")
-	}
-	ids = append(ids, 151644, 77091, 198)
-	role := len(ids)
-	ids = append(ids, g.tok.Encode(s.Input)...)
-	ids = append(ids, 151673, 151672, 151671)
+	ids, role := g.promptTokens(s)
 	if len(ids) > 768 {
 		return matrix{}, matrix{}, errors.New("TTS input too long")
 	}
@@ -116,6 +119,51 @@ func (g *Engine) frame(h matrix, first int, d *decoder, next, pad matrix) codes 
 	return frame
 }
 
+// A single greedy decode may get stuck emitting silence at a full stop.
+// Start a new utterance at unambiguous sentence ends. Keep closing quotes
+// and punctuation together and avoid breaking decimals and domain names.
+func speechParts(text string) []string {
+	var parts []string
+	start := 0
+	boundary := false
+	for i, r := range text {
+		if boundary && !unicode.IsSpace(r) && !strings.ContainsRune("。！？!?….”’」』）》】)]", r) {
+			if part := strings.TrimSpace(text[start:i]); part != "" {
+				parts = append(parts, part)
+			}
+			start = i
+			boundary = false
+		}
+		switch r {
+		case '。', '！', '？', '\n':
+			boundary = true
+		case '!', '?', '.':
+			if i+1 < len(text) && (text[i+1] == ' ' || text[i+1] == '\t') {
+				boundary = boundary || r != '.' || !abbreviation(text[start:i])
+			}
+		}
+	}
+	if part := strings.TrimSpace(text[start:]); part != "" {
+		parts = append(parts, part)
+	}
+	return parts
+}
+
+// Keep initials, common titles and abbreviations such as U.S. together.
+func abbreviation(before string) bool {
+	word := before[strings.LastIndexAny(before, " \n\t")+1:]
+	switch strings.ToLower(word) {
+	case "dr", "mr", "mrs", "ms", "prof", "e.g", "i.e":
+		return true
+	}
+	for _, piece := range strings.Split(word, ".") {
+		if len(piece) != 1 || !unicode.IsLetter(rune(piece[0])) {
+			return false
+		}
+	}
+	return true
+}
+
 // Synthesize streams mono 24 kHz signed little-endian PCM. A frame represents 80 ms.
 func (g *Engine) Synthesize(ctx context.Context, s Speech, emit func([]byte) error) (err error) {
 	g.mu.Lock()
@@ -124,6 +172,34 @@ func (g *Engine) Synthesize(ctx context.Context, s Speech, emit func([]byte) err
 	if g.h == 0 || !g.tts {
 		return errors.New("expected TTS engine")
 	}
+	if strings.TrimSpace(s.Input) == "" || strings.Contains(s.Input+s.Instructions, "<|") {
+		return errors.New("expected plain speech input")
+	}
+	parts := speechParts(s.Input)
+	if len(parts) > 1 {
+		if ids, _ := g.promptTokens(s); len(ids) > 768 {
+			return errors.New("TTS input too long")
+		}
+	}
+	for i, part := range parts {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		if i != 0 {
+			// Two 80 ms frames separate sentences without clipping either end.
+			if err = emit(make([]byte, 2*2*samplesPerFrame)); err != nil {
+				return err
+			}
+		}
+		s.Input = part
+		if err = g.synthesizePart(ctx, s, emit); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (g *Engine) synthesizePart(ctx context.Context, s Speech, emit func([]byte) error) error {
 	g.top = 0
 	x, pad, err := g.prompt(s)
 	if err != nil {

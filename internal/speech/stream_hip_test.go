@@ -22,7 +22,9 @@ func TestSpeechGPU(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer g.Close()
+	testCompactHead(t, g)
 	testPromptProjection(t, g, "talker.model.layers.0.self_attn.q_proj", 2048)
+	testPromptProjection(t, g, "talker.model.layers.1.self_attn.q_proj", 2048)
 	testPromptProjection(t, g, "talker.model.layers.0.mlp.down_proj", 6144)
 	testPromptProjection(t, g, predictor+"model.layers.0.self_attn.q_proj", 1024)
 	testCodebooks(t, g)
@@ -95,7 +97,17 @@ func testGroupedDecode(t *testing.T, g *Engine, prefix string, width int) {
 	keys, values := g.buf(1, 1024), g.buf(1, 1024)
 	q := g.groupedAttention(h, a+"self_attn.", keys, values, 37)
 	if q.p == 0 {
-		t.Fatal("expected grouped QKV")
+		// The projection dispatcher must fall back when an outlier makes
+		// just one matrix in the group dense. Exercise a uniform layer too.
+		stride := func(part string) int { return g.packed[a+"self_attn."+part+"_proj.weight"].stride }
+		if stride("q") == stride("k") && stride("k") == stride("v") {
+			t.Fatal("expected grouped QKV")
+		}
+		a = prefix + ".layers.1."
+		q = g.groupedAttention(h, a+"self_attn.", keys, values, 37)
+		if q.p == 0 {
+			t.Fatal("no uniform QKV group")
+		}
 	}
 	for _, name := range []string{a + "self_attn.o_proj", a + "mlp.down_proj"} {
 		k := g.packed[name+".weight"].k
@@ -165,5 +177,42 @@ func testCodebooks(t *testing.T, g *Engine) {
 		if diff := math.Abs(float64(v - want[i])); !(diff <= 1e-6) {
 			t.Fatalf("codebook element %d: %g vs %g", i, v, want[i])
 		}
+	}
+}
+
+// Compare a compact head shard and its dense fallback in one vocabulary.
+// Exercise both signs, all five variable exponent bits and all mantissas.
+func testCompactHead(t *testing.T, g *Engine) {
+	t.Helper()
+	const width, rows = 2048, 32
+	raw := make([]byte, 2*rows*width)
+	for i := range rows * width {
+		v := uint16((i/4*137 + i%4*73) % 8192)
+		binary.LittleEndian.PutUint16(raw[i*2:], 0x3000|(v&0xfff)|(v>>12)<<15)
+	}
+	packed := g.loadVectors(raw, rows, width, false)
+	// An outlier anywhere, including the final lane, must preserve the full shard.
+	binary.LittleEndian.PutUint16(raw[len(raw)-2:], 0)
+	dense := g.loadVectors(raw, rows, width, false)
+	if packed.stride != 0 || dense.stride != width {
+		t.Fatal("incorrect projection layout selection")
+	}
+	g.asrHead = []packedWeight{packed, dense}
+	defer func() { g.asrHead = nil }()
+	g.top = 0
+	x := make([]float32, width)
+	for i := range x {
+		x[i] = float32((i*97)%251-125) / 128
+	}
+	x[width-1] = 0
+	scores := g.get(g.asrScores(g.put(x, width)))
+	if !slices.Equal(scores[:rows], scores[rows:]) {
+		t.Fatal("compact projection changed logits")
+	}
+	x = make([]float32, width)
+	x[width-1] = 1
+	scores = g.get(g.asrScores(g.put(x, width)))
+	if scores[rows-1] == 0 || scores[2*rows-1] != 0 {
+		t.Fatal("outlier overwritten")
 	}
 }
