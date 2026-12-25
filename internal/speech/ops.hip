@@ -123,8 +123,10 @@ extern "C" int rope(float *x, int n, int heads, int d, int pos, int theta) {
   return hipGetLastError();
 }
 // causal = 0 for the bidirectional ASR encoder, >0 for a sliding causal window.
-__global__ void attend(const float *q, const float *k, const float *v, float *y,
-                       int n, int pos, int kv, int d, int causal) {
+template <int d>
+__global__ void attend(const float *__restrict__ q, const float *__restrict__ k,
+                       const float *__restrict__ v, float *y, int n, int pos,
+                       int kv, int causal) {
   __shared__ float scores[2048], tmp[128];
   int row = blockIdx.x, head = row % 16, t = threadIdx.x;
   int end = causal ? pos + row / 16 + 1 : n,
@@ -135,8 +137,15 @@ __global__ void attend(const float *q, const float *k, const float *v, float *y,
   float peak = -INFINITY;
   for (int i = start + t; i < end; i += 128) {
     float a = 0;
-    for (int j = 0; j < d; j++)
-      a += q[j] * k[i * kv * d + j];
+#pragma unroll
+    for (int j = 0; j < d; j += 4) {
+      float4 u = ((const float4 *)q)[j / 4],
+             b = ((const float4 *)(k + i * kv * d))[j / 4];
+      a += u.x * b.x;
+      a += u.y * b.y;
+      a += u.z * b.z;
+      a += u.w * b.w;
+    }
     a *= rsqrtf((float)d);
     scores[i - start] = a;
     peak = fmaxf(peak, a);
@@ -157,6 +166,7 @@ __global__ void attend(const float *q, const float *k, const float *v, float *y,
   total = sum(total);
   if (t < d) {
     float z = 0;
+#pragma unroll 8
     for (int i = start; i < end; i++)
       z += scores[i - start] * v[i * kv * d + t];
     y[row * d + t] = z / total;
@@ -166,7 +176,12 @@ extern "C" int attention(const float *q, const float *k, const float *v,
                          float *y, int n, int pos, int kv, int d, int causal) {
   if (n + pos > 2048 || d > 128)
     return -1;
-  attend<<<n * 16, 128>>>(q, k, v, y, n, pos, kv, d, causal);
+  if (d == 128)
+    attend<128><<<n * 16, 128>>>(q, k, v, y, n, pos, kv, causal);
+  else if (d == 64)
+    attend<64><<<n * 16, 128>>>(q, k, v, y, n, pos, kv, causal);
+  else
+    return hipErrorInvalidValue;
   return hipGetLastError();
 }
 // NHWC stride-two convolutions for the ASR encoder.
@@ -258,10 +273,29 @@ extern "C" int conv(rocblas_handle h, const float *x, const float *w, float *y,
 // Decode directly from BF16 to reduce bandwidth on single-token steps.
 // Fixed widths let the compiler issue independent weight reads together.
 // Four 32-lane waves reduce in the same order as the original 128-lane tree.
-template <int K>
+template <int K, int Parts = 1>
 __global__ void bf16mv(const float4 *__restrict__ x,
-                       const uint2 *__restrict__ w, float *y) {
+                       const uint2 *__restrict__ w, float *y,
+                       const uint2 *second = nullptr,
+                       const uint2 *third = nullptr, float *values = nullptr) {
   int row = blockIdx.x, lane = threadIdx.x;
+  if constexpr (Parts == 3) {
+    if (row >= 3072) {
+      w = third;
+      row -= 3072;
+      y = values;
+    } else if (row >= 2048) {
+      w = second;
+      row -= 2048;
+      y += 2048;
+    }
+  } else if constexpr (Parts == 2) {
+    if (row >= 3 * K) {
+      w = second;
+      row -= 3 * K;
+      y += 3 * K;
+    }
+  }
   float acc = 0;
 #pragma unroll
   for (int i = 0; i < K / 512; i++) {
@@ -380,14 +414,91 @@ __global__ void packBF(const unsigned *input, unsigned short *dst, int count) {
     dst[i] = (bits + 0x7fff + ((bits >> 16) & 1)) >> 16;
   }
 }
+// One gfx1151 wave computes 16 output channels for up to 32 prompt
+// positions. The two 16-lane halves share operands and emit alternate rows.
+using bfTile = short __attribute__((ext_vector_type(16)));
+using accumTile = float __attribute__((ext_vector_type(8)));
+__global__ void shortPrompt(const bfTile *__restrict__ w,
+                            const bfTile *__restrict__ x, float *y, int n,
+                            int tiles, int m) {
+  int lane = threadIdx.x % 16, row = blockIdx.x * 16 + lane;
+  accumTile acc[2] = {};
+#pragma unroll 4
+  for (int i = 0; i < tiles; i++) {
+    auto a = w[row * tiles + i];
+#pragma unroll
+    for (int j = 0; j < 2; j++) {
+      auto b = x[min(n - 1, j * 16 + lane) * tiles + i];
+      acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc[j]);
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < 2; j++) {
+    int col = 16 * j + lane;
+    if (col < n) {
+#pragma unroll
+      for (int u = 0; u < 8; u++)
+        y[col * m + blockIdx.x * 16 + u * 2 + threadIdx.x / 16] = acc[j][u];
+    }
+  }
+}
 extern "C" int bfBatch(rocblas_handle h, const float *x, const void *w,
                        float *y, void *scratch, int n, int k, int m) {
   packBF<<<(n * k + 255) / 256, 256>>>((const unsigned *)x,
                                        (unsigned short *)scratch, n * k);
   float one = 1, zero = 0;
+  if (n <= 32 && k % 128 == 0 && m % 16 == 0 && m >= 1024) {
+    shortPrompt<<<m / 16, 32>>>((const bfTile *)w, (const bfTile *)scratch, y,
+                                n, k / 16, m);
+    return hipGetLastError();
+  }
   return rocblas_gemm_ex(
       h, rocblas_operation_transpose, rocblas_operation_none, m, n, k, &one, w,
       rocblas_datatype_bf16_r, k, scratch, rocblas_datatype_bf16_r, k, &zero, y,
       rocblas_datatype_f32_r, m, y, rocblas_datatype_f32_r, m,
       rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0);
+}
+
+// Q/K/V or gate/up share one input. Select a matrix per block and put V
+// directly into the cache. Q and K stay adjacent for the normalization pass.
+template <int K>
+void project(const float4 *x, const uint2 *a, const uint2 *b, const uint2 *c,
+             float *y, float *values) {
+  if (c)
+    bf16mv<K, 3><<<4096, 128>>>(x, a, y, b, c, values);
+  else
+    bf16mv<K, 2><<<6 * K, 128>>>(x, a, y, b);
+}
+extern "C" int projectGroup(const float4 *x, const uint2 *a, const uint2 *b,
+                            const uint2 *c, float *y, float *values, int k) {
+  if (k == 1024)
+    project<1024>(x, a, b, c, y, values);
+  else if (k == 2048)
+    project<2048>(x, a, b, c, y, values);
+  else
+    return hipErrorInvalidValue;
+  return hipGetLastError();
+}
+// Each lane owns a rotary pair. Pairing halves first preserves the original
+// 128-element RMS reduction order.
+__global__ void normRotate(float *qk, const float *qw, const float *kw,
+                           float *keys, int pos) {
+  int head = blockIdx.x, j = threadIdx.x;
+  float *in = qk + 128 * head;
+  float *out = head < 16 ? in : keys + (head - 16) * 128;
+  const float *w = head < 16 ? qw : kw;
+  float a = in[j], b = in[j + 64];
+  float aa = a * a, bb = b * b;
+  float inv = rsqrtf(sum(aa + bb) / 128.f + 1e-6f);
+  a = a * inv * w[j];
+  b = b * inv * w[j + 64];
+  float angle = pos * powf(1000000.f, -2.f * j / 128.f);
+  float s = sinf(angle), c = cosf(angle);
+  out[j] = a * c - b * s;
+  out[j + 64] = b * c + a * s;
+}
+extern "C" int rotateGroup(float *qk, const float *qw, const float *kw,
+                           float *keys, int pos) {
+  normRotate<<<24, 64>>>(qk, qw, kw, keys, pos);
+  return hipGetLastError();
 }

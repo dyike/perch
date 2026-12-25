@@ -4,6 +4,7 @@ package speech
 
 import (
 	"encoding/binary"
+	"math"
 	"os"
 	"testing"
 )
@@ -19,6 +20,9 @@ func TestSpeechGPU(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer g.Close()
+	testPromptProjection(t, g)
+	testGroupedDecode(t, g, "talker.model", 2048)
+	testGroupedDecode(t, g, predictor+"model", 1024)
 	scores := make([]float32, 151936)
 	scores[2049], scores[150000] = 1, 1
 	if id := g.bestToken(g.put(scores, len(scores))); id != 2049 {
@@ -46,5 +50,60 @@ func TestSpeechGPU(t *testing.T) {
 	}
 	if peak > 2 {
 		t.Fatalf("PCM differs by %d across chunk sizes", peak)
+	}
+}
+
+// A single nonzero input selects a column up to WMMA rounding.
+// Check both halves of a wave and partial prompt tiles.
+func testPromptProjection(t *testing.T, g *Engine) {
+	t.Helper()
+	const name = "talker.model.layers.0.self_attn.q_proj"
+	for _, n := range []int{3, 16, 17, 31, 32, 33} {
+		g.top = 0
+		x := make([]float32, n*2048)
+		for i := range n {
+			x[i*2048+(i*83)%2048] = 1
+		}
+		input := g.put(x, 2048)
+		got := g.get(g.fc(input, name))
+		for i := range n {
+			ref := g.get(g.fc(input.rows(i, 1), name))
+			for j, w := range ref {
+				v := got[i*2048+j]
+				if diff := math.Abs(float64(v - w)); !(diff <= 1e-6*math.Abs(float64(w))) {
+					t.Fatalf("projection %d rows at [%d,%d]: %g vs %g", n, i, j, v, w)
+				}
+			}
+		}
+	}
+}
+
+func testGroupedDecode(t *testing.T, g *Engine, prefix string, width int) {
+	t.Helper()
+	g.top = 0
+	a := prefix + ".layers.0."
+	x := make([]float32, width)
+	for i := range x {
+		x[i] = float32(i%31-15) / 16
+	}
+	h := g.put(x, width)
+	keys, values := g.buf(1, 1024), g.buf(1, 1024)
+	q := g.groupedAttention(h, a+"self_attn.", keys, values, 37)
+	if q.p == 0 {
+		t.Fatal("expected grouped QKV")
+	}
+	gate, up := g.gateUp(h, a+"mlp.")
+	for name, got := range map[string]matrix{"self_attn.q": q, "self_attn.k": keys, "self_attn.v": values, "mlp.gate": gate, "mlp.up": up} {
+		ref := g.fc(h, a+name+"_proj")
+		if name == "self_attn.q" || name == "self_attn.k" {
+			ref = g.norm(ref.reshape(128), a+name+"_norm", 0)
+			check(g.rope(ref.p, 1, int32(ref.n), 128, 37, 1000000))
+		}
+		want := g.get(ref)
+		for i, v := range g.get(got) {
+			if diff := math.Abs(float64(v - want[i])); !(diff <= 1e-5) {
+				t.Fatalf("%s %s at %d: %g vs %g", prefix, name, i, v, want[i])
+			}
+		}
 	}
 }

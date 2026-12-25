@@ -97,6 +97,19 @@ func mel(samples []float32) ([]float32, int) {
 	return out, frames
 }
 
+// Each 100-frame audio tile restarts at position zero.
+var audioPositions = sync.OnceValue(func() []float32 {
+	positions := make([]float32, 13*1024)
+	for j := range 512 {
+		freq := math.Pow(10000, -float64(j)/511)
+		for i := range 13 {
+			s, c := math.Sincos(float64(i) * freq)
+			positions[i*1024+j], positions[i*1024+j+512] = float32(s), float32(c)
+		}
+	}
+	return positions
+})
+
 func (g *Engine) audio(samples []float32) matrix {
 	features, frames := mel(samples)
 	n := frames/100*13 + (frames%100+7)/8
@@ -124,11 +137,8 @@ func (g *Engine) audio(samples []float32) matrix {
 		g.top = mark
 	}
 	positions := make([]float32, x.size())
-	for i := range n {
-		for j := range 512 {
-			s, c := math.Sincos(float64(i%13) * math.Pow(10000, -float64(j)/511))
-			positions[i*1024+j], positions[i*1024+j+512] = float32(s), float32(c)
-		}
+	for i := 0; i < len(positions); i += 13 * 1024 {
+		copy(positions[i:], audioPositions())
 	}
 	g.apply(x, g.put(positions, 1024), matrix{}, 3)
 	for i := range 24 {
@@ -194,18 +204,21 @@ func (g *Engine) Transcribe(ctx context.Context, samples []float32, language, pr
 		ids := append([]int{151644, 8948, 198}, g.tok.Encode(prompt)...)
 		ids = append(ids, 151645, 198, 151644, 872, 198, 151669)
 		offset := len(ids)
-		ids = append(ids, make([]int, audio.n)...)
 		ids = append(ids, 151670, 151645, 198, 151644, 77091, 198)
 		if language != "" {
 			ids = append(ids, g.tok.Encode("language "+language+"<asr_text>")...)
 		}
-		if len(ids) > 1024 {
+		if len(ids)+audio.n > 1024 {
 			return result, errors.New("ASR prompt too long")
 		}
-		d := g.decoder("thinker.model", 28, 2048, len(ids)+512)
+		d := g.decoder("thinker.model", 28, 2048, len(ids)+audio.n+512)
 		mark := g.top
-		x := g.embed("thinker.model.embed_tokens", ids)
+		// Leave the audio span empty instead of embedding placeholder tokens.
+		w := g.packed["thinker.model.embed_tokens.weight"]
+		x := g.buf(len(ids)+audio.n, audio.k)
+		g.embedInto(x.rows(0, offset), w, ids[:offset])
 		g.copy(x.rows(offset, audio.n), audio)
+		g.embedInto(x.rows(offset+audio.n, len(ids)-offset), w, ids[offset:])
 		var buf strings.Builder
 		ready := language != ""
 		firstPiece := true

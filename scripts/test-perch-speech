@@ -90,7 +90,7 @@ def measure(label, run):
     runs = [run() for _ in range(4)][1:]
     first, total = (statistics.mean(row[i] for row in runs) for i in (0, 1))
     print(f"{label} first byte {first:.3f}s, total {total:.3f}s", flush=True)
-    return runs[-1][2]
+    return runs[-1][2], total
 
 
 outputs = {}
@@ -99,8 +99,9 @@ for ref in ([True, False] if args.gufo else [False]):
     with server("tts", ref) as url:
         req = dict(model=models["tts"], voice="vivian", language="chinese", input=sentence,
                    greedy=True, repetition_penalty=1.05, response_format="pcm")
-        pcm = measure(label + " TTS", lambda: post(url + "speech", json.dumps(req).encode(), "application/json"))
-        print(f"audio {len(pcm)/48000:.2f}s")
+        pcm, elapsed = measure(label + " TTS", lambda: post(url + "speech", json.dumps(req).encode(), "application/json"))
+        duration = len(pcm) / 48000
+        print(f"audio {duration:.2f}s, {duration / elapsed:.2f}x realtime")
         assert len(pcm) > 48000 and len(pcm) % 3840 == 0
         buf = BytesIO()
         with wave.open(buf, "wb") as wav:
@@ -111,7 +112,7 @@ for ref in ([True, False] if args.gufo else [False]):
     with server("asr", ref) as url:
         if args.fixture.is_file():
             audio = args.fixture.read_bytes()
-            result = measure(label + " ASR", lambda: transcribe(url, audio))
+            result, _ = measure(label + " ASR", lambda: transcribe(url, audio))
             text = json.loads(result)["text"]
             print(text)
             if args.fixture.with_suffix(".txt").is_file():

@@ -39,22 +39,24 @@ func (a matrix) reshape(k int) matrix {
 }
 
 type ops struct {
-	greedy    func(uintptr, int32, uintptr) int32
-	bfBatch   func(uintptr, uintptr, uintptr, uintptr, uintptr, int32, int32, int32) int32
-	choose    func(uintptr, uintptr, uintptr, uintptr, uintptr) int32
-	bfLinear  func(uintptr, uintptr, uintptr, int32, int32) int32
-	conv      func(uintptr, uintptr, uintptr, uintptr, uintptr, int32, int32, int32, int32, int32, int32) int32
-	initBlas  func(*uintptr) int32
-	closeBlas func(uintptr) int32
-	allocBuf  func(*uintptr, uintptr) int32
-	freeBuf   func(uintptr) int32
-	copyBuf   func(uintptr, uintptr, uintptr, int32) int32
-	linear    func(uintptr, uintptr, uintptr, uintptr, int32, int32, int32) int32
-	normalize func(uintptr, uintptr, uintptr, uintptr, int32, int32, int32) int32
-	point     func(uintptr, uintptr, uintptr, int32, int32, int32) int32
-	rope      func(uintptr, int32, int32, int32, int32, int32) int32
-	attention func(uintptr, uintptr, uintptr, uintptr, int32, int32, int32, int32, int32) int32
-	unfold    func(uintptr, uintptr, int32, int32, int32, int32) int32
+	projectGroup func(uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, int32) int32
+	rotateGroup  func(uintptr, uintptr, uintptr, uintptr, int32) int32
+	greedy       func(uintptr, int32, uintptr) int32
+	bfBatch      func(uintptr, uintptr, uintptr, uintptr, uintptr, int32, int32, int32) int32
+	choose       func(uintptr, uintptr, uintptr, uintptr, uintptr) int32
+	bfLinear     func(uintptr, uintptr, uintptr, int32, int32) int32
+	conv         func(uintptr, uintptr, uintptr, uintptr, uintptr, int32, int32, int32, int32, int32, int32) int32
+	initBlas     func(*uintptr) int32
+	closeBlas    func(uintptr) int32
+	allocBuf     func(*uintptr, uintptr) int32
+	freeBuf      func(uintptr) int32
+	copyBuf      func(uintptr, uintptr, uintptr, int32) int32
+	linear       func(uintptr, uintptr, uintptr, uintptr, int32, int32, int32) int32
+	normalize    func(uintptr, uintptr, uintptr, uintptr, int32, int32, int32) int32
+	point        func(uintptr, uintptr, uintptr, int32, int32, int32) int32
+	rope         func(uintptr, int32, int32, int32, int32, int32) int32
+	attention    func(uintptr, uintptr, uintptr, uintptr, int32, int32, int32, int32, int32) int32
+	unfold       func(uintptr, uintptr, int32, int32, int32, int32) int32
 }
 
 type Engine struct {
@@ -113,22 +115,24 @@ func Open(dir string, tts bool) (model *Engine, err error) {
 		return nil, err
 	}
 	for key, fn := range map[string]any{
-		"choose":    &g.choose,
-		"bfBatch":   &g.bfBatch,
-		"greedy":    &g.greedy,
-		"bfLinear":  &g.bfLinear,
-		"conv":      &g.conv,
-		"initBlas":  &g.initBlas,
-		"closeBlas": &g.closeBlas,
-		"allocBuf":  &g.allocBuf,
-		"freeBuf":   &g.freeBuf,
-		"copyBuf":   &g.copyBuf,
-		"linear":    &g.linear,
-		"normalize": &g.normalize,
-		"point":     &g.point,
-		"rope":      &g.rope,
-		"attention": &g.attention,
-		"unfold":    &g.unfold,
+		"projectGroup": &g.projectGroup,
+		"rotateGroup":  &g.rotateGroup,
+		"choose":       &g.choose,
+		"bfBatch":      &g.bfBatch,
+		"greedy":       &g.greedy,
+		"bfLinear":     &g.bfLinear,
+		"conv":         &g.conv,
+		"initBlas":     &g.initBlas,
+		"closeBlas":    &g.closeBlas,
+		"allocBuf":     &g.allocBuf,
+		"freeBuf":      &g.freeBuf,
+		"copyBuf":      &g.copyBuf,
+		"linear":       &g.linear,
+		"normalize":    &g.normalize,
+		"point":        &g.point,
+		"rope":         &g.rope,
+		"attention":    &g.attention,
+		"unfold":       &g.unfold,
 	} {
 		purego.RegisterLibFunc(fn, g.lib, key)
 	}

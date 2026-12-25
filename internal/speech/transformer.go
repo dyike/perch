@@ -27,13 +27,20 @@ func (g *Engine) embed(name string, ids []int) matrix {
 		panic(fmt.Errorf("missing embedding %s", name))
 	}
 	y := g.buf(len(ids), w.k)
+	g.embedInto(y, w, ids)
+	return y
+}
+
+func (g *Engine) embedInto(y, w matrix, ids []int) {
+	if w.k != y.k || len(ids) != y.n {
+		panic(errors.New("invalid speech embedding dimensions"))
+	}
 	for i, id := range ids {
 		if id < 0 || id >= w.n {
 			panic(errors.New("speech token out of range"))
 		}
 		check(g.point(y.rows(i, 1).p, w.p+uintptr(2*id*w.k), 0, int32(w.k), 1, 6))
 	}
-	return y
 }
 
 func (g *Engine) attn(q, k, v matrix, pos, d, window int) matrix {
@@ -60,25 +67,70 @@ func (g *Engine) forward(d *decoder, x matrix) matrix {
 		p := d.prefix + ".layers." + strconv.Itoa(i) + "."
 		a := p + "self_attn."
 		h := g.norm(x, p+"input_layernorm", eps)
-		q, k, v := g.fc(h, a+"q_proj"), g.fc(h, a+"k_proj"), g.fc(h, a+"v_proj")
-		if head == 128 {
-			q = g.norm(q.reshape(head), a+"q_norm", 0).reshape(2048)
-			k = g.norm(k.reshape(head), a+"k_norm", 0).reshape(1024)
+		keys, values := d.keys[i].rows(d.pos, x.n), d.values[i].rows(d.pos, x.n)
+		q := g.groupedAttention(h, a, keys, values, d.pos)
+		if q.p == 0 {
+			var k, v matrix
+			q, k, v = g.fc(h, a+"q_proj"), g.fc(h, a+"k_proj"), g.fc(h, a+"v_proj")
+			if head == 128 {
+				q = g.norm(q.reshape(head), a+"q_norm", 0).reshape(2048)
+				k = g.norm(k.reshape(head), a+"k_norm", 0).reshape(1024)
+			}
+			for _, m := range []matrix{q, k} {
+				check(g.rope(m.p, int32(m.n), int32(m.k/head), int32(head), int32(d.pos), int32(theta)))
+			}
+			g.copy(keys, k)
+			g.copy(values, v)
 		}
-		for _, m := range []matrix{q, k} {
-			check(g.rope(m.p, int32(m.n), int32(m.k/head), int32(head), int32(d.pos), int32(theta)))
-		}
-		g.copy(d.keys[i].rows(d.pos, x.n), k)
-		g.copy(d.values[i].rows(d.pos, x.n), v)
 		y := g.attn(q, d.keys[i], d.values[i], d.pos, head, window)
 		g.apply(x, g.fc(y, a+"o_proj"), g.weights[p+"self_attn_layer_scale.scale"], 3)
 		g.top = mark
 		h = g.norm(x, p+"post_attention_layernorm", eps)
-		gate := g.fc(h, p+"mlp.gate_proj")
-		g.apply(gate, g.fc(h, p+"mlp.up_proj"), matrix{}, 2)
+		gate, up := g.gateUp(h, p+"mlp.")
+		g.apply(gate, up, matrix{}, 2)
 		g.apply(x, g.fc(gate, p+"mlp.down_proj"), g.weights[p+"mlp_layer_scale.scale"], 3)
 		g.top = mark
 	}
 	d.pos += x.n
 	return g.norm(x, d.prefix+".norm", eps)
+}
+
+// Group only the bias-free BF16 matrices of the talker, predictor and ASR
+// decoder. Other layouts use the regular projection and normalization paths.
+func (g *Engine) projection(name string, k, m int) uintptr {
+	w := g.packed[name+".weight"]
+	if w.k != k || w.n != m || g.weights[name+".bias"].p != 0 {
+		return 0
+	}
+	return w.p
+}
+
+func (g *Engine) groupedAttention(h matrix, a string, keys, values matrix, pos int) matrix {
+	if h.n != 1 || (h.k != 1024 && h.k != 2048) {
+		return matrix{}
+	}
+	q := g.projection(a+"q_proj", h.k, 2048)
+	k := g.projection(a+"k_proj", h.k, 1024)
+	v := g.projection(a+"v_proj", h.k, 1024)
+	qw, kw := g.weights[a+"q_norm.weight"], g.weights[a+"k_norm.weight"]
+	if q == 0 || k == 0 || v == 0 || qw.size() != 128 || kw.size() != 128 || g.weights[a+"q_norm.bias"].p != 0 || g.weights[a+"k_norm.bias"].p != 0 {
+		return matrix{}
+	}
+	qk := g.buf(3, 1024)
+	check(g.projectGroup(h.p, q, k, v, qk.p, values.p, int32(h.k)))
+	check(g.rotateGroup(qk.p, qw.p, kw.p, keys.p, int32(pos)))
+	return qk.rows(0, 2).reshape(2048)
+}
+
+func (g *Engine) gateUp(h matrix, p string) (matrix, matrix) {
+	if h.n == 1 && (h.k == 1024 || h.k == 2048) {
+		gate := g.projection(p+"gate_proj", h.k, 3*h.k)
+		up := g.projection(p+"up_proj", h.k, 3*h.k)
+		if gate != 0 && up != 0 {
+			pair := g.buf(2, 3*h.k)
+			check(g.projectGroup(h.p, gate, up, 0, pair.p, 0, int32(h.k)))
+			return pair.rows(0, 1), pair.rows(1, 1)
+		}
+	}
+	return g.fc(h, p+"gate_proj"), g.fc(h, p+"up_proj")
 }
