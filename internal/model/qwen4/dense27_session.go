@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
-	"slices"
 	"sync"
 
 	"github.com/dyike/perch/internal/compute"
@@ -110,31 +109,7 @@ func (w *Dense27Weights) UserPrompt(text string) ([]int, error) {
 }
 
 func (m *Model) userPromptNoThinking(text string) ([]int, error) {
-	user, err := m.Encode("user\n" + text)
-	if err != nil {
-		return nil, err
-	}
-	nl, err := m.Prompt("\n")
-	if err != nil {
-		return nil, err
-	}
-	blank, err := m.Prompt("\n\n")
-	if err != nil {
-		return nil, err
-	}
-	assistant, err := m.Encode("assistant\n")
-	if err != nil {
-		return nil, err
-	}
-	start, end := slices.Index(m.tokens, "<|im_start|>"), slices.Index(m.tokens, "<|im_end|>")
-	think, done := slices.Index(m.tokens, "<think>"), slices.Index(m.tokens, "</think>")
-	if min(start, end, think, done) < 0 {
-		return nil, errors.New("missing dense chat control tokens")
-	}
-	ids := append([]int{start}, user...)
-	ids = append(ids, end, nl, start)
-	ids = append(ids, assistant...)
-	return append(ids, think, blank, done, blank), nil
+	return m.chatNoThinking([]Message{{Role: "user", Content: text}})
 }
 
 func (w *Dense27Weights) Decode(ids []int) string { return w.file.Decode(ids) }

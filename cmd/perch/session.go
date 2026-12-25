@@ -15,6 +15,7 @@ import (
 const maxChatBytes = 32 << 20
 
 const modelName = "qwen4-35b-a3b"
+const flashModelName = "flash-next"
 
 type generator interface {
 	ChatIDs([]qwen4.Message) ([]int, error)
@@ -34,6 +35,9 @@ func prepare(m generator, messages []qwen4.Message, limit, window int) ([]int, i
 
 // 一个汉字可能横跨多个 token。等到字符完整后再发送，防止 JSON 编码引入乱码。
 func streamText(ctx context.Context, m generator, ids []int, n int, send func(string) error) (qwen4.Result, error) {
+	if err := ctx.Err(); err != nil {
+		return qwen4.Result{}, err
+	}
 	var pending string
 	var text strings.Builder
 	emit := func(piece string) error {

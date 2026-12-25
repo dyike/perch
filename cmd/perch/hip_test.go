@@ -81,7 +81,7 @@ func TestPrefillSettings(t *testing.T) {
 
 func TestFlashNextGufoConflicts(t *testing.T) {
 	for _, arg := range []string{"-mixed-precision=false", "-half-output"} {
-		err := runFlashNext([]string{"-gufo-prefill", arg, "-prompt", "test", "-dir", t.TempDir()})
+		err := runFlashNext("run", []string{"-gufo-prefill", arg, "-prompt", "test", "-dir", t.TempDir()})
 		if err == nil || !strings.Contains(err.Error(), "-gufo-prefill") {
 			t.Errorf("combining -gufo-prefill and %s returned %v", arg, err)
 		}
@@ -91,13 +91,13 @@ func TestFlashNextGufoConflicts(t *testing.T) {
 func TestFlashNextMTPDepth(t *testing.T) {
 	for _, args := range [][]string{nil, {"-mtp-depth=7"}, {"-mtp-depth=3"}, {"-mtp-depth=0"}, {"-mtp=false"}} {
 		// A missing prompt file stops the run after flag validation, before loading weights.
-		err := runFlashNext(append([]string{"-prompt-file", t.TempDir() + "/missing"}, args...))
+		err := runFlashNext("run", append([]string{"-prompt-file", t.TempDir() + "/missing"}, args...))
 		if !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("%v returned %v", args, err)
 		}
 	}
 	for _, args := range [][]string{{"-mtp=false", "-mtp-depth=3"}, {"-mtp=false", "-mtp-depth=0"}, {"-mtp", "-mtp-depth=-1"}, {"-mtp", "-mtp-depth=8"}} {
-		err := runFlashNext(append([]string{"-prompt", "test", "-dir", t.TempDir()}, args...))
+		err := runFlashNext("run", append([]string{"-prompt", "test", "-dir", t.TempDir()}, args...))
 		if err == nil || !strings.Contains(err.Error(), "-mtp-depth") {
 			t.Errorf("%v returned %v", args, err)
 		}

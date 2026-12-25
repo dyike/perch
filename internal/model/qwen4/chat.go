@@ -1,6 +1,7 @@
 package qwen4
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -61,4 +62,55 @@ func (m *Model) ChatIDs(messages []Message) ([]int, error) {
 	ids = append(ids, start)
 	ids = append(ids, role...)
 	return append(ids, think, endThink), nil
+}
+
+// Flash-Next and Dense27 use blank lines around the closing think marker
+// and do not prepend the Qwen4 reasoning system message.
+func (m *Model) chatNoThinking(messages []Message) ([]int, error) {
+	if len(messages) == 0 || messages[len(messages)-1].Role != "user" {
+		return nil, errors.New("expected a final user message")
+	}
+	nl, err := m.Prompt("\n")
+	if err != nil {
+		return nil, err
+	}
+	blank, err := m.Prompt("\n\n")
+	if err != nil {
+		return nil, err
+	}
+	assistant, err := m.Encode("assistant\n")
+	if err != nil {
+		return nil, err
+	}
+	start, end := slices.Index(m.tokens, "<|im_start|>"), slices.Index(m.tokens, "<|im_end|>")
+	think, done := slices.Index(m.tokens, "<think>"), slices.Index(m.tokens, "</think>")
+	if min(start, end, think, done) < 0 {
+		return nil, errors.New("missing chat control tokens")
+	}
+	var ids []int
+	for _, msg := range messages {
+		if strings.TrimSpace(msg.Content) == "" {
+			return nil, errors.New("empty chat message")
+		}
+		ids = append(ids, start)
+		text := msg.Content
+		switch msg.Role {
+		case "system", "user":
+			text = msg.Role + "\n" + text
+		case "assistant":
+			ids = append(ids, assistant...)
+			ids = append(ids, think, blank, done, blank)
+		default:
+			return nil, errors.New("unsupported chat role")
+		}
+		part, err := m.Encode(text)
+		if err != nil {
+			return nil, err
+		}
+		ids = append(ids, part...)
+		ids = append(ids, end, nl)
+	}
+	ids = append(ids, start)
+	ids = append(ids, assistant...)
+	return append(ids, think, blank, done, blank), nil
 }

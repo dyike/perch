@@ -66,14 +66,15 @@ func TestChatLimitsAndCancellation(t *testing.T) {
 }
 
 func TestChatAPI(t *testing.T) {
-	handler := api(&fakeChat{length: 5}, 3, qwen4.MaxContext)
+	handler := api(modelName, &fakeChat{length: 5}, 3, qwen4.MaxContext)
 	for _, tc := range []struct {
 		fields   string
 		code     int
 		contains string
 	}{
 		{`"stream":true`, 200, "data: [DONE]"},
-		{`"stream":false`, 200, `"content":"北京"`},
+		{`"stream":false`, 400, "stream=true"},
+		{`"stream_options":{"include_usage":true}`, 200, `"total_tokens":8`},
 		{`"max_tokens":0`, 400, "token limit"},
 		{`"temperature":1`, 400, "greedy"},
 	} {
@@ -111,7 +112,7 @@ func TestExtendedWindow(t *testing.T) {
 
 func TestExtendedHTTPWindow(t *testing.T) {
 	m := &fakeChat{length: 32765}
-	handler := api(m, qwen4.MaxContext, 32768)
+	handler := api(modelName, m, qwen4.MaxContext, 32768)
 	body := `{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"` + strings.Repeat("x", 70000) + `"}]}`
 	for _, tc := range []struct{ input, status int }{{32765, 200}, {32768, 400}} {
 		m.length = tc.input

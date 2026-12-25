@@ -1,4 +1,4 @@
-# 45. 在 AMD GPU 上用 Qwen4 对话和提供本地 API
+# 45. 在 AMD GPU 上用 Qwen4 和 Flash-Next 对话及提供流式 API
 
 ## 这次要弄懂什么
 
@@ -10,8 +10,10 @@
 - `cmd/perch/qwen4_hip.go` 复用基准的矩阵乘法、专家配对和全量预加载设置。专家是模型按输入选择的子网络。启动时要给全部专家留出约 20 GiB，另需普通权重和计算空间。预加载失败时先退出其他模型进程。
 - 对照 GGUF 文件里的 `tokenizer.chat_template`，在 `internal/model/qwen4/chat.go` 实现关闭思考的纯文本分支。角色边界使用专用词表编号。支持 system、user、assistant，最后一条为 user。普通文本不能包含 `<|`。
 - `internal/model/qwen4/bench.go` 在生成每个普通 token 时调用回调，结束标记只计数。基准仍调用 RunIDs。`cmd/perch/session.go` 等到 UTF-8 字符完整再输出，避免一个汉字被拆成两段后产生乱码。生成上限截断的不完整字符会丢弃。
-- 交互模式保存历史文本，每轮把完整对话重新做预填充（prefill，即处理输入）。解码（decode）逐个生成后续 token。权重常驻，跨轮暂未复用历史计算。输入含模板和输出合计限制为 2048 tokens，默认最多生成 256 个，剩余空间不足时自动缩短。
-- `cmd/perch/server.go` 只复用模型，每次请求自行传入历史。GPU 工作区同一时间只处理一个请求，忙时返回 429。使用贪心解码，即每步选择分数最高的 token。仅支持纯文本，temperature 省略或设为 0，不支持工具和多模态。
+- [Flash-Next 对话入口](../internal/model/qwen4/flash_next_chat.go)与 35B 共用 `generator`。Flash-Next 每轮从完整历史重建状态，只将主干确认的词元交给输出回调，遇到结束标记或达到上限时截断验证批。两者的关闭思考模板不同，Flash-Next 沿用单次提问的换行与特殊标记。
+- [CLI](../cmd/perch/session.go)保存多轮消息，`/clear` 清空历史。[HTTP 服务](../cmd/perch/server.go)按请求接收历史，两个接口共享同一个 GPU 槽位池。Flash-Next 默认窗口为 32768，单路忙时返回 429。35B 还可启用[连续合批](learn_68.md)。
+- [请求解析](../cmd/perch/request.go)将 `messages` 或 `input` 转为纯文本消息，`instructions` 作为首条 system 消息。使用贪心解码，temperature 省略或设为 0。HTTP 仅支持 SSE，`stream:false` 返回 400。每次请求都要传入完整历史。
+- [流式输出](../cmd/perch/stream.go)逐条刷新事件。Chat Completions 用 `finish_reason` 区分停止和截断，最后发送 `[DONE]`。Responses 的 `sequence_number` 从 0 开始，文本增量为 `response.output_text.delta`，最终事件为 `response.completed`、`response.incomplete` 或 `response.failed`。
 
 ## 复现
 
@@ -28,10 +30,13 @@
 ./scripts/perch serve qwen4-35b-a3b
 ```
 
-另开终端。SSE 是服务器通过一个 HTTP 响应连续发送事件的方式，最后一条为 [DONE]。将 stream 改为 false 可一次获取整段回答和 token 用量。
+另开终端，分别请求两种流式接口。启动命令与请求中的模型名可同时改为 `flash-next`。
 
 ```bash
-curl http://127.0.0.1:8080/v1/models
+curl -N http://127.0.0.1:8080/v1/responses \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4-35b-a3b","input":"请只回答中国的首都。","stream":true}'
+
 curl -N http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"请只回答中国的首都。"}],"stream":true}'
@@ -40,9 +45,10 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 服务默认只监听本机，无鉴权。Ctrl+C 退出后可执行以下检查。
 
 ```bash
-go test ./...
+go test ./cmd/... ./internal/...
 ./scripts/hip-go test ./cmd/perch ./cmd/qwen4bench ./internal/model/qwen4
 ./scripts/test-perch-chat
+./scripts/test-perch-chat flash-next
 ```
 
-本机 gfx1151 实测，第二轮回答“你的代号是松树。”，清空后计算 2+3 得到 5。脚本使用临时端口检查模型列表，并确认普通与流式回答一致，均为“北京是中国的首都。”。单次运行的首 token 时间包含首次选词，解码速度也会受输出操作影响。正式性能对比继续用 `scripts/bench-prefill`。
+本机 gfx1151 实测，CLI 第二轮能回答项目名 Orion，清空后计算 2+3 得到 5。Flash-Next 经 OpenAI Python SDK 的两个流式接口均回答“北京”。把 Responses 的输出上限改为 2 并要求生成长故事，可复现 `response.incomplete`。脚本在临时端口检查两个接口输出是否一致，退出后自动停止测试服务。

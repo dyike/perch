@@ -16,15 +16,22 @@ import (
 	"github.com/dyike/perch/internal/model/qwen4"
 )
 
-func runFlashNext(args []string) (err error) {
-	flags := flag.NewFlagSet("run flash-next", flag.ContinueOnError)
+func runFlashNext(command string, args []string) (err error) {
+	flags := flag.NewFlagSet(command+" flash-next", flag.ContinueOnError)
 	path := os.Getenv("PERCH_FLASH_NEXT_DIR")
 	if path == "" {
 		path = filepath.Join(os.Getenv("HOME"), "gufo/models/flash-next/UD-Q4_K_XL")
 	}
 	dir := flags.String("dir", path, "directory containing four Flash-Next UD-Q4_K_XL shards")
-	prompt := flags.String("prompt", "", "single user message, thinking disabled")
-	file := flags.String("prompt-file", "", "read a single user message from a text file")
+	var prompt, file, addr string
+	if command == "serve" {
+		flags.StringVar(&addr, "addr", "127.0.0.1:8080", "HTTP listen address")
+	} else {
+		flags.StringVar(&prompt, "prompt", "", "answer once and exit")
+		flags.StringVar(&file, "prompt-file", "", "read a single user message from a text file")
+	}
+	window := flags.Int("context", 32768, "context window including history, input and output")
+	flags.IntVar(window, "c", 32768, "alias for -context")
 	mixed := flags.Bool("mixed-precision", true, "use FP16 WMMA for prefill projections and grouped experts (may change predictions)")
 	router := flags.Bool("router-f16", false, "screen experts in FP16 and rescore candidates in FP32 (requires mixed precision, may change routing)")
 	gufo := flags.Bool("gufo-prefill", false, "use FP16 routed and FP32 shared expert outputs with fused residual updates (may reduce long-context retrieval accuracy)")
@@ -33,22 +40,19 @@ func runFlashNext(args []string) (err error) {
 	mtp := flags.Bool("mtp", true, "use shared Q8 prediction when available (-mtp=false disables it)")
 	depth := flags.Int("mtp-depth", 7, "MTP draft limit (1-7, 0 for adaptive depth)")
 	mtpPath := flags.String("mtp-model", os.Getenv("PERCH_FLASH_NEXT_MTP"), "path to shared Flash-Next MTP GGUF")
-	limit := flags.Int("tokens", 128, "maximum generated tokens")
+	limit := flags.Int("tokens", compute.FlashNextContext, "maximum generated tokens per turn")
+	flags.IntVar(limit, "n", *limit, "alias for -tokens")
+	flags.IntVar(limit, "max-tokens", *limit, "alias for -tokens")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	if flags.NArg() != 0 || (*prompt == "") == (*file == "") || *limit < 1 {
-		return errors.New("usage: perch run flash-next (-prompt TEXT | -prompt-file PATH) [-tokens N] [-dir DIR] [-mixed-precision=false] [-router-f16] [-half-output | -gufo-prefill] [-kv-f16] [-mtp=false] [-mtp-model PATH] [-mtp-depth 0..7]")
+	if flags.NArg() != 0 || *limit < 1 || *window < 1 || *window > compute.FlashNextContext {
+		return fmt.Errorf("invalid arguments for %s flash-next (see -help)", command)
 	}
-	var depthSet, mtpSet bool
-	flags.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "mtp", "mtp-model":
-			mtpSet = true
-		case "mtp-depth":
-			depthSet = true
-		}
-	})
+	supplied := map[string]bool{}
+	flags.Visit(func(f *flag.Flag) { supplied[f.Name] = true })
+	depthSet := supplied["mtp-depth"]
+	mtpSet := supplied["mtp"] || supplied["mtp-model"]
 	if *depth < 0 || *depth >= compute.FlashNextVerifyRows || !*mtp && depthSet {
 		return errors.New("-mtp-depth must be 0 to 7 and cannot be used with -mtp=false")
 	}
@@ -61,14 +65,17 @@ func runFlashNext(args []string) (err error) {
 	if *halfOutput && !*mixed {
 		return errors.New("-half-output requires -mixed-precision")
 	}
-	if *file != "" {
-		data, err := os.ReadFile(*file)
+	if supplied["prompt"] && supplied["prompt-file"] {
+		return errors.New("choose either -prompt or -prompt-file")
+	}
+	if supplied["prompt-file"] {
+		data, err := os.ReadFile(file)
 		if err != nil {
 			return err
 		}
-		*prompt = string(data)
+		prompt = string(data)
 	}
-	if strings.TrimSpace(*prompt) == "" {
+	if (supplied["prompt-file"] || supplied["prompt"]) && strings.TrimSpace(prompt) == "" {
 		return errors.New("empty Flash-Next prompt")
 	}
 	begin := time.Now()
@@ -77,12 +84,21 @@ func runFlashNext(args []string) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, w.Close()) }()
-	ids, err := w.UserPrompt(*prompt)
-	if err != nil {
-		return err
-	}
-	if *limit > compute.FlashNextContext-len(ids) {
-		return fmt.Errorf("prompt (%d tokens) and generation must fit %d tokens", len(ids), compute.FlashNextContext)
+	// Keep the one-shot CLI memory footprint and output limit for scripts.
+	if prompt != "" {
+		if !supplied["tokens"] && !supplied["max-tokens"] && !supplied["n"] {
+			*limit = 128
+		}
+		if !supplied["context"] && !supplied["c"] {
+			ids, err := w.UserPrompt(prompt)
+			if err != nil {
+				return err
+			}
+			if *limit > compute.FlashNextContext-len(ids) {
+				return fmt.Errorf("prompt (%d tokens) and generation must fit %d tokens", len(ids), compute.FlashNextContext)
+			}
+			*window = len(ids) + *limit
+		}
 	}
 	var predictor *qwen4.FlashNextMTP
 	if *mtp {
@@ -121,7 +137,7 @@ func runFlashNext(args []string) (err error) {
 	if err := gpu.SetMapped(true); err != nil {
 		return err
 	}
-	s, err := w.NewSessionWithContext(gpu, len(ids)+*limit)
+	s, err := w.NewSessionWithContext(gpu, *window)
 	if err != nil {
 		return err
 	}
@@ -133,48 +149,9 @@ func runFlashNext(args []string) (err error) {
 			return err
 		}
 	}
-	start := time.Now()
-	next, err := s.Next(true, ids)
-	if err != nil {
-		return err
+	fmt.Fprintf(os.Stderr, "Flash-Next ready · %.2fs · context %d · MTP %t\n", time.Since(begin).Seconds(), *window, predictor != nil)
+	if command == "serve" {
+		return serve(addr, flashModelName, s, *limit, *window)
 	}
-	first := time.Now()
-	out := make([]int, 0, *limit)
-	pending := []int{next}
-	for len(out) < *limit {
-		if len(pending) == 0 {
-			if predictor != nil {
-				pending, err = s.StepMTP()
-			} else {
-				next, err = s.Next(false, out[len(out)-1:])
-				pending = []int{next}
-			}
-			if err != nil {
-				return err
-			}
-		}
-		id := pending[0]
-		pending = pending[1:]
-		if id == 248044 || id == 248046 {
-			break
-		}
-		out = append(out, id)
-	}
-	elapsed := time.Since(first)
-	fmt.Println(w.Decode(out))
-	fmt.Fprintf(os.Stderr, "load=%v prompt=%d first=%v output=%d", start.Sub(begin), len(ids), first.Sub(start), len(out))
-	if len(out) > 1 {
-		steps := len(out) - 1
-		if len(out) < *limit {
-			steps++
-		}
-		fmt.Fprintf(os.Stderr, " decode=%.2f tok/s", float64(steps)/elapsed.Seconds())
-	}
-	if predictor != nil {
-		fmt.Fprintf(os.Stderr, " mtp-depth=%d", *depth)
-	} else {
-		fmt.Fprint(os.Stderr, " mtp=off")
-	}
-	fmt.Fprintln(os.Stderr)
-	return nil
+	return interact(os.Stdin, os.Stdout, os.Stderr, s, prompt, *limit, *window)
 }

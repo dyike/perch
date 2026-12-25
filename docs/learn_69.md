@@ -12,6 +12,6 @@ KV Cache（键值缓存）保存注意力用过的键和值。Qwen4 的循环层
 
 - `go test ./internal/model/qwen4 -run TestBatchCache` 检查最长匹配、排除活动槽、淘汰、取消和关闭复用。
 - `./scripts/test-batch` 检查不同槽复用、跨 2K 扩容、取消和重新加入。
-- `./scripts/test-batch-http` 启动真实双路服务，分别使用流式和普通响应记住 Orion、Vega，再并发追问。两条回答各自正确，响应中的 `usage.prompt_tokens_details.cached_tokens` 均为 40。测试结束自动停止脚本启动的服务。
+- `./scripts/test-batch-http` 启动真实双路服务，通过两个 SSE 流分别记住 Orion、Vega，再并发追问。两条回答各自正确，设置 `stream_options.include_usage=true` 后，结束前用量事件中的 `usage.prompt_tokens_details.cached_tokens` 均为 40。测试结束自动停止脚本启动的服务。
 
 `./scripts/test-context` 还会运行 `TestSequenceStorage`。它向 HIP 分配的缓存写入可辨认的数值，模拟已有 255 个位置并扩容至 512，读回逐一检查键、值、原始索引和 63 个完整池化键，再释放一个槽，检查另一个槽的独立状态。

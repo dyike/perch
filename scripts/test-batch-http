@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check concurrent SSE, JSON and exact prefix reuse on a real HIP server."""
+"""Check concurrent SSE and exact prefix reuse on a real HIP server."""
 import concurrent.futures
 import json
 import pathlib
@@ -11,17 +11,16 @@ server = subprocess.Popen(["./scripts/perch", "serve", model, "-addr", "127.0.0.
                           cwd=pathlib.Path(__file__).resolve().parents[1], stderr=subprocess.PIPE, text=True)
 
 
-def chat(messages, stream):
-    body = dict(model=model, stream=stream, max_tokens=48, messages=messages)
+def chat(messages):
+    body = dict(model=model, stream=True, stream_options={"include_usage":True}, max_tokens=48, messages=messages)
     req = urllib.request.Request(base + "/chat/completions", json.dumps(body).encode(),
                                  {"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=120) as resp:
-        if stream:
-            events = [line[6:].strip() for line in resp if line.startswith(b"data: ")]
-            assert events.pop() == b"[DONE]"
-            return "".join(json.loads(event)["choices"][0]["delta"].get("content", "") for event in events), 0
-        data = json.load(resp)
-        return data["choices"][0]["message"]["content"], data["usage"]["prompt_tokens_details"]["cached_tokens"]
+        events = [line[6:].strip() for line in resp if line.startswith(b"data: ")]
+        assert events.pop() == b"[DONE]"
+        usage = json.loads(events.pop())["usage"]
+        answer = "".join(json.loads(event)["choices"][0]["delta"].get("content", "") for event in events)
+        return answer, usage["prompt_tokens_details"]["cached_tokens"]
 
 
 try:
@@ -35,11 +34,11 @@ try:
     names = ["Orion", "Vega"]
     histories = [[dict(role="user", content=f"Remember this project name for the next question: {name}. Reply only with OK.")] for name in names]
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        for i, (answer, _) in enumerate(pool.map(chat, histories, [True, False])):
+        for i, (answer, _) in enumerate(pool.map(chat, histories)):
             print(names[i], answer)
             assert answer
             histories[i].extend([dict(role="assistant", content=answer), dict(role="user", content="What project name did I just give you? Reply with only the name.")])
-        for name, (answer, cached) in zip(names, pool.map(chat, histories, [False, False])):
+        for name, (answer, cached) in zip(names, pool.map(chat, histories)):
             print(name, answer, "Cached Tokens", cached)
             assert name in answer and cached > 0
 finally:

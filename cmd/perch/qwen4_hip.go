@@ -15,11 +15,11 @@ import (
 )
 
 func runQwen4(command string, args []string) error {
-	if command == "run" && len(args) > 0 && args[0] == "flash-next" {
-		return runFlashNext(args[1:])
+	if len(args) > 0 && args[0] == flashModelName {
+		return runFlashNext(command, args[1:])
 	}
 	if len(args) == 0 || args[0] != modelName {
-		return fmt.Errorf("usage: perch %s %s [flags]", command, modelName)
+		return fmt.Errorf("usage: perch %s %s|%s [flags]", command, flashModelName, modelName)
 	}
 	flags := flag.NewFlagSet(command+" "+modelName, flag.ContinueOnError)
 	config := flags.String("config", os.Getenv("PERCH_CONFIG"), "TOML settings file (default perch.toml, none disables)")
@@ -313,9 +313,9 @@ func runQwen4(command string, args []string) error {
 			}
 			defer b.Close()
 			fmt.Fprintf(os.Stderr, "Continuous Batching · %d slots · Greedy Decode\n", batch)
-			return serve(addr, b, *limit, *window)
+			return serve(addr, modelName, b, *limit, *window)
 		}
-		return serve(addr, m, *limit, *window)
+		return serve(addr, modelName, m, *limit, *window)
 	}
 	return interact(os.Stdin, os.Stdout, os.Stderr, m, prompt, *limit, *window)
 }

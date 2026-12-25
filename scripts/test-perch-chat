@@ -3,18 +3,20 @@
 set -euo pipefail
 export PERCH_CONFIG=none
 cd "$(dirname "$0")/.."
+export PERCH_CHAT_MODEL=${1:-qwen4-35b-a3b}
 reply=$(mktemp)
 trap 'rm -f "$reply"' EXIT
 printf '%s\n' 'Remember this project name for the next question: Orion. Reply only with OK.' 'What project name did I just give you? Reply with only the name.' /clear 'What is 2+3? Reply with the number only.' /exit |
-    ./scripts/perch run qwen4-35b-a3b -tokens 32 >"$reply"
+    ./scripts/perch run "$PERCH_CHAT_MODEL" -tokens 32 >"$reply"
 cat "$reply"
 sed -n '2p' "$reply" | grep -q 'Orion' || { echo "Expected project name Orion" >&2; exit 1; }
 python3 - <<'PY'
 import json
+import os
 import subprocess
 import urllib.request
 
-model = "qwen4-35b-a3b"
+model = os.environ["PERCH_CHAT_MODEL"]
 server = subprocess.Popen(["./scripts/perch", "serve", model, "-addr", "127.0.0.1:0"],
                           stderr=subprocess.PIPE, text=True)
 try:
@@ -25,24 +27,29 @@ try:
             break
     else:
         raise SystemExit("server failed to start")
-    with urllib.request.urlopen(base + "/models", timeout=10) as resp:
-        assert json.load(resp)["data"][0]["id"] == model
+    prompt = "What is the capital of China? Reply only with its English name."
     answers = []
-    for stream in (False, True):
-        body = dict(model=model, stream=stream, max_tokens=24,
-                    messages=[dict(role="user", content="What is the capital of China? Reply only with its English name.")])
-        req = urllib.request.Request(base + "/chat/completions", json.dumps(body).encode(),
+    for route, fields in [
+        ("chat/completions", dict(max_tokens=24, messages=[dict(role="user", content=prompt)])),
+        ("responses", dict(max_output_tokens=24, input=prompt)),
+    ]:
+        body = dict(model=model, stream=True, **fields)
+        req = urllib.request.Request(base + "/" + route, json.dumps(body).encode(),
                                      {"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=60) as resp:
-            if stream:
-                events = [line[6:].strip() for line in resp if line.startswith(b"data: ")]
+            assert resp.headers.get_content_type() == "text/event-stream"
+            events = [line[6:].strip() for line in resp if line.startswith(b"data: ")]
+            if route == "chat/completions":
                 assert events.pop() == b"[DONE]"
                 choices = [json.loads(event)["choices"][0] for event in events]
                 assert choices[-1]["finish_reason"] == "stop"
                 answer = "".join(item["delta"].get("content", "") for item in choices)
             else:
-                answer = json.load(resp)["choices"][0]["message"]["content"]
-            print("stream =", stream, answer)
+                events = [json.loads(event) for event in events]
+                assert events[-1]["type"] == "response.completed"
+                answer = "".join(e["delta"] for e in events if e["type"] == "response.output_text.delta")
+                assert events[-1]["response"]["output"][0]["content"][0]["text"] == answer
+            print(route, answer)
             answers.append(answer)
     assert answers[0] == answers[1] and "Beijing" in answers[0]
 finally:

@@ -6,6 +6,40 @@ Perch 是用 Go 学习文本推理引擎构建的项目，目前在 AMD Strix Ha
 
 第一次接触 Q、K、V 或 RoPE，可以先读[用一次真实输出看懂推理术语](docs/learn_13.md)。
 
+## 启动推理引擎（Linux AMD gfx1151）
+
+准备好 ROCm 和本地权重后，选择一种方式启动。两个命令都常驻加载一次模型，切换方式前先退出当前进程。下文的 `flash-next` 也可换成 `qwen4-35b-a3b`，请求里的模型名应与启动参数一致。
+
+### CLI 多轮对话
+
+```bash
+./scripts/perch run flash-next
+```
+
+逐行输入问题，回答会边生成边显示。`/clear` 清空历史，`/exit` 或 `/quit` 退出。脚本仍可用 `-prompt` 传入单次提问，Flash-Next 另支持 `-prompt-file`。
+
+### HTTP 流式服务
+
+```bash
+./scripts/perch serve flash-next -addr 127.0.0.1:8080
+```
+
+只提供下面两个 POST 接口。服务默认监听本机，无鉴权。另开终端，用 `curl -N` 实时查看 SSE 事件。
+
+```bash
+curl -N http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"flash-next","messages":[{"role":"user","content":"介绍一下杭州"}],"stream":true,"max_completion_tokens":256}'
+
+curl -N http://127.0.0.1:8080/v1/responses \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"flash-next","instructions":"用简体中文回答","input":"介绍一下杭州","stream":true,"max_output_tokens":256}'
+```
+
+- Chat Completions 从 `choices[0].delta.content` 读取文本，以 `[DONE]` 结束。设置 `stream_options.include_usage=true` 可以在结束前获取用量。
+- Responses 从 `response.output_text.delta` 读取文本。正常完成时发送 `response.completed`，达到长度上限时发送 `response.incomplete`。支持字符串或消息数组作为 `input`。
+- 两个接口均使用纯文本贪心解码，省略 `temperature` 或设为 0。默认流式，显式 `stream:false` 返回 400。使用 SDK 时请显式启用流式读取。多轮请求需自行提交完整历史，最后一条为 user。不支持工具、多模态、`previous_response_id` 或模型列表。详见[本地服务及验证方法](docs/learn_45.md)。
+
 ## 快速体验 Qwen4-35B-A3B（Linux AMD gfx1151）
 
 准备好 [第 45 步](docs/learn_45.md) 所用的 ROCm 环境与 GGUF 分片后，任选一种启动方式。启动器自动构建，无需运行 Gufo 服务。
@@ -34,7 +68,7 @@ Perch 是用 Go 学习文本推理引擎构建的项目，目前在 AMD Strix Ha
 
 单请求可以加 `-kv-f16` 压缩键值缓存，可能改变输出。加 `-verify-graph` 可试用 MTP 验证子图，默认关闭。用 `./scripts/test-verify --graph` 对比两条路径的输出、接受数和吐字速度。
 
-交互模式用 `/clear` 清空历史、`/exit` 退出。服务默认地址为 `http://127.0.0.1:8080/v1`，支持模型列表和文本聊天。要在任意目录使用 `perch`，可在项目根目录执行 `ln -s "$PWD/scripts/perch" ~/.local/bin/perch`，确保该目录已在 PATH 中。
+交互模式用 `/clear` 清空历史、`/exit` 退出。要在任意目录使用 `perch`，可在项目根目录执行 `ln -s "$PWD/scripts/perch" ~/.local/bin/perch`，确保该目录已在 PATH 中。
 
 普通 HIP 融合路径按本地模型的原生窗口设置上限（1,048,576 个词元），缓存按需扩容，实际可用长度取决于内存。默认 FP32 KV 整模验证到 128K。用 `-kv-f16` 已跑通 1M 整模，重复输入分段读入累计约 10 分 52 秒，缓存后追加一个词元的首词等待约 37 毫秒。DFlash2 模式仍限 16K，整步 HIP Graph 和主机解码仍限 2K。运行 `./scripts/test-context --extended` 检查 32K 整模推理、缓存复用和 MTP。见[长上下文验证范围](docs/learn_66.md#原生窗口与验证范围)。
 
@@ -66,7 +100,9 @@ Perch 是用 Go 学习文本推理引擎构建的项目，目前在 AMD Strix Ha
 
 实验性整步 HIP Graph 可通过 `./scripts/perch run qwen4-35b-a3b -decode-graph` 启用，服务入口也支持这个参数。需要额外约 11 GiB 的统一内存，不能与 `-mtp` 同开。对照测试见[第 48 步](docs/learn_48.md)。
 
-## 运行 Qwen3.8-Flash-Next
+## Qwen3.8-Flash-Next 参数
+
+交互和 HTTP 默认使用 32768 词元窗口，生成到结束标记或剩余窗口用完。用 `-c` 或 `-context` 指定窗口，用 `-n`、`-tokens` 或 `-max-tokens` 限制每次输出。单次提问默认最多生成 128 个词元。
 
 ```bash
 ./scripts/perch run flash-next -prompt '用 Go 实现一个 LRU 缓存' -tokens 256
@@ -264,7 +300,7 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 42. [让 Down 直接读半精度激活，缩小循环层的线程分组](docs/learn_42.md)
 43. [融合残差升维与混合，将专家块扩至 64 槽并常驻归一化权重](docs/learn_43.md)
 44. [独立复测第 43 步的预填充优化与跨版本词表分数](docs/learn_44.md)
-45. [用 Qwen4 进行多轮对话与本地 HTTP 流式推理](docs/learn_45.md)
+45. [用 Qwen4 和 Flash-Next 进行多轮对话与本地 HTTP 流式推理](docs/learn_45.md)
 46. [区分首字等待与持续出字速度](docs/learn_46.md)
 47. [单步 GPU 解码、跨轮复用和 MTP 验证](docs/learn_47.md)
 48. [让一次普通 Decode 只提交一张 HIP Graph](docs/learn_48.md)
