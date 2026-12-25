@@ -394,7 +394,11 @@ func (s *FlashNextSession) step(ids []int) vector {
 	table := q.tensors["token_embd.weight"]
 	for t, id := range ids {
 		row := res[t*wide : (t+1)*wide]
-		unpack(table.kind, table.data[id*table.stride:(id+1)*table.stride], row[:flashWidth])
+		if q.vision != nil && q.vision.embeddings[q.pos+t] != nil {
+			copy(row[:flashWidth], q.vision.embeddings[q.pos+t])
+		} else {
+			unpack(table.kind, table.data[id*table.stride:(id+1)*table.stride], row[:flashWidth])
+		}
 		for i := 1; i < streams; i++ {
 			copy(row[i*flashWidth:], row[:flashWidth])
 		}

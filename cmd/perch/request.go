@@ -4,14 +4,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
 	"strings"
 
 	"github.com/dyike/perch/internal/model/qwen4"
 )
 
 type textRequest struct {
-	Model         string `json:"model"`
-	Stream        *bool  `json:"stream"`
+	images        []image.Image
+	functions     toolSet
+	ToolChoice    json.RawMessage `json:"tool_choice"`
+	Parallel      *bool           `json:"parallel_tool_calls"`
+	Model         string          `json:"model"`
+	Stream        *bool           `json:"stream"`
 	StreamOptions struct {
 		IncludeUsage bool `json:"include_usage"`
 	} `json:"stream_options"`
@@ -28,19 +33,29 @@ type textRequest struct {
 }
 
 type inputMessage struct {
-	Role    string          `json:"role"`
-	Type    string          `json:"type"`
-	Content json.RawMessage `json:"content"`
+	Calls     []toolCall      `json:"tool_calls"`
+	ToolID    string          `json:"tool_call_id"`
+	CallID    string          `json:"call_id"`
+	Name      string          `json:"name"`
+	Arguments string          `json:"arguments"`
+	Output    json.RawMessage `json:"output"`
+	Role      string          `json:"role"`
+	Type      string          `json:"type"`
+	Content   json.RawMessage `json:"content"`
 }
 
-func textContent(raw json.RawMessage) (string, error) {
+func (req *textRequest) textContent(raw json.RawMessage) (string, error) {
 	var text string
 	if json.Unmarshal(raw, &text) == nil {
+		if strings.ContainsRune(text, 0) {
+			return "", errors.New("unexpected NUL in content")
+		}
 		return text, nil
 	}
 	var parts []struct {
-		Type string
-		Text string
+		Type     string
+		Text     string
+		ImageURL json.RawMessage `json:"image_url"`
 	}
 	if err := json.Unmarshal(raw, &parts); err != nil {
 		return "", errors.New("expected text content")
@@ -49,7 +64,30 @@ func textContent(raw json.RawMessage) (string, error) {
 	for _, part := range parts {
 		switch part.Type {
 		case "text", "input_text", "output_text":
+			if strings.ContainsRune(part.Text, 0) {
+				return "", errors.New("unexpected NUL in content")
+			}
 			b.WriteString(part.Text)
+		case "image_url", "input_image":
+			if len(req.images) >= maxImages {
+				return "", errors.New("too many images")
+			}
+			var url string
+			if part.Type == "image_url" {
+				var obj struct{ URL string }
+				if err := json.Unmarshal(part.ImageURL, &obj); err != nil {
+					return "", errors.New("expected image_url object")
+				}
+				url = obj.URL
+			} else if err := json.Unmarshal(part.ImageURL, &url); err != nil {
+				return "", errors.New("expected input_image data URL")
+			}
+			img, err := dataImage(url)
+			if err != nil {
+				return "", err
+			}
+			req.images = append(req.images, img)
+			b.WriteString(qwen4.ImageMarker)
 		default:
 			return "", fmt.Errorf("unsupported content type %q", part.Type)
 		}
@@ -64,10 +102,18 @@ func (req *textRequest) parse(responses bool, limit int) ([]qwen4.Message, int, 
 	if req.Temperature != 0 {
 		return nil, 0, errors.New("only greedy decoding (temperature=0) is supported")
 	}
-	if len(req.Tools) > 0 || req.PreviousResponseID != "" || req.N != nil && *req.N != 1 {
-		return nil, 0, errors.New("expected one text answer with full history and no tools")
+	if req.PreviousResponseID != "" || req.N != nil && *req.N != 1 {
+		return nil, 0, errors.New("expected one answer with full message history")
 	}
 	var messages []qwen4.Message
+	var err error
+	req.functions, err = parseTools(req.Tools, req.ToolChoice, req.Parallel)
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(req.functions.specs) > 0 {
+		messages = append(messages, req.functions.prompt())
+	}
 	input := req.Messages
 	if responses {
 		if req.MaxOutputTokens != nil {
@@ -90,28 +136,90 @@ func (req *textRequest) parse(responses bool, limit int) ([]qwen4.Message, int, 
 	if limit < 1 || limit > qwen4.MaxContext {
 		return nil, 0, fmt.Errorf("token limit must be between 1 and %d", qwen4.MaxContext)
 	}
+	pending := map[string]int{}
+	var results []qwen4.Message
 	for _, msg := range input {
+		if responses && msg.Type == "function_call" {
+			msg = inputMessage{Role: "assistant", Calls: []toolCall{{Type: "function", ID: msg.CallID, Function: functionCall{Name: msg.Name, Arguments: msg.Arguments}}}}
+		} else if responses && msg.Type == "function_call_output" {
+			msg = inputMessage{Role: "tool", ToolID: msg.CallID, Content: msg.Output}
+		}
+		if len(msg.Calls) > 0 {
+			if msg.Role != "assistant" {
+				return nil, 0, errors.New("tool_calls require assistant role")
+			}
+			var blocks []string
+			if len(msg.Content) > 0 {
+				text, err := req.textContent(msg.Content)
+				if err != nil {
+					return nil, 0, err
+				}
+				if strings.Contains(text, qwen4.ImageMarker) {
+					return nil, 0, errors.New("images require user role")
+				}
+				if text != "" {
+					blocks = append(blocks, text)
+				}
+			}
+			for _, call := range msg.Calls {
+				if call.ID == "" || pending[call.ID] != 0 || call.Type != "function" {
+					return nil, 0, errors.New("invalid function call id or type")
+				}
+				results = append(results, qwen4.Message{})
+				pending[call.ID] = len(results)
+				block, err := call.Function.render()
+				if err != nil {
+					return nil, 0, err
+				}
+				blocks = append(blocks, block)
+			}
+			messages = append(messages, qwen4.Message{Role: "assistant_call", Content: strings.Join(blocks, "\n")})
+			continue
+		}
+		if msg.Role == "tool" {
+			if pending[msg.ToolID] == 0 {
+				return nil, 0, errors.New("unknown tool call id")
+			}
+
+		} else if len(pending) > 0 {
+			return nil, 0, errors.New("missing tool result")
+		}
+
 		if msg.Type != "" && msg.Type != "message" {
 			return nil, 0, fmt.Errorf("unsupported input type %q", msg.Type)
 		}
 		switch msg.Role {
 		case "developer":
 			msg.Role = "system"
-		case "system", "user", "assistant":
+		case "system", "user", "assistant", "tool":
 		default:
 			return nil, 0, fmt.Errorf("unsupported role %q", msg.Role)
 		}
-		text, err := textContent(msg.Content)
+		text, err := req.textContent(msg.Content)
+		if msg.Role != "user" && strings.Contains(text, qwen4.ImageMarker) {
+			return nil, 0, errors.New("images require user role")
+		}
 		if err != nil {
 			return nil, 0, err
 		}
 		if strings.TrimSpace(text) == "" {
 			return nil, 0, errors.New("empty text message")
 		}
-		messages = append(messages, qwen4.Message{Role: msg.Role, Content: text})
+		message := qwen4.Message{Role: msg.Role, Content: text}
+		if msg.Role == "tool" {
+			// Qwen reads results in call order, even when the client completes them out of order.
+			results[pending[msg.ToolID]-1] = message
+			delete(pending, msg.ToolID)
+			if len(pending) == 0 {
+				messages = append(messages, results...)
+				results = nil
+			}
+		} else {
+			messages = append(messages, message)
+		}
 	}
-	if len(input) == 0 || input[len(input)-1].Role != "user" {
-		return nil, 0, errors.New("expected a final user message")
+	if len(input) == 0 || len(pending) > 0 || (messages[len(messages)-1].Role != "user" && messages[len(messages)-1].Role != "tool") {
+		return nil, 0, errors.New("expected a final user message or matching tool results")
 	}
 	return messages, limit, nil
 }

@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""Exercise a running local Perch server with generated PNGs and a function."""
+import base64
+import json
+import struct
+import sys
+import urllib.request
+import zlib
+
+model = sys.argv[1] if len(sys.argv) > 1 else "flash-next"
+base = sys.argv[2] if len(sys.argv) > 2 else "http://127.0.0.1:8080/v1"
+
+
+def picture(rgb):
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
+    header = struct.pack(">IIBBBBB", 224, 224, 8, 2, 0, 0, 0)
+    pixels = (b"\0" + bytes(rgb) * 224) * 224
+    png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+           + chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b""))
+    return "data:image/png;base64," + base64.b64encode(png).decode()
+
+
+def ask(endpoint, **fields):
+    body = json.dumps(dict(model=model, stream=True, **fields)).encode()
+    req = urllib.request.Request(base + "/" + endpoint, body, {"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=180) as reply:
+        events = [line[6:].strip() for line in reply if line.startswith(b"data: ")]
+    if endpoint == "chat/completions":
+        assert events.pop() == b"[DONE]"
+        return "".join(json.loads(e)["choices"][0]["delta"].get("content", "") for e in events)
+    last = json.loads(events[-1])
+    assert last["type"] == "response.completed", last
+    return last["response"]["output"]
+
+
+tool = dict(type="function", name="report_color", description="Report the dominant color shown in an image.",
+            parameters=dict(type="object", properties=dict(color=dict(type="string")), required=["color"]))
+for color, rgb in [("red", (255, 0, 0)), ("blue", (0, 0, 255))]:
+    url = picture(rgb)
+    parts = [dict(type="image_url", image_url=dict(url=url)),
+             dict(type="text", text="What is the dominant color in the image? Reply with one English word only.")]
+    answer = ask("chat/completions", messages=[dict(role="user", content=parts)])
+    assert color in answer.lower(), answer
+    parts = [dict(type="input_image", image_url=url),
+             dict(type="input_text", text="Call report_color with the dominant color in the image in English.")]
+    output = ask("responses", input=[dict(role="user", content=parts)], tools=[tool], tool_choice="required")
+    call, = [item for item in output if item["type"] == "function_call"]
+    assert call["name"] == "report_color" and json.loads(call["arguments"])["color"].lower() == color, call
+    print(model, answer.strip(), call["arguments"])
+
+result = ask("responses", input="2+3=? Only the number.")
+assert "5" in result[0]["content"][0]["text"], result

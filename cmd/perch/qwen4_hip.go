@@ -28,6 +28,7 @@ func runQwen4(command string, args []string) error {
 	if path == "" {
 		path = filepath.Join(os.Getenv("HOME"), "gufo/models", modelName, "UD-Q4_K_XL")
 	}
+	mmproj := flags.String("mmproj", "", "path to matching BF16 vision projector")
 	dir := flags.String("dir", path, "directory containing both GGUF shards")
 	warmup := flags.Bool("warmup", true, "warm interactive and server inference before reporting readiness")
 	halfKV := flags.Bool("kv-f16", false, "store attention keys and values in FP16 (may change generated tokens)")
@@ -315,9 +316,9 @@ func runQwen4(command string, args []string) error {
 			fmt.Fprintf(os.Stderr, "Continuous Batching · %d slots · Greedy Decode\n", batch)
 			return serve(addr, modelName, b, *limit, *window)
 		}
-		return serve(addr, modelName, m, *limit, *window)
+		return serve(addr, modelName, withVision(m, *mmproj, *dir, 2048), *limit, *window)
 	}
-	return interact(os.Stdin, os.Stdout, os.Stderr, m, prompt, *limit, *window)
+	return interact(os.Stdin, os.Stdout, os.Stderr, withVision(m, *mmproj, *dir, 2048), prompt, *limit, *window)
 }
 
 // 整步图和主机解码保持原来的精度。手动深度继续使用支持 1–3 个候选的策略。

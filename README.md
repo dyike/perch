@@ -1,6 +1,6 @@
 # Perch · 栖木
 
-Perch 是用 Go 学习文本推理引擎构建的项目，目前在 AMD Strix Halo（gfx1151）上开发和验证。CPU 和 HIP 后端都支持两个三字符示例：bigram 只看最后一个字符，单层 Transformer 可以读取前文。
+Perch 是用 Go 学习多模态推理引擎构建的项目，目前在 AMD Strix Halo（gfx1151）上开发和验证。CPU 和 HIP 后端都支持两个三字符示例：bigram 只看最后一个字符，单层 Transformer 可以读取前文。
 
 学习 AMD GPU 推理时，参考同级目录 `../gufo` 中的 Gufo 源码，用 Perch 的 Go 实现核对计算过程。
 
@@ -16,7 +16,7 @@ Perch 是用 Go 学习文本推理引擎构建的项目，目前在 AMD Strix Ha
 ./scripts/perch run flash-next
 ```
 
-逐行输入问题，回答会边生成边显示。`/clear` 清空历史，`/exit` 或 `/quit` 退出。脚本仍可用 `-prompt` 传入单次提问，Flash-Next 另支持 `-prompt-file`。
+逐行输入问题，回答会边生成边显示。`/clear` 清空历史，`/exit` 或 `/quit` 退出。用 `/image photo.jpg 图中有什么？` 提问，`/tools tools.json` 加载函数定义，`/tool 结果` 回传结果。脚本仍可用 `-prompt` 传入单次提问，Flash-Next 另支持 `-prompt-file`。
 
 ### HTTP 流式服务
 
@@ -38,7 +38,8 @@ curl -N http://127.0.0.1:8080/v1/responses \
 
 - Chat Completions 从 `choices[0].delta.content` 读取文本，以 `[DONE]` 结束。设置 `stream_options.include_usage=true` 可以在结束前获取用量。
 - Responses 从 `response.output_text.delta` 读取文本。正常完成时发送 `response.completed`，达到长度上限时发送 `response.incomplete`。支持字符串或消息数组作为 `input`。
-- 两个接口均使用纯文本贪心解码，省略 `temperature` 或设为 0。默认流式，显式 `stream:false` 返回 400。使用 SDK 时请显式启用流式读取。多轮请求需自行提交完整历史，最后一条为 user。不支持工具、多模态、`previous_response_id` 或模型列表。详见[本地服务及验证方法](docs/learn_45.md)。
+- 两个接口均使用贪心解码，省略 `temperature` 或设为 0。默认流式，显式 `stream:false` 返回 400。使用 SDK 时请显式启用流式读取。多轮请求需自行提交完整历史，以用户消息或工具结果结束。暂不支持 `previous_response_id` 或模型列表。
+- 两个接口均支持[函数调用与结果回传](docs/learn_45.md#函数调用)和[图片加文字](docs/learn_84.md)。客户端负责执行工具。图片使用内嵌 PNG 或 JPEG，单会话推理按需加载对应的 `mmproj-BF16.gguf`。
 
 ## 快速体验 Qwen4-35B-A3B（Linux AMD gfx1151）
 
@@ -339,3 +340,4 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 81. [让四路混合按需重建归一化向量](docs/learn_81.md)
 82. [对照 Gufo 优化 Prefill 专家矩阵、路由与 BF16 投影](docs/learn_82.md)
 83. [长上下文注意力与 MTP 验证](docs/learn_83.md)
+84. [把图片接入 Qwen4 和 Flash-Next](docs/learn_84.md)

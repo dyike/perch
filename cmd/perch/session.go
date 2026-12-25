@@ -3,8 +3,11 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
+	"image"
 	"io"
+	"os"
 	"strings"
 	"unicode/utf8"
 
@@ -71,18 +74,105 @@ func streamText(ctx context.Context, m generator, ids []int, n int, send func(st
 
 func interact(in io.Reader, out, log io.Writer, m generator, prompt string, limit, window int) error {
 	var history []qwen4.Message
+	var imgs []image.Image
+	var tools toolSet
+	waiting := false
 	ask := func(line string) error {
-		messages := append(history, qwen4.Message{Role: "user", Content: line})
-		ids, n, err := prepare(m, messages, limit, window)
+		if strings.ContainsRune(line, 0) {
+			return fmt.Errorf("unexpected NUL")
+		}
+		if prompt == "" && strings.HasPrefix(line, "/tools ") {
+			if waiting {
+				return fmt.Errorf("return a result with /tool or use /clear")
+			}
+			path := strings.TrimSpace(line[7:])
+			if path == "off" {
+				tools = toolSet{}
+				return nil
+			}
+			path, err := configPath(os.Getenv("PERCH_INVOKE_DIR"), path)
+			if err != nil {
+				return err
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			var raw []json.RawMessage
+			if err := json.Unmarshal(data, &raw); err != nil {
+				return err
+			}
+			parallel := false
+			specs, err := parseTools(raw, nil, &parallel)
+			if err != nil {
+				return err
+			}
+			tools = specs
+			fmt.Fprintf(log, "Loaded %d functions. Return results with /tool TEXT.\n", len(tools.specs))
+			return nil
+		}
+		role := "user"
+		if prompt == "" && strings.HasPrefix(line, "/tool ") {
+			if !waiting {
+				return fmt.Errorf("no pending tool call")
+			}
+			role = "tool"
+			line = strings.TrimSpace(line[6:])
+		} else if waiting {
+			return fmt.Errorf("return a result with /tool or use /clear")
+		}
+		current := imgs
+		if prompt == "" && role == "user" && strings.HasPrefix(line, "/image ") {
+			path, text, _ := strings.Cut(strings.TrimSpace(line[7:]), " ")
+			if len(imgs) >= maxImages {
+				return fmt.Errorf("use /clear before attaching more images")
+			}
+			path, err := configPath(os.Getenv("PERCH_INVOKE_DIR"), path)
+			if err != nil {
+				return err
+			}
+			img, err := localImage(path)
+			if err != nil {
+				return err
+			}
+			current = append(imgs, img)
+			line = qwen4.ImageMarker + text
+		}
+		turn, err := attachImages(m, current)
 		if err != nil {
 			return err
 		}
-		r, err := streamText(context.Background(), m, ids, n, func(s string) error { _, err := io.WriteString(out, s); return err })
+		messages := append(history, qwen4.Message{Role: role, Content: line})
+		input := messages
+		if len(tools.specs) > 0 {
+			input = append([]qwen4.Message{tools.prompt()}, messages...)
+		}
+		ids, n, err := prepare(turn, input, limit, window)
+		if err != nil {
+			return err
+		}
+		r, calls, err := tools.run(func(send func(string) error) (qwen4.Result, error) {
+			return streamText(context.Background(), turn, ids, n, send)
+		}, func(s string) error { _, err := io.WriteString(out, s); return err })
 		fmt.Fprintln(out)
 		if err != nil {
 			return err
 		}
-		if r.Text != "" {
+		if len(calls) > 0 {
+			block, err := calls[0].render()
+			if err != nil {
+				return err
+			}
+			if err := json.NewEncoder(out).Encode(calls[0]); err != nil {
+				return err
+			}
+			fmt.Fprintln(log, "Waiting for /tool TEXT or /clear.")
+			history = append(messages, qwen4.Message{Role: "assistant_call", Content: r.Text + block})
+			imgs = current
+			waiting = true
+		} else if r.Text != "" {
+			waiting = false
+			imgs = current
 			history = append(messages, qwen4.Message{Role: "assistant", Content: r.Text})
 		}
 		fmt.Fprintf(log, "Input Tokens %d · Output Tokens %d · TTFT %.1f ms", len(ids), len(r.IDs), r.First.Seconds()*1000)
@@ -122,7 +212,7 @@ func interact(in io.Reader, out, log io.Writer, m generator, prompt string, limi
 	if prompt != "" {
 		return ask(prompt)
 	}
-	fmt.Fprintln(log, "Enter a prompt to chat. Use /clear to reset history or /exit to quit.")
+	fmt.Fprintln(log, "Enter a prompt or use /image FILE TEXT, /tools FILE, /clear, /exit.")
 	scan := bufio.NewScanner(in)
 	scan.Buffer(nil, maxChatBytes)
 	for {
@@ -136,6 +226,8 @@ func interact(in io.Reader, out, log io.Writer, m generator, prompt string, limi
 			continue
 		case "/clear":
 			history = nil
+			waiting = false
+			imgs = nil
 			if cache, ok := m.(interface{ ClearPrefix() }); ok {
 				cache.ClearPrefix()
 			}

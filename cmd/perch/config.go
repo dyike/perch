@@ -109,7 +109,7 @@ func applyConfig(flags, server *flag.FlagSet, command, path string) error {
 			}
 			s := fmt.Sprint(value)
 			switch name {
-			case "dir", "dflash-model", "ssd-cache":
+			case "mmproj", "dir", "dflash-model", "ssd-cache":
 				s, err = configPath(filepath.Dir(path), s)
 				if err != nil {
 					return err

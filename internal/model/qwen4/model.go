@@ -495,6 +495,9 @@ func (s *session) attention(p string, b *state, x vector, next *compute.Residual
 			}
 		}
 		angles := ropeTable(end)
+		if s.vision != nil {
+			angles = s.vision.angles
+		}
 		batch := compute.AttentionBatch{
 			Next:  next,
 			Query: s.matrix(p + "attn_q"), Key: s.matrix(p + "attn_k"), Value: s.matrix(p + "attn_v"), Output: s.matrix(p + "attn_output"),
@@ -696,7 +699,7 @@ func (s *session) trunkRows(ids []int, draftReady *bool) vector {
 	s.buffers.tokensIQ4 = s.buffers.tokensIQ4[:0]
 	table := s.tensors["token_embd.weight"]
 	gpu, canPack := s.gpu.(interface{ UsePackedEmbedding() bool })
-	if device && len(ids) >= 96 && s.peers == nil && !s.recording && s.flash == nil &&
+	if s.vision == nil && device && len(ids) >= 96 && s.peers == nil && !s.recording && s.flash == nil &&
 		(!s.MTP || draftReady != nil) && table.kind == iq4 && table.stride == 64*18 &&
 		canPack && gpu.UsePackedEmbedding() {
 		packed := packedBuffer(&s.buffers.tokensIQ4, len(ids)*table.stride)
@@ -720,7 +723,11 @@ func (s *session) trunkRows(ids []int, draftReady *bool) vector {
 	if !s.recording && len(s.buffers.tokensIQ4) == 0 {
 		for t, id := range ids {
 			emb := res[t*wide : t*wide+width]
-			unpack(table.kind, table.data[id*table.stride:(id+1)*table.stride], emb)
+			if s.vision != nil && s.vision.embeddings[s.pos+t] != nil {
+				copy(emb, s.vision.embeddings[s.pos+t])
+			} else {
+				unpack(table.kind, table.data[id*table.stride:(id+1)*table.stride], emb)
+			}
 			for i := 1; i < streams; i++ {
 				copy(res[t*wide+i*width:], emb)
 			}

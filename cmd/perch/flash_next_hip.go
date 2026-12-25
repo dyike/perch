@@ -22,6 +22,7 @@ func runFlashNext(command string, args []string) (err error) {
 	if path == "" {
 		path = filepath.Join(os.Getenv("HOME"), "gufo/models/flash-next/UD-Q4_K_XL")
 	}
+	mmproj := flags.String("mmproj", "", "path to matching BF16 vision projector")
 	dir := flags.String("dir", path, "directory containing four Flash-Next UD-Q4_K_XL shards")
 	var prompt, file, addr string
 	if command == "serve" {
@@ -151,7 +152,7 @@ func runFlashNext(command string, args []string) (err error) {
 	}
 	fmt.Fprintf(os.Stderr, "Flash-Next ready · %.2fs · context %d · MTP %t\n", time.Since(begin).Seconds(), *window, predictor != nil)
 	if command == "serve" {
-		return serve(addr, flashModelName, s, *limit, *window)
+		return serve(addr, flashModelName, withVision(s, *mmproj, *dir, 2560), *limit, *window)
 	}
-	return interact(os.Stdin, os.Stdout, os.Stderr, s, prompt, *limit, *window)
+	return interact(os.Stdin, os.Stdout, os.Stderr, withVision(s, *mmproj, *dir, 2560), prompt, *limit, *window)
 }

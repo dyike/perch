@@ -50,11 +50,6 @@ func api(modelName string, m generator, limit, window int) http.Handler {
 				fail(404, fmt.Errorf("expected model %s", modelName))
 				return
 			}
-			messages, n, err := req.parse(responses, limit)
-			if err != nil {
-				fail(400, err)
-				return
-			}
 			select {
 			case slot <- struct{}{}:
 				defer func() { <-slot }()
@@ -62,7 +57,17 @@ func api(modelName string, m generator, limit, window int) http.Handler {
 				fail(429, errors.New("GPU queue full, retry later"))
 				return
 			}
-			ids, n, err := prepare(m, messages, n, window)
+			messages, n, err := req.parse(responses, limit)
+			if err != nil {
+				fail(400, err)
+				return
+			}
+			turn, err := attachImages(m, req.images)
+			if err != nil {
+				fail(400, err)
+				return
+			}
+			ids, n, err := prepare(turn, messages, n, window)
 			if err != nil {
 				fail(400, err)
 				return
@@ -70,10 +75,10 @@ func api(modelName string, m generator, limit, window int) http.Handler {
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.Header().Set("Cache-Control", "no-cache")
 			w.Header().Set("X-Accel-Buffering", "no")
-			stream := &eventStream{w: w, ctrl: http.NewResponseController(w), model: modelName, now: time.Now()}
+			stream := &eventStream{tools: req.functions, w: w, ctrl: http.NewResponseController(w), model: modelName, now: time.Now()}
 			defer stream.ctrl.SetWriteDeadline(time.Time{})
 			generate := func(send func(string) error) (qwen4.Result, error) {
-				result, err := streamText(r.Context(), m, ids, n, send)
+				result, err := streamText(r.Context(), turn, ids, n, send)
 				if result.SSDError != nil {
 					fmt.Fprintln(os.Stderr, "SSD cache warning", result.SSDError)
 				}

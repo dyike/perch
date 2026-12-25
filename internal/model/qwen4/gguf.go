@@ -54,6 +54,7 @@ type prefillBuffers struct {
 }
 
 type Model struct {
+	vision              *visionInput
 	ssdTokens           int
 	ssdPath             string
 	ssdLimit            int64

@@ -12,6 +12,7 @@ import (
 type generateText func(func(string) error) (qwen4.Result, error)
 
 type eventStream struct {
+	tools toolSet
 	w     http.ResponseWriter
 	ctrl  *http.ResponseController
 	model string
@@ -59,7 +60,7 @@ func (s *eventStream) chat(generate generateText, input int, usage bool) error {
 	if err := chunk(object{"role": "assistant"}, nil, nil); err != nil {
 		return err
 	}
-	r, err := generate(func(text string) error { return chunk(object{"content": text}, nil, nil) })
+	r, calls, err := s.tools.run(generate, func(text string) error { return chunk(object{"content": text}, nil, nil) })
 	if err != nil {
 		_ = s.write("", object{"error": object{"type": "server_error", "message": err.Error()}})
 		return err
@@ -67,6 +68,13 @@ func (s *eventStream) chat(generate generateText, input int, usage bool) error {
 	reason := "length"
 	if r.Stopped {
 		reason = "stop"
+	}
+	for i, call := range calls {
+		reason = "tool_calls"
+		delta := object{"index": i, "id": fmt.Sprintf("call_%d_%d", s.now.UnixNano(), i), "type": "function", "function": call}
+		if err := chunk(object{"tool_calls": []object{delta}}, nil, nil); err != nil {
+			return err
+		}
 	}
 	if err := chunk(object{}, reason, nil); err != nil {
 		return err
@@ -88,6 +96,21 @@ func (s *eventStream) responses(generate generateText, input int) error {
 		"status": "in_progress", "output": []object{}, "error": nil, "incomplete_details": nil, "usage": nil,
 		"store": false, "parallel_tool_calls": false, "tools": []object{}, "tool_choice": "none",
 		"temperature": 0, "top_p": 1}
+	if len(s.tools.specs) > 0 {
+		var definitions []object
+		for _, spec := range s.tools.specs {
+			f := spec.Function
+			definitions = append(definitions, object{"type": "function", "name": f.Name, "description": f.Description, "parameters": f.Parameters, "strict": false})
+		}
+		response["tools"] = definitions
+		response["parallel_tool_calls"] = !s.tools.single
+		response["tool_choice"] = "auto"
+		if s.tools.selected != "" {
+			response["tool_choice"] = object{"type": "function", "name": s.tools.selected}
+		} else if s.tools.required {
+			response["tool_choice"] = "required"
+		}
+	}
 	item := object{"id": itemID, "type": "message", "role": "assistant", "status": "in_progress", "content": []object{}}
 	part := object{"type": "output_text", "text": "", "annotations": []object{}, "logprobs": []object{}}
 	sendResponse := func(event string) error { return s.write("response."+event, object{"response": response}) }
@@ -106,13 +129,26 @@ func (s *eventStream) responses(generate generateText, input int) error {
 	if err := sendResponse("in_progress"); err != nil {
 		return err
 	}
-	if err := sendItem("added"); err != nil {
-		return err
+	started := false
+	startText := func() error {
+		if started {
+			return nil
+		}
+		started = true
+		if err := sendItem("added"); err != nil {
+			return err
+		}
+		return sendText("content_part.added", object{"part": part})
 	}
-	if err := sendText("content_part.added", object{"part": part}); err != nil {
-		return err
+	if len(s.tools.specs) == 0 {
+		if err := startText(); err != nil {
+			return err
+		}
 	}
-	r, err := generate(func(text string) error {
+	r, calls, err := s.tools.run(generate, func(text string) error {
+		if err := startText(); err != nil {
+			return err
+		}
 		return sendText("output_text.delta", object{"delta": text, "logprobs": []object{}})
 	})
 	if err != nil {
@@ -121,25 +157,52 @@ func (s *eventStream) responses(generate generateText, input int) error {
 		_ = sendResponse("failed")
 		return err
 	}
-	if err := sendText("output_text.done", object{"text": r.Text, "logprobs": []object{}}); err != nil {
-		return err
-	}
-	part["text"] = r.Text
-	if err := sendText("content_part.done", object{"part": part}); err != nil {
-		return err
-	}
 	status := "completed"
 	if !r.Stopped {
 		status = "incomplete"
 		response["incomplete_details"] = object{"reason": "max_output_tokens"}
 	}
-	item["content"] = []object{part}
-	item["status"] = status
-	if err := sendItem("done"); err != nil {
-		return err
+	output := []object{}
+	if started || len(calls) == 0 {
+		if err := startText(); err != nil {
+			return err
+		}
+		if err := sendText("output_text.done", object{"text": r.Text, "logprobs": []object{}}); err != nil {
+			return err
+		}
+		part["text"] = r.Text
+		if err := sendText("content_part.done", object{"part": part}); err != nil {
+			return err
+		}
+		item["content"] = []object{part}
+		item["status"] = status
+		if err := sendItem("done"); err != nil {
+			return err
+		}
+		output = append(output, item)
+	}
+	for i, call := range calls {
+		idx := len(output)
+		id := fmt.Sprintf("fc_%d_%d", s.now.UnixNano(), i)
+		fc := object{"type": "function_call", "id": id, "call_id": fmt.Sprintf("call_%d_%d", s.now.UnixNano(), i), "name": call.Name, "arguments": "", "status": "in_progress"}
+		if err := s.write("response.output_item.added", object{"output_index": idx, "item": fc}); err != nil {
+			return err
+		}
+		if err := s.write("response.function_call_arguments.delta", object{"output_index": idx, "item_id": id, "delta": call.Arguments}); err != nil {
+			return err
+		}
+		if err := s.write("response.function_call_arguments.done", object{"output_index": idx, "item_id": id, "name": call.Name, "arguments": call.Arguments}); err != nil {
+			return err
+		}
+		fc["status"] = "completed"
+		fc["arguments"] = call.Arguments
+		if err := s.write("response.output_item.done", object{"output_index": idx, "item": fc}); err != nil {
+			return err
+		}
+		output = append(output, fc)
 	}
 	response["status"] = status
-	response["output"] = []object{item}
+	response["output"] = output
 	response["usage"] = object{"input_tokens": input,
 		"input_tokens_details": object{"cached_tokens": r.Cached}, "output_tokens": len(r.IDs),
 		"output_tokens_details": object{"reasoning_tokens": 0}, "total_tokens": input + len(r.IDs)}
