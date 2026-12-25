@@ -1,0 +1,52 @@
+{"task": "matrix", "engine": "gufo", "run": 1, "decode": 61.30397, "proposed": 275, "accepted": 189, "span": 4.1596, "prompt_tokens": 36}
+{"task": "go-lru", "engine": "gufo", "run": 1, "decode": 82.78683, "proposed": 256, "accepted": 207, "span": 3.0802, "prompt_tokens": 35}
+{"task": "database", "engine": "gufo", "run": 1, "decode": 39.02006, "proposed": 225, "accepted": 111, "span": 6.5351, "prompt_tokens": 40}
+{"task": "story", "engine": "gufo", "run": 1, "decode": 37.72915, "proposed": 202, "accepted": 94, "span": 6.7587, "prompt_tokens": 35}
+{"task": "matrix", "engine": "gufo", "run": 2, "decode": 61.23331, "proposed": 275, "accepted": 189, "span": 4.1644, "prompt_tokens": 36}
+{"task": "go-lru", "engine": "gufo", "run": 2, "decode": 83.43695, "proposed": 256, "accepted": 207, "span": 3.0562, "prompt_tokens": 35}
+{"task": "database", "engine": "gufo", "run": 2, "decode": 39.04515, "proposed": 225, "accepted": 111, "span": 6.5309, "prompt_tokens": 40}
+{"task": "story", "engine": "gufo", "run": 2, "decode": 37.62449, "proposed": 202, "accepted": 94, "span": 6.7775, "prompt_tokens": 35}
+{"task": "matrix", "engine": "gufo", "run": 3, "decode": 61.22449, "proposed": 275, "accepted": 189, "span": 4.165, "prompt_tokens": 36}
+{"task": "go-lru", "engine": "gufo", "run": 3, "decode": 83.43968, "proposed": 256, "accepted": 207, "span": 3.0561, "prompt_tokens": 35}
+{"task": "database", "engine": "gufo", "run": 3, "decode": 39.04456, "proposed": 225, "accepted": 111, "span": 6.531, "prompt_tokens": 40}
+{"task": "story", "engine": "gufo", "run": 3, "decode": 37.75149, "proposed": 202, "accepted": 94, "span": 6.7547, "prompt_tokens": 35}
+{"task": "matrix", "engine": "perch", "run": 1, "cumulative": false, "decode": 49.218, "calls": 94, "proposed": 246, "accepted": 164, "matches_trace": true, "prompt_tokens": 36}
+{"task": "go-lru", "engine": "perch", "run": 1, "cumulative": false, "decode": 74.526, "calls": 51, "proposed": 260, "accepted": 204, "matches_trace": true, "prompt_tokens": 35}
+{"task": "database", "engine": "perch", "run": 1, "cumulative": false, "decode": 49.019, "calls": 116, "proposed": 240, "accepted": 140, "matches_trace": true, "prompt_tokens": 40}
+{"task": "story", "engine": "perch", "run": 1, "cumulative": false, "decode": 45.137, "calls": 130, "proposed": 233, "accepted": 125, "matches_trace": true, "prompt_tokens": 35}
+{"task": "transit", "engine": "perch", "run": 1, "cumulative": false, "decode": 53.408, "calls": 105, "proposed": 245, "accepted": 152, "matches_trace": true, "prompt_tokens": 29}
+{"task": "math", "engine": "perch", "run": 1, "cumulative": false, "decode": 68.866, "calls": 70, "proposed": 265, "accepted": 192, "matches_trace": true, "prompt_tokens": 33}
+{"task": "python", "engine": "perch", "run": 1, "cumulative": false, "decode": 76.79, "calls": 48, "proposed": 276, "accepted": 214, "matches_trace": true, "prompt_tokens": 30}
+{"task": "english", "engine": "perch", "run": 1, "cumulative": false, "decode": 53.939, "calls": 88, "proposed": 271, "accepted": 169, "matches_trace": true, "prompt_tokens": 33}
+{"task": "matrix", "engine": "perch", "run": 1, "cumulative": true, "decode": 57.774, "calls": 86, "proposed": 276, "accepted": 172, "matches_trace": true, "prompt_tokens": 36}
+{"task": "go-lru", "engine": "perch", "run": 1, "cumulative": true, "decode": 83.67, "calls": 51, "proposed": 260, "accepted": 204, "matches_trace": true, "prompt_tokens": 35}
+{"task": "database", "engine": "perch", "run": 1, "cumulative": true, "decode": 50.231, "calls": 102, "proposed": 285, "accepted": 154, "matches_trace": true, "prompt_tokens": 40}
+{"task": "story", "engine": "perch", "run": 1, "cumulative": true, "decode": 45.717, "calls": 126, "proposed": 254, "accepted": 129, "matches_trace": true, "prompt_tokens": 35}
+{"task": "transit", "engine": "perch", "run": 1, "cumulative": true, "decode": 51.222, "calls": 101, "proposed": 291, "accepted": 156, "matches_trace": true, "prompt_tokens": 29}
+{"task": "math", "engine": "perch", "run": 1, "cumulative": true, "decode": 68.954, "calls": 66, "proposed": 278, "accepted": 191, "matches_trace": true, "prompt_tokens": 33}
+{"task": "python", "engine": "perch", "run": 1, "cumulative": true, "decode": 83.538, "calls": 48, "proposed": 276, "accepted": 214, "matches_trace": true, "prompt_tokens": 30}
+{"task": "english", "engine": "perch", "run": 1, "cumulative": true, "decode": 58.199, "calls": 88, "proposed": 271, "accepted": 169, "matches_trace": true, "prompt_tokens": 33}
+{"task": "matrix", "engine": "perch", "run": 2, "cumulative": true, "decode": 58.808, "calls": 86, "proposed": 276, "accepted": 172, "matches_trace": true, "prompt_tokens": 36}
+{"task": "go-lru", "engine": "perch", "run": 2, "cumulative": true, "decode": 82.575, "calls": 51, "proposed": 260, "accepted": 204, "matches_trace": true, "prompt_tokens": 35}
+{"task": "database", "engine": "perch", "run": 2, "cumulative": true, "decode": 51.357, "calls": 102, "proposed": 285, "accepted": 154, "matches_trace": true, "prompt_tokens": 40}
+{"task": "story", "engine": "perch", "run": 2, "cumulative": true, "decode": 46.727, "calls": 126, "proposed": 254, "accepted": 129, "matches_trace": true, "prompt_tokens": 35}
+{"task": "transit", "engine": "perch", "run": 2, "cumulative": true, "decode": 52.168, "calls": 101, "proposed": 291, "accepted": 156, "matches_trace": true, "prompt_tokens": 29}
+{"task": "math", "engine": "perch", "run": 2, "cumulative": true, "decode": 69.973, "calls": 66, "proposed": 278, "accepted": 191, "matches_trace": true, "prompt_tokens": 33}
+{"task": "matrix", "engine": "perch", "run": 2, "cumulative": false, "decode": 57.452, "calls": 94, "proposed": 246, "accepted": 164, "matches_trace": true, "prompt_tokens": 36}
+{"task": "go-lru", "engine": "perch", "run": 2, "cumulative": false, "decode": 83.853, "calls": 51, "proposed": 260, "accepted": 204, "matches_trace": true, "prompt_tokens": 35}
+{"task": "database", "engine": "perch", "run": 2, "cumulative": false, "decode": 49.126, "calls": 116, "proposed": 240, "accepted": 140, "matches_trace": true, "prompt_tokens": 40}
+{"task": "story", "engine": "perch", "run": 2, "cumulative": false, "decode": 46.565, "calls": 130, "proposed": 233, "accepted": 125, "matches_trace": true, "prompt_tokens": 35}
+{"task": "transit", "engine": "perch", "run": 2, "cumulative": false, "decode": 53.503, "calls": 105, "proposed": 245, "accepted": 152, "matches_trace": true, "prompt_tokens": 29}
+{"task": "math", "engine": "perch", "run": 2, "cumulative": false, "decode": 68.854, "calls": 70, "proposed": 265, "accepted": 192, "matches_trace": true, "prompt_tokens": 33}
+{"task": "matrix", "engine": "perch", "run": 3, "cumulative": false, "decode": 57.356, "calls": 94, "proposed": 246, "accepted": 164, "matches_trace": true, "prompt_tokens": 36}
+{"task": "go-lru", "engine": "perch", "run": 3, "cumulative": false, "decode": 83.68, "calls": 51, "proposed": 260, "accepted": 204, "matches_trace": true, "prompt_tokens": 35}
+{"task": "database", "engine": "perch", "run": 3, "cumulative": false, "decode": 48.397, "calls": 116, "proposed": 240, "accepted": 140, "matches_trace": true, "prompt_tokens": 40}
+{"task": "story", "engine": "perch", "run": 3, "cumulative": false, "decode": 46.515, "calls": 130, "proposed": 233, "accepted": 125, "matches_trace": true, "prompt_tokens": 35}
+{"task": "transit", "engine": "perch", "run": 3, "cumulative": false, "decode": 53.453, "calls": 105, "proposed": 245, "accepted": 152, "matches_trace": true, "prompt_tokens": 29}
+{"task": "math", "engine": "perch", "run": 3, "cumulative": false, "decode": 68.862, "calls": 70, "proposed": 265, "accepted": 192, "matches_trace": true, "prompt_tokens": 33}
+{"task": "matrix", "engine": "perch", "run": 3, "cumulative": true, "decode": 58.77, "calls": 86, "proposed": 276, "accepted": 172, "matches_trace": true, "prompt_tokens": 36}
+{"task": "go-lru", "engine": "perch", "run": 3, "cumulative": true, "decode": 83.805, "calls": 51, "proposed": 260, "accepted": 204, "matches_trace": true, "prompt_tokens": 35}
+{"task": "database", "engine": "perch", "run": 3, "cumulative": true, "decode": 51.306, "calls": 102, "proposed": 285, "accepted": 154, "matches_trace": true, "prompt_tokens": 40}
+{"task": "story", "engine": "perch", "run": 3, "cumulative": true, "decode": 46.695, "calls": 126, "proposed": 254, "accepted": 129, "matches_trace": true, "prompt_tokens": 35}
+{"task": "transit", "engine": "perch", "run": 3, "cumulative": true, "decode": 52.104, "calls": 101, "proposed": 291, "accepted": 156, "matches_trace": true, "prompt_tokens": 29}
+{"task": "math", "engine": "perch", "run": 3, "cumulative": true, "decode": 70.047, "calls": 66, "proposed": 278, "accepted": 191, "matches_trace": true, "prompt_tokens": 33}

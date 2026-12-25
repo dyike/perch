@@ -30,24 +30,27 @@ func runFlashNext(args []string) (err error) {
 	gufo := flags.Bool("gufo-prefill", false, "use FP16 routed and FP32 shared expert outputs with fused residual updates (may reduce long-context retrieval accuracy)")
 	halfOutput := flags.Bool("half-output", false, "store grouped expert outputs in FP16 before mixing (requires mixed precision, may reduce long-context retrieval accuracy)")
 	halfKV := flags.Bool("kv-f16", false, "store attention keys and values in FP16 (may change generated tokens)")
-	mtp := flags.Bool("mtp", false, "experimental shared Q8 prediction")
-	depth := flags.Int("mtp-depth", 3, "MTP draft limit (1-7, 0 for adaptive depth)")
+	mtp := flags.Bool("mtp", true, "use shared Q8 prediction when available (-mtp=false disables it)")
+	depth := flags.Int("mtp-depth", 7, "MTP draft limit (1-7, 0 for adaptive depth)")
 	mtpPath := flags.String("mtp-model", os.Getenv("PERCH_FLASH_NEXT_MTP"), "path to shared Flash-Next MTP GGUF")
 	limit := flags.Int("tokens", 128, "maximum generated tokens")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if flags.NArg() != 0 || (*prompt == "") == (*file == "") || *limit < 1 {
-		return errors.New("usage: perch run flash-next (-prompt TEXT | -prompt-file PATH) [-tokens N] [-dir DIR] [-mixed-precision=false] [-router-f16] [-half-output | -gufo-prefill] [-kv-f16] [-mtp [-mtp-model PATH] [-mtp-depth 0..7]]")
+		return errors.New("usage: perch run flash-next (-prompt TEXT | -prompt-file PATH) [-tokens N] [-dir DIR] [-mixed-precision=false] [-router-f16] [-half-output | -gufo-prefill] [-kv-f16] [-mtp=false] [-mtp-model PATH] [-mtp-depth 0..7]")
 	}
-	var depthSet bool
+	var depthSet, mtpSet bool
 	flags.Visit(func(f *flag.Flag) {
-		if f.Name == "mtp-depth" {
+		switch f.Name {
+		case "mtp", "mtp-model":
+			mtpSet = true
+		case "mtp-depth":
 			depthSet = true
 		}
 	})
 	if *depth < 0 || *depth >= compute.FlashNextVerifyRows || !*mtp && depthSet {
-		return errors.New("-mtp-depth requires -mtp and a value from 0 to 7")
+		return errors.New("-mtp-depth must be 0 to 7 and cannot be used with -mtp=false")
 	}
 	if *router && !*mixed {
 		return errors.New("-router-f16 requires -mixed-precision")
@@ -83,14 +86,18 @@ func runFlashNext(args []string) (err error) {
 	}
 	var predictor *qwen4.FlashNextMTP
 	if *mtp {
+		optional := !mtpSet && !depthSet && *mtpPath == ""
 		if *mtpPath == "" {
 			*mtpPath = filepath.Join(filepath.Dir(filepath.Clean(*dir)), "MTP", "mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf")
 		}
 		predictor, err = qwen4.OpenFlashNextMTP(*mtpPath)
-		if err != nil {
+		if optional && errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintf(os.Stderr, "MTP weights missing at %s, using single-token decoding\n", *mtpPath)
+		} else if err != nil {
 			return err
+		} else {
+			defer func() { err = errors.Join(err, predictor.Close()) }()
 		}
-		defer func() { err = errors.Join(err, predictor.Close()) }()
 	}
 	gpu, err := hip.OpenPacked("build/quant.hsaco")
 	if err != nil {
@@ -136,7 +143,7 @@ func runFlashNext(args []string) (err error) {
 	pending := []int{next}
 	for len(out) < *limit {
 		if len(pending) == 0 {
-			if *mtp {
+			if predictor != nil {
 				pending, err = s.StepMTP()
 			} else {
 				next, err = s.Next(false, out[len(out)-1:])
@@ -162,6 +169,11 @@ func runFlashNext(args []string) (err error) {
 			steps++
 		}
 		fmt.Fprintf(os.Stderr, " decode=%.2f tok/s", float64(steps)/elapsed.Seconds())
+	}
+	if predictor != nil {
+		fmt.Fprintf(os.Stderr, " mtp-depth=%d", *depth)
+	} else {
+		fmt.Fprint(os.Stderr, " mtp=off")
 	}
 	fmt.Fprintln(os.Stderr)
 	return nil

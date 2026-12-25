@@ -66,6 +66,16 @@ Perch 是用 Go 学习文本推理引擎构建的项目，目前在 AMD Strix Ha
 
 实验性整步 HIP Graph 可通过 `./scripts/perch run qwen4-35b-a3b -decode-graph` 启用，服务入口也支持这个参数。需要额外约 11 GiB 的统一内存，不能与 `-mtp` 同开。对照测试见[第 48 步](docs/learn_48.md)。
 
+## 运行 Qwen3.8-Flash-Next
+
+```bash
+./scripts/perch run flash-next -prompt '用 Go 实现一个 LRU 缓存' -tokens 256
+```
+
+默认从 `~/gufo/models/flash-next/UD-Q4_K_XL` 读取主模型，开启 MTP，[草稿深度上限为 7](docs/learn_63.md)。用 `-mtp=false` 关闭，或用 `-mtp-depth 0` 启用自适应深度。
+
+启动器在主模型目录的同级目录中查找 `MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf`。默认文件缺失时会提示并切回逐词解码。显式开启 MTP、指定深度或通过 `-mtp-model`、`PERCH_FLASH_NEXT_MTP` 指定路径时，文件缺失会报错。
+
 ## 推理引擎目标
 
 首个小模型目标选用 [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/blob/main/config.json)。Perch 已能读取真实 BF16 权重，运行全部 24 层并连续预测 token ID。已接入纯 Go 分词器，支持中文单轮问答。

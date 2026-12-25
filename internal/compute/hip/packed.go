@@ -1957,10 +1957,7 @@ func (p *Packed) DraftToken(w compute.PackedMatrix, x []float32, anchor int, rec
 				return 0, 0, err
 			}
 			if anchor >= 0 && anchor < flashSketchRows && !p.SplitDraft && p.flashSketch.ready {
-				rows := uint32(flashSketchRows)
-				if anchor < flashSketchFastRows {
-					rows = flashSketchFastRows
-				}
+				rows := flashSketchWidth(anchor, recent)
 				if err := p.flashSketchProject(p.flashDecMixedQ8(), p.scratch, rows); err != nil {
 					return 0, 0, err
 				}

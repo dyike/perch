@@ -11,15 +11,6 @@ import (
 	"github.com/dyike/perch/internal/compute"
 )
 
-// flashGdnPtrs mirrors the GPU indirect pointer table for one GDN layer
-// (10 x 8 = 80 bytes: state, prior, history, histSnap[0..6]).
-type flashGdnPtrs struct {
-	state    uintptr
-	prior    uintptr
-	history  uintptr
-	histSnap [7]uintptr
-}
-
 // flashGraphCtrl sits at the start of the mapped control buffer.
 type flashGraphCtrl struct {
 	pos           int32
@@ -27,18 +18,18 @@ type flashGraphCtrl struct {
 	gdnChainReset uint32 // gdnCtrl[1]: chainReset
 	gdnChainLen   uint32 // gdnCtrl[2]: chainLen
 	gdnFlushState uint32 // gdnCtrl[3]: flushState
-	pad0          uint32
-	pad1          uint32
+	chainRead     uint32 // gdnCtrl[4]: read offset in floats
+	chainWrite    uint32 // gdnCtrl[5]: append offset in floats
 	pad2          uint32
 	outTokens     [8]int32
 }
 
 const (
-	flashCtrlOff      = 0
-	flashEmbInOff     = 256
-	flashPleInOff     = flashEmbInOff + 8*2560*4   // 80 KiB
-	flashGdnPtrsOff   = flashPleInOff + 8*2560*4   // + 80 KiB
-	flashMappedBytes  = flashGdnPtrsOff + 48*80 + 4096
+	flashCtrlOff     = 0
+	flashEmbInOff    = 256
+	flashPleInOff    = flashEmbInOff + 8*2560*4 // 80 KiB
+	flashDraftEmbOff = flashPleInOff + 8*2560*4 // + 80 KiB
+	flashMappedBytes = flashDraftEmbOff + 8*2560*4
 )
 
 type flashEngine struct {
@@ -56,7 +47,7 @@ type flashEngine struct {
 	trunkHidden uintptr // 8 * 10240 * 4 bytes (final Layer-47 residual on GPU)
 	devX        uintptr // L2-cached device VRAM workspace for x/raw/coeff/normalized (4 MiB)
 	devY        uintptr // L2-cached device VRAM workspace for y/qkv/q/moeParts (16 MiB)
-	ctrlVram    uintptr // L2-cached device VRAM mirror of ctrl + embIn + pleIn + gdnPtrs
+	initialGDN  [48]struct{ state, history uintptr }
 	outNorm     uintptr
 	outDown     compute.PackedMatrix
 	outUp       compute.PackedMatrix
@@ -74,7 +65,8 @@ type flashEngine struct {
 	draft       *flashDraftState
 	// Rank-1 GDN state chaining across all 36 GDN layers (replaces 156 MiB flashReplay!).
 	gdnIdx         [48]int
-	gdnChainBuf    uintptr // 36 * 12 * 8240 * 4 bytes (~14.2 MiB)
+	chainOffset    uint32
+	gdnChainBuf    uintptr // 36 layers, two banks of 12 rank-1 updates each
 	gdnHistSnap    uintptr // 36 * 7 * 3 * 10240 * 4 bytes (~31.0 MiB, lazy on verify)
 	gdnHistDstDev  uintptr // 36 * 8 bytes
 	gdnSnapBaseDev uintptr // 36 * 8 bytes
@@ -85,6 +77,10 @@ type flashEngine struct {
 
 const (
 	gdnChainSlots  = 12
+	gdnBankFloats  = gdnChainSlots * gdnChainStride
+	gdnLayerBytes  = 2 * gdnBankFloats * 4
+	gdnCommitBatch = 1
+	gdnCommitPrior = 2
 	gdnARFlush     = 12
 	gdnChainStride = 2048 + 48 + 6144 // 8240 floats per slot
 )
@@ -145,7 +141,7 @@ func (p *Packed) NewFlashNextEngine(cfg compute.FlashNextEngineConfig) (compute.
 	pleSBytes := uintptr(7 * wideBytes)
 	pleTBytes := uintptr(9 * wideBytes)
 	hidBytes := uintptr(8 * wideBytes)
-	chainBytes := uintptr(36 * gdnChainSlots * gdnChainStride * 4)
+	chainBytes := uintptr(36 * gdnLayerBytes)
 	totalDev := ((descBytes + 255) &^ 255) + pleWBytes + pleHBytes + pleSBytes + pleTBytes + hidBytes + chainBytes
 	var base uintptr
 	if err := p.check("allocate Flash-Next engine buffers", p.malloc(&base, totalDev)); err != nil {
@@ -168,6 +164,8 @@ func (p *Packed) NewFlashNextEngine(cfg compute.FlashNextEngineConfig) (compute.
 	gi := 0
 	for i := range e.layers {
 		if e.layers[i].g != nil {
+			e.initialGDN[i].state = e.layers[i].g.state
+			e.initialGDN[i].history = e.layers[i].g.history
 			e.gdnIdx[i] = gi
 			gi++
 		} else {
@@ -187,7 +185,6 @@ func (p *Packed) NewFlashNextEngine(cfg compute.FlashNextEngineConfig) (compute.
 			return nil, err
 		}
 	}
-	e.syncGdnPtrs()
 
 	// Build Span0 (layer 0) and Span1 (layers 1..47) sharing the exact same layers slice!
 	e.span0, e.span0Next, e.span0Ver = p.makeFlashSpan(layers[:1], descriptors[:9], rope, capacity, false, &cfg.Verify[0])
@@ -207,26 +204,30 @@ func (e *flashEngine) pleInHost() []float32 {
 	return unsafe.Slice((*float32)(unsafe.Add(e.ctrlHost, flashPleInOff)), 8*2560)
 }
 
-func (e *flashEngine) gdnPtrsHost() []flashGdnPtrs {
-	return unsafe.Slice((*flashGdnPtrs)(unsafe.Add(e.ctrlHost, flashGdnPtrsOff)), 48)
-}
-
-func (e *flashEngine) gdnPtrsDev(layer int) uintptr {
-	return e.ctrlVram + flashGdnPtrsOff + uintptr(layer)*unsafe.Sizeof(flashGdnPtrs{})
-}
-
-func (e *flashEngine) syncGdnPtrs() {
-	ptrs := e.gdnPtrsHost()
+// Span verification swaps the live state and convolution history with
+// replay slots. Captured kernels and the graph rewind table retain the
+// original addresses. On a fresh prompt the contents can be discarded,
+// but each displaced allocation must go back into a distinct replay slot.
+func (e *flashEngine) resetGDN() {
+	e.chainOffset = 0
+	e.gdnChainLen = [36]uint32{}
+	e.gdnChainReset = [36]bool{}
 	for i := range e.layers {
 		b := &e.layers[i]
 		if b.g == nil {
 			continue
 		}
-		ptrs[i] = flashGdnPtrs{
-			state:    b.g.state,
-			prior:    b.replay.prior,
-			history:  b.g.history,
-			histSnap: b.replay.history,
+		orig := e.initialGDN[i]
+		if b.g.state != orig.state {
+			b.g.state, b.replay.prior = b.replay.prior, b.g.state
+		}
+		if b.g.history != orig.history {
+			for j, ptr := range b.replay.history {
+				if ptr == orig.history {
+					b.g.history, b.replay.history[j] = ptr, b.g.history
+					break
+				}
+			}
 		}
 	}
 }
@@ -247,7 +248,7 @@ func (e *flashEngine) flushGDNChains() error {
 func (e *flashEngine) flushGDNLayer(layer, gi int) error {
 	p := e.p
 	state := e.layers[layer].g.state
-	chain := e.gdnChainBuf + uintptr(gi*gdnChainSlots*gdnChainStride*4)
+	chain := e.gdnChainBuf + uintptr(e.chainOffset)*4 + uintptr(gi*gdnLayerBytes)
 	var reset uint32
 	if e.gdnChainReset[gi] {
 		reset = 1
@@ -303,14 +304,11 @@ func (e *flashEngine) Span0(pos int, res []float32) error {
 		return err
 	}
 	if pos == 0 {
-		e.gdnChainLen = [36]uint32{}
-		e.gdnChainReset = [36]bool{}
+		e.resetGDN()
 	} else if err := e.flushGDNChains(); err != nil {
 		return err
 	}
-	err := e.span0(pos, res)
-	e.syncGdnPtrs()
-	return err
+	return e.span0(pos, res)
 }
 
 func (e *flashEngine) Span1(pos int, res []float32) error {
@@ -318,14 +316,11 @@ func (e *flashEngine) Span1(pos int, res []float32) error {
 		return err
 	}
 	if pos == 0 {
-		e.gdnChainLen = [36]uint32{}
-		e.gdnChainReset = [36]bool{}
+		e.resetGDN()
 	} else if err := e.flushGDNChains(); err != nil {
 		return err
 	}
-	err := e.span1(pos, res)
-	e.syncGdnPtrs()
-	return err
+	return e.span1(pos, res)
 }
 
 func (p *Packed) syncGraphStream() error {
@@ -384,6 +379,43 @@ func (e *flashEngine) ReadTrunkHidden(dst []float32) error {
 	return e.p.check("download trunk hidden", e.p.download(&dst[0], e.trunkHidden, uintptr(len(dst)*4), deviceToHost))
 }
 
+// The 36 layers replay the same number of updates. On overflow, commit
+// only the prior chain and append the unverified batch to the other bank.
+// Heads share keys, so one block must not overwrite a slot while another
+// block is still replaying it. Offsets are in floats relative to each layer.
+func (e *flashEngine) planGDN(c *flashGraphCtrl, n uint32, verify bool) {
+	c.gdnChainReset = 0
+	if e.gdnChainReset[0] {
+		c.gdnChainReset = 1
+	}
+	c.gdnChainLen = e.gdnChainLen[0]
+	c.chainRead = e.chainOffset
+	c.chainWrite = e.chainOffset + c.gdnChainLen*gdnChainStride
+	c.gdnFlushState = 0
+	if verify && c.gdnChainLen+n > gdnChainSlots {
+		c.gdnFlushState = gdnCommitPrior
+		c.chainWrite = gdnBankFloats - e.chainOffset
+	} else if !verify && c.gdnChainLen+n >= gdnARFlush {
+		c.gdnFlushState = gdnCommitBatch
+	}
+}
+
+func (e *flashEngine) finishGDN(c *flashGraphCtrl, n uint32) {
+	next := c.gdnChainLen + n
+	switch c.gdnFlushState {
+	case gdnCommitPrior:
+		e.chainOffset = c.chainWrite
+		e.gdnChainReset = [36]bool{}
+		next = n
+	case gdnCommitBatch:
+		e.gdnChainReset = [36]bool{}
+		next = 0
+	}
+	for i := range e.gdnChainLen {
+		e.gdnChainLen[i] = next
+	}
+}
+
 func (e *flashEngine) DecodeGraph(pos int, verify bool, embIn, pleIn []float32, outIDs []int) error {
 	p := e.p
 	n := len(outIDs)
@@ -402,7 +434,7 @@ func (e *flashEngine) DecodeGraph(pos int, verify bool, embIn, pleIn []float32, 
 	c.pos = int32(pos)
 	if pos == 0 {
 		c.reset = 1
-		e.gdnChainLen = [36]uint32{}
+		e.resetGDN()
 		for gi := range e.gdnChainReset {
 			e.gdnChainReset[gi] = true
 		}
@@ -414,25 +446,8 @@ func (e *flashEngine) DecodeGraph(pos int, verify bool, embIn, pleIn []float32, 
 		if err := e.ensureGDNHistSnap(); err != nil {
 			return err
 		}
-		// Pre-flush rank-1 chains before graph capture/replay if verify batch would overflow the 12-slot ring.
-		if e.gdnChainLen[0]+uint32(n) > gdnChainSlots {
-			if err := e.flushGDNChains(); err != nil {
-				return err
-			}
-		}
 	}
-	chainLen := e.gdnChainLen[0]
-	var chainReset uint32
-	if e.gdnChainReset[0] {
-		chainReset = 1
-	}
-	var flushState uint32
-	if !verify && chainLen+uint32(n) >= gdnARFlush {
-		flushState = 1
-	}
-	c.gdnChainReset = chainReset
-	c.gdnChainLen = chainLen
-	c.gdnFlushState = flushState
+	e.planGDN(c, uint32(n), verify)
 
 	// Capture HIP Graph for n == 1 (steady-state AR decode, amortizes 1 capture over
 	// hundreds of tokens). Variable verify widths (n = 2..8) run on direct stream with
@@ -483,15 +498,7 @@ func (e *flashEngine) DecodeGraph(pos int, verify bool, embIn, pleIn []float32, 
 			return err
 		}
 	}
-	if flushState != 0 {
-		e.gdnChainLen = [36]uint32{}
-		e.gdnChainReset = [36]bool{}
-	} else {
-		nextLen := chainLen + uint32(n)
-		for gi := range e.gdnChainLen {
-			e.gdnChainLen[gi] = nextLen
-		}
-	}
+	e.finishGDN(c, uint32(n))
 	for i := range n {
 		id := int(c.outTokens[i])
 		if id < 0 || id >= maxFloats {
@@ -730,7 +737,7 @@ func (e *flashEngine) recordDirectGDN(layer, n int, verify bool) error {
 	}
 	wAlpha := b.alphaF16
 	wBeta := b.betaF16
-	chainBuf := e.gdnChainBuf + uintptr(gi*gdnChainSlots*gdnChainStride*4)
+	chainBuf := e.gdnChainBuf + uintptr(gi*gdnLayerBytes)
 	var histSnap uintptr
 	if verify && n > 1 {
 		histSnap = e.gdnHistSnap + uintptr(gi*7*3*gdnChannels*4)

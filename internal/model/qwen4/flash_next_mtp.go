@@ -12,7 +12,19 @@ type flashNextDevice interface {
 	FlashNextSpan([]compute.FlashNextBlock, []float32, *compute.FlashNextVerify) (func(int, []float32) error, error)
 }
 
-const flashMtpGateProb = float32(0.75)
+// For wide-vocabulary drafts at depth seven, allow a moderate first
+// guess but limit the uncertainty accumulated over the entire chain.
+func (d *flashPredictor) cumulativeDraft() bool {
+	return d.depth == compute.FlashNextVerifyRows-1 && !d.adaptive &&
+		compute.FlashNextWideDraft(d.history[d.lookup.requestStart:])
+}
+
+func continueFlashDraft(cumulative bool, prob, product float32) bool {
+	if cumulative {
+		return product >= 0.65
+	}
+	return prob >= 0.75
+}
 
 // Relative cycle costs for 0..7 drafted tokens on single-session decode
 // (31.5 ms base + ~4.4 ms/draft+verify token, calibrated to measured depth=1..7).
@@ -228,6 +240,7 @@ func (s *FlashNextSession) forecast(kvOnly bool) (int, error) {
 	if n == 0 {
 		return 0, errors.New("missing Flash-Next prediction history")
 	}
+	recent := d.history[d.lookup.requestStart:]
 	// Fast path: single-sync GPU draft reading trunkHidden/draftHidden directly from VRAM
 	// and scoring via 2-bit sketch + Q4_K rescore (~0.95 ms/draft vs ~3.5 ms)!
 	if s.engine != nil && any(d.device) == any(s.gpu) && (d.hiddenGPU || d.draftInGPU) && s.engine.CanDraft(d.pos, n) {
@@ -241,7 +254,7 @@ func (s *FlashNextSession) forecast(kvOnly bool) (int, error) {
 		}
 		useTrunk := d.hiddenGPU
 		fullHead := !kvOnly && d.depth == 1 && !d.adaptive
-		id, prob, err := s.engine.DraftStep(d.pos, useTrunk, kvOnly, d.ids[n-1], emb, fullHead)
+		id, prob, err := s.engine.DraftStep(d.pos, useTrunk, kvOnly, d.ids[n-1], recent, emb, fullHead)
 		if err != nil {
 			return 0, err
 		}
@@ -311,7 +324,7 @@ func (s *FlashNextSession) forecast(kvOnly bool) (int, error) {
 	if d.depth == 1 {
 		return s.gpu.Greedy(s.seq.matrix("output"), x)
 	}
-	id, prob, err := d.device.DraftToken(s.seq.matrix("output"), x, d.ids[n-1], nil)
+	id, prob, err := d.device.DraftToken(s.seq.matrix("output"), x, d.ids[n-1], recent)
 	d.confidence = prob
 	return id, err
 }
@@ -387,6 +400,8 @@ func (s *FlashNextSession) StepMTP() ([]int, error) {
 	}
 	// A low-confidence guess still gets verified, but do not condition
 	// further predictions on it. Always verify with the full target head.
+	cumulative := d.cumulativeDraft()
+	product := float32(1)
 	for len(tail) == 0 && len(chain) <= limit {
 		guess, err := s.forecast(false)
 		d.ids = nil
@@ -398,7 +413,8 @@ func (s *FlashNextSession) StepMTP() ([]int, error) {
 			chain = append(chain, tail...)
 			break
 		}
-		if d.confidence < flashMtpGateProb || guess == 248044 || guess == 248046 {
+		product *= d.confidence
+		if !continueFlashDraft(cumulative, d.confidence, product) || guess == 248044 || guess == 248046 {
 			break
 		}
 		d.ids = []int{guess}

@@ -11,10 +11,19 @@ import (
 )
 
 const (
-	flashSketchFastRows = 98304  // English/Code fast prefix (~71 MiB read, ~0.32 ms!)
-	flashSketchRows     = 131072 // Full common CJK+English prefix (~95 MiB read, ~0.43 ms!)
+	flashSketchFastRows = compute.FlashNextFastRows   // English/Code fast prefix (~71 MiB read, ~0.32 ms!)
+	flashSketchRows     = compute.FlashNextSketchRows // Full common CJK+English prefix (~95 MiB read, ~0.43 ms!)
 	flashSketchMargin   = float32(10.0)
 )
+
+// A separator or a code fragment can have a low ID even in text that
+// needs the upper part of the sketch. Use only confirmed output as context.
+func flashSketchWidth(anchor int, recent []int) uint32 {
+	if anchor >= flashSketchFastRows || compute.FlashNextWideDraft(recent) {
+		return flashSketchRows
+	}
+	return flashSketchFastRows
+}
 
 type flashSketchHead struct {
 	ready     bool
@@ -220,7 +229,7 @@ func (e *flashEngine) CanDraft(pos, n int) bool {
 // DraftStep executes the complete MTP draft step (enorm+hnorm+eh_proj -> blk.48
 // -> hc_head -> 2-bit sketch/Q4_K draft head -> argmax+prob) in ONE single GPU
 // stream submission and ONE sync, reading trunk/draft hidden rows straight from VRAM!
-func (e *flashEngine) DraftStep(pos int, useTrunk, kvOnly bool, anchor int, embIn []float32, fullHead bool) (int, float32, error) {
+func (e *flashEngine) DraftStep(pos int, useTrunk, kvOnly bool, anchor int, recent []int, embIn []float32, fullHead bool) (int, float32, error) {
 	p := e.p
 	d := e.draft
 	n := len(embIn) / 2560
@@ -230,7 +239,9 @@ func (e *flashEngine) DraftStep(pos int, useTrunk, kvOnly bool, anchor int, embI
 	if err := p.finishMapped(); err != nil {
 		return 0, 0, err
 	}
-	copy(e.embInHost()[:len(embIn)], embIn)
+	// KV-only drafts return asynchronously. Verification may immediately
+	// populate the target embedding buffer while the GPU still reads this one.
+	copy(unsafe.Slice((*float32)(unsafe.Add(e.ctrlHost, flashDraftEmbOff)), 8*2560), embIn)
 
 	savedX, savedY := p.x, p.y
 	p.x, p.y = e.devX, e.devY
@@ -246,7 +257,7 @@ func (e *flashEngine) DraftStep(pos int, useTrunk, kvOnly bool, anchor int, embI
 	if useTrunk {
 		hSrc = e.trunkHidden
 	}
-	embDev := e.ctrlDev + flashEmbInOff
+	embDev := e.ctrlDev + flashDraftEmbOff
 	if err := p.kernelGrid(p.flashDec.mtpEHNormQ8, uint32(n), 1, 256, embDev, hSrc, d.eNorm, d.hNorm, d.ehQ8); err != nil {
 		return 0, 0, err
 	}
@@ -368,10 +379,7 @@ func (e *flashEngine) DraftStep(pos int, useTrunk, kvOnly bool, anchor int, embI
 	// 9. Draft Head: 2-bit Sketch + Exact Q8_0 Rescore (~0.32 ms for <98K, ~0.43 ms for <131K).
 	rows := uint32(maxFloats)
 	if !fullHead && anchor >= 0 && anchor < flashSketchRows && !p.SplitDraft && p.flashSketch.ready {
-		rows = flashSketchRows
-		if anchor < flashSketchFastRows {
-			rows = flashSketchFastRows
-		}
+		rows = flashSketchWidth(anchor, recent)
 		if err := p.flashSketchProject(mixedQ8, p.scratch, rows); err != nil {
 			return 0, 0, err
 		}

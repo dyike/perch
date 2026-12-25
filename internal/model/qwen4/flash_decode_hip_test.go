@@ -57,7 +57,7 @@ func TestFlashDecodeQ8(t *testing.T) {
 		}
 
 		// 1. Check accuracy vs FP32 and bitwise equality of serial n=1 vs batched n=2..8.
-		for _, n := range []int{1, 2, 4, 8} {
+		for n := 1; n <= compute.FlashNextVerifyRows; n++ {
 			for _, repeat := range []bool{false, true} {
 				if n == 1 && repeat {
 					continue

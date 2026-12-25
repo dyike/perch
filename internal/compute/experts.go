@@ -183,6 +183,24 @@ const FlashNextBatch = 4096
 // FlashNextVerifyRows includes one confirmed token and up to seven drafts.
 const FlashNextVerifyRows = 8
 
+// Row limits for the two Flash-Next draft sketches. The target always
+// verifies against the complete vocabulary.
+const (
+	FlashNextFastRows   = 98304
+	FlashNextSketchRows = 131072
+)
+
+// FlashNextWideDraft reports whether the last 16 confirmed output tokens
+// used the additional rows of the larger sketch.
+func FlashNextWideDraft(output []int) bool {
+	for _, id := range output[max(0, len(output)-16):] {
+		if id >= FlashNextFastRows && id < FlashNextSketchRows {
+			return true
+		}
+	}
+	return false
+}
+
 // FlashNextVerify checkpoints a target batch. On rejection the
 // caller retains the accepted prefix and rewinds the recurrent state.
 type FlashNextVerify struct {
@@ -233,5 +251,5 @@ type FlashNextEngine interface {
 	RewindGraph(keep int) error
 	EnableDraft(cfg FlashNextDraftConfig, verify *FlashNextVerify) (func(int, []float32) error, error)
 	CanDraft(pos, n int) bool
-	DraftStep(pos int, useTrunk, kvOnly bool, anchor int, embIn []float32, fullHead bool) (int, float32, error)
+	DraftStep(pos int, useTrunk, kvOnly bool, anchor int, recent []int, embIn []float32, fullHead bool) (int, float32, error)
 }

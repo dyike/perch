@@ -1229,7 +1229,7 @@ PERCH_FLASH_NEXT_PREDICT=1 PERCH_FLASH_NEXT_PREDICT_LONG=1 scripts/hip-go test -
 
 - **逐位一致的 Q8_1 `dp4a` 解码/验证内核**（[flash_decode.hip](../internal/compute/hip/kernels/flash_decode.hip)、[flash_decode.go](../internal/compute/hip/flash_decode.go)）：
   - `allocFlashBlocks` 一次性将路由权重（512×2560×48 层）和 GDN `alpha`/`beta`（48×2560×36 层）收窄为 FP16，每词元减少 144 MB 权重读取。
-  - `fn_hc_fused_1`（80 块合作单核融合 MoE 归并 + 残差 + RMSNorm + 注入 + Down + Up + Mix）、`fn_route_fused_1`（37 VGPR，4 波寄存器 top-10 并按专家编号升序排序）、`fn_gdn_fused_1`（融合 `alpha`/`beta`、卷积、秩-1 状态链更新与 Head Norm+Q8）、`fn_rot_store_kv_ind` 与 `fn_merge_attn_q8`、`fn_ple_gate_2560`（640 线程 FP32，208 us → 8 us）。
+  - `fn_hc_fused_1`（80 块合作单核融合 MoE 归并 + 残差 + RMSNorm + 注入 + Down + Up + Mix）、`fn_route_fused_1`（37 VGPR，4 波寄存器 top-10 并按专家编号升序排序）、`fn_gdn_banked_1`（融合 `alpha`/`beta`、卷积、秩-1 状态链更新与 Head Norm+Q8）、`fn_rot_store_kv_ind` 与 `fn_merge_attn_q8`、`fn_ple_gate_2560`（640 线程 FP32，208 us → 8 us）。
   - `K=2560` 的 `fn_q8_dual_vec_1` / `fn_q8_triple_vec_1` 使用 1 行/波 5 步突发（2 次内存突发完成 80 块，36 VGPR）；`Out` 与融合 `fn_lm_head_argmax`（16 行/工作组、`uint64` 保序 `atomicMax`，跳过 993 KiB logits 往返与独立 argmax，62 VGPR）在 `n=1..8` 之间严格逐位一致。
 - **单次启动 HIP Graph 与 GPU 草稿路径**（[flash_graph.go](../internal/compute/hip/flash_graph.go)、[flash_draft.go](../internal/compute/hip/flash_draft.go)）：`n=1` 稳态解码通过单次 `hipGraphLaunch` 回放全部 48 层 + PLE + `output_hc` + `fn_lm_head_argmax`；MTP 验证使用秩-1 GDN 状态链实现零重算回滚，草稿头采用 2-bit 草图初筛 + 精确 Q8_0 复核（仅用于草稿，主干保留完整精确 `lm_head`）。
 
@@ -1263,3 +1263,97 @@ PERCH_FLASH_NEXT_PREDICT=1 PERCH_FLASH_NEXT_PREDICT_PROMPT="Write a Python funct
 PERCH_FLASH_NEXT_SCALE=1 PERCH_FLASH_NEXT_32K=1 PERCH_FLASH_NEXT_GUFO=1 PERCH_FLASH_NEXT_ROUTER_F16=1 \
   go test -tags hip -count=1 -timeout 15m -v ./internal/model/qwen4 -run '^TestFlashNextLongKV$/^(320|2250|8804)$'
 ```
+
+#### Flash-Next 长短请求交替时的回滚与验证成本
+
+长请求超过 2048 个位置后，大窗口会话会切换到分段验证。[分段回滚](../internal/compute/hip/flash_next_trunk.go)交换 GDN 卷积历史与快照的地址，完整接受也可能交换递归状态地址。下一次短请求仍会使用首次捕获的内核参数和首次验证时上传的回滚目标表。若地址已经交换，拒绝候选时就可能把历史写入错误的槽。
+
+[resetGDN](../internal/compute/hip/flash_graph.go) 在新提示开始时恢复原始地址，并将换出的缓冲区放回对应的空位。另将[草稿嵌入](../internal/compute/hip/flash_draft.go)与主干输入分开，避免只更新草稿 KV 时异步读取被后续验证覆盖。下面两个生成题均未触发历史复制。32K 窗口中交替输入矩阵题、4421 词元的编号检索和 Go 题，修复后 7 组的输出文本均与独立逐词解码相同。
+
+[逐轮计时](benchmarks/flash-next/perch-mtp-verify.jsonl)使用上述 8060S 和同一组权重，预热后每档三轮取中位数。固定生成 256 词元，计时从首词之后开始。在 [StepMTP](../internal/model/qwen4/flash_next_mtp.go) 入口、调用 verifyPrediction 前后读取主机时钟，分别累计候选构造和主干验证（含回滚）。最后一次调用返回的额外词元计入接受数，吞吐只算实际使用的 255 个词元。
+
+| 提示 | 深度上限 | 接受 / 提议 | 验证轮数 | 草稿 ms | 验证 ms | tok/s |
+|---|---:|---:|---:|---:|---:|---:|
+| 矩阵分块 | 3 | 146 / 235 | 110 | 296 | 4595 | 52.13 |
+| 矩阵分块 | 7 | 163 / 294 | 95 | 365 | 4295 | 54.70 |
+| Go LRU | 3 | 177 / 206 | 78 | 244 | 3450 | 68.95 |
+| Go LRU | 7 | 204 / 260 | 51 | 308 | 2699 | 84.77 |
+
+Go 题加深草稿后，接受率从 85.9% 降至 78.5%，但每轮平均确认的词元更多，少跑了 27 轮主干。主干验证仍占两组解码用时的约九成。这两道题上深度 7 都更快。[Flash-Next 命令行](../cmd/perch/flash_next_hip.go) 默认开启 MTP，深度上限为 7。其他文本可用 `-mtp-depth 3` 或 `-mtp-depth 0` 对照固定深度和自适应深度。
+
+沿用上面的权重环境变量。[预测测试](../internal/model/qwen4/flash_next_hip_test.go) 在图验证之后强制走一次分段拒绝，再重置并逐词核对不同深度。第一条命令无需权重，后两条复测回滚、接受数和吞吐。
+
+```bash
+scripts/hip-go test -count=1 ./internal/compute/hip -run '^TestFlashResetGDN$'
+export PERCH_FLASH_NEXT_PREDICT=1
+scripts/hip-go test -count=1 -timeout 15m -v ./internal/model/qwen4 -run '^TestFlashNextPrediction$'
+PERCH_FLASH_NEXT_PREDICT_PROMPT='请用 Go 实现一个支持并发读写、有容量限制的 LRU 缓存，给出完整代码和单元测试。' \
+  scripts/hip-go test -count=1 -timeout 15m -v ./internal/model/qwen4 -run '^TestFlashNextPrediction$'
+```
+
+#### 用最近的输出选择 Flash-Next 草稿词表
+
+中文段落中生成空格或标点后，如果只看当前词元，草稿就可能切回 98304 行，漏掉下一个汉字对应的候选。[预测器](../internal/model/qwen4/flash_next_mtp.go)把本次请求已确认的输出传给两条草稿路径。[flashSketchWidth](../internal/compute/hip/flash_draft.go) 在原有选表规则上增加一个条件。最近 16 个已确认输出中出现过 ID 在 `[98304, 131072)` 的词元，就继续用 131072 行。提示词和未确认的候选不计入这 16 个位置。主干仍用完整词表验证。
+
+[原始数据](benchmarks/flash-next/perch-mtp-recent-width.jsonl)使用 Radeon 8060S、相同 UD-Q4_K_XL 与 Q8_0 共享预测层，窗口 32768，深度 7，置信度阈值 0.75。单会话先用矩阵题热身一次，每轮按表中顺序清空前缀并各生成 256 词元。旧、新、新、旧、旧、新交替执行，旧版在 `flashSketchWidth` 入口令 `recent = nil`。计时为首词后 255 个词元的吞吐中位数。每道题六轮的 256 个输出 ID 完全一致。
+
+| 提示 | 旧 tok/s | 新 tok/s | 变化 | 旧验证轮数 | 新验证轮数 |
+|---|---:|---:|---:|---:|---:|
+| 矩阵分块 | 54.82 | 56.18 | +2.5% | 95 | 92 |
+| Go LRU | 85.46 | 84.02 | −1.7% | 51 | 51 |
+| 数据库 | 46.15 | 47.75 | +3.5% | 118 | 113 |
+| 童话 | 41.35 | 46.02 | +11.3% | 143 | 128 |
+
+Go 题的已确认输出没有触发扩表，提议数、接受数和验证轮数相同。三轮计时不足以判断这项差异是否稳定。矩阵题和 Go 题沿用上节提示，另两题使用以下原文。沿用上节的 `PERCH_FLASH_NEXT_PREDICT_PROMPT` 和 `TestFlashNextPrediction` 可检查深度 7 的输出及接受情况，测试窗口按输入长度设置，末轮候选数会受窗口边界影响。
+
+- 数据库：请用通俗的中文解释数据库中索引、事务和锁的关系，用一个网上购物的例子说明，并给出具体的 SQL 语句。
+- 童话：写一篇关于一只小狐狸在秋天寻找失落地图的童话故事，至少一千字，包含对话和细节描写。
+
+#### Flash-Next 验证批量与继续预测的门槛
+
+第一轮实验中，[StepMTP](../internal/model/qwen4/flash_next_mtp.go) 在固定深度 7 且最近 16 个已确认的输出中出现扩展词表 ID 时，将继续预测的最低置信度从 0.75 提到 0.85。当前候选仍交给完整主干验证，只停止向后追加神经预测。历史复制、其他深度和自适应策略保持原样。
+
+[同机逐轮计时](benchmarks/flash-next/perch-verify-width.jsonl) 沿用上节四道题、权重、32768 窗口和 256 词元输出。四题各热身一次，原、新、新、原、原、新交替执行。原版逐步比较 0.75。在 `StepMTP` 调用 `verifyPrediction` 前后计时，`batches` 按验证宽度记录调用次数和累计微秒。每轮验证行数为提议数加调用次数，包含末轮被输出上限截去的行。表中取三轮中位数，四题各六次的输出 ID 一致。
+
+| 提示 | 验证行数（原 → 新） | 验证耗时 ms（原 → 新） | 原 tok/s | 新 tok/s |
+|---|---:|---:|---:|---:|
+| 矩阵分块 | 367 → 340 | 4167.8 → 4122.7 | 56.17 | 57.24 |
+| Go LRU | 311 → 311 | 2739.5 → 2733.4 | 83.45 | 83.66 |
+| 数据库 | 383 → 356 | 4889.3 → 4869.9 | 48.43 | 48.96 |
+| 童话 | 376 → 363 | 5164.3 → 5168.3 | 46.24 | 46.38 |
+
+矩阵题少验证 27 行，但主干调用从 92 轮增至 94 轮。短批仍需读取整层权重，验证耗时降幅小于行数降幅。Go 题没有触发新门槛。用 `go test ./internal/model/qwen4 -run '^TestFlashNext(ContinuationThreshold|DraftConfidence)$'` 验证请求边界与深度选择。沿用上文权重环境变量，运行 `scripts/hip-go test -count=1 -v ./internal/model/qwen4 -run '^TestFlashDecode(Q8|VerifyDiff)$'` 检查宽度 1 到 8 的逐词一致性和回滚。
+
+**当前默认策略**保留相同的深度和词表触发条件，在每次 `StepMTP` 内将神经草稿的置信度逐项相乘。乘积低于 0.65 时停止追加，已生成的候选仍由主干验证。例如连续两次 0.8，第一步允许继续，第二步乘积 0.64 时停止。其他路径仍逐步比较 0.75。这样可以放宽第一步，同时限制后续草稿的累计风险。
+
+[逐轮数据](benchmarks/flash-next/mtp-chain.jsonl)沿用上节配置和前四题，另加两题。Perch 在同一会话中每题调用 `Next(true, prompt)` 重置，六题各热身一次，按旧、新、新、旧、旧、新运行，取首词后 255 个词元的三轮中位数。复现旧策略时把 `continueFlashDraft` 的累计分支改为 `return prob >= 0.85`。Gufo 0.43.0 开启 MTP、单会话、32768 窗口，关闭思考和提示缓存，温度为零。四题各热身一次，三轮取中位数，以 255 除以客户端收到首末内容片段的时间差。Perch 使用进程内计时，两端输出有差异，小幅差距不宜据此排名。
+
+| 提示 | Perch 验证次数（旧 → 新） | 旧 tok/s | 新 tok/s | Gufo tok/s |
+|---|---:|---:|---:|---:|
+| 矩阵分块 | 94 → 86 | 57.36 | 58.77 | 61.23 |
+| Go LRU | 51 → 51 | 83.68 | 83.67 | 83.44 |
+| 数据库 | 116 → 102 | 49.02 | 51.31 | 39.04 |
+| 童话 | 130 → 126 | 46.52 | 46.70 | 37.73 |
+| 交通调研 | 105 → 101 | 53.45 | 52.10 | — |
+| 数学推导 | 70 → 66 | 68.86 | 69.97 | — |
+
+数据库题少验证 14 次，吞吐提高 4.7%。交通调研只少验证 4 次，提议数从 245 增至 291，吞吐下降 2.5%。六题和另两道单次检查题的 Perch 输出都与各自逐位置验证记录的 256 个 ID 一致。单次检查只核对输出，不用于判断提速。
+
+新增两道计时题的提示如下。
+
+- 写一份关于城市公共交通发展的详细调研提纲，说明每一部分的研究目标和数据来源。
+- 请用三种方法推导等差数列求和公式，并展示对应的数学证明和具体计算例子。
+
+#### 在验证内核中写回 GDN 状态
+
+[planGDN 和 finishGDN](../internal/compute/hip/flash_graph.go) 为每层分配两个各有 12 个槽的缓冲区。每个槽保存 8240 个 FP32 数，36 层共增加 13.58 MiB。验证批放不下时，[gdnFused](../internal/compute/hip/kernels/flash_decode.hip) 重放旧更新后立即写回已确认的状态，随后把当前批的更新放进另一个缓冲区。多个值头共享同一份键，分区可防止先完成的线程块覆盖其他块仍在读取的键。拒绝候选只需缩短新链，切换到分段执行前仍须单独写回。
+
+[逐轮数据](benchmarks/flash-next/perch-gdn-banked.jsonl)沿用上节模型、默认深度 7、32768 窗口和 256 词元输出。三题各预热一次，同一会话按旧、新、新、旧、旧、新切换内核，每题重置前缀。旧路径在链长加验证行数超过 12 时提前调用 `flushGDNChains`，再用旧内核验证。新路径每次溢出省去 36 次独立内核启动。所有轮次的输出 ID 与上节记录逐项相同。表中均取三轮中位数，`overflow_us` 统计触发溢出的整批 `verifyPrediction` 时间，包含主干计算。
+
+| 提示 | 溢出批次 / 总批次 | 溢出批次合计 ms（旧 → 新） | 全部验证 ms（旧 → 新） | tok/s（旧 → 新） |
+|---|---:|---:|---:|---:|
+| 矩阵分块 | 26 / 86 | 1318.7 → 1299.8 | 3938.6 → 3922.2 | 59.246 → 59.465 |
+| Go LRU | 30 / 51 | 1801.6 → 1768.0 | 2737.3 → 2688.0 | 83.654 → 85.048 |
+| 数据库 | 27 / 102 | 1377.9 → 1357.4 | 4549.8 → 4528.9 | 51.613 → 51.845 |
+
+Go 题超过一半的批次触发溢出，吞吐提高 1.67%。两道中文题的提升都低于 0.5%。重新运行 `scripts/build-quant` 后，用 `scripts/hip-go test -count=1 ./internal/compute/hip -run '^TestFlash(GDNCommit|ResetGDN)$'` 检查恰好写满、两次换区、回滚和重置。沿用上节权重环境变量，运行 `PERCH_FLASH_NEXT_PREDICT=1 scripts/hip-go test -count=1 -timeout 10m -v ./internal/model/qwen4 -run '^TestFlashNextPrediction$'`，核对不同深度和逐词解码的输出。该回归测试按实际长度分配窗口，最后一批的宽度可能受限。

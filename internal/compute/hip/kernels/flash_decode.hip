@@ -3311,9 +3311,11 @@ DEVICE void gdnFused(const float4 *xF32, const uint4 *wAlpha,
     sB3 = spB[24];
   }
 
+  const float *prior = chainBuf + gdnCtrl[4];
+  float *append = chainBuf + gdnCtrl[5];
   // Replay pending rank-1 chain slots BEFORE waiting on Stage 0 (100% overlapped)!
   for (unsigned c = 0; c < chainLen; ++c) {
-    const float *slot = chainBuf + c * kGdnChainStride;
+    const float *slot = prior + c * kGdnChainStride;
     const float4 *ck4 = reinterpret_cast<const float4 *>(slot) + kh * 32 + sl;
     const float4 k0 = ck4[0], k1 = ck4[8], k2 = ck4[16], k3 = ck4[24];
     const float d = slot[2048 + h];
@@ -3333,6 +3335,19 @@ DEVICE void gdnFused(const float4 *xF32, const uint4 *wAlpha,
     upd(sB1, k1, d, diffB);
     upd(sB2, k2, d, diffB);
     upd(sB3, k3, d, diffB);
+  }
+
+  // Commit only confirmed rows before consuming this verification batch.
+  // Its rank-1 updates go into a separate bank, allowing any suffix to rewind.
+  if (flushState == 2U) {
+    ntStoreFloat4(sA0, spA + 0);
+    ntStoreFloat4(sA1, spA + 8);
+    ntStoreFloat4(sA2, spA + 16);
+    ntStoreFloat4(sA3, spA + 24);
+    ntStoreFloat4(sB0, spB + 0);
+    ntStoreFloat4(sB1, spB + 8);
+    ntStoreFloat4(sB2, spB + 16);
+    ntStoreFloat4(sB3, spB + 24);
   }
 
   // Wait for Stage 0 (6 AB+Gates blocks + 5 Conv+Norm blocks = 11 blocks).
@@ -3371,8 +3386,8 @@ DEVICE void gdnFused(const float4 *xF32, const uint4 *wAlpha,
       upd(sB1, k1, d, diffB);
       upd(sB2, k2, d, diffB);
       upd(sB3, k3, d, diffB);
-      if (flushState == 0U) {
-        float *slot = chainBuf + (chainLen + static_cast<unsigned>(t)) * kGdnChainStride;
+      if (flushState != 1U) {
+        float *slot = append + static_cast<unsigned>(t) * kGdnChainStride;
         if (sl == 0) {
           slot[2048 + 48 + h * 128 + rA] = diffA;
           slot[2048 + 48 + h * 128 + rB] = diffB;
@@ -3397,7 +3412,7 @@ DEVICE void gdnFused(const float4 *xF32, const uint4 *wAlpha,
     }
   }
 
-  if (flushState != 0U) {
+  if (flushState == 1U) {
     ntStoreFloat4(sA0, spA + 0);
     ntStoreFloat4(sA1, spA + 8);
     ntStoreFloat4(sA2, spA + 16);
@@ -3424,7 +3439,7 @@ DEVICE void gdnFused(const float4 *xF32, const uint4 *wAlpha,
   }
 }
 
-// Flush pending rank-1 chain slots into S (used before prefill fallback or verify overflow).
+// Flush pending rank-1 chain slots into S (used before prefill fallback).
 // Grid = (48, 1, 1), threads = 512.
 extern "C" __attribute__((global, launch_bounds(512))) void
 fn_gdn_flush(float4 *state, const float *chainBuf, unsigned chainReset,
@@ -3496,7 +3511,7 @@ fn_gdn_rewind_hist(const unsigned long *histDsts, const unsigned long *snapBases
 
 #define DEFINE_GDN_FUSED(N)                                                    \
   extern "C" __attribute__((global, launch_bounds(512))) void                  \
-  fn_gdn_fused_##N(const float4 *xF32, const uint4 *wAlpha,                    \
+  fn_gdn_banked_##N(const float4 *xF32, const uint4 *wAlpha,                    \
                    const uint4 *wBeta, const float *aVec, const float *dtVec,  \
                    float *qkv, const float *gate, const float4 *convW,         \
                    float4 *history, float4 *histSnapBase, float4 *state,       \

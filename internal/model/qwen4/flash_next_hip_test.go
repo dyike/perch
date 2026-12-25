@@ -1035,6 +1035,20 @@ func TestFlashNextPrediction(t *testing.T) {
 		}
 	}
 	t.Log("forced acceptance and rollback passed")
+	// Simulate a long request falling back to span verification. A rejected
+	// suffix swaps convolution buffers. The next prompt must still rewind
+	// through the graph table allocated by the earlier short request.
+	if s.engine != nil && s.engine.CanGraph(len(prompt), 2) {
+		if _, err := s.Next(true, prompt); err != nil {
+			t.Fatal(err)
+		}
+		gpu.DisableFlashGraph = true
+		ids, err := s.verifyPrediction(ref[0], wrong)
+		gpu.DisableFlashGraph = false
+		if err != nil || !slices.Equal(ids, ref[1:2]) {
+			t.Fatalf("span rollback: got %v want %v err=%v", ids, ref[1:2], err)
+		}
+	}
 	for _, depth := range []int{1, 3, 5, 7, 0} {
 		if err := s.SetMTPDepth(depth); err != nil {
 			t.Fatal(err)

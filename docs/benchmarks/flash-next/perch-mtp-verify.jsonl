@@ -1,0 +1,12 @@
+{"task": "matrix", "output": 256, "depth": 7, "cycles": 95, "proposed": 294, "accepted": 163, "draft_ms": 365.6, "verify_ms": 4295.26, "tps": 54.699}
+{"task": "go-lru", "output": 256, "depth": 7, "cycles": 51, "proposed": 260, "accepted": 204, "draft_ms": 308.32, "verify_ms": 2699.27, "tps": 84.773}
+{"task": "matrix", "output": 256, "depth": 3, "cycles": 110, "proposed": 235, "accepted": 146, "draft_ms": 297.42, "verify_ms": 4626.85, "tps": 51.774}
+{"task": "go-lru", "output": 256, "depth": 3, "cycles": 78, "proposed": 206, "accepted": 177, "draft_ms": 247.88, "verify_ms": 3449.79, "tps": 68.954}
+{"task": "matrix", "output": 256, "depth": 3, "cycles": 110, "proposed": 235, "accepted": 146, "draft_ms": 295.33, "verify_ms": 4581.79, "tps": 52.279}
+{"task": "go-lru", "output": 256, "depth": 3, "cycles": 78, "proposed": 206, "accepted": 177, "draft_ms": 243.18, "verify_ms": 3430.61, "tps": 69.398}
+{"task": "matrix", "output": 256, "depth": 7, "cycles": 95, "proposed": 294, "accepted": 163, "draft_ms": 364.69, "verify_ms": 4282.62, "tps": 54.862}
+{"task": "go-lru", "output": 256, "depth": 7, "cycles": 51, "proposed": 260, "accepted": 204, "draft_ms": 306.57, "verify_ms": 2696.62, "tps": 84.897}
+{"task": "matrix", "output": 256, "depth": 7, "cycles": 95, "proposed": 294, "accepted": 163, "draft_ms": 364.71, "verify_ms": 4316.39, "tps": 54.463}
+{"task": "go-lru", "output": 256, "depth": 7, "cycles": 51, "proposed": 260, "accepted": 204, "draft_ms": 308.74, "verify_ms": 2707.31, "tps": 84.532}
+{"task": "matrix", "output": 256, "depth": 3, "cycles": 110, "proposed": 235, "accepted": 146, "draft_ms": 296.23, "verify_ms": 4594.85, "tps": 52.127}
+{"task": "go-lru", "output": 256, "depth": 3, "cycles": 78, "proposed": 206, "accepted": 177, "draft_ms": 243.51, "verify_ms": 3466.48, "tps": 68.722}

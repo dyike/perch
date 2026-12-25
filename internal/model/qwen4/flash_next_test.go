@@ -275,3 +275,39 @@ func TestFlashNextDraftLimits(t *testing.T) {
 		}
 	}
 }
+
+func TestFlashNextContinuationThreshold(t *testing.T) {
+	d := flashPredictor{depth: 7}
+	d.resetHistory([]int{compute.FlashNextFastRows})
+	check := func(want bool) {
+		t.Helper()
+		if got := d.cumulativeDraft(); got != want {
+			t.Fatalf("depth=%d adaptive=%t output=%v cumulative=%t want %v", d.depth, d.adaptive, d.history[d.lookup.requestStart:], got, want)
+		}
+	}
+	check(false) // Ignore the prompt.
+	d.history = append(d.history, compute.FlashNextFastRows, 220)
+	check(true)
+	d.adaptive = true
+	check(false)
+	d.adaptive = false
+	d.depth = 3
+	check(false)
+	d.depth = 7
+	d.history = append(d.history, make([]int, 15)...)
+	check(false)
+	d.history = append(d.history, compute.FlashNextSketchRows-1)
+	check(true)
+	d.resetHistory(nil)
+	check(false)
+}
+
+func TestFlashNextDraftConfidence(t *testing.T) {
+	// With 0.8 per guess, two guesses bring the product below 0.65.
+	if !continueFlashDraft(true, .8, .8) || continueFlashDraft(true, .8, .8*.8) {
+		t.Fatal("wide draft should stop after the second guess")
+	}
+	if !continueFlashDraft(false, .75, .5) || continueFlashDraft(false, .74, .74) {
+		t.Fatal("standard draft should consider only the last guess")
+	}
+}

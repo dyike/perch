@@ -83,7 +83,7 @@ func (p *Packed) loadFlashDecode(getFunction func(*uintptr, uintptr, string) int
 		load(&d.hcDown[i], fmt.Sprintf("fn_hc_down_%d", n))
 		load(&d.hcUp[i], fmt.Sprintf("fn_hc_up_%d", n))
 		load(&d.hcFused[i], fmt.Sprintf("fn_hc_fused_%d", n))
-		load(&d.gdnFused[i], fmt.Sprintf("fn_gdn_fused_%d", n))
+		load(&d.gdnFused[i], fmt.Sprintf("fn_gdn_banked_%d", n))
 		load(&d.routeFused[i], fmt.Sprintf("fn_route_fused_%d", n))
 		load(&d.dualF32[i], fmt.Sprintf("fn_dual_f32_%d", n))
 		load(&d.sharedDown[i], fmt.Sprintf("fn_shared_down_%d", n))
