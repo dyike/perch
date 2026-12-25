@@ -48,6 +48,7 @@ type packedWeight struct {
 func (w packedWeight) size() int { return w.n * w.k }
 
 type ops struct {
+	bfAdd        func(uintptr, uintptr, uintptr, int32, int32, int32) int32
 	lookupCodes  func(*[16][2]uintptr, uintptr, uintptr, int32) int32
 	padRows      func(uintptr, uintptr, int32, int32, int32) int32
 	projectGroup func(uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, int32, int32) int32
@@ -55,7 +56,7 @@ type ops struct {
 	greedy       func(uintptr, int32, uintptr) int32
 	bfBatch      func(uintptr, uintptr, uintptr, uintptr, uintptr, int32, int32, int32, int32) int32
 	choose       func(uintptr, uintptr, uintptr, uintptr, uintptr) int32
-	bfLinear     func(uintptr, uintptr, uintptr, int32, int32, int32) int32
+	bfLinear     func(uintptr, uintptr, uintptr, int32, int32, int32, int32) int32
 	conv         func(uintptr, uintptr, uintptr, uintptr, uintptr, int32, int32, int32, int32, int32, int32) int32
 	initBlas     func(*uintptr) int32
 	closeBlas    func(uintptr) int32
@@ -126,6 +127,7 @@ func Open(dir string, tts bool) (model *Engine, err error) {
 		return nil, err
 	}
 	for key, fn := range map[string]any{
+		"bfAdd":        &g.bfAdd,
 		"lookupCodes":  &g.lookupCodes,
 		"padRows":      &g.padRows,
 		"projectGroup": &g.projectGroup,
@@ -345,9 +347,7 @@ func (g *Engine) fc(x matrix, name string) matrix {
 		}
 		y = g.buf(x.n, w.n)
 		if x.n <= 2 && (x.k == 1024 || x.k == 2048 || x.k == 3072 || x.k == 6144) {
-			for i := range x.n {
-				check(g.bfLinear(x.rows(i, 1).p, w.p, y.rows(i, 1).p, int32(w.k), int32(w.n), int32(w.stride)))
-			}
+			check(g.bfLinear(x.p, w.p, y.p, int32(w.k), int32(w.n), int32(w.stride), int32(x.n)))
 		} else if x.k%8 == 0 && w.n%8 == 0 {
 			mark := g.top
 			scratch := g.buf(x.n, x.k/2)

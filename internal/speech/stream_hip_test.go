@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"math"
 	"os"
+	"slices"
 	"strconv"
 	"testing"
 )
@@ -62,7 +63,7 @@ func TestSpeechGPU(t *testing.T) {
 func testPromptProjection(t *testing.T, g *Engine, name string, width int) {
 	t.Helper()
 
-	for _, n := range []int{3, 16, 17, 31, 32, 33, 145} {
+	for _, n := range []int{2, 3, 16, 17, 31, 32, 33, 145} {
 		g.top = 0
 		x := make([]float32, n*width)
 		for i := range n {
@@ -95,6 +96,28 @@ func testGroupedDecode(t *testing.T, g *Engine, prefix string, width int) {
 	q := g.groupedAttention(h, a+"self_attn.", keys, values, 37)
 	if q.p == 0 {
 		t.Fatal("expected grouped QKV")
+	}
+	for _, name := range []string{a + "self_attn.o_proj", a + "mlp.down_proj"} {
+		k := g.packed[name+".weight"].k
+		input := make([]float32, 2*k)
+		for i := range input {
+			input[i] = float32(i%37-18) / 32
+		}
+		pair := g.put(input, k)
+		both := g.get(g.fc(pair, name))
+		for i := range 2 {
+			src := pair.rows(i, 1)
+			projected := g.fc(src, name)
+			if !slices.Equal(both[i*width:(i+1)*width], g.get(projected)) {
+				t.Fatalf("%s paired projection differs at row %d", name, i)
+			}
+			got, want := g.put(x, width), g.put(x, width)
+			g.residual(got, src, name, matrix{})
+			g.apply(want, projected, matrix{}, 3)
+			if !slices.Equal(g.get(got), g.get(want)) {
+				t.Fatalf("%s fused residual differs", name)
+			}
+		}
 	}
 	gate, up := g.gateUp(h, a+"mlp.")
 	for name, got := range map[string]matrix{"self_attn.q": q, "self_attn.k": keys, "self_attn.v": values, "mlp.gate": gate, "mlp.up": up} {

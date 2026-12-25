@@ -283,7 +283,7 @@ extern "C" int padRows(uint4 *dst, const uint4 *src, int n, int k, int stride) {
 // Decode directly from BF16 to reduce bandwidth on single-token steps.
 // Fixed widths let the compiler issue independent weight reads together.
 // Four 32-lane waves reduce in the same order as the original 128-lane tree.
-template <int K, int Parts = 1>
+template <int K, int Parts = 1, bool Add = false, int N = 1>
 __global__ void bf16mv(const float4 *__restrict__ x,
                        const uint2 *__restrict__ w, float *y, int stride,
                        const uint2 *second = nullptr,
@@ -306,43 +306,87 @@ __global__ void bf16mv(const float4 *__restrict__ x,
       y += 3 * K;
     }
   }
-  float acc = 0;
+  // Stream weights once and reuse them across the two inputs of the
+  // predictor's first step. Leave the frequently reused activations cached.
+  static_assert(N == 1 || (N == 2 && Parts == 1 && !Add));
+  float acc[N] = {};
 #pragma unroll
   for (int i = 0; i < K / 512; i++) {
     int col = i * 128 + lane;
-    float4 a = x[col];
-    uint2 b = w[row * (stride / 4) + col];
-    acc += a.x * __uint_as_float(b.x << 16) +
-           a.y * __uint_as_float(b.x & 0xffff0000) +
-           a.z * __uint_as_float(b.y << 16) +
-           a.w * __uint_as_float(b.y & 0xffff0000);
+    using pair = unsigned __attribute__((ext_vector_type(2)));
+    auto b =
+        __builtin_nontemporal_load((const pair *)&w[row * (stride / 4) + col]);
+#pragma unroll
+    for (int j = 0; j < N; j++) {
+      float4 a = x[j * (K / 4) + col];
+      acc[j] += a.x * __uint_as_float(b.x << 16) +
+                a.y * __uint_as_float(b.x & 0xffff0000) +
+                a.z * __uint_as_float(b.y << 16) +
+                a.w * __uint_as_float(b.y & 0xffff0000);
+    }
   }
-  __shared__ float partial[128];
-  partial[lane] = acc;
+  __shared__ float partial[N][128];
+  for (int j = 0; j < N; j++)
+    partial[j][lane] = acc[j];
   __syncthreads();
   if (lane < 32) {
-    float r = (partial[lane] + partial[lane + 64]) +
-              (partial[lane + 32] + partial[lane + 96]);
-    for (int s = 16; s; s /= 2)
-      r += __shfl_down(r, s, 32);
-    if (!lane)
-      y[row] = r;
+#pragma unroll
+    for (int j = 0; j < N; j++) {
+      auto p = partial[j];
+      float r = (p[lane] + p[lane + 64]) + (p[lane + 32] + p[lane + 96]);
+      for (int s = 16; s; s /= 2)
+        r += __shfl_down(r, s, 32);
+      if (!lane) {
+        if constexpr (Add)
+          y[row] += r;
+        else
+          y[j * gridDim.x + row] = r;
+      }
+    }
   }
 }
-extern "C" int bfLinear(const float4 *x, const uint2 *w, float *y, int k, int m,
-                        int stride) {
+// A single-token residual projection can write straight back into the
+// residual stream: no intermediate tensor or second pointwise launch.
+extern "C" int bfAdd(const float4 *x, const uint2 *w, float *y, int k, int m,
+                     int stride) {
   switch (k) {
-  case 1024:
-    bf16mv<1024><<<m, 128>>>(x, w, y, stride);
-    break;
   case 2048:
-    bf16mv<2048><<<m, 128>>>(x, w, y, stride);
+    bf16mv<2048, 1, true><<<m, 128>>>(x, w, y, stride);
     break;
   case 3072:
-    bf16mv<3072><<<m, 128>>>(x, w, y, stride);
+    bf16mv<3072, 1, true><<<m, 128>>>(x, w, y, stride);
     break;
   case 6144:
-    bf16mv<6144><<<m, 128>>>(x, w, y, stride);
+    bf16mv<6144, 1, true><<<m, 128>>>(x, w, y, stride);
+    break;
+  default:
+    return hipErrorInvalidValue;
+  }
+  return hipGetLastError();
+}
+
+template <int K>
+void launchMV(const float4 *x, const uint2 *w, float *y, int m, int stride,
+              int n) {
+  if (n == 2)
+    bf16mv<K, 1, false, 2><<<m, 128>>>(x, w, y, stride);
+  else
+    bf16mv<K><<<m, 128>>>(x, w, y, stride);
+}
+extern "C" int bfLinear(const float4 *x, const uint2 *w, float *y, int k, int m,
+                        int stride, int n) {
+  switch (k) {
+  case 1024:
+    launchMV<1024>(x, w, y, m, stride, n);
+    break;
+  case 2048:
+    launchMV<2048>(x, w, y, m, stride, n);
+    break;
+  case 3072:
+    launchMV<3072>(x, w, y, m, stride, n);
+    break;
+  case 6144:
+    launchMV<6144>(x, w, y, m, stride, n);
     break;
   default:
     return hipErrorInvalidValue;

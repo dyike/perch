@@ -16,10 +16,13 @@ from pathlib import Path
 os.chdir(Path(__file__).resolve().parents[1])
 parser = argparse.ArgumentParser()
 parser.add_argument("--gufo", action="store_true", help="also test the locally installed Gufo Podman image")
+parser.add_argument("--long", action="store_true", help="synthesize a longer Chinese passage")
 parser.add_argument("--fixture", type=Path,
                     default=Path("../gufo/tests/functional/fixtures/audio/clear-english-voice.wav"))
 args = parser.parse_args()
 sentence = "你好，今天是星期五，欢迎使用语音服务。"
+if args.long:
+    sentence = "早上好，今天的天气很适合出门散步。沿着河边往前走，过了小桥，就能看到一片开满鲜花的草地。"
 models = {"asr": "qwen3-asr-1.7b", "tts": "qwen3-tts-12hz-1.7b-customvoice"}
 
 

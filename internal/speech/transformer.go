@@ -83,12 +83,12 @@ func (g *Engine) forward(d *decoder, x matrix) matrix {
 			g.copy(values, v)
 		}
 		y := g.attn(q, d.keys[i], d.values[i], d.pos, head, window)
-		g.apply(x, g.fc(y, a+"o_proj"), g.weights[p+"self_attn_layer_scale.scale"], 3)
+		g.residual(x, y, a+"o_proj", g.weights[p+"self_attn_layer_scale.scale"])
 		g.top = mark
 		h = g.norm(x, p+"post_attention_layernorm", eps)
 		gate, up := g.gateUp(h, p+"mlp.")
 		g.apply(gate, up, matrix{}, 2)
-		g.apply(x, g.fc(gate, p+"mlp.down_proj"), g.weights[p+"mlp_layer_scale.scale"], 3)
+		g.residual(x, gate, p+"mlp.down_proj", g.weights[p+"mlp_layer_scale.scale"])
 		g.top = mark
 	}
 	d.pos += x.n
@@ -136,4 +136,14 @@ func (g *Engine) gateUp(h matrix, p string) (matrix, matrix) {
 		}
 	}
 	return g.fc(h, p+"gate_proj"), g.fc(h, p+"up_proj")
+}
+
+func (g *Engine) residual(dst, src matrix, name string, scale matrix) {
+	if src.n == 1 && dst.n == 1 && scale.p == 0 && (src.k == 2048 || src.k == 3072 || src.k == 6144) {
+		if w := g.projection(name, src.k, dst.k); w.p != 0 {
+			check(g.bfAdd(src.p, w.p, dst.p, int32(w.k), int32(w.n), int32(w.stride)))
+			return
+		}
+	}
+	g.apply(dst, g.fc(src, name), scale, 3)
 }
