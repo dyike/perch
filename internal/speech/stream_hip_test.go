@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"math"
 	"os"
+	"strconv"
 	"testing"
 )
 
@@ -20,7 +21,10 @@ func TestSpeechGPU(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer g.Close()
-	testPromptProjection(t, g)
+	testPromptProjection(t, g, "talker.model.layers.0.self_attn.q_proj", 2048)
+	testPromptProjection(t, g, "talker.model.layers.0.mlp.down_proj", 6144)
+	testPromptProjection(t, g, predictor+"model.layers.0.self_attn.q_proj", 1024)
+	testCodebooks(t, g)
 	testGroupedDecode(t, g, "talker.model", 2048)
 	testGroupedDecode(t, g, predictor+"model", 1024)
 	scores := make([]float32, 151936)
@@ -55,16 +59,16 @@ func TestSpeechGPU(t *testing.T) {
 
 // A single nonzero input selects a column up to WMMA rounding.
 // Check both halves of a wave and partial prompt tiles.
-func testPromptProjection(t *testing.T, g *Engine) {
+func testPromptProjection(t *testing.T, g *Engine, name string, width int) {
 	t.Helper()
-	const name = "talker.model.layers.0.self_attn.q_proj"
-	for _, n := range []int{3, 16, 17, 31, 32, 33} {
+
+	for _, n := range []int{3, 16, 17, 31, 32, 33, 145} {
 		g.top = 0
-		x := make([]float32, n*2048)
+		x := make([]float32, n*width)
 		for i := range n {
-			x[i*2048+(i*83)%2048] = 1
+			x[i*width+(i*83)%width] = 1
 		}
-		input := g.put(x, 2048)
+		input := g.put(x, width)
 		got := g.get(g.fc(input, name))
 		for i := range n {
 			ref := g.get(g.fc(input.rows(i, 1), name))
@@ -104,6 +108,39 @@ func testGroupedDecode(t *testing.T, g *Engine, prefix string, width int) {
 			if diff := math.Abs(float64(v - want[i])); !(diff <= 1e-5) {
 				t.Fatalf("%s %s at %d: %g vs %g", prefix, name, i, v, want[i])
 			}
+		}
+	}
+}
+
+func testCodebooks(t *testing.T, g *Engine) {
+	t.Helper()
+	g.top = 0
+	const n = 3
+	ids := make([]float32, 16*n)
+	want := make([]float32, 2*n*256)
+	for group := range 16 {
+		key := "decoder.quantizer.rvq_rest.vq.layers." + strconv.Itoa(group-1)
+		if group == 0 {
+			key = "decoder.quantizer.rvq_first.vq.layers.0"
+		}
+		table := g.weight(key + "._codebook.embedding_sum")
+		counts := g.get(g.weight(key + "._codebook.cluster_usage"))
+		for frame, id := range []int{0, 123 + group, 2047} {
+			ids[frame*16+group] = float32(id)
+			row := frame
+			if group > 0 {
+				row += n
+			}
+			for i, v := range g.get(table.rows(id, 1)) {
+				want[row*256+i] += v / max(1e-5, counts[id])
+			}
+		}
+	}
+	rows := g.buf(2*n, 256)
+	check(g.lookupCodes(&g.books, g.put(ids, 16).p, rows.p, n))
+	for i, v := range g.get(rows) {
+		if diff := math.Abs(float64(v - want[i])); !(diff <= 1e-6) {
+			t.Fatalf("codebook element %d: %g vs %g", i, v, want[i])
 		}
 	}
 }

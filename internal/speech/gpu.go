@@ -38,13 +38,24 @@ func (a matrix) reshape(k int) matrix {
 	return matrix{a.p, a.size() / k, k}
 }
 
+// Packed BF16 weights have a physical row stride independent of their
+// logical width. Never use the FP32 activation row offset for these.
+type packedWeight struct {
+	p            uintptr
+	n, k, stride int
+}
+
+func (w packedWeight) size() int { return w.n * w.k }
+
 type ops struct {
-	projectGroup func(uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, int32) int32
+	lookupCodes  func(*[16][2]uintptr, uintptr, uintptr, int32) int32
+	padRows      func(uintptr, uintptr, int32, int32, int32) int32
+	projectGroup func(uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, int32, int32) int32
 	rotateGroup  func(uintptr, uintptr, uintptr, uintptr, int32) int32
 	greedy       func(uintptr, int32, uintptr) int32
-	bfBatch      func(uintptr, uintptr, uintptr, uintptr, uintptr, int32, int32, int32) int32
+	bfBatch      func(uintptr, uintptr, uintptr, uintptr, uintptr, int32, int32, int32, int32) int32
 	choose       func(uintptr, uintptr, uintptr, uintptr, uintptr) int32
-	bfLinear     func(uintptr, uintptr, uintptr, int32, int32) int32
+	bfLinear     func(uintptr, uintptr, uintptr, int32, int32, int32) int32
 	conv         func(uintptr, uintptr, uintptr, uintptr, uintptr, int32, int32, int32, int32, int32, int32) int32
 	initBlas     func(*uintptr) int32
 	closeBlas    func(uintptr) int32
@@ -60,8 +71,8 @@ type ops struct {
 }
 
 type Engine struct {
-	packed map[string]matrix
-	books  [16][]float32
+	packed map[string]packedWeight
+	books  [16][2]uintptr
 	mu     sync.Mutex
 	ops
 	lib, h, arena uintptr
@@ -87,7 +98,7 @@ func catch(err *error) {
 }
 
 func Open(dir string, tts bool) (model *Engine, err error) {
-	g := &Engine{packed: make(map[string]matrix), tts: tts, weights: make(map[string]matrix)}
+	g := &Engine{packed: make(map[string]packedWeight), tts: tts, weights: make(map[string]matrix)}
 	defer func() {
 		if err != nil {
 			g.Close()
@@ -115,6 +126,8 @@ func Open(dir string, tts bool) (model *Engine, err error) {
 		return nil, err
 	}
 	for key, fn := range map[string]any{
+		"lookupCodes":  &g.lookupCodes,
+		"padRows":      &g.padRows,
 		"projectGroup": &g.projectGroup,
 		"rotateGroup":  &g.rotateGroup,
 		"choose":       &g.choose,
@@ -148,6 +161,7 @@ func Open(dir string, tts bool) (model *Engine, err error) {
 		}
 	}
 	if tts {
+		g.loadBooks()
 		if g.packed["talker.codec_head.weight"].k != 2048 || g.weights["decoder.decoder.6.conv.weight"].n != 1 {
 			return nil, errors.New("invalid CustomVoice checkpoint")
 		}
@@ -240,8 +254,27 @@ func (g *Engine) load(path string) error {
 			return fmt.Errorf("invalid %s offsets", name)
 		}
 		if bytes == 2 && len(t.Shape) >= 2 && (n/t.Shape[0])%4 == 0 && !strings.Contains(name, "codec_embedding") {
-			w := matrix{g.alloc(n / 2), t.Shape[0], n / t.Shape[0]}
-			check(g.copyBuf(w.p, uintptr(unsafe.Pointer(&data[end+lo])), uintptr(n*2), 1))
+			w := packedWeight{n: t.Shape[0], k: n / t.Shape[0]}
+			w.stride = w.k
+			// Offset adjacent projection rows by one extra 128-byte line.
+			// Keep embedding tables and the dense expansion fallback contiguous.
+			wide := w.k == 2048 || w.k == 6144
+			encoder := strings.HasPrefix(name, audioPrefix) && (w.k == 1024 || w.k == 4096)
+			if (wide || encoder) && w.n%32 == 0 && w.n <= 8192 {
+				w.stride += 64
+			}
+			w.p = g.alloc(w.n * w.stride / 2)
+			dst := w.p
+			if w.stride != w.k {
+				if n/2 > arenaSize {
+					return errors.New("BF16 matrix exceeds upload workspace")
+				}
+				dst = g.arena
+			}
+			check(g.copyBuf(dst, uintptr(unsafe.Pointer(&data[end+lo])), uintptr(n*2), 1))
+			if w.stride != w.k {
+				check(g.padRows(w.p, dst, int32(w.n), int32(w.k), int32(w.stride)))
+			}
 			g.packed[name] = w
 			continue
 		}
@@ -313,12 +346,12 @@ func (g *Engine) fc(x matrix, name string) matrix {
 		y = g.buf(x.n, w.n)
 		if x.n <= 2 && (x.k == 1024 || x.k == 2048 || x.k == 3072 || x.k == 6144) {
 			for i := range x.n {
-				check(g.bfLinear(x.rows(i, 1).p, w.p, y.rows(i, 1).p, int32(w.k), int32(w.n)))
+				check(g.bfLinear(x.rows(i, 1).p, w.p, y.rows(i, 1).p, int32(w.k), int32(w.n), int32(w.stride)))
 			}
 		} else if x.k%8 == 0 && w.n%8 == 0 {
 			mark := g.top
 			scratch := g.buf(x.n, x.k/2)
-			check(g.bfBatch(g.h, x.p, w.p, y.p, scratch.p, int32(x.n), int32(x.k), int32(w.n)))
+			check(g.bfBatch(g.h, x.p, w.p, y.p, scratch.p, int32(x.n), int32(x.k), int32(w.n), int32(w.stride)))
 			g.top = mark
 		} else {
 			mark := g.top

@@ -73,36 +73,40 @@ func (v *vocoder) filter(x matrix, name string, taps, dilation, stride int) matr
 }
 
 func (v *vocoder) snake(x matrix, p string) { v.apply(x, v.weight(p+".alpha"), v.weight(p+".beta"), 4) }
-func (v *vocoder) quantize(frames []codes) matrix {
-	var sum matrix
-	for index, part := range []string{"first", "rest"} {
-		p := "decoder.quantizer.rvq_" + part + "."
-		data := make([]float32, len(frames)*256)
-		for j := range []int{1, 15}[index] {
-			group := index + j
-			table := v.books[group]
-			if table == nil {
-				key := p + "vq.layers." + strconv.Itoa(j) + "._codebook."
-				table = v.get(v.weight(key + "embedding_sum"))
-				counts := v.get(v.weight(key + "cluster_usage"))
-				for i := range table {
-					table[i] /= max(1e-5, counts[i/256])
-				}
-				v.books[group] = table
-			}
-			for i, frame := range frames {
-				for k, a := range table[frame[group]*256:][:256] {
-					data[i*256+k] += a
-				}
-			}
+
+// Keep the checkpoint codebooks on device. Each frame needs only one row
+// from each table, so normalizing all 32 MiB up front wastes the first request.
+func (g *Engine) loadBooks() {
+	for i := range g.books {
+		part, j := "rest", i-1
+		if i == 0 {
+			part, j = "first", 0
 		}
-		a := v.fc(v.put(data, 256), p+"output_proj")
-		if index == 0 {
-			sum = a
-		} else {
-			v.apply(sum, a, matrix{}, 3)
+		p := "decoder.quantizer.rvq_" + part + ".vq.layers." + strconv.Itoa(j) + "._codebook."
+		table, counts := g.weight(p+"embedding_sum"), g.weight(p+"cluster_usage")
+		if table.n != 2048 || table.k != 256 || counts.size() != 2048 {
+			panic(errors.New("invalid speech codebook dimensions"))
+		}
+		g.books[i] = [2]uintptr{table.p, counts.p}
+	}
+}
+
+func (v *vocoder) quantize(frames []codes) matrix {
+	ids := make([]float32, len(frames)*16)
+	for i, frame := range frames {
+		for j, id := range frame {
+			if id < 0 || id >= 2048 {
+				panic(errors.New("invalid speech code"))
+			}
+			ids[i*16+j] = float32(id)
 		}
 	}
+	n := len(frames)
+	rows := v.buf(2*n, 256)
+	check(v.lookupCodes(&v.books, v.put(ids, 16).p, rows.p, int32(n)))
+	sum := v.fc(rows.rows(0, n), "decoder.quantizer.rvq_first.output_proj")
+	rest := v.fc(rows.rows(n, n), "decoder.quantizer.rvq_rest.output_proj")
+	v.apply(sum, rest, matrix{}, 3)
 	return sum
 }
 

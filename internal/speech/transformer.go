@@ -31,7 +31,7 @@ func (g *Engine) embed(name string, ids []int) matrix {
 	return y
 }
 
-func (g *Engine) embedInto(y, w matrix, ids []int) {
+func (g *Engine) embedInto(y matrix, w packedWeight, ids []int) {
 	if w.k != y.k || len(ids) != y.n {
 		panic(errors.New("invalid speech embedding dimensions"))
 	}
@@ -39,7 +39,7 @@ func (g *Engine) embedInto(y, w matrix, ids []int) {
 		if id < 0 || id >= w.n {
 			panic(errors.New("speech token out of range"))
 		}
-		check(g.point(y.rows(i, 1).p, w.p+uintptr(2*id*w.k), 0, int32(w.k), 1, 6))
+		check(g.point(y.rows(i, 1).p, w.p+uintptr(2*id*w.stride), 0, int32(w.k), 1, 6))
 	}
 }
 
@@ -97,12 +97,12 @@ func (g *Engine) forward(d *decoder, x matrix) matrix {
 
 // Group only the bias-free BF16 matrices of the talker, predictor and ASR
 // decoder. Other layouts use the regular projection and normalization paths.
-func (g *Engine) projection(name string, k, m int) uintptr {
+func (g *Engine) projection(name string, k, m int) packedWeight {
 	w := g.packed[name+".weight"]
 	if w.k != k || w.n != m || g.weights[name+".bias"].p != 0 {
-		return 0
+		return packedWeight{}
 	}
-	return w.p
+	return w
 }
 
 func (g *Engine) groupedAttention(h matrix, a string, keys, values matrix, pos int) matrix {
@@ -113,11 +113,14 @@ func (g *Engine) groupedAttention(h matrix, a string, keys, values matrix, pos i
 	k := g.projection(a+"k_proj", h.k, 1024)
 	v := g.projection(a+"v_proj", h.k, 1024)
 	qw, kw := g.weights[a+"q_norm.weight"], g.weights[a+"k_norm.weight"]
-	if q == 0 || k == 0 || v == 0 || qw.size() != 128 || kw.size() != 128 || g.weights[a+"q_norm.bias"].p != 0 || g.weights[a+"k_norm.bias"].p != 0 {
+	if q.p == 0 || k.p == 0 || v.p == 0 || q.stride != k.stride || k.stride != v.stride {
+		return matrix{}
+	}
+	if qw.size() != 128 || kw.size() != 128 || g.weights[a+"q_norm.bias"].p != 0 || g.weights[a+"k_norm.bias"].p != 0 {
 		return matrix{}
 	}
 	qk := g.buf(3, 1024)
-	check(g.projectGroup(h.p, q, k, v, qk.p, values.p, int32(h.k)))
+	check(g.projectGroup(h.p, q.p, k.p, v.p, qk.p, values.p, int32(h.k), int32(q.stride)))
 	check(g.rotateGroup(qk.p, qw.p, kw.p, keys.p, int32(pos)))
 	return qk.rows(0, 2).reshape(2048)
 }
@@ -126,9 +129,9 @@ func (g *Engine) gateUp(h matrix, p string) (matrix, matrix) {
 	if h.n == 1 && (h.k == 1024 || h.k == 2048) {
 		gate := g.projection(p+"gate_proj", h.k, 3*h.k)
 		up := g.projection(p+"up_proj", h.k, 3*h.k)
-		if gate != 0 && up != 0 {
+		if gate.p != 0 && up.p != 0 && gate.stride == up.stride {
 			pair := g.buf(2, 3*h.k)
-			check(g.projectGroup(h.p, gate, up, 0, pair.p, 0, int32(h.k)))
+			check(g.projectGroup(h.p, gate.p, up.p, 0, pair.p, 0, int32(h.k), int32(gate.stride)))
 			return pair.rows(0, 1), pair.rows(1, 1)
 		}
 	}

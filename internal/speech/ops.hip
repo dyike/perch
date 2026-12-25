@@ -270,12 +270,22 @@ extern "C" int conv(rocblas_handle h, const float *x, const float *w, float *y,
   return hipGetLastError();
 }
 
+__global__ void padWeights(const uint4 *src, uint4 *dst, int k, int stride) {
+  int row = blockIdx.x;
+  for (int j = threadIdx.x; j < k; j += blockDim.x)
+    dst[row * stride + j] = src[row * k + j];
+}
+extern "C" int padRows(uint4 *dst, const uint4 *src, int n, int k, int stride) {
+  padWeights<<<n, 256>>>(src, dst, k / 8, stride / 8);
+  return hipGetLastError();
+}
+
 // Decode directly from BF16 to reduce bandwidth on single-token steps.
 // Fixed widths let the compiler issue independent weight reads together.
 // Four 32-lane waves reduce in the same order as the original 128-lane tree.
 template <int K, int Parts = 1>
 __global__ void bf16mv(const float4 *__restrict__ x,
-                       const uint2 *__restrict__ w, float *y,
+                       const uint2 *__restrict__ w, float *y, int stride,
                        const uint2 *second = nullptr,
                        const uint2 *third = nullptr, float *values = nullptr) {
   int row = blockIdx.x, lane = threadIdx.x;
@@ -301,7 +311,7 @@ __global__ void bf16mv(const float4 *__restrict__ x,
   for (int i = 0; i < K / 512; i++) {
     int col = i * 128 + lane;
     float4 a = x[col];
-    uint2 b = w[row * (K / 4) + col];
+    uint2 b = w[row * (stride / 4) + col];
     acc += a.x * __uint_as_float(b.x << 16) +
            a.y * __uint_as_float(b.x & 0xffff0000) +
            a.z * __uint_as_float(b.y << 16) +
@@ -319,20 +329,20 @@ __global__ void bf16mv(const float4 *__restrict__ x,
       y[row] = r;
   }
 }
-extern "C" int bfLinear(const float4 *x, const uint2 *w, float *y, int k,
-                        int m) {
+extern "C" int bfLinear(const float4 *x, const uint2 *w, float *y, int k, int m,
+                        int stride) {
   switch (k) {
   case 1024:
-    bf16mv<1024><<<m, 128>>>(x, w, y);
+    bf16mv<1024><<<m, 128>>>(x, w, y, stride);
     break;
   case 2048:
-    bf16mv<2048><<<m, 128>>>(x, w, y);
+    bf16mv<2048><<<m, 128>>>(x, w, y, stride);
     break;
   case 3072:
-    bf16mv<3072><<<m, 128>>>(x, w, y);
+    bf16mv<3072><<<m, 128>>>(x, w, y, stride);
     break;
   case 6144:
-    bf16mv<6144><<<m, 128>>>(x, w, y);
+    bf16mv<6144><<<m, 128>>>(x, w, y, stride);
     break;
   default:
     return hipErrorInvalidValue;
@@ -414,48 +424,63 @@ __global__ void packBF(const unsigned *input, unsigned short *dst, int count) {
     dst[i] = (bits + 0x7fff + ((bits >> 16) & 1)) >> 16;
   }
 }
-// One gfx1151 wave computes 16 output channels for up to 32 prompt
-// positions. The two 16-lane halves share operands and emit alternate rows.
+// Each wave computes R by C tiles. Both halves read the same
+// operands and return alternating rows of each 16 by 16 result.
 using bfTile = short __attribute__((ext_vector_type(16)));
 using accumTile = float __attribute__((ext_vector_type(8)));
-__global__ void shortPrompt(const bfTile *__restrict__ w,
+template <int R, int C>
+__global__ void promptTiles(const bfTile *__restrict__ w,
                             const bfTile *__restrict__ x, float *y, int n,
-                            int tiles, int m) {
-  int lane = threadIdx.x % 16, row = blockIdx.x * 16 + lane;
-  accumTile acc[2] = {};
-#pragma unroll 4
+                            int tiles, int m, int stride) {
+  int lane = threadIdx.x % 16, row = blockIdx.x * 16 * R + lane,
+      col = blockIdx.y * 16 * C + lane;
+  accumTile acc[R][C] = {};
+#pragma unroll 2
   for (int i = 0; i < tiles; i++) {
-    auto a = w[row * tiles + i];
+    bfTile a[R], b[C];
 #pragma unroll
-    for (int j = 0; j < 2; j++) {
-      auto b = x[min(n - 1, j * 16 + lane) * tiles + i];
-      acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc[j]);
+    for (int r = 0; r < R; r++)
+      a[r] = w[(row + r * 16) * stride + i];
+#pragma unroll
+    for (int c = 0; c < C; c++)
+      b[c] = x[min(n - 1, col + c * 16) * tiles + i];
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+#pragma unroll
+      for (int c = 0; c < C; c++)
+        acc[r][c] =
+            __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a[r], b[c], acc[r][c]);
     }
   }
-#pragma unroll
-  for (int j = 0; j < 2; j++) {
-    int col = 16 * j + lane;
-    if (col < n) {
-#pragma unroll
-      for (int u = 0; u < 8; u++)
-        y[col * m + blockIdx.x * 16 + u * 2 + threadIdx.x / 16] = acc[j][u];
-    }
-  }
+  for (int r = 0; r < R; r++)
+    for (int c = 0; c < C; c++)
+      if (col + 16 * c < n)
+        for (int u = 0; u < 8; u++)
+          y[(col + 16 * c) * m + row - lane + 16 * r + 2 * u +
+            threadIdx.x / 16] = acc[r][c][u];
 }
 extern "C" int bfBatch(rocblas_handle h, const float *x, const void *w,
-                       float *y, void *scratch, int n, int k, int m) {
+                       float *y, void *scratch, int n, int k, int m,
+                       int stride) {
   packBF<<<(n * k + 255) / 256, 256>>>((const unsigned *)x,
                                        (unsigned short *)scratch, n * k);
   float one = 1, zero = 0;
+  if (stride != k && m % 32 == 0) {
+    promptTiles<2, 2><<<dim3(m / 32, (n + 31) / 32), 32>>>(
+        (const bfTile *)w, (const bfTile *)scratch, y, n, k / 16, m,
+        stride / 16);
+    return hipGetLastError();
+  }
   if (n <= 32 && k % 128 == 0 && m % 16 == 0 && m >= 1024) {
-    shortPrompt<<<m / 16, 32>>>((const bfTile *)w, (const bfTile *)scratch, y,
-                                n, k / 16, m);
+    promptTiles<1, 2><<<m / 16, 32>>>((const bfTile *)w,
+                                      (const bfTile *)scratch, y, n, k / 16, m,
+                                      stride / 16);
     return hipGetLastError();
   }
   return rocblas_gemm_ex(
       h, rocblas_operation_transpose, rocblas_operation_none, m, n, k, &one, w,
-      rocblas_datatype_bf16_r, k, scratch, rocblas_datatype_bf16_r, k, &zero, y,
-      rocblas_datatype_f32_r, m, y, rocblas_datatype_f32_r, m,
+      rocblas_datatype_bf16_r, stride, scratch, rocblas_datatype_bf16_r, k,
+      &zero, y, rocblas_datatype_f32_r, m, y, rocblas_datatype_f32_r, m,
       rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0);
 }
 
@@ -463,18 +488,19 @@ extern "C" int bfBatch(rocblas_handle h, const float *x, const void *w,
 // directly into the cache. Q and K stay adjacent for the normalization pass.
 template <int K>
 void project(const float4 *x, const uint2 *a, const uint2 *b, const uint2 *c,
-             float *y, float *values) {
+             float *y, float *values, int stride) {
   if (c)
-    bf16mv<K, 3><<<4096, 128>>>(x, a, y, b, c, values);
+    bf16mv<K, 3><<<4096, 128>>>(x, a, y, stride, b, c, values);
   else
-    bf16mv<K, 2><<<6 * K, 128>>>(x, a, y, b);
+    bf16mv<K, 2><<<6 * K, 128>>>(x, a, y, stride, b);
 }
 extern "C" int projectGroup(const float4 *x, const uint2 *a, const uint2 *b,
-                            const uint2 *c, float *y, float *values, int k) {
+                            const uint2 *c, float *y, float *values, int k,
+                            int stride) {
   if (k == 1024)
-    project<1024>(x, a, b, c, y, values);
+    project<1024>(x, a, b, c, y, values, stride);
   else if (k == 2048)
-    project<2048>(x, a, b, c, y, values);
+    project<2048>(x, a, b, c, y, values, stride);
   else
     return hipErrorInvalidValue;
   return hipGetLastError();
@@ -500,5 +526,30 @@ __global__ void normRotate(float *qk, const float *qw, const float *kw,
 extern "C" int rotateGroup(float *qk, const float *qw, const float *kw,
                            float *keys, int pos) {
   normRotate<<<24, 64>>>(qk, qw, kw, keys, pos);
+  return hipGetLastError();
+}
+
+// The launch copies only the device addresses from the host.
+struct Codebooks {
+  const float *table[16][2];
+};
+__global__ void gatherCodes(Codebooks books, const float *ids, float *rows) {
+  int t = blockIdx.x, j = threadIdx.x;
+  float rest = 0;
+#pragma unroll
+  for (int i = 0; i < 16; i++) {
+    int id = (int)ids[t * 16 + i];
+    float value =
+        books.table[i][0][id * 256 + j] / fmaxf(1e-5f, books.table[i][1][id]);
+    if (i == 0)
+      rows[t * 256 + j] = value;
+    else
+      rest += value;
+  }
+  rows[(gridDim.x + t) * 256 + j] = rest;
+}
+extern "C" int lookupCodes(const Codebooks *books, const float *ids,
+                           float *rows, int n) {
+  gatherCodes<<<n, 256>>>(*books, ids, rows);
   return hipGetLastError();
 }
