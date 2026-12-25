@@ -256,34 +256,138 @@ extern "C" int conv(rocblas_handle h, const float *x, const float *w, float *y,
 }
 
 // Decode directly from BF16 to reduce bandwidth on single-token steps.
-__global__ void bf16mv(const float4 *x, const uint2 *w, float *y, int k) {
-  int row = blockIdx.x;
+// Fixed widths let the compiler issue independent weight reads together.
+// Four 32-lane waves reduce in the same order as the original 128-lane tree.
+template <int K>
+__global__ void bf16mv(const float4 *__restrict__ x,
+                       const uint2 *__restrict__ w, float *y) {
+  int row = blockIdx.x, lane = threadIdx.x;
   float acc = 0;
-  for (int i = threadIdx.x; i < k; i += blockDim.x) {
-    float4 a = x[i];
-    uint2 b = w[row * k + i];
+#pragma unroll
+  for (int i = 0; i < K / 512; i++) {
+    int col = i * 128 + lane;
+    float4 a = x[col];
+    uint2 b = w[row * (K / 4) + col];
     acc += a.x * __uint_as_float(b.x << 16) +
            a.y * __uint_as_float(b.x & 0xffff0000) +
            a.z * __uint_as_float(b.y << 16) +
            a.w * __uint_as_float(b.y & 0xffff0000);
   }
-  // 128 lanes. Keep the same addition order as the block reduction.
   __shared__ float partial[128];
-  int lane = threadIdx.x;
   partial[lane] = acc;
   __syncthreads();
-  if (lane < 64)
-    partial[lane] += partial[lane + 64];
-  __syncthreads();
   if (lane < 32) {
-    float result = partial[lane] + partial[lane + 32];
-    for (int offset = 16; offset; offset /= 2)
-      result += __shfl_down(result, offset, 32);
+    float r = (partial[lane] + partial[lane + 64]) +
+              (partial[lane + 32] + partial[lane + 96]);
+    for (int s = 16; s; s /= 2)
+      r += __shfl_down(r, s, 32);
     if (!lane)
-      y[row] = result;
+      y[row] = r;
   }
 }
-extern "C" int bfLinear(const float *x, const void *w, float *y, int k, int m) {
-  bf16mv<<<m, 128>>>((const float4 *)x, (const uint2 *)w, y, k / 4);
+extern "C" int bfLinear(const float4 *x, const uint2 *w, float *y, int k,
+                        int m) {
+  switch (k) {
+  case 1024:
+    bf16mv<1024><<<m, 128>>>(x, w, y);
+    break;
+  case 2048:
+    bf16mv<2048><<<m, 128>>>(x, w, y);
+    break;
+  case 3072:
+    bf16mv<3072><<<m, 128>>>(x, w, y);
+    break;
+  case 6144:
+    bf16mv<6144><<<m, 128>>>(x, w, y);
+    break;
+  default:
+    return hipErrorInvalidValue;
+  }
   return hipGetLastError();
+}
+
+// A stable reduction keeps the lowest token number on a tie.
+__device__ int blockWinner(const float *logits, int id) {
+  __shared__ int ids[256];
+  int t = threadIdx.x;
+  ids[t] = id;
+  __syncthreads();
+  for (int n = 128; n; n /= 2) {
+    if (t < n) {
+      int other = ids[t + n];
+      if (logits[other] > logits[id] ||
+          (logits[other] == logits[id] && other < id))
+        id = other;
+      ids[t] = id;
+    }
+    __syncthreads();
+  }
+
+  return ids[0];
+}
+__global__ void candidates(const float *logits, int n, int *winners) {
+  int id = blockIdx.x * 256 + threadIdx.x;
+  id = blockWinner(logits, min(id, n - 1));
+  if (!threadIdx.x)
+    winners[blockIdx.x] = id;
+}
+__global__ void bestToken(const float *logits, int n, int *winners) {
+  int id = winners[min((int)threadIdx.x, n - 1)];
+  for (int i = threadIdx.x + 256; i < n; i += 256) {
+    int other = winners[i];
+    if (logits[other] > logits[id])
+      id = other;
+  }
+  id = blockWinner(logits, id);
+  if (!threadIdx.x)
+    *winners = id;
+}
+extern "C" int greedy(const float *logits, int n, int *winners) {
+  int blocks = (n + 255) / 256;
+  candidates<<<blocks, 256>>>(logits, n, winners);
+  bestToken<<<1, 256>>>(logits, blocks, winners);
+  return hipGetLastError();
+}
+// The next residual code depends only on the previous winner. Keep both
+// selection and embedding lookup on the GPU until the frame is complete.
+__global__ void selectCode(const float *logits, const float *table,
+                           float *token, float *row, float *next) {
+  int t = threadIdx.x, id = t;
+  for (int j = t + 256; j < 2048; j += 256)
+    if (logits[j] > logits[id])
+      id = j;
+  id = blockWinner(logits, id);
+
+  if (t == 0)
+    *token = id;
+  for (int j = t; j < 2048; j += 256) {
+    float value = table[id * 2048 + j];
+    row[j] = value;
+    next[j] += value;
+  }
+}
+extern "C" int choose(const float *logits, const float *table, float *token,
+                      float *row, float *next) {
+  selectCode<<<1, 256>>>(logits, table, token, row, next);
+  return hipGetLastError();
+}
+
+// Cast activations instead of expanding the entire projection matrix.
+__global__ void packBF(const unsigned *input, unsigned short *dst, int count) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < count) {
+    unsigned bits = input[i];
+    dst[i] = (bits + 0x7fff + ((bits >> 16) & 1)) >> 16;
+  }
+}
+extern "C" int bfBatch(rocblas_handle h, const float *x, const void *w,
+                       float *y, void *scratch, int n, int k, int m) {
+  packBF<<<(n * k + 255) / 256, 256>>>((const unsigned *)x,
+                                       (unsigned short *)scratch, n * k);
+  float one = 1, zero = 0;
+  return rocblas_gemm_ex(
+      h, rocblas_operation_transpose, rocblas_operation_none, m, n, k, &one, w,
+      rocblas_datatype_bf16_r, k, scratch, rocblas_datatype_bf16_r, k, &zero, y,
+      rocblas_datatype_f32_r, m, y, rocblas_datatype_f32_r, m,
+      rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0);
 }

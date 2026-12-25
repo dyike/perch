@@ -36,6 +36,19 @@ func speechDir(tts bool) string {
 }
 
 func decodeSpeech(ctx context.Context, path string) ([]float32, error) {
+	if stat, err := os.Stat(path); err == nil && stat.Mode().IsRegular() {
+		if f, err := os.Open(path); err == nil {
+			samples := pcm16WAV(f, stat.Size())
+			f.Close()
+			if samples != nil {
+				return samples, nil
+			}
+		}
+	}
+	return decodeWithFFmpeg(ctx, path)
+}
+
+func decodeWithFFmpeg(ctx context.Context, path string) ([]float32, error) {
 	data, err := mediaCommand(ctx, path, "ffmpeg", "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1")
 	if err != nil || len(data) < 1600 {
 		return nil, errors.New("expected decodable speech of at least 25 ms")
@@ -51,13 +64,26 @@ func decodeSpeech(ctx context.Context, path string) ([]float32, error) {
 	return samples, nil
 }
 
+func speechNeedsBuild() bool {
+	lib, err := os.Stat("build/speech.so")
+	if err != nil || lib.Size() == 0 {
+		return true
+	}
+	for _, path := range []string{"scripts/build-speech", "internal/speech/ops.hip"} {
+		if src, err := os.Stat(path); err == nil && src.ModTime().After(lib.ModTime()) {
+			return true
+		}
+	}
+	return false
+}
+
 // Chat sessions release ASR weights before image processing or LLM generation.
 func transcribe(ctx context.Context, path string) (string, error) {
 	samples, err := decodeSpeech(ctx, path)
 	if err != nil {
 		return "", err
 	}
-	if _, err := os.Stat("build/speech.so"); os.IsNotExist(err) {
+	if speechNeedsBuild() {
 		build := exec.CommandContext(ctx, "./scripts/build-speech")
 		build.Stderr = os.Stderr
 		if err = build.Run(); err != nil {

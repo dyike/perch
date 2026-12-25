@@ -112,25 +112,7 @@ func (s *speechStream) transcribe(r *http.Request, engine speechEngine) error {
 			return err
 		}
 	}
-	file, _, err := r.FormFile("file")
-	if err != nil {
-		return errors.New("missing file")
-	}
-	defer file.Close()
-	f, err := os.CreateTemp("", "perch-asr-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	_, err = io.Copy(f, file)
-	closeErr := f.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	samples, err := decodeSpeech(r.Context(), f.Name())
+	samples, err := decodeUpload(r)
 	if err != nil {
 		return err
 	}
@@ -221,4 +203,29 @@ func (s *speechStream) synthesize(r *http.Request, engine speechEngine) error {
 	s.Header().Set("Content-Type", mime)
 	_, err = s.Write(data)
 	return err
+}
+
+func decodeUpload(r *http.Request) ([]float32, error) {
+	file, info, err := r.FormFile("file")
+	if err != nil {
+		return nil, errors.New("missing file")
+	}
+	defer file.Close()
+	if samples := pcm16WAV(file, info.Size); samples != nil {
+		return samples, nil
+	}
+	f, err := os.CreateTemp("", "perch-asr-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.Remove(f.Name())
+	_, err = io.Copy(f, file)
+	closeErr := f.Close()
+	if err != nil {
+		return nil, err
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	return decodeWithFFmpeg(r.Context(), f.Name())
 }

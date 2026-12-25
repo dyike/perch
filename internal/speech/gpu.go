@@ -39,6 +39,9 @@ func (a matrix) reshape(k int) matrix {
 }
 
 type ops struct {
+	greedy    func(uintptr, int32, uintptr) int32
+	bfBatch   func(uintptr, uintptr, uintptr, uintptr, uintptr, int32, int32, int32) int32
+	choose    func(uintptr, uintptr, uintptr, uintptr, uintptr) int32
 	bfLinear  func(uintptr, uintptr, uintptr, int32, int32) int32
 	conv      func(uintptr, uintptr, uintptr, uintptr, uintptr, int32, int32, int32, int32, int32, int32) int32
 	initBlas  func(*uintptr) int32
@@ -110,6 +113,9 @@ func Open(dir string, tts bool) (model *Engine, err error) {
 		return nil, err
 	}
 	for key, fn := range map[string]any{
+		"choose":    &g.choose,
+		"bfBatch":   &g.bfBatch,
+		"greedy":    &g.greedy,
 		"bfLinear":  &g.bfLinear,
 		"conv":      &g.conv,
 		"initBlas":  &g.initBlas,
@@ -229,8 +235,8 @@ func (g *Engine) load(path string) error {
 		if lo < 0 || hi > len(data)-end || hi-lo != n*bytes {
 			return fmt.Errorf("invalid %s offsets", name)
 		}
-		if bytes == 2 && len(t.Shape) == 2 && t.Shape[1]%4 == 0 && !strings.Contains(name, "codec_embedding") {
-			w := matrix{g.alloc(n / 2), t.Shape[0], t.Shape[1]}
+		if bytes == 2 && len(t.Shape) >= 2 && (n/t.Shape[0])%4 == 0 && !strings.Contains(name, "codec_embedding") {
+			w := matrix{g.alloc(n / 2), t.Shape[0], n / t.Shape[0]}
 			check(g.copyBuf(w.p, uintptr(unsafe.Pointer(&data[end+lo])), uintptr(n*2), 1))
 			g.packed[name] = w
 			continue
@@ -301,8 +307,15 @@ func (g *Engine) fc(x matrix, name string) matrix {
 			panic(fmt.Errorf("invalid projection %s", name))
 		}
 		y = g.buf(x.n, w.n)
-		if x.n == 1 {
-			check(g.bfLinear(x.p, w.p, y.p, int32(w.k), int32(w.n)))
+		if x.n <= 2 && (x.k == 1024 || x.k == 2048 || x.k == 3072 || x.k == 6144) {
+			for i := range x.n {
+				check(g.bfLinear(x.rows(i, 1).p, w.p, y.rows(i, 1).p, int32(w.k), int32(w.n)))
+			}
+		} else if x.k%8 == 0 && w.n%8 == 0 {
+			mark := g.top
+			scratch := g.buf(x.n, x.k/2)
+			check(g.bfBatch(g.h, x.p, w.p, y.p, scratch.p, int32(x.n), int32(x.k), int32(w.n)))
+			g.top = mark
 		} else {
 			mark := g.top
 			expanded := g.buf(w.n, w.k)
@@ -334,4 +347,13 @@ func (g *Engine) norm(x matrix, name string, mode int) matrix {
 	y := g.buf(x.n, x.k)
 	check(g.normalize(x.p, w.p, b.p, y.p, int32(x.n), int32(x.k), int32(mode)))
 	return y
+}
+
+// Copy one index back instead of downloading the entire ASR vocabulary.
+func (g *Engine) bestToken(scores matrix) int {
+	winners := g.buf(1, (scores.k+255)/256)
+	check(g.greedy(scores.p, int32(scores.k), winners.p))
+	var id int32
+	check(g.copyBuf(uintptr(unsafe.Pointer(&id)), winners.p, 4, 2))
+	return int(id)
 }

@@ -13,7 +13,18 @@ type vocoder struct {
 	*Engine
 	pre *decoder
 	// Left context in channel-last layout, private to this utterance.
-	history map[string][]float32
+	history map[string]matrix
+	pool    matrix
+	used    int
+}
+
+// Keep the causal state outside decode's temporary arena. The fixed decoder
+// has three seven-tap dilated filters at each width (dilations 1, 3 and 9),
+// two seven-tap depthwise layers and one previous row per overlapping upsampler.
+func (g *Engine) newVocoder(limit int) *vocoder {
+	const channels = 768 + 384 + 192 + 96
+	const elements = 2*512 + 2*6*1024 + 6*1024 + 2*channels + 6*(1+3+9)*channels + 6*96
+	return &vocoder{Engine: g, pre: g.decoder("decoder.pre_transformer", 8, 512, limit), history: make(map[string]matrix), pool: g.buf(elements, 1)}
 }
 
 func (v *vocoder) filter(x matrix, name string, taps, dilation, stride int) matrix {
@@ -22,25 +33,27 @@ func (v *vocoder) filter(x matrix, name string, taps, dilation, stride int) matr
 	if w.size() != x.k*m*taps && dilation != 0 || dilation == 0 && (w.size() != x.k*7 || m != x.k) {
 		panic(errors.New("invalid speech convolution"))
 	}
-	past := (taps - 1) * dilation
+	// Dilation zero selects the depthwise kernel, whose taps are one row apart.
+	past := (taps - 1) * max(1, dilation)
 	if stride > 0 {
 		past = taps/stride - 1
 	}
 	old := v.history[name]
-	if past > 0 {
-		keep := min(past, x.n)
-		tail := v.get(x.rows(x.n-keep, keep))
-		if keep < past {
-			tail = append(old[max(0, len(old)-(past-keep)*x.k):], tail...)
-		}
-		v.history[name] = tail
-	}
-	skip := len(old) / x.k
+	skip := old.n
 	if skip > 0 {
 		joined := v.buf(x.n+skip, x.k)
-		v.copy(joined.rows(0, skip), v.put(old, x.k))
+		v.copy(joined.rows(0, skip), old)
 		v.copy(joined.rows(skip, x.n), x)
 		x = joined
+	}
+	if past > 0 {
+		if old.p == 0 {
+			old = v.pool.rows(v.used, past*x.k).reshape(x.k)
+			v.used += past * x.k
+		}
+		old.n = min(past, x.n)
+		v.copy(old, x.rows(x.n-old.n, old.n))
+		v.history[name] = old
 	}
 	step := max(stride, 1)
 	y := v.buf(x.n*step, m)

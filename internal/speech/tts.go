@@ -94,13 +94,23 @@ func (g *Engine) frame(h matrix, first int, d *decoder, next, pad matrix) codes 
 	g.copy(x.rows(0, 1), h)
 	g.copy(x.rows(1, 1), g.weight(codec+".weight").rows(first, 1))
 	g.copy(next, x.rows(1, 1))
+	tokens := g.buf(15, 1)
+	row := g.buf(1, 2048)
+	scratch := g.top
 	for j := range 15 {
+		g.top = scratch
 		p := strconv.Itoa(j)
 		y := g.forward(d, g.fc(x, predictor+"small_to_mtp_projection"))
-		logits := g.get(g.fc(y.rows(y.n-1, 1), predictor+"lm_head."+p))
-		frame[j+1] = slices.Index(logits, slices.Max(logits))
-		x = g.weight(predictor+"model.codec_embedding."+p+".weight").rows(frame[j+1], 1)
-		g.apply(next, x, matrix{}, 0)
+		logits := g.fc(y.rows(y.n-1, 1), predictor+"lm_head."+p)
+		table := g.weight(predictor + "model.codec_embedding." + p + ".weight")
+		if table.n != 2048 || table.k != 2048 || logits.k != 2048 {
+			panic(errors.New("invalid code predictor dimensions"))
+		}
+		check(g.choose(logits.p, table.p, tokens.rows(j, 1).p, row.p, next.p))
+		x = row
+	}
+	for j, id := range g.get(tokens) {
+		frame[j+1] = int(id)
 	}
 	g.apply(next, pad, matrix{}, 0)
 	return frame
@@ -122,11 +132,12 @@ func (g *Engine) Synthesize(ctx context.Context, s Speech, emit func([]byte) err
 	const limit = 1024
 	talk := g.decoder("talker.model", 28, 2048, x.n+limit)
 	pred := g.decoder(predictor+"model", 5, 1024, 16)
-	v := vocoder{g, g.decoder("decoder.pre_transformer", 8, 512, limit), map[string][]float32{}}
+	v := g.newVocoder(limit)
 	next := g.buf(1, 2048)
 	mark := g.top
 	var seen [2048]bool
 	var frames []codes
+	target := 1
 	for step := range limit {
 		if err = ctx.Err(); err != nil {
 			return err
@@ -154,12 +165,14 @@ func (g *Engine) Synthesize(ctx context.Context, s Speech, emit func([]byte) err
 		first := slices.Index(scores, maxScore)
 		seen[first] = true
 		frames = append(frames, g.frame(h, first, pred, next, pad))
-		if len(frames) == 12 || step == 3 {
+		if len(frames) == target {
 			g.top = mark
 			if err = emit(v.decode(frames)); err != nil {
 				return err
 			}
 			frames = frames[:0]
+			// Grow batches only after the listener has built up a playback buffer.
+			target = min(12, 1+step/2)
 		}
 		x = next
 	}

@@ -95,3 +95,30 @@ func TestTranscriptionsHTTP(t *testing.T) {
 		}
 	}
 }
+
+func TestPCM16WAV(t *testing.T) {
+	data := wav(make([]byte, 800))
+	read := func(b []byte) []float32 { return pcm16WAV(bytes.NewReader(b), int64(len(b))) }
+	if read(data) != nil {
+		t.Fatal("24 kHz requires resampling")
+	}
+	put := binary.LittleEndian.PutUint32
+	put(data[24:], 16000)
+	put(data[28:], 32000)
+	put(data[44:], 0x7fff8000)
+	data = bytes.Join([][]byte{data[:36], []byte("LIST\x01\x00\x00\x00x\x00"), data[36:]}, nil)
+	put(data[4:], uint32(len(data)-8))
+	if x := read(data); len(x) != 400 || x[0] != -1 || x[1] != 32767.0/32768 {
+		t.Fatal("incorrect padded WAV decode")
+	}
+	for _, off := range []int{0, 4, 8, 12, 16, 20, 22, 24, 28, 32, 34, 40, 46, 50} {
+		b := bytes.Clone(data)
+		b[off] = 255
+		if read(b) != nil {
+			t.Fatalf("accepted bad header at offset %d", off)
+		}
+	}
+	if read(data[:len(data)-1]) != nil {
+		t.Fatal("accepted truncated audio")
+	}
+}

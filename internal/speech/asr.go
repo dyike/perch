@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"math"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -218,8 +217,7 @@ func (g *Engine) Transcribe(ctx context.Context, samples []float32, language, pr
 				return result, err
 			}
 			h := g.forward(d, x)
-			logits := g.get(g.fc(h.rows(h.n-1, 1), "thinker.lm_head"))
-			id := slices.Index(logits, slices.Max(logits))
+			id := g.bestToken(g.fc(h.rows(h.n-1, 1), "thinker.lm_head"))
 			if id == 151643 || id == 151645 {
 				break
 			}
