@@ -1,283 +1,268 @@
 # Perch · 栖木
 
-Perch 是用 Go 学习多模态推理引擎构建的项目，目前在 AMD Strix Halo（gfx1151）上开发和验证。CPU 和 HIP 后端都支持两个三字符示例：bigram 只看最后一个字符，单层 Transformer 可以读取前文。
+Perch 是用 Go（关闭 cgo，通过 purego 直接调用 HIP / rocBLAS 与自研 AMD LLVM IR / HIP 内核）从零构建的本地多模态推理引擎，在 AMD Strix Halo（Radeon 8060S / `gfx1151`）上开发和验证。项目同时保留了从最小三字符教学模型、Qwen2.5-0.5B 到 35B MoE、Flash-Next、27B 稠密模型及原生语音识别/合成的完整演进路径与 85 篇学习笔记。
 
-学习 AMD GPU 推理时，参考同级目录 `../gufo` 中的 Gufo 源码，用 Perch 的 Go 实现核对计算过程。
+学习 AMD GPU 推理内核设计时，参考了同级目录 `../gufo` 中的 Gufo 源码，并在同机环境下与 Gufo 0.43.0 做了系统性精度核对和性能对照。第一次接触 Q、K、V 或 RoPE，可以先读[用一次真实输出看懂推理术语](docs/learn_13.md)。
 
-第一次接触 Q、K、V 或 RoPE，可以先读[用一次真实输出看懂推理术语](docs/learn_13.md)。
+## 核心特性
 
-## 启动推理引擎（Linux AMD gfx1151）
+- **零 cgo Go + 原生 AMD GPU 内核**：通过 [purego](go.mod) 调用 ROCm HIP 与 rocBLAS，结合手写 LLVM IR 与 HIP 内核实现量化矩阵乘（WMMA / `dp4a`）、稀疏 Flash Attention、DeltaNet / GDN 融合递归、MoE 专家分组及单次 HIP Graph 解码。
+- **多模态与工具调用**：Qwen4-35B-A3B 与 Qwen3.8-Flash-Next 均支持文本、图片（`mmproj-BF16.gguf` + 视觉 MTP）、语音（调用原生 Qwen3-ASR）、视频（FFmpeg 抽帧 + 音轨转写），以及客户端函数调用与[本地工具自动执行](docs/learn_45.md#本地工具自动执行)。
+- **OpenAI 兼容流式 API**：支持 `POST /v1/chat/completions`、`POST /v1/responses`（SSE 贪心流式），以及独立语音服务的 `POST /v1/audio/transcriptions` 和 `POST /v1/audio/speech`（MP3 / WAV / 24 kHz 实时 PCM / SSE）。
+- **长上下文与推理加速**：支持原生 1M 上下文（按需扩容 KV + 稀疏索引初筛）、多会话 SSD 前缀缓存、原生 MTP 推测解码（含历史复制与数列草稿）、可选 DFlash2 草稿模型、以及 2–8 路连续合批（Continuous Batching）。
 
-准备好 ROCm 和本地权重后，选择一种方式启动。两个命令都常驻加载一次模型，切换方式前先退出当前进程。下文的 `flash-next` 也可换成 `qwen4-35b-a3b`，请求里的模型名应与启动参数一致。
+## 支持的模型
 
-### CLI 多轮对话
+| 模型 | CLI / API 名称 | 权重格式 | 支持形态 | 核心能力 |
+|---|---|---|---|---|
+| **Qwen4-35B-A3B** | `qwen4-35b-a3b` | UD-Q4_K_XL GGUF（双分片）+ `mmproj-BF16.gguf` | CLI / HTTP 流式服务 | 1M 上下文、MTP / DFlash2、SSD 前缀缓存、2–8 路连续合批、图文音视、函数调用 |
+| **Qwen3.8-Flash-Next** | `flash-next` | UD-Q4_K_XL GGUF（四分片）+ 共享 Q8_0 MTP + `mmproj-BF16.gguf` | CLI / HTTP 流式服务 | 256K 上下文、HIP Graph AR 解码、7 候选 MTP、图文音视、函数调用 |
+| **Qwen3-ASR 1.7B** | `qwen3-asr` | Safetensors BF16 | CLI / HTTP 语音服务 | 原生 HIP 语音转写、WAV 快速路径 / FFmpeg、长音频切分、SSE 流式输出 |
+| **Qwen3-TTS 1.7B CustomVoice** | `qwen3-tts` | Safetensors BF16 + `speech_tokenizer` | CLI / HTTP 语音服务 | 原生 HIP 语音合成、9 种内置音色、风格指令、低延迟 PCM/SSE 流、长文本按句分段 |
+| **Qwen3.8-27B（稠密）** | — | UD-Q4_K_XL GGUF（单文件） | HIP 引擎与基准测试 | 128K 整模（单层 256K）、单 KV 头 Flash Attention、内置第 64 层 3 候选 MTP |
+| **Qwen2.5-0.5B-Instruct** | `chat` / `predict` 等 | Safetensors BF16 | CPU / HIP 教学命令 | 纯 Go BPE 分词、24 层完整前向、逐层 QKV/GQA/Block 核对与中文问答 |
+| **三字符教学模型** | `run -model ...` | JSON | CPU / HIP 教学命令 | Bigram 与单层 Transformer 手算对照、KV Cache 演示 |
+
+## 性能测试报告（AMD Radeon 8060S / gfx1151）
+
+> **测试环境**：AMD Strix Halo（Radeon 8060S，`gfx1151`，Linux amd64，统一内存，ROCm HIP + rocBLAS；SSD 缓存使用 Samsung 990 PRO）。
+> **口径说明**：所有模型均为贪心解码；吞吐单位 `tok/s` 为首词之后的输出词元数除以解码阶段耗时；实时倍率 `RTF` 为生成音频时长除以合成耗时（越高越快）。同机基线对照为 `Gufo 0.43.0`。各测试的原始数据与复现命令见对应学习笔记和 `docs/benchmarks/`。
+
+### 1. Qwen4-35B-A3B（UD-Q4_K_XL）
+
+#### 预填充与长上下文（单请求，空前缀冷启动）
+
+| 场景 / 输入长度 | 配置 | Perch | Gufo 0.43.0 | 备注 / 数据来源 |
+|---|---|---:|---:|---|
+| 4K（4,096 tok） | 关闭 MTP，128 槽默认精度 / 低精度投影 | 1454.2 ms / **1367.6 ms**（~2995 tok/s） | 1343.2 ms（3049 tok/s） | 7 轮中位数，差距 +1.82%，[learn_83](docs/learn_83.md#4k-首批的注意力调度与门控融合) |
+| 16K（16,376 tok） | 关闭 MTP，低精度投影 | **5949.7 ms**（~2752 tok/s） | 5803.8 ms（2822 tok/s） | 3 轮中位数，差距 +2.51%，[learn_83](docs/learn_83.md#复用相邻查询和缓存稀疏注意力分数) |
+| 128K（131,008 tok） | FP16 KV + TiledKV + MTP | **41.08 s**（3189 tok/s） | 45.55 s（2876 tok/s） | 冷启动单次，首轮 Decode 136.11 vs 109.30 tok/s，[learn_66](docs/learn_66.md#长历史短批打分与首批验证) |
+| 256K（262,080 tok） | FP16 KV + TiledKV + MTP | **86.62 s**（3026 tok/s） | 95.99 s（2730 tok/s） | 冷启动单次，首轮 Decode 129.63 vs 95.65 tok/s，[learn_66](docs/learn_66.md#长历史短批打分与首批验证) |
+| 1M（1,048,512 tok） | FP16 KV + TiledKV + MTP | **413.19 s**（2538 tok/s） | 538.25 s（1948 tok/s） | 冷启动单次，首轮 Decode 106.27 vs 84.15 tok/s，[learn_66](docs/learn_66.md#长历史短批打分与首批验证) |
+
+- **SSD 前缀缓存恢复**（FP16 KV + MTP，Samsung 990 PRO，冷进程从磁盘恢复后追加 16 词元，[ssd-prefix.csv](docs/benchmarks/p0-attention/ssd-prefix.csv)）：
+  - **128K**：恢复首词 **0.91 s**（较首次计算 43.25 s 加速 **47.5×**），内存命中续写 **54 ms**
+  - **256K**：恢复首词 **1.73 s**（**52.5×**），内存命中续写 **57 ms**
+  - **512K**：恢复首词 **3.36 s**（**58.1×**），内存命中续写 **64 ms**
+  - **1M**：恢复首词 **6.80 s**（较首次计算 438.76 s 加速 **64.5×**，目录占用 27.69 GiB），内存命中续写 **70 ms**
+
+#### 解码速度（单请求 MTP 与多路连续合批）
+
+23 个单请求 MTP 场景中，Perch 与 Gufo 0.43.0 吐字速度比值中位数为 **93.4%**；17 个逐字输出完全一致的场景比值中位数为 **94.6%**（Perch 合计接受率 89.0%，Gufo 80.4%，[mtp-projections.csv](docs/benchmarks/p0-attention/mtp-projections.csv)）。
+
+| 任务 | 模式 | Perch 接受/草稿 | Perch（tok/s） | Gufo 0.43.0（tok/s） |
+|---|---|---:|---:|---:|
+| 短输入基准（关闭 MTP） | 单路 AR | — | 50.3–51.5 | 53.6–54.1 |
+| 英文复读（`copy`） | 单路 MTP | 57 / 58 | **152.14** | 206.94 |
+| 连续报数（`math`） | 单路 MTP | 33 / 35 | **134.11** | 124.96 |
+| 4096 词元复读 | 单路 MTP | 13 / 13 | **113.29** | 105.66 |
+| 16K 上下文续写 | 单路 MTP | 6 / 6 | **85.80** | 82.07 |
+| 代码生成（`code`） | 单路 MTP | 24 / 30 | **84.13** | 97.20 |
+| 中文问答（`zh`，输出有差异） | 单路 MTP | 20 / 25 | **70.26** | 89.53 |
+
+- **连续合批**（`-batch-size`，关闭 MTP，每路生成 24 词元，3 轮中位数，[learn_68](docs/learn_68.md)）：
+  - 1 路：**49.81 tok/s**｜2 路：**79.48 tok/s**（每路 39.74）｜4 路：**97.98 tok/s**（每路 24.50）｜8 路：**109.11 tok/s**（每路 13.64，总吞吐 **2.19×**）。
+
+---
+
+### 2. Qwen3.8-Flash-Next（UD-Q4_K_XL + 共享 Q8_0 MTP）
+
+#### 长上下文冷启动预填充（256K 窗口，FP16 KV + TiledKV + FP16 路由初筛，关闭 MTP）
+
+| 输入长度 | 配置 | Perch 首词耗时 | Perch 吞吐（tok/s） | Gufo 0.43.0 | 检索校验 |
+|---:|---|---:|---:|---:|---|
+| 32K（32,694 tok） | `GUFO=1` | **18.235 s** | **1792.96** | 18.256 s（1790.86 tok/s） | 3 / 3 |
+| 128K（131,004 tok） | `GUFO=1` | **75.360 s** | **1738.37** | 75.662 s（1731.43 tok/s） | 2 / 3 |
+| 128K（131,004 tok） | `GUFO=0`（FP32 Down） | **78.430 s** | **1670.33** | 75.662 s（1731.43 tok/s） | 2 / 3 |
+| 256K（262,066 tok） | FP32 Down（早期基线） | 176.639 s | 1483.63 | — | 3 / 3 |
+
+#### 稳态 AR 解码与 MTP 生成（生成 256 词元，默认深度 7，3 轮中位数）
+
+数据来自 [learn_63](docs/learn_63.md#flash-next-直读-q8_0-预填充与单次-hip-graph-解码) 及 [perch-gdn-banked.jsonl](docs/benchmarks/flash-next/perch-gdn-banked.jsonl) / [mtp-chain.jsonl](docs/benchmarks/flash-next/mtp-chain.jsonl)（每题输出 ID 均与逐词贪心解码逐词一致；Gufo 对比含客户端流式间隔，仅作参考）。
+
+| 场景 | 模式 | Perch（tok/s） | Gufo 0.43.0（tok/s） | 备注 |
+|---|---|---:|---:|---|
+| 稳态 AR（`steady64`） | 单次 HIP Graph | **32.05**（31.20 ms/tok） | 32.23（31.03 ms/tok） | 逐词一致 |
+| Go LRU 缓存实现 | MTP depth=7 | **85.05** | 83.44 | 51 轮验证 |
+| Python 区间合并 | MTP depth=7 | **81.12** | 82.11 | 强制回滚 + 256 词一致 |
+| 数学推导（等差数列） | MTP depth=7 | **69.97** | — | 66 轮验证 |
+| 矩阵分块（中文） | MTP depth=7 | **59.47** | 61.23 | 86 轮验证 |
+| 数据库原理（中文） | MTP depth=7 | **51.85** | 39.04 | 102 轮验证 |
+| 童话故事（中文） | MTP depth=7 | **46.70** | 37.73 | 126 轮验证 |
+
+---
+
+### 3. Qwen3.8-27B（UD-Q4_K_XL 稠密模型，引擎与基准验证）
+
+FP16 KV + WMMA 128 词元分块 + 单 KV 头 Flash Attention + 内置第 64 层 MTP（深度 3，四位置 Q6_K 输出投影 + 256 列展开），生成 64 词元，数据来自 [learn_20](docs/learn_20.md#27b-长提示的-mtp-历史构建)。
+
+| 输入长度 | 预填充首词耗时 | 预填充吞吐（tok/s） | MTP 深度 3 生成（tok/s） | 备注 |
+|---:|---:|---:|---:|---|
+| 4K（4,096 tok） | **6.62 s**（重复提示）/ 6.97 s | **619** / 588 | **20.76** | 3 轮中位数；无 MTP 44 tok 贪心为 11.84 tok/s |
+| 8K（8,192 tok） | 14.46 s | 566 | 15.82* | *为展开优化前数据 |
+| 16K（16,384 tok） | 30.95 s | 529 | 14.56* | *为展开优化前数据 |
+| 32K（32,768 tok） | **66.08 s** | **496** | **17.08** | 检索 15K/66K 均完整找回三处编号 |
+| 64K（65,536 tok） | — | — | **14.22** | — |
+| 128K（131,072 tok） | **371.89 s** | **352** | **11.19** | 单层验证已覆盖至 256K |
+
+---
+
+### 4. Qwen3-ASR 1.7B & Qwen3-TTS 1.7B CustomVoice（Safetensors BF16）
+
+原生 HIP + gfx1151 WMMA + 无损 13-bit 权重压缩（相比未压缩常驻权重，TTS 节省 **391.6 MiB**，ASR 节省 **87.3 MiB**）。本机 HTTP 预热后串行 3 次均值（排除加载时间），详见 [learn_85](docs/learn_85.md#与-gufo-0430-对照)。
+
+| 模型与任务 | 指标 | Perch | Gufo 0.43.0 | 说明 |
+|---|---|---:|---:|---|
+| **Qwen3-ASR 1.7B**（10 秒英文 WAV） | 转写耗时 | **0.516 s**（~19.4× 实时） | 0.587 s（~17.0× 实时） | HTTP `verbose_json`，快约 12% |
+| **Qwen3-TTS 1.7B**（单句中文，4.88 s） | 首字节延迟 / 总耗时 / 实时倍率 | **39 ms** / **1.649 s** / **2.96×** | 51 ms / 1.905 s / 2.73× | Vivian，PCM 流 |
+| **Qwen3-TTS 1.7B**（两句中文，10.88 s） | 首包延迟 / 总耗时 / 实时倍率 | **40 ms** / **3.619 s** / **2.96×** | 51 ms / 4.028 s / 2.72× | 按句分段，回转写原文一致 |
+| **Qwen3-TTS 1.7B**（五句长段，27.44 s） | 首包延迟 / 总耗时 / 实时倍率 | **41 ms** / **9.054 s** / **2.96×** | — | 扣除句间 160 ms 停顿计算倍率 |
+
+---
+
+## 快速开始
+
+### 环境与模型目录
+
+- **系统要求**：Linux amd64、ROCm（HIP / rocBLAS 运行库与头文件、`clang++`）、Go 1.27+（见 [go.mod](go.mod)）；处理音视频与 MP3 需本机安装 `ffmpeg` / `ffprobe`。
+- **全局命令（可选）**：在仓库根目录执行 `ln -s "$PWD/scripts/perch" ~/.local/bin/perch`，即可在任意目录运行 `perch`。启动器会在源码变动时自动增量编译 GPU 内核和二进制，无需启动 Gufo 或 Python。
+
+| 模型 | 默认目录 | 覆盖环境变量 |
+|---|---|---|
+| `qwen4-35b-a3b` | `~/gufo/models/qwen4-35b-a3b/UD-Q4_K_XL` | `PERCH_QWEN4_DIR` |
+| `flash-next` | `~/gufo/models/flash-next/UD-Q4_K_XL` | `PERCH_FLASH_NEXT_DIR`（MTP：`PERCH_FLASH_NEXT_MTP`） |
+| `qwen3-asr` | `~/gufo/models/qwen3-asr-1.7b` | `PERCH_ASR_DIR` |
+| `qwen3-tts` | `~/gufo/models/qwen3-tts-customvoice` | `PERCH_TTS_DIR` |
+| Qwen3.8-27B（基准） | `~/gufo/models/qwen27-q4/Qwen3.8-27B-UD-Q4_K_XL.gguf` | `PERCH_QWEN38_GGUF` |
+| Qwen2.5-0.5B（教学） | `~/.cache/perch/Qwen2.5-0.5B-Instruct` | `PERCH_QWEN_DIR`（`./scripts/fetch-qwen` 下载） |
+
+> 图片与视频理解需将对应模型的 `mmproj-BF16.gguf` 放在模型 `UD-Q4_K_XL` 同级目录，或通过 `-mmproj` 指定。每个进程常驻加载一个模型，切换前先退出当前进程。
+
+### 对话与多模态（Flash-Next / Qwen4-35B-A3B）
+
+以下示例中的 `flash-next` 均可替换为 `qwen4-35b-a3b`（HTTP 请求中的 `model` 需与启动参数一致）。
+
+#### CLI 多轮对话
 
 ```bash
 ./scripts/perch run flash-next
+./scripts/perch run flash-next -prompt '用 Go 实现一个 LRU 缓存' -tokens 256
 ```
 
-逐行输入问题，回答会边生成边显示。`/clear` 清空历史，`/exit` 或 `/quit` 退出。用 `/image photo.jpg 图中有什么？`、`/audio speech.mp3 总结这段话`、`/video clip.mp4 描述画面和对白` 提问，`/tools tools.json` 加载函数定义，`/tool 结果` 回传结果。脚本仍可用 `-prompt` 传入单次提问，Flash-Next 另支持 `-prompt-file`。
+交互指令：
+- `/image photo.jpg 图中有什么？`、`/audio speech.mp3 总结这段话`、`/video clip.mp4 描述画面和对白`
+- `/tools tools.json` 加载函数定义、`/tool {"temperature":"17 C"}` 回传工具结果、`/tools off` 关闭
+- `/clear` 清空对话与媒体历史，`/exit` 或 `/quit` 退出
+- Flash-Next 另支持 `-prompt-file` 读取单次长提示；设置 `PERCH_TOOL_DIR` 可启用本地工具自动执行。
 
-### HTTP 流式服务
+#### HTTP 流式服务
 
 ```bash
 ./scripts/perch serve flash-next -addr 127.0.0.1:8080
 ```
 
-只提供下面两个 POST 接口。服务默认监听本机，无鉴权。另开终端，用 `curl -N` 实时查看 SSE 事件。
+服务默认只监听本机、无鉴权，使用贪心解码且仅支持流式（`stream:false` 返回 400）。支持客户端携带完整历史、图文音视内嵌媒体、函数调用及 `PERCH_HTTP_TOOL_DIR` 本地工具自动执行（详见[第 45 篇](docs/learn_45.md)与[第 84 篇](docs/learn_84.md)）。
 
 ```bash
+# Chat Completions（SSE，以 [DONE] 结束，支持 stream_options.include_usage=true）
 curl -N http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"flash-next","messages":[{"role":"user","content":"介绍一下杭州"}],"stream":true,"max_completion_tokens":256}'
 
+# Responses API（SSE，读取 response.output_text.delta）
 curl -N http://127.0.0.1:8080/v1/responses \
   -H 'Content-Type: application/json' \
   -d '{"model":"flash-next","instructions":"用简体中文回答","input":"介绍一下杭州","stream":true,"max_output_tokens":256}'
 ```
 
-- Chat Completions 从 `choices[0].delta.content` 读取文本，以 `[DONE]` 结束。设置 `stream_options.include_usage=true` 可以在结束前获取用量。
-- Responses 从 `response.output_text.delta` 读取文本。正常完成时发送 `response.completed`，达到长度上限时发送 `response.incomplete`。支持字符串或消息数组作为 `input`。
-- 两个接口均使用贪心解码，省略 `temperature` 或设为 0。默认流式，显式 `stream:false` 返回 400。使用 SDK 时请显式启用流式读取。多轮请求需自行提交完整历史，以用户消息或工具结果结束。暂不支持 `previous_response_id` 或模型列表。
-- 两个接口均支持[函数调用](docs/learn_45.md#函数调用)和[图片、语音、视频](docs/learn_84.md)。可以由客户端回传结果，也可以[启用本地工具自动执行](docs/learn_45.md#本地工具自动执行)。
-- 图片和视频帧沿用模型的 MTP 设置，按需加载对应的 `mmproj-BF16.gguf`。音视频解码依赖 FFmpeg，语音转写使用 Perch 原生 Qwen3-ASR。
+### 独立语音服务（Qwen3-ASR / Qwen3-TTS）
 
-### 独立语音服务
-
-Perch 直接加载本地 Qwen3-ASR 1.7B 和 Qwen3-TTS 1.7B CustomVoice 的 Safetensors 权重。每个进程常驻一个模型。两个服务同时运行时请分配不同端口。
+两个语音模型各常驻独立进程，同时运行时请指定不同端口（请求示例与参数说明见[第 85 篇](docs/learn_85.md)）。
 
 ```bash
+# 启动 HTTP 服务
 ./scripts/perch serve qwen3-asr -addr 127.0.0.1:8081
 ./scripts/perch serve qwen3-tts -addr 127.0.0.1:8082
-```
 
-| 接口 | 请求 | 输出 |
-|---|---|---|
-| `POST /v1/audio/transcriptions` | multipart 的 `file` 和 `model=qwen3-asr` | JSON、文本或 SSE 增量 |
-| `POST /v1/audio/speech` | JSON 的 `input`、`voice` 和 `model=qwen3-tts` | MP3、WAV、PCM 流或 SSE |
-
-CLI 省略 `-audio` 或 `-text` 即可交互。详见[语音服务、请求示例和实测](docs/learn_85.md)。
-
-```bash
-./scripts/perch run qwen3-asr -audio speech.wav
+# CLI 单次调用（省略 -audio / -text 进入常驻交互模式）
 ./scripts/perch run qwen3-tts -text '你好，欢迎使用语音服务。' -voice vivian -language zh -output hello.wav
+./scripts/perch run qwen3-asr -audio hello.wav
 ```
 
-## 快速体验 Qwen4-35B-A3B（Linux AMD gfx1151）
+| 接口 | 输入 | 输出 |
+|---|---|---|
+| `POST /v1/audio/transcriptions` | multipart：`file`、`model=qwen3-asr`、可选 `language` / `prompt` / `stream=true` | `json` / `verbose_json` / `text` 或 SSE 增量 |
+| `POST /v1/audio/speech` | JSON：`model=qwen3-tts`、`input`、`voice`（9 种内置音色）、可选 `language` / `instructions` | MP3（默认）、WAV、24 kHz 实时 `pcm` 流或 SSE |
 
-准备好 [第 45 步](docs/learn_45.md) 所用的 ROCm 环境与 GGUF 分片后，任选一种启动方式。启动器自动构建，无需运行 Gufo 服务。
+## 配置与进阶用法
 
-```bash
-./scripts/perch run qwen4-35b-a3b
-./scripts/perch run qwen4-35b-a3b -prompt '用一句话介绍杭州' -tokens 64
-./scripts/perch serve qwen4-35b-a3b
-```
+### 使用 `perch.toml` 管理 Qwen4 启动参数
 
-### 用一个文件管理启动参数
-
-首次使用执行 `cp -n perch.example.toml perch.toml`，编辑项目根目录的 `perch.toml` 后重启。这个文件已被 Git 忽略。[带中文注释的模板](perch.example.toml)列出了可用选项。比如在 `[common]` 里把 `ssd-cache` 改为 `"~/.cache/perch/qwen4"` 就能启用磁盘缓存，`ssd-cache-size` 控制总容量。只想给聊天启用时，把这两项移到 `[run]`。
-
-命令行参数优先，其次是模型目录环境变量 `PERCH_QWEN4_DIR`、当前命令的 `[run]` 或 `[serve]`、`[common]`、程序默认值。文件中使用完整参数名，路径相对配置文件解析，支持 `~/`。可用 `-config 文件路径` 或环境变量 `PERCH_CONFIG` 指定另一份文件，前者优先。未指定且没有本地文件时沿用内置默认值。
+执行 `cp -n perch.example.toml perch.toml` 后编辑根目录下的 `perch.toml`（已被 Git 忽略，全部字段及中文说明见 [perch.example.toml](perch.example.toml)）。优先级：命令行参数 > 环境变量 > `[run]` / `[serve]` > `[common]` > 默认值。
 
 ```bash
-./scripts/perch run qwen4-35b-a3b -print-config     # 查看生效参数，不加载模型
+./scripts/perch run qwen4-35b-a3b -print-config   # 查看生效参数，不加载权重
 ./scripts/perch serve qwen4-35b-a3b -config server.toml
-./scripts/perch run qwen4-35b-a3b -config=none      # 本次忽略配置文件
+./scripts/perch run qwen4-35b-a3b -config=none    # 忽略配置文件
 ```
 
-### 常用选项
+### 常用运行选项
 
-`run` 和 `serve` 默认生成到模型给出结束标记或上下文用完。用 `-c 32768`（`--context`）指定输入、历史和输出共享的窗口，用 `-n 1024`（`--max-tokens` 或 `-tokens`）单独限制每次回答。HTTP 请求可以用 `max_completion_tokens` 或 `max_tokens` 覆盖服务的默认输出长度。
+- **窗口与长度**：`-c` / `--context` 设置上下文窗口（Qwen4 原生上限 1,048,576，按需扩容；Flash-Next 交互与服务默认 32,768，上限 262,144），`-n` / `-tokens` 限制单次输出。
+- **内存与前缀缓存**：`-kv-f16` 减半 KV 缓存显存占用；Qwen4 可用 `-ssd-cache ~/.cache/perch/qwen4 -ssd-cache-size 100GB` 启用多会话 SSD 前缀缓存，重启或切换文档自动复用最长前缀。
+- **推测解码**：Qwen4 默认 128 槽混合精度 + 原生贪心 MTP（最多 7 候选，可用 `-mtp=false`、`-mtp-depth 1..3`、`-verify-graph` 或 `-dflash-model` 调整）；Flash-Next 默认加载同级 `MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf`（`-mtp-depth 7`，`0` 为自适应，`-mtp=false` 关闭）。
+- **并发服务**：Qwen4 支持 `./scripts/perch serve qwen4-35b-a3b -batch-size 4` 开启 2–8 路连续合批（贪心解码，自动关闭 MTP）。
+- **精度与预热**：`-warmup=false` 跳过启动预热；Qwen4 128 槽默认开启低精度路由/索引投影与 GDN 融合乘加，可用 `-narrow-projections=false -gdn-fma=false` 或 `-profile legacy` 恢复保守精度。
 
-单请求可以加 `-kv-f16` 压缩键值缓存，可能改变输出。加 `-verify-graph` 可试用 MTP 验证子图，默认关闭。用 `./scripts/test-verify --graph` 对比两条路径的输出、接受数和吐字速度。
+## 教学模型与代码结构
 
-交互模式用 `/clear` 清空历史、`/exit` 退出。要在任意目录使用 `perch`，可在项目根目录执行 `ln -s "$PWD/scripts/perch" ~/.local/bin/perch`，确保该目录已在 PATH 中。
-
-普通 HIP 融合路径按本地模型的原生窗口设置上限（1,048,576 个词元），缓存按需扩容，实际可用长度取决于内存。默认 FP32 KV 整模验证到 128K。用 `-kv-f16` 已跑通 1M 整模，重复输入分段读入累计约 10 分 52 秒，缓存后追加一个词元的首词等待约 37 毫秒。DFlash2 模式仍限 16K，整步 HIP Graph 和主机解码仍限 2K。运行 `./scripts/test-context --extended` 检查 32K 整模推理、缓存复用和 MTP。见[长上下文验证范围](docs/learn_66.md#原生窗口与验证范围)。
-
-用 `./scripts/perch run qwen4-35b-a3b -kv-f16 -ssd-cache "$HOME/.cache/perch/qwen4" -ssd-cache-size 100GB` 启用[多会话 SSD 前缀缓存](docs/learn_66.md#ssd-前缀缓存)。切换文档或重启后自动匹配最长可用前缀，分支共享已有 KV 块。容量不足时先淘汰最久未用的恢复点。运行 `./scripts/test-context --ssd-cache` 验证切换和淘汰，`./scripts/test-context --ssd` 复测 128K 到 1M。
-
-多人服务可用 `./scripts/perch serve qwen4-35b-a3b -batch-size 4` 开启[连续合批](docs/learn_68.md)和[多会话缓存](docs/learn_69.md)。2 到 8 路使用贪心解码。个人聊天默认仍使用原生 MTP。可选 [DFlash2 草稿模型](docs/learn_67.md)用 `./scripts/download-dflash` 下载，运行时通过 `-dflash-model` 指定 GGUF 文件。
-
-交互和服务启动时会先预热，再显示就绪，时间计入启动总耗时。用 `-warmup=false` 跳过。单次 `-prompt` 直接处理你的问题。
-
-普通 `run` 和 `serve` 默认开启混合精度计算（`mixed-precision = true`），每批预填充最多 4096 个词元（`prefill-batch`）。`expert-slots = 128` 表示同一专家每组最多处理 128 个路由条目，宽批使用 FP16 专家输出和 BF16 残差。单请求贪心 MTP 的继续预测阈值为 0.75。运行 `./scripts/test-prefill --gufo` 对照两套参数，使用 `./scripts/test-prefill --experts` 单独对比专家内核改动，4K Prefill 实测耗时缩短 6.49%，见[第 82 步](docs/learn_82.md)。
-
-128 槽模式在大批预填充时默认启用 [FP16 专家路由和 BF16 索引、PLE 投影](docs/learn_82.md#可选的-fp16-路由与-bf16-投影)和 GDN 融合乘加。舍入可能改变生成内容。可用 `-narrow-projections=false -gdn-fma=false` 恢复原有精度设置。运行 `./scripts/test-prefill --narrow` 对比开关前后的耗时与生成结果。
-
-用 `./scripts/bench-reference --single` 同机串行测 Gufo 0.43.0 和 Perch 的单请求 MTP。Perch 使用 FP16 KV、4096 分块和混合精度，关闭验证图。输入包含 1023、1024、1025、2047、4095、4096，另测中文、代码和复读等任务。每题预热一次，正式测三次。查看输出目录的 `results/comparison.csv`，结合 `same_text` 和 `same_cache` 判断差距。该命令不修改 `perch.toml`。
-
-[Gufo 0.43.0 性能对照](docs/benchmarks/gufo-0.43.0/comparison.csv)覆盖预填充、解码、MTP、DFlash2、上下文复用和并发。用 `./scripts/bench-reference --mtp-alignment` 单独复测[单请求 MTP](docs/learn_83.md#单请求-mtp-与-gufo-0430-对照)，核对输出、命中率和验证吞吐量。用 `./scripts/bench-reference --reuse-gufo` 读取已保存的 Gufo 结果，只重测 Perch。用 `./scripts/bench-reference` 重新采集两端。
-
-用 `-profile mixed` 切回 1024 分块和原有精度，启用 GPU 解码、前缀复用和 Gufo 风格的 MTP 推测解码，每轮最多提出 7 个候选。预填充按矩阵形状选择 FP16 或 INT8，整数投影在 96 个位置起对适配的矩阵使用 AMD 整数矩阵指令，每块覆盖 32 个位置和 16 行权重。短输入继续使用原有点积路径。草稿使用 Q4_K 常用词表并补查汉字，主干验证仍使用完整词表。混合精度可能改变输出。用 `-profile legacy` 恢复上一版精度和自动策略。运行 `./scripts/test-mixed` 可验证 mixed 路径，追加 `--gufo` 验证默认路径，使用 `--compare` 可复现[第 58 步](docs/learn_58.md)的新旧分块对照。使用 `--wide` 可复现[第 59 步](docs/learn_59.md)的长输入对照。完整预载专家后，默认混合精度路径支持在 GPU 上完成预填充的专家分组。用 `./scripts/test-mixed --moe` 对照耗时和主机同步次数。
-
-`-profile mixed` 的 Gufo 风格策略会结合近期命中记录调整草稿长度。用 `./scripts/test-mtp-policy` 对照固定门槛与当前策略，查看接受数、验证数、跳过数、回滚数和解码速度，详见[第 64 步](docs/learn_64.md)。
-
-对照测试可加 `-mtp=false` 关闭推测，或用 `-mtp-depth 1`、`-mtp-depth 2`、`-mtp-depth 3` 限制候选数。加 `-reuse=false` 可对照完整重算。`./scripts/test-mtp-depth` 一次对比关闭、自动和三档手动设置，`./scripts/test-decode` 检查中文聊天、取消请求和前缀复用。见[第 51 步](docs/learn_51.md)。运行 `./scripts/test-draft` 可对比[第 52 步](docs/learn_52.md)优化前后的首词时间、草稿和主干验证耗时。
-
-用 `./scripts/test-verify` 可固定相同的 token 序列，对照单行和双行计算成本，查看每个候选的置信度及回滚次数。详见[第 53 步](docs/learn_53.md)。
-
-`-mtp-policy default` 随配置选择策略。可用 `-mtp-policy auto` 单独切换至最多 3 个候选的自动策略，指定手动深度也会自动选择它。显式指定 `-mtp-policy gufo` 需要开启 MTP 并保持 `-mtp-depth 0`。运行 `./scripts/test-trajectory` 可对照固定文本回放和真实生成，见[第 54 步](docs/learn_54.md)。
-
-运行 `./scripts/test-precision --bench` 可在 AMD GPU 上对照预填充精度、Q4_K 草稿和四行共用权重的真实生成结果，见[第 56 步](docs/learn_56.md)。
-
-实验性整步 HIP Graph 可通过 `./scripts/perch run qwen4-35b-a3b -decode-graph` 启用，服务入口也支持这个参数。需要额外约 11 GiB 的统一内存，不能与 `-mtp` 同开。对照测试见[第 48 步](docs/learn_48.md)。
-
-## Qwen3.8-Flash-Next 参数
-
-交互和 HTTP 默认使用 32768 词元窗口，生成到结束标记或剩余窗口用完。用 `-c` 或 `-context` 指定窗口，用 `-n`、`-tokens` 或 `-max-tokens` 限制每次输出。单次提问默认最多生成 128 个词元。
+如果想从最简代码理解推理引擎的工作原理，可以从 `cmd/perch` 入手：`internal/weights` 加载权重，`internal/device` 与 `internal/compute/{cpu,hip}` 抽象 CPU / HIP 计算后端，`internal/model` 与 `internal/model/qwen4` 实现各模型前向，`internal/speech` 实现原生 ASR / TTS。
 
 ```bash
-./scripts/perch run flash-next -prompt '用 Go 实现一个 LRU 缓存' -tokens 256
-```
+# 1. 三字符教学模型（Bigram 与单层 Transformer，支持 -backend hip 对照）
+go run ./cmd/perch run -model examples/tiny/model.json -prompt a -tokens 5
+go run ./cmd/perch run -model examples/attention/model.json -prompt ac -tokens 1 -scores
 
-默认从 `~/gufo/models/flash-next/UD-Q4_K_XL` 读取主模型，开启 MTP，[草稿深度上限为 7](docs/learn_63.md)。用 `-mtp=false` 关闭，或用 `-mtp-depth 0` 启用自适应深度。
-
-启动器在主模型目录的同级目录中查找 `MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf`。默认文件缺失时会提示并切回逐词解码。显式开启 MTP、指定深度或通过 `-mtp-model`、`PERCH_FLASH_NEXT_MTP` 指定路径时，文件缺失会报错。
-
-## 推理引擎目标
-
-首个小模型目标选用 [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/blob/main/config.json)。Perch 已能读取真实 BF16 权重，运行全部 24 层并连续预测 token ID。已接入纯 Go 分词器，支持中文单轮问答。
-
-模型通过 [compute.Backend 和 compute.Device](internal/compute/backend.go) 使用计算与权重准备接口。[device.Open](internal/device/open.go) 选择设备，调用方通过 `Prepare` 和 `Close` 管理只读权重和设备资源。当前可选 CPU 和 AMD HIP。计划为 Mac 和 NVIDIA 分别接入 Metal 和 CUDA，复用同一组[结果对照测试](internal/device/open_test.go)。
-
-## 在 Radeon 8060S 上对比 Qwen4-35B-A3B
-
-专用基准直接读取本地 Gufo 的两片 UD-Q4_K_XL 权重。需要 Linux amd64、ROCm LLVM、HIP 和 rocBLAS。默认访问本机 8732 端口。脚本会构建 GPU 内核、运行真实权重测试，串行测 Gufo 和 Perch 的不同执行路径，并保存日志到 `build/bench/`。只测 Perch 可加 `-gufo=false`。
-
-```sh
-./scripts/test-qwen4
-PERCH_PROFILE=1 ./scripts/test-qwen4 -tokens 7
-./scripts/test-qwen4 -probe-prefix
-./scripts/bench-stages
-./scripts/profile-stages
-./scripts/bench-experts
-./scripts/bench-prefill
-```
-
-已支持中英文多 token 纯文本输入。矩阵投影和循环状态更新在 AMD GPU 上运行，仍有部分算子在主机上执行。模型和术语见[第 17 篇](docs/learn_17.md)，专家优化见[第 18 篇](docs/learn_18.md)。加上 `PERCH_PROFILE=1` 会记录分项耗时，并对比通用内核、专用内核和 GPU 残差混合，见[第 19 篇](docs/learn_19.md)。默认基准对照共享内存映射和 GPU 循环层优化，见[第 20 篇](docs/learn_20.md)。第 21 步将选词放到 GPU 上，增加了 HIP 图重放和[固定前缀分数对照](docs/learn_21.md)。
-
-使用 `./scripts/bench-stages` 比较 5 种输入长度下的预填充、首个 token 延迟、解码和总耗时。逐轮 CSV 与 `medians.csv` 保存在 `build/bench/stages-*/`。默认同时测逐位置和最多 4096 个 token 一批的预填充，传入 `-compare-prefill=false` 可跳过逐位置对照。查看[计时口径](docs/learn_22.md)、[批处理实测](docs/learn_23.md)和[中位数数据](docs/learn_23.csv)。
-
-使用 `./scripts/profile-stages` 查看[专家搬运与同步等待](docs/learn_24.md)等分项耗时。使用 `./scripts/bench-stages -compare-prefill=false -compare-state` 单独对照[循环层批处理](docs/learn_25.md)。
-
-使用 `./scripts/bench-experts` 对照 4 GiB 设备缓存、6 GiB 设备缓存、按需注册 GGUF 文件和混合方案。默认推理合并路由打分与残差混合的读回，额外注册文件页须显式指定 `-register-mib`。见[第 26 步](docs/learn_26.md)。
-
-使用 `./scripts/test-prefill` 在同一份常驻权重上交替测试 e19cb83 和当前 HIP 内核，自动校验生成结果并汇总 64、128、256、4096 输入的耗时中位数。使用 `./scripts/test-prefill --batch` 固定内核，对照 512 与 1024 分块。使用 `./scripts/test-prefill --wmma` 固定分块，对比矩阵注意力和 BF16 分块投影启用前后的性能。请串行运行模型测试，避免显存竞争。见[第 75 步](docs/learn_75.md)。
-
-使用 `./scripts/test-prefill --profile` 查看 4K 输入的 GPU 内核耗时。使用 `./scripts/compare-prefill-scores febbe70 --long` 对照长输入的完整词表分数。见[第 80 步](docs/learn_80.md)。
-
-使用 `./scripts/bench-prefill` 单独比较 32、64、128、256 个输入 token 的首个预测。默认只测 Perch 混合精度路径，不访问 Gufo。加 `REQUIRE_EAGER=true` 可检查是否完成了[全部专家预载](docs/learn_29.md)。使用 `GUFO=true ./scripts/bench-prefill` 可重测 Gufo 和三种 Perch 路径。默认每批最多 512 个位置，使用整数点积计算路由专家。混合精度可能改变选词。指定 `DOT_EXPERTS=false` 可单独关闭整数点积，`PROFILE_DOT=true` 会额外测量两条路径的分项耗时。见[第 30 步](docs/learn_30.md)。
-
-Qwen4 基准默认按全部主干路由专家的大小设置设备缓存目标（20400 MiB）。可用内存充足时预载，否则按需分块增长，保留 4 GiB 余量。查看日志中的 `eager`、`device_experts_mib` 和 `allocated_mib`，区分预载、有效权重和实际分配。用 `GUFO=true CACHE_MIB=4096 REGISTER_MIB=2048 ./scripts/bench-prefill` 复现旧预算。见[第 28 步](docs/learn_28.md)。
-
-使用 `./scripts/profile-dense` 按实际矩阵形状测量 GPU 稠密投影。Qwen4 混合精度预填充默认重排 Q8 权重，额外占用约 1.74 GiB。用 `Q8_TILES=false ./scripts/bench-prefill` 关闭。用 `MODES="untiled mixed" PROFILE_TILES=true ./scripts/bench-prefill` 对照两种布局的整段耗时和分项数据。见[第 31 步](docs/learn_31.md)。
-
-使用 `PERCH_MMQ=1 ./scripts/bench-prefill` 试用高频专家的整数矩阵投影。默认关闭，分组和求和顺序可能影响选词。见[第 38 步](docs/learn_38.md)。
-
-使用 `PERCH_PAIR=1 PERCH_MMQ=1 ./scripts/bench-prefill` 试用 Gate、Up 与激活融合。需要完整预载专家，默认关闭。见[第 41 步](docs/learn_41.md)。
-
-使用 `PERCH_HALF_DOWN=1 ./scripts/bench-prefill` 让专家 Down 直接读取半精度激活。该实验选项同时开启 Gate 和 Up 融合，需要完整预载专家。循环层的八线程分组默认启用。见[第 42 步](docs/learn_42.md)。
-
-## 用 Qwen 进行中文单轮问答
-
-在仓库根目录执行。首次下载约 995 MB，后续只校验已有文件。每次运行 `chat` 都会新建会话。分词器和对话模板见[第 16 篇](docs/learn_16.md)。
-
-```sh
+# 2. Qwen2.5-0.5B-Instruct（下载约 995 MB，支持 CPU 与 ./scripts/hip-go -backend hip）
 export PERCH_QWEN_DIR="$HOME/.cache/perch/Qwen2.5-0.5B-Instruct"
 ./scripts/fetch-qwen
 go run ./cmd/perch tokenize -model "$PERCH_QWEN_DIR" -prompt '你好，世界！'
+go run ./cmd/perch qkv -model "$PERCH_QWEN_DIR" -token 0
+go run ./cmd/perch attention -model "$PERCH_QWEN_DIR" -ids 0,1,2 -head 6
+go run ./cmd/perch block -model "$PERCH_QWEN_DIR" -ids 0,1,2
+go run ./cmd/perch predict -model "$PERCH_QWEN_DIR" -ids 0,1,2 -tokens 2
 go run ./cmd/perch chat -model "$PERCH_QWEN_DIR" -prompt '中国的首都是哪里？只回答城市名。' -tokens 16
 ```
 
-在已配置 HIP 和 rocBLAS 的 AMD 机器上也可以运行以下命令。两种方式在本机都输出 `北京`。
+## 基准测试与回归
 
-```sh
-./scripts/hip-go run ./cmd/perch chat -model "$PERCH_QWEN_DIR" -backend hip -prompt '中国的首都是哪里？只回答城市名。' -tokens 16
-```
+请串行运行涉及真实大模型的测试脚本，避免 GPU 显存竞争。
 
-## 运行教学模型
-
-在仓库根目录执行：
-
-```sh
-go run ./cmd/perch run -model examples/tiny/model.json -prompt a -tokens 5
+```bash
+# Go 单元测试（CPU 与 HIP）
 go test ./...
+./scripts/hip-go test -count=1 ./cmd/perch ./internal/compute/hip ./internal/model/qwen4
+
+# 端到端功能回归（对话 / API / 多模态 / 语音）
+./scripts/test-perch-chat                       # Qwen4 CLI & HTTP（加 flash-next 测 Flash-Next）
+./scripts/test-perch-vision flash-next          # 需先启动对应 serve，校验图文与函数调用
+./scripts/test-perch-speech --gufo              # ASR + TTS 回归及 Gufo 0.43.0 对照
+
+# Qwen4-35B-A3B 性能基准（Gufo 对照 / 长上下文 / SSD 缓存 / 连续合批）
+./scripts/bench-reference --mtp-alignment       # 复用 Gufo 存档复测单请求 MTP
+./scripts/bench-reference --single              # 同机串行对照单请求 Prefill + MTP
+./scripts/test-context --extended               # 32K 整模、前缀复用与 MTP
+./scripts/test-context --ssd-cache              # SSD 前缀缓存切换与淘汰
+./scripts/test-batch                            # 1/2/4/8 路连续合批吞吐
+
+# Qwen3.8-27B 稠密模型回归与长上下文基准
+./scripts/test-dense27
 ```
-
-命令输出新增的五个字符 `bcabc`。示例权重的每一列对应一个输入字符，每一行对应一个候选输出字符。修改一列中的最大值位置，再运行命令，就能看到该字符后面的预测发生变化。
-
-## 读取真实 Qwen 权重
-
-模型和分词器保存在用户缓存中。命令接收 token ID，打印第 0 层旋转位置编码之前 Q、K、V 的长度和前五个值。详见[第 11 篇](docs/learn_11.md)。
-
-```sh
-export PERCH_QWEN_DIR="$HOME/.cache/perch/Qwen2.5-0.5B-Instruct"
-./scripts/fetch-qwen
-go run ./cmd/perch qkv -model "$PERCH_QWEN_DIR" -token 0
-./scripts/hip-go run ./cmd/perch qkv -model "$PERCH_QWEN_DIR" -token 0 -backend hip
-```
-
-## 用 24 层 Qwen 连续预测两个 token
-
-沿用上面的模型目录。下面两条命令都应依次选中 ID 16 和 15。每个进程加载一次整套权重，后续生成复用各层的 KV 缓存。完整计算过程和内存开销见[第 15 篇](docs/learn_15.md)。
-
-```sh
-go run ./cmd/perch predict -model "$PERCH_QWEN_DIR" -ids 0,1,2 -tokens 2
-./scripts/hip-go run ./cmd/perch predict -model "$PERCH_QWEN_DIR" -ids 0,1,2 -tokens 2 -backend hip
-```
-
-## 观察第 0 层分组查询注意力
-
-沿用上面的模型目录。以下命令观察相邻的两个查询头如何读取不同的 KV 头。程序会计算所有头，`-head` 只选择打印哪一组注意力权重。与 Gufo 的源码对照见[第 12 篇](docs/learn_12.md)。
-
-```sh
-go run ./cmd/perch attention -model "$PERCH_QWEN_DIR" -ids 0,1,2 -head 6
-./scripts/hip-go run ./cmd/perch attention -model "$PERCH_QWEN_DIR" -ids 0,1,2 -head 7 -backend hip
-```
-
-## 跑通 Qwen 的第一层
-
-`block` 先让每个位置读取它能看见的前文和自身，再用前馈网络单独处理每个位置。每行显示这个位置的 896 个输出值中的前五个。见[第 14 篇](docs/learn_14.md)。
-
-```sh
-go run ./cmd/perch block -model "$PERCH_QWEN_DIR" -ids 0,1,2
-./scripts/hip-go run ./cmd/perch block -model "$PERCH_QWEN_DIR" -ids 0,1,2 -backend hip
-```
-
-## 教学模型的代码入口
-
-从 `cmd/perch` 开始读。它通过 `internal/weights` 加载权重，选好模型和后端，再调用 `engine.NewSession` 创建会话。`internal/engine` 借助 `internal/tokenizer` 将提示词转换成字符 ID，每步调用 `internal/model` 得到 logits，再选择得分最高的字符。`internal/compute/cpu` 实现模型用到的矩阵向量乘法。
-
-Transformer 默认使用每个会话独立的 KV cache，可用 `-kv-cache=false` 对照完整重算。
-
-## 用 AMD GPU 计算矩阵向量乘法
-
-默认使用 CPU。GPU 路径在 Linux amd64 的 gfx1151 上验证过，需要 HIP 和 rocBLAS 运行库。环境配置见[第 8 篇](docs/learn_8.md)。
-
-```sh
-./scripts/hip-go run ./cmd/perch run -backend hip -model examples/attention/model.json -prompt ac -tokens 3 -scores
-./scripts/hip-go test -count=1 ./...
-```
-
-`internal/compute/hip` 在 GPU 上计算各层的 MatVec。注意力打分、softmax、KV cache 和字符选择仍由 CPU 处理。
-
-脚本设置 `CGO_ENABLED=0` 和 `-tags hip`。Go 通过 purego 直接调用 AMD 提供的 HIP 和 rocBLAS，项目无需编译 C/C++。
-
-## 用同一个末尾字符观察注意力
-
-```sh
-go run ./cmd/perch run -model examples/attention/model.json -prompt ac -tokens 1 -scores
-go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1 -scores
-```
-
-标准输出分别为 `a` 和 `b`。`-scores` 在标准错误中按词表顺序显示三个候选字符的分数。可以把模型路径换成 `examples/tiny/model.json` 做对照。
-
-手算 `ac` 的最后一步：示例把 a、b、c 分别表示成 [1, 0]、[0, 1]、[0, 0]。末尾 c 的查询向量为零，对两个位置的注意力分数都是零。softmax 因而给两个位置各一半权重，合起来是 [0.5, 0]。加上 c 自身的零向量后，前馈层和残差相加得到 [1, 0]，输出投影给 a、b、c 的分数分别为 1、0、0。把前文换成 b，同样的计算得到 0、1、0。
-
-前向计算在 `internal/model/transformer.go`。这个手工设权重的教学模型只有一个头，为方便手算省略位置编码和归一化，注意力输出投影取恒等映射。因此它能区分上述两段前文，但对末尾字符相同、其余字符仅交换顺序的提示词会给出相同分数。
 
 ## 学习笔记
+
+<details>
+<summary>展开查看全部 85 篇学习笔记（从三字符模型到 1M 上下文、多模态与原生语音）</summary>
 
 1. [跟一次生成循环，看看新字符怎样变成下一步的输入](docs/learn_1.md)
 2. [读懂九个权重，改一个数改变预测](docs/learn_2.md)
@@ -364,3 +349,5 @@ go run ./cmd/perch run -model examples/attention/model.json -prompt bc -tokens 1
 83. [长上下文注意力与 MTP 验证](docs/learn_83.md)
 84. [把图片接入 Qwen4 和 Flash-Next](docs/learn_84.md)
 85. [原生语音识别和语音合成服务](docs/learn_85.md)
+
+</details>
